@@ -163,9 +163,76 @@ priv fn write_jdeps_output(opts: CompileOpts) -> Result<(), str> needs { std.sys
     .Ok(())
 }
 
+priv fn imp_to_internal_name(imp: str) -> str {
+    let bs = std.bytes.of_str(imp)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs {
+        if b == 46u8 { // '.'
+            out.push(47u8) // '/'
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn cp_has_package_prefix(cp_idx: redeye.classfile.ClasspathIndex, prefix: str) -> bool {
+    for k in cp_idx.classes.keys_view() {
+        if k.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Loads all `.jar`, `.zip`, `.class` files, and class directories from `classpath`
+/// into an in-memory `ClasspathIndex`.
+fn load_classpath_index(
+    classpath: Vec<str>,
+    sandbox_dir: str,
+) -> redeye.classfile.ClasspathIndex needs { std.sys.Fs } {
+    let idx = redeye.classfile.ClasspathIndex.new()
+    for entry in classpath {
+        if entry == "" {
+            continue
+        }
+        let full = if sandbox_dir == "" || entry.starts_with("/") || entry.starts_with(sandbox_dir) {
+            entry.clone()
+        } else {
+            join_path(sandbox_dir, entry)
+        }
+        if full.ends_with(".jar") || full.ends_with(".zip") {
+            try {
+                let data = std.sys.Fs.read(full)?
+                redeye.classfile.index_jar_bytes(mut idx, data.view_of())
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+        } else if full.ends_with(".class") {
+            try {
+                let data = std.sys.Fs.read(full)?
+                redeye.classfile.index_class_bytes(mut idx, data.view_of())
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+        } else {
+            let class_entries: Vec<(str, Vec<u8>)> = Vec.new()
+            collect_class_files(full, "", mut class_entries)
+            for pair in class_entries {
+                redeye.classfile.index_class_bytes(mut idx, pair.1.view_of())
+            }
+        }
+    }
+    idx
+}
+
 /// Checks whether a Java import is supported by redeye's pure native emitter.
-priv fn is_native_supported_import(imp: str) -> bool {
+priv fn is_native_supported_import(imp: str, cp_idx: redeye.classfile.ClasspathIndex) -> bool {
     if imp.ends_with(".*") {
+        let pkg_prefix = imp_to_internal_name(imp[0..imp.len() - 2].clone())
+        if cp_has_package_prefix(cp_idx, "${pkg_prefix}/") {
+            return true
+        }
         return false
     }
     if imp == "java.util.Objects" {
@@ -176,6 +243,26 @@ priv fn is_native_supported_import(imp: str) -> bool {
     }
     if imp.starts_with("java.lang.") && !imp.starts_with("java.lang.annotation.") && !imp.starts_with("java.lang.reflect.") && !imp.starts_with("java.lang.invoke.") {
         return true
+    }
+    let internal = imp_to_internal_name(imp)
+    if cp_idx.lookup_class(internal) is .Some(_) {
+        return true
+    }
+    // Check static import of member on a class in ClasspathIndex (e.g. `com.ext.Util.CONST`)
+    let bs = std.bytes.of_str(internal)
+    let last_slash: i64 = -1
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 47u8 {
+            last_slash = i.to_i64()
+        }
+        i += 1
+    }
+    if last_slash > 0 {
+        let owner = internal[0..last_slash.to_u64()].clone()
+        if cp_idx.lookup_class(owner) is .Some(_) {
+            return true
+        }
     }
     false
 }
@@ -304,12 +391,16 @@ pub fn strip_class_to_header(class_bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// Checks whether a single Java source file uses constructs that require the warm helper JVM.
-fn source_needs_helper_jvm(src: str, unit: redeye.emit.ParsedUnit) -> Option<str> {
+fn source_needs_helper_jvm(
+    src: str,
+    unit: redeye.emit.ParsedUnit,
+    cp_idx: redeye.classfile.ClasspathIndex,
+) -> Option<str> {
     if unit.types.len() == 0 {
         return .Some("no top-level type declarations parsed natively")
     }
     for imp in unit.imports {
-        if !is_native_supported_import(imp) {
+        if !is_native_supported_import(imp, cp_idx) {
             return .Some("external import '${imp}' requires warm helper JVM")
         }
     }
@@ -320,14 +411,30 @@ fn source_needs_helper_jvm(src: str, unit: redeye.emit.ParsedUnit) -> Option<str
         return .Some("annotation type or meta-annotation requires warm helper JVM")
     }
     if src.contains("java.nio.") || src.contains("java.util.stream.")
-        || src.contains("java.util.concurrent.") || src.contains("java.io.")
+        || src.contains("java.util.concurrent.")
         || src.contains("java.net.") || src.contains("java.time.")
         || src.contains("java.lang.reflect.") || src.contains("java.lang.annotation.")
-        || src.contains("javax.") || src.contains("java.util.List")
-        || src.contains("java.util.Map") || src.contains("java.util.Set")
-        || src.contains("java.util.Arrays") || src.contains("java.util.Collections")
+        || src.contains("javax.")
     {
         return .Some("standard library type reference requires warm helper JVM")
+    }
+    if src.contains("java.io.") && !cp_has_package_prefix(cp_idx, "java/io/") {
+        return .Some("java.io reference not in ClasspathIndex requires warm helper JVM")
+    }
+    if src.contains("java.util.List") && (cp_idx.lookup_class("java/util/List") is .None) {
+        return .Some("java.util.List not in ClasspathIndex requires warm helper JVM")
+    }
+    if src.contains("java.util.Map") && (cp_idx.lookup_class("java/util/Map") is .None) {
+        return .Some("java.util.Map not in ClasspathIndex requires warm helper JVM")
+    }
+    if src.contains("java.util.Set") && (cp_idx.lookup_class("java/util/Set") is .None) {
+        return .Some("java.util.Set not in ClasspathIndex requires warm helper JVM")
+    }
+    if src.contains("java.util.Arrays") && (cp_idx.lookup_class("java/util/Arrays") is .None) {
+        return .Some("java.util.Arrays not in ClasspathIndex requires warm helper JVM")
+    }
+    if src.contains("java.util.Collections") && (cp_idx.lookup_class("java/util/Collections") is .None) {
+        return .Some("java.util.Collections not in ClasspathIndex requires warm helper JVM")
     }
     if src.contains("yield ") {
         return .Some("advanced Java language construct requires warm helper JVM")
@@ -340,10 +447,8 @@ priv fn check_native_eligibility(
     opts: CompileOpts,
     sources_text: Vec<str>,
     units: Vec<redeye.emit.ParsedUnit>,
+    cp_idx: redeye.classfile.ClasspathIndex,
 ) -> Option<str> {
-    if opts.classpath.len() > 0 {
-        return .Some("external classpath requires warm helper JVM")
-    }
     if opts.module_path.len() > 0 {
         return .Some("module-path requires warm helper JVM")
     }
@@ -358,7 +463,7 @@ priv fn check_native_eligibility(
     }
     let i: u64 = 0
     while i < units.len() && i < sources_text.len() {
-        if source_needs_helper_jvm(sources_text[i], units[i]) is .Some(reason) {
+        if source_needs_helper_jvm(sources_text[i], units[i], cp_idx) is .Some(reason) {
             return .Some(reason)
         }
         i += 1
@@ -411,6 +516,7 @@ priv fn compile_native_units(
     opts: CompileOpts,
     units: Vec<redeye.emit.ParsedUnit>,
     major: u16,
+    cp_idx: redeye.classfile.ClasspathIndex,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
     let header_classes: Vec<(str, Vec<u8>)> = []
     let need_header = opts.ijar_path is .Some(_)
@@ -425,7 +531,7 @@ priv fn compile_native_units(
         }
     }
 
-    let all_classes = redeye.emit.emit_all_units(units, major)
+    let all_classes = redeye.emit.emit_all_units_with_cp(units, major, cp_idx)
     if all_classes.len() == 0 {
         return .Err("native emitter produced 0 class files")
     }
@@ -731,14 +837,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
 
     match routed_tier {
         .Hottest => {
-            if check_native_eligibility(opts, sources_text, units) is .Some(fallback_reason) {
+            let cp_idx = load_classpath_index(opts.classpath, "")
+            if check_native_eligibility(opts, sources_text, units, cp_idx) is .Some(fallback_reason) {
                 if opts.verbose {
                     std.sys.Stdio.eprintln("[redeye] Hottest -> Normal fallback: $fallback_reason")
                 }
                 return compile_via_helper(opts, major, units, .Normal)
             }
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            match compile_native_units(opts, units, major) {
+            match compile_native_units(opts, units, major, cp_idx) {
                 .Ok(_) => {
                     emit_tier_trace(.Hottest)
                     0
@@ -768,8 +875,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
             }
             // If sources are natively eligible and don't require external Lombok classpath codegen, emit natively;
             // otherwise fall back seamlessly to the warm helper JVM.
-            if !has_lombok_src && (check_native_eligibility(opts, sources_text, units) is .None) {
-                match compile_native_units(opts, units, major) {
+            let cp_idx = load_classpath_index(opts.classpath, "")
+            if !has_lombok_src && (check_native_eligibility(opts, sources_text, units, cp_idx) is .None) {
+                match compile_native_units(opts, units, major, cp_idx) {
                     .Ok(_) => {
                         emit_tier_trace(.Hot)
                         return 0
