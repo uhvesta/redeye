@@ -233,4 +233,61 @@ test "embedded RedeyeHelper.java contains required JDK 8-25+ primitives" {
     assert(src.contains("ToolProvider.getSystemJavaCompiler()"))
     assert(src.contains("javax.annotation.processing"))
     assert(src.contains("MemoryPoolMXBean"))
+    assert(src.contains("--serve"))
+    assert(src.contains("--one-shot"))
+}
+
+test "live javac request and response binary round-trip" {
+    let args: Vec<str> = [
+        "-d", "/tmp/out",
+        "--release", "21",
+        "-cp", "a.jar:b.jar",
+        "src/Main.java",
+    ]
+    let encoded = encode_javac_request("/workspace/proj", args)
+    let frame = encode_frame(OP_RUN_JAVAC_FALLBACK, 77, encoded.view_of())
+    let dec_frame = decode_frame(frame.view_of()).value()?
+    assert(dec_frame.opcode == OP_RUN_JAVAC_FALLBACK)
+    assert(dec_frame.seq == 77)
+
+    let (cwd, dec_args) = decode_javac_request(dec_frame.payload.view_of()).value()?
+    assert(cwd == "/workspace/proj")
+    assert(dec_args.len() == 7)
+    assert(dec_args[0] == "-d")
+    assert(dec_args[1] == "/tmp/out")
+    assert(dec_args[6] == "src/Main.java")
+
+    let resp_bytes = encode_javac_response(0, "")
+    let (rc0, diag0) = decode_javac_response(resp_bytes.view_of()).value()?
+    assert(rc0 == 0)
+    assert(diag0 == "")
+
+    let err_bytes = encode_javac_response(1, "Main.java:3: error: cannot find symbol\n")
+    let (rc1, diag1) = decode_javac_response(err_bytes.view_of()).value()?
+    assert(rc1 == 1)
+    assert(diag1.contains("cannot find symbol"))
+}
+
+test "live helper cache path, source hash, and port file parsing" {
+    assert(resolve_cache_root(.Some("/custom/cache"), .Some("/Users/dev")) == "/custom/cache")
+    assert(resolve_cache_root(.Some("   "), .Some("/Users/dev")) == "/Users/dev/.cache")
+    assert(resolve_cache_root(.None, .Some("/Users/dev/")) == "/Users/dev/.cache")
+    assert(resolve_cache_root(.None, .None) == "/tmp/.cache")
+
+    let cdir = helper_cache_dir("/Users/dev/.cache", "jdk-0123456789abcdef")
+    assert(cdir == "/Users/dev/.cache/redeye/helper/jdk-0123456789abcdef")
+    assert(helper_port_file(cdir) == "/Users/dev/.cache/redeye/helper/jdk-0123456789abcdef/helper.port")
+
+    let h1 = helper_source_hash("class A {}")
+    let h2 = helper_source_hash("class A {}")
+    let h3 = helper_source_hash("class B {}")
+    assert(h1 == h2)
+    assert(h1 != h3)
+
+    assert(parse_port_file("54321\n") is .Some(54321))
+    assert(parse_port_file(" 8080 ") is .Some(8080))
+    assert(parse_port_file("0") is .None)
+    assert(parse_port_file("65536") is .None)
+    assert(parse_port_file("abc") is .None)
+    assert(parse_port_file("") is .None)
 }
