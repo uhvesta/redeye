@@ -1,0 +1,281 @@
+/// Local and anonymous classes: where each class stands, what it captures, and the hidden parts that follow.
+namespace redeye.gen
+
+/// A local or anonymous class without and with an instance around it; every other class is a member or top-level.
+const L_BARE: u8 = 1u8
+const L_INNER: u8 = 2u8
+
+/// Notes the parent of every node, and each class with where it stands.
+fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr) {
+    g.up = Vec.filled(a.c.tree.nodes.len(), langserve.NONE)
+    for i in 0..a.c.tree.nodes.len() { for k in kids(a, a.c.tree.nodes[i]) { g.up[k.to_u64()] = i.to_u32() } }
+    g.decl.clear()
+    g.spot.clear()
+    g.caps.clear()
+    g.all.clear()
+    // Parents have higher numbers than their kids or lower ones: walk from the root to have the order written.
+    let left: Vec<u32> = [a.c.tree.root]
+    while left.len() > 0 {
+        let id = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        let n = a.c.tree.node(id)
+        let ks = kids(a, n)
+        let i = ks.len()
+        while i > 0 { i -= 1; left.push(ks[i]) }
+        if n.k != langserve.J_CLASS && n.k != langserve.J_BODY { continue }
+        let r = declared(q, cx, if n.k == langserve.J_BODY { n.a } else { n.t })
+        if r.sym == langserve.NONE { g.no(cx, n, "class without a symbol"); return }
+        g.decl.insert(r.sym, id)
+        g.all.push(id)
+        let u = a.c.tree.node(g.up[id.to_u64()])
+        if n.k == langserve.J_CLASS && (u.k == langserve.J_UNIT || u.k == langserve.J_CLASS || u.k == langserve.J_BODY) { continue }
+        let kind = q.w.x.sym(r).kind
+        let bare = kind != langserve.K_CLASS || q.w.x.sym(r).flags & langserve.S_RECORD != 0u16 || g.is_static_at(q, cx, a, id)
+        g.spot.insert(r.sym, if bare { L_BARE } else { L_INNER })
+    }
+}
+
+/// Whether code at node `id` has no `this`.
+fn Gen.is_static_at(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32) -> bool {
+    let at = g.up[id.to_u64()]
+    while at != langserve.NONE {
+        let n = a.c.tree.node(at)
+        if n.k == langserve.J_ECONST { return true }
+        if n.k == langserve.J_INIT { return n.f & langserve.JF_STATIC != 0u8 }
+        if n.k == langserve.J_METHOD { return written_mods(cx, n.a, n.t) & 0x0008u16 != 0u16 }
+        if n.k == langserve.J_FIELDS {
+            if written_mods(cx, n.a, a.c.tree.node(a.c.tree.kid(n, 0)).a) & 0x0008u16 != 0u16 { return true }
+            let c = a.c.tree.node(g.up[at.to_u64()])
+            return c.k == langserve.J_CLASS && q.w.x.sym(declared(q, cx, c.t)).kind == langserve.K_INTERFACE
+        }
+        if n.k == langserve.J_CALL && n.f & langserve.JF_RECV == 0u8 { let h = cx.toks[n.t.to_u64()].h; if h == langserve.hash_str("this") || h == langserve.hash_str("super") { return true } }
+        if n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
+        at = g.up[at.to_u64()]
+    }
+    true
+}
+
+/// 0 for a member or top-level class.
+fn Gen.spot_of(g: Gen, r: langserve.Ref) -> u8 { if r.file == g.file_id { g.spot.lookup(r.sym) ?? 0u8 } else { 0u8 } }
+
+/// Whether instances of `r` have an instance of the class around it.
+fn Gen.inner(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
+    let s = g.spot_of(r)
+    if s != 0u8 { s == L_INNER } else { is_inner(q, r) }
+}
+
+/// The variables that objects of class `r` carry, as entries of `Cx.locals`.
+fn Gen.caps_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, r: langserve.Ref) -> Vec<u32> needs { langserve.Stop } {
+    if r.file != g.file_id || g.spot.len() == 0 { return [] }
+    if g.caps.lookup(r.sym) is .Some(v) { return v.clone() }
+    let id = g.decl.lookup(r.sym) ?? return []
+    let y = q.w.x.sym(r)
+    let v: Vec<u32> = []
+    if y.kind == langserve.K_CLASS && y.flags & (langserve.S_RECORD | langserve.S_STATIC) == 0u16 && (g.spot_of(r) != 0u8 || within_local(g, q, r)) {
+        match q.jattr_captures(cx, mut a, id) {
+            .Some(c) => { for l in c { v.push(l) } }
+            .None => g.no(cx, a.c.tree.node(id), "captured variables not certain")
+        }
+    }
+    g.caps.insert(r.sym, v.clone())
+    v
+}
+
+/// Whether member class `r` is in a local or anonymous class.
+fn within_local(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
+    let at = holder(q, r)
+    while at.sym != langserve.NONE { if g.spot_of(at) != 0u8 { return true }; at = holder(q, at) }
+    false
+}
+
+/// The name written for a variable.
+fn local_name(cx: langserve.Cx, l: u32) -> str {
+    let from = cx.locals[l.to_u64()].at.to_u64()
+    let to = from
+    while to < cx.src.len && (cx.src[to] >= 128u8 || cx.src[to] == 95u8 || cx.src[to] == 36u8 || cx.src[to] >= 48u8 && cx.src[to] <= 57u8 || cx.src[to] >= 65u8 && cx.src[to] <= 90u8 || cx.src[to] >= 97u8 && cx.src[to] <= 122u8) { to += 1 }
+    std.text.from_utf8_lossy(cx.src[from..to])
+}
+
+fn Gen.local_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, l: u32) -> u32 needs { langserve.Stop } {
+    let ty = q.local_ty(cx, l)
+    let t = erased(mut q, ty)
+    if (t == langserve.JT_UNK || t == langserve.JT_NULL) && g.why.is_empty() { g.why = "captured variable type not certain"; g.why_at = cx.locals[l.to_u64()].at }
+    t
+}
+
+/// The field of class `r` that keeps variable `l`.
+fn Gen.val_field(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, r: langserve.Ref, l: u32) -> u32 needs { langserve.Stop } {
+    let t = g.local_type(mut q, cx, l)
+    let o = g.w.cp.k_class(q.jattr_binary(r))
+    let nk = g.w.cp.sym("val$$${local_name(cx, l)}")
+    let dk = g.w.cp.sym(desc(mut q, t))
+    g.w.cp.k_field(o, nk, dk)
+}
+
+/// Pushes variable `l`, from its slot or from the object that carries it.
+fn Gen.local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, l: u32) -> bool needs { langserve.Stop } {
+    let at = g.c.r
+    let mine = false
+    if g.in_init { for c in g.caps_of(mut q, cx, mut a, at) { if c == l { mine = true } } }
+    if !mine { if g.slots.lookup(l) is .Some(s) { g.m.load(s); return true } }
+    if g.in_lambda || g.in_static { g.no(cx, n, "captured variable"); return false }
+    let first = true
+    loop {
+        for c in g.caps_of(mut q, cx, mut a, at) { if c == l {
+            if first { g.m.load(0u32) }
+            let f = g.val_field(mut q, cx, at, l)
+            g.m.field(mut g.w.cp, redeye.classfile.OP_GETFIELD, f)
+            return true
+        } }
+        if !g.inner(q, at) { g.no(cx, n, "captured variable"); return false }
+        g.step_out(mut q, at, first)
+        first = false
+        at = holder(q, at)
+    }
+}
+
+/// From an instance of `at` to the one around it; `first` when that is `this`, not yet pushed.
+fn Gen.step_out(mut g: Gen, mut q: langserve.Q, at: langserve.Ref, first: bool) needs { langserve.Stop } {
+    g.outer_used.insert(at.sym, true)
+    if first && g.in_ctor && !g.in_init { g.m.load(1u32); return }
+    if first { g.m.load(0u32) }
+    let ut = q.jt.inst(holder(q, at), 0, 0)
+    let ok = g.w.cp.k_class(q.jattr_binary(at))
+    let nk = g.w.cp.sym(g.outer_field(q, at))
+    let dk = g.w.cp.sym(desc(mut q, ut))
+    let f = g.w.cp.k_field(ok, nk, dk)
+    g.m.field(mut g.w.cp, redeye.classfile.OP_GETFIELD, f)
+}
+
+/// `this$N` for the field of `r`: N counts the instances around the one it keeps.
+fn Gen.outer_field(g: Gen, q: langserve.Q, r: langserve.Ref) -> str {
+    let n: u64 = 0
+    let at = holder(q, r)
+    while at.sym != langserve.NONE && g.inner(q, at) { n += 1; at = holder(q, at) }
+    "this$$$n"
+}
+
+/// Pushes the variables a new `r` carries.
+fn Gen.push_caps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref) needs { langserve.Stop } {
+    for l in g.caps_of(mut q, cx, mut a, r) { if !g.local(mut q, cx, mut a, n, l) { return } }
+}
+
+/// The method node around a class node, none in an initialiser.
+fn Gen.method_around(g: Gen, a: langserve.JAttr, id: u32) -> Option<langserve.JNode> {
+    let at = g.up[id.to_u64()]
+    while at != langserve.NONE {
+        let n = a.c.tree.node(at)
+        if n.k == langserve.J_METHOD { return .Some(n) }
+        if n.k == langserve.J_CLASS || n.k == langserve.J_BODY || n.k == langserve.J_INIT || n.k == langserve.J_FIELDS || n.k == langserve.J_ECONST { return .None }
+        at = g.up[at.to_u64()]
+    }
+    .None
+}
+
+/// The only constructor of an anonymous class: it hands its arguments on.
+fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
+    let cls = a.c.tree.node(id)
+    let pid = g.up[id.to_u64()]
+    let p = a.c.tree.node(pid)
+    let is_enum = p.k == langserve.J_ECONST
+    let c = q.jattr_call(cx, mut a, pid)
+    let iface = g.c.sup_r.sym == langserve.NONE
+    if !iface && c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, p, "constructor not certain"); return }
+    let ps: Vec<u32> = []
+    if !iface { for t in c.params { if t.k == langserve.TY_VAR || has_tvar(t) { g.no(cx, p, "anonymous class of a generic constructor"); return }; ps.push(erased(mut q, t)) } }
+    let given = p.k == langserve.J_NEW && p.f & langserve.JF_RECV != 0u8
+    let hidden: Vec<u16> = []
+    let d = "("
+    if is_enum { hidden = [0x1000u16, 0x1000u16]; d.push("Ljava/lang/String;I") }
+    if g.c.outer != 0u32 { hidden.push(0x8010u16); d.push(desc(mut q, g.c.outer)) }
+    let ot: u32 = 0u32
+    if given { ot = q.jt.inst(holder(q, g.c.sup_r), 0, 0); d.push(desc(mut q, ot)); hidden.push(0u16) }
+    for t in ps { d.push(desc(mut q, t)); hidden.push(0u16) }
+    let caps = g.caps_of(mut q, cx, mut a, g.c.r)
+    for l in caps { let t = g.local_type(mut q, cx, l); d.push(desc(mut q, t)); hidden.push(0x1010u16) }
+    d.push(")V")
+    if !g.why.is_empty() { return }
+    let nk = g.w.cp.sym("<init>")
+    let dk = g.w.cp.sym(d)
+    let spread = false
+    if c.k == langserve.JM_CTOR && !iface { if q.w.x.sym(c.r).pmax == 255u8 { spread = true } }
+    g.w.begin_method((if is_enum { 0x0002u16 } else { 0u16 }) | (if spread { 0x0080u16 } else { 0u16 }), nk, dk)
+    g.in_ctor = g.c.outer != 0u32
+    g.in_static = false
+    g.ret = langserve.JT_VOID
+    let tries: u8 = 0u8
+    loop {
+        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: false, is_init: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
+        g.slots.clear()
+        g.exits.clear()
+        g.label = 0u32
+        let at: u32 = 1u32
+        let first: u32 = 0u32
+        for i in 0..hidden.len() {
+            if i == hidden.len() - caps.len() - ps.len() - (if given { 1 } else { 0 }) { first = at }
+            if i >= hidden.len() - caps.len() { g.slots.insert(caps[i - (hidden.len() - caps.len())], at) }
+            at += redeye.classfile.v_width(g.m.local_type(at))
+        }
+        if first == 0u32 { first = at }
+        g.line(cx, p.a)
+        g.keep(mut q, cx, mut a)
+        g.m.load(0u32)
+        let full = if iface { "()V" } else {
+            if is_enum { g.m.load(1u32); g.m.load(2u32) }
+            if given {
+                g.m.load(first)
+                g.not_null()
+                first += 1u32
+            } else if g.inner(q, g.c.sup_r) { let h = q.jt.inst(holder(q, g.c.sup_r), 0, 0); if !g.outer_above(mut q, cx, p, h) { return } }
+            for t in ps { g.m.load(first); first += redeye.classfile.v_width(g.m.local_type(first)) }
+            g.push_caps(mut q, cx, mut a, p, g.c.sup_r)
+            let w = if c.k == langserve.JM_DEFAULT_CTOR { "()V" } else { q.jattr_method_desc(c.r) ?? "" }
+            g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
+        }
+        let sup = g.c.sup.clone()
+        let k = g.method_const(sup, "<init>", full)
+        g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, k)
+        g.inits(mut q, cx, mut a, ks, false)
+        if g.m.is_alive() { g.m.emit(redeye.classfile.OP_RETURN) }
+        if !g.why.is_empty() || g.seal(cx, cls, mut tries) { break }
+        if !g.why.is_empty() { return }
+    }
+    if is_enum || g.c.outer != 0u32 { g.param_flags(hidden) }
+    // javac states a signature here when the interface was written out and variables are carried.
+    if iface && caps.len() > 0 && !(p.k == langserve.J_NEW && open_type(cx, a.c.tree.node(a.c.tree.kid(p, 0)))) { g.method_sig("()V") }
+    g.w.end_method()
+}
+
+/// Whether type `n` ends in `<>`.
+fn open_type(cx: langserve.Cx, n: langserve.JNode) -> bool { let b = n.b.to_u64(); b >= n.a.to_u64() + 2 && cx.toks[b - 1].h == P_GT && cx.toks[b - 2].h == P_LT }
+
+fn has_tvar(t: langserve.Ty) -> bool {
+    if t.k == langserve.TY_VAR { return true }
+    if t.is_b("array") { return t.args.len() > 0 && has_tvar(t.args[0]) }
+    false
+}
+
+/// Throws when the top value is null; it stays.
+fn Gen.not_null(mut g: Gen) {
+    g.m.emit(redeye.classfile.OP_DUP)
+    g.static_("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    g.m.emit(redeye.classfile.OP_POP)
+}
+
+/// Keeps the variables and the instance around a new object, before anything else runs.
+fn Gen.keep(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) needs { langserve.Stop } {
+    let me = g.c.r
+    for l in g.caps_of(mut q, cx, mut a, me) {
+        g.m.load(0u32)
+        g.m.load(g.slots.lookup(l) ?? 0u32)
+        let f = g.val_field(mut q, cx, me, l)
+        g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+    }
+    if !g.c.keeps { return }
+    g.m.load(0u32)
+    g.m.load(1u32)
+    let nk = g.w.cp.sym(g.outer_field(q, me))
+    let dk = g.w.cp.sym(desc(mut q, g.c.outer))
+    let f = g.w.cp.k_field(g.cls, nk, dk)
+    g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+}

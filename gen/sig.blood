@@ -1,0 +1,121 @@
+/// Generic signatures (JVMS 4.7.9.1).
+namespace redeye.gen
+
+const NOWHERE: langserve.Ref = langserve.Ref { file: langserve.NONE, sym: langserve.NONE }
+
+fn inst(r: langserve.Ref) -> langserve.Ty { langserve.Ty { k: langserve.TY_INST, r } }
+
+/// Whether a type says more than its erasure.
+fn is_generic(t: langserve.Ty) -> bool {
+    if t.k == langserve.TY_VAR { return true }
+    if t.k == langserve.TY_BUILTIN { return t.args.len() > 0 && is_generic(t.args[0]) }
+    t.args.len() > 0
+}
+
+/// The class around a class; `NONE` for a top-level one.
+fn holder(q: langserve.Q, r: langserve.Ref) -> langserve.Ref {
+    let p = q.w.x.sym(r).parent
+    while p != langserve.NONE {
+        let h = langserve.Ref { file: r.file, sym: p }
+        if langserve.is_type_kind(q.w.x.sym(h).kind) { return h }
+        p = q.w.x.sym(h).parent
+    }
+    NOWHERE
+}
+
+/// Whether instances of member class `r` have an instance of the class around it.
+fn is_inner(q: langserve.Q, r: langserve.Ref) -> bool {
+    let y = q.w.x.sym(r)
+    if y.kind != langserve.K_CLASS || y.flags & (langserve.S_STATIC | langserve.S_RECORD) != 0u16 { return false }
+    let h = holder(q, r)
+    h.sym != langserve.NONE && q.w.x.sym(h).kind != langserve.K_INTERFACE
+}
+
+/// Appends the signature of `t`; false when it is not certain.
+fn sig_of(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { langserve.Stop } {
+    if t.k == langserve.TY_VAR { if t.name.is_empty() { return false }; o.push("T${t.name};"); return true }
+    if t.k == langserve.TY_BUILTIN {
+        if t.name == "array" && t.args.len() == 1 { o.push("["); return sig_of(mut q, t.args[0], mut o) }
+        let d = q.jattr_desc(t) ?? return false
+        o.push(d)
+        return true
+    }
+    if t.k != langserve.TY_INST { return false }
+    o.push("L")
+    if !sig_class(mut q, t, mut o) { return false }
+    o.push(";")
+    true
+}
+
+fn sig_class(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { langserve.Stop } {
+    let name = q.jattr_binary(t.r)
+    if name.is_empty() { return false }
+    let done = false
+    if is_inner(q, t.r) {
+        // An inner class of a generic one names it with its arguments.
+        let up = holder(q, t.r)
+        let around = q.java_self(up)
+        if is_generic(around) {
+            if !sig_class(mut q, around, mut o) { return false }
+            o.push(".${q.w.x.name(t.r)}")
+            done = true
+        }
+    }
+    if !done { o.push(name) }
+    if t.args.len() == 0 { return true }
+    o.push("<")
+    for a in t.args {
+        if a.w == langserve.W_EXTENDS {
+            let bare = a.k == langserve.TY_INST && a.args.len() == 0 && q.jattr_binary(a.r) == "java/lang/Object"
+            if bare { o.push("*"); continue }
+            o.push("+")
+        } else if a.w == langserve.W_SUPER { o.push("-") } else if a.w != 0u8 { return false }
+        let b = a.clone()
+        b.w = 0u8
+        if !sig_of(mut q, b, mut o) { return false }
+    }
+    o.push(">")
+    true
+}
+
+/// Appends `<T:...>` when `r` declares type parameters.
+fn sig_params(mut q: langserve.Q, r: langserve.Ref, mut o: str) -> bool needs { langserve.Stop } {
+    if q.w.x.sym(r).tparams.len == 0u32 { return true }
+    o.push("<")
+    for i in 0..255u8 {
+        let name = q.jty_var_name(r, i)
+        if name.is_empty() { break }
+        o.push("$name:")
+        let bs = q.java_bounds(langserve.Ty { k: langserve.TY_VAR, r, name: name.clone(), ptr: i })
+        if bs.len() == 0 { o.push("Ljava/lang/Object;") }
+        for j in 0..bs.len() {
+            let b = bs[j].clone()
+            if j > 0 || b.k == langserve.TY_INST && q.w.x.sym(b.r).kind == langserve.K_INTERFACE { o.push(":") }
+            if !sig_of(mut q, b, mut o) { return false }
+        }
+    }
+    o.push(">")
+    true
+}
+
+/// The `Signature` of a method, empty when it needs none; none when it is not certain. `always` asks for one anyway.
+fn sig_method(mut q: langserve.Q, r: langserve.Ref, always: bool) -> Option<str> needs { langserve.Stop } {
+    let ps = q.java_params_of(r)
+    let ctor = q.w.x.sym(r).kind == langserve.K_CTOR
+    let ret = if ctor { langserve.Ty.builtin("void") } else { q.java_sig(r) }
+    let (ts, sure) = q.java_throws(r)
+    if !sure { return .None }
+    let odd = false
+    for t in ts { if t.k == langserve.TY_VAR { odd = true } }
+    let need = always || odd || is_generic(ret) || q.w.x.sym(r).tparams.len > 0u32
+    for p in ps { if is_generic(p) { need = true } }
+    if !need { return .Some("") }
+    let o = ""
+    if !sig_params(mut q, r, mut o) { return .None }
+    o.push("(")
+    for p in ps { if !sig_of(mut q, p, mut o) { return .None } }
+    o.push(")")
+    if !sig_of(mut q, ret, mut o) { return .None }
+    if odd { for t in ts { o.push("^"); if !sig_of(mut q, t, mut o) { return .None } } }
+    .Some(o)
+}

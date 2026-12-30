@@ -56,7 +56,7 @@ fn Gen.coerce(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNo
     if is_ref(from) && is_ref(to) {
         if from == langserve.JT_NULL { return }
         if q.java_goes_j(to, from) == 1u8 { return }
-        let c = g.w.cp.k_class(class_name(mut q, to))
+        let c = g.w.cp.k_class(g.cname(mut q, to))
         g.m.checkcast(mut g.w.cp, c)
         return
     }
@@ -72,7 +72,8 @@ fn Gen.coerce(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNo
         let u = unboxed(mut q, from)
         if u == from {
             // A cast such as `(int) object` goes through the wrapper.
-            let k = g.w.cp.k_class(class_name(mut q, boxed(mut q, to)))
+            let bt = boxed(mut q, to)
+            let k = g.w.cp.k_class(g.cname(mut q, bt))
             g.m.checkcast(mut g.w.cp, k)
             u = to
         }
@@ -176,9 +177,9 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_LIT => { g.m.emit(redeye.classfile.OP_ACONST_NULL); langserve.JT_NULL }
         langserve.J_PAREN => g.value(mut q, cx, mut a, ks[0])
         langserve.J_THIS => {
-            if n.n > 0u32 { g.no(cx, n, "outer this") }
-            g.m.load(0u32)
-            g.type_of(mut q, cx, mut a, id)
+            let t = g.type_of(mut q, cx, mut a, id)
+            if n.n > 0u32 { let _ = g.outer_this(mut q, cx, n, t) } else { g.m.load(0u32) }
+            t
         }
         langserve.J_NAME => g.load(mut q, cx, mut a, id)
         langserve.J_FIELD => g.load(mut q, cx, mut a, id)
@@ -254,15 +255,17 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_CLASSLIT => {
             let t = g.type_of(mut q, cx, mut a, ks[0])
             if t <= langserve.JT_VOID && t != langserve.JT_UNK {
-                let owner = if t == langserve.JT_VOID { "java/lang/Void" } else { class_name(mut q, boxed(mut q, t)) }
+                let owner = if t == langserve.JT_VOID { "java/lang/Void" } else { let bt = boxed(mut q, t); g.cname(mut q, bt) }
                 let o = g.w.cp.k_class(owner)
                 let nk = g.w.cp.sym("TYPE")
                 let dk = g.w.cp.sym("Ljava/lang/Class;")
                 let f = g.w.cp.k_field(o, nk, dk)
                 g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
-            } else { let k = g.w.cp.k_class(class_name(mut q, t)); g.m.ldc(mut g.w.cp, k) }
+            } else { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.ldc(mut g.w.cp, k) }
             q.java_lang_j("Class")
         }
+        langserve.J_LAMBDA => g.lambda(mut q, cx, mut a, id)
+        langserve.J_MREF => g.mref(mut q, cx, mut a, id)
         _ => { g.no(cx, n, "expression kind ${n.k}"); langserve.JT_VOID }
     }
 }
@@ -343,7 +346,7 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if p.k != langserve.J_TYPE { g.no(cx, n, "pattern"); return none }
         let _ = g.value(mut q, cx, mut a, ks[0])
         let t = g.type_of(mut q, cx, mut a, ks[1])
-        let k = g.w.cp.k_class(class_name(mut q, t))
+        let k = g.w.cp.k_class(g.cname(mut q, t))
         g.m.instance_of(mut g.w.cp, k)
         return none
     }
@@ -390,8 +393,11 @@ fn Gen.owner(mut g: Gen, mut q: langserve.Q, site: langserve.Ty, r: langserve.Re
     let home = langserve.Ref { file: r.file, sym: q.w.x.sym(r).parent }
     let s = erased(mut q, site)
     let h = erased(mut q, langserve.Ty { k: langserve.TY_INST, r: home })
-    let at = class_name(mut q, h)
-    if at == "java/lang/Object" { g.w.cp.k_class(at) } else { g.w.cp.k_class(class_name(mut q, s)) }
+    let at = g.cname(mut q, h)
+    // An interface has them too.
+    let sn = q.jt.nodes[s.to_u64()]
+    let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
+    if at == "java/lang/Object" && !iface { g.w.cp.k_class(at) } else { g.w.cp.k_class(g.cname(mut q, s)) }
 }
 
 /// Pushes a variable, field or array length.
@@ -399,17 +405,17 @@ fn Gen.load(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let n = a.c.tree.node(id)
     let r = q.jattr_name(cx, mut a, id)
     if r.k == langserve.JN_LOCAL {
-        let s = g.slots.get(r.local) ?? langserve.NONE
-        if s == langserve.NONE { g.no(cx, n, "captured variable"); return langserve.JT_VOID }
-        g.m.load(s)
+        if !g.local(mut q, cx, mut a, n, r.local) { return langserve.JT_VOID }
         return g.type_of(mut q, cx, mut a, id)
     }
     if r.k == langserve.JN_LENGTH {
+        g.loose = false
         let _ = g.value(mut q, cx, mut a, a.c.tree.kid(n, 0))
         g.m.emit(redeye.classfile.OP_ARRAYLENGTH)
         return langserve.JT_INT
     }
     if r.k != langserve.JN_FIELD { g.no(cx, n, "name not certain"); return langserve.JT_VOID }
+    if g.hidden_from(q, r.r) { g.no(cx, n, "private member of another class before Java 11"); return langserve.JT_VOID }
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     let loose = g.loose
     g.loose = false
@@ -430,9 +436,7 @@ fn Gen.receiver(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if !has {
         if is_static { return }
         let s = erased(mut q, site)
-        let me = q.jt.inst(g.this_ref, 0, 0)
-        if q.java_goes_j(s, me) != 1u8 { g.no(cx, n, "member of an outer class"); return }
-        g.m.load(0u32)
+        let _ = g.outer_this(mut q, cx, n, s)
         return
     }
     let k = a.c.tree.kid(n, 0)
@@ -459,8 +463,8 @@ fn Gen.args(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let arr = erased(mut q, c.params[fixed])
     if q.jt.nodes[arr.to_u64()].k != langserve.JK_ARRAY { g.no(cx, n, "variable arity"); return }
     let e = q.jt.nodes[arr.to_u64()].list
-    let given = c.params[fixed].args
-    if given.len() != 1 || given[0].k == langserve.TY_VAR { g.no(cx, n, "generic variable arity"); return }
+    e = erased(mut q, c.elem)
+    if e == langserve.JT_UNK || e == langserve.JT_NULL { g.no(cx, n, "variable arity element type not certain"); return }
     g.m.push_int(mut g.w.cp, (args.len - fixed).to_i32())
     g.array_op(mut q, e)
     for i in fixed..args.len { g.put_elem(mut q, cx, mut a, args[i], (i - fixed).to_i32(), e) }
@@ -475,19 +479,27 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     if from == 0 && (h == langserve.hash_str("this") || h == langserve.hash_str("super")) {
         if c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
         g.m.load(0u32)
+        if g.c.kind == langserve.K_ENUM { g.m.load(1u32); g.m.load(2u32) }
+        else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID } }
         g.args(mut q, cx, mut a, n, ks.view_of(), c)
-        g.construct(mut q, c)
+        g.push_caps(mut q, cx, mut a, n, c.site.r)
+        g.construct(mut q, cx, mut a, c)
         return langserve.JT_VOID
     }
     if c.k != langserve.JM_METHOD { g.no(cx, n, "method not certain"); return langserve.JT_VOID }
     let y = q.w.x.sym(c.r)
+    if g.hidden_from(q, c.r) { g.no(cx, n, "private member of another class before Java 11"); return langserve.JT_VOID }
     let is_static = y.flags & langserve.S_STATIC != 0u16
     let loose = g.loose
     g.loose = false
     g.receiver(mut q, cx, mut a, n, c.site, is_static)
     g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len()], c)
     let o = g.owner(mut q, c.site, c.r)
-    let iface = q.w.x.sym(langserve.Ref { file: c.r.file, sym: y.parent }).kind == langserve.K_INTERFACE
+    // What the receiver is decides, not where the method is written.
+    let st = erased(mut q, c.site)
+    let sn = q.jt.nodes[st.to_u64()]
+    if st == langserve.JT_UNK { g.no(cx, n, "receiver type not certain"); return langserve.JT_VOID }
+    let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
     let d = g.w.cp.sym(q.jattr_method_desc(c.r) ?? "")
     let name = g.w.cp.sym(q.w.x.name(c.r))
     let k = if iface { g.w.cp.k_interface_method(o, name, d) } else { g.w.cp.k_method(o, name, d) }
@@ -505,36 +517,92 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     t
 }
 
+/// Whether `r` is private to another class and the class files are too old for nestmates.
+fn Gen.hidden_from(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
+    let y = q.w.x.sym(r)
+    y.flags & langserve.S_PRIVATE != 0u16 && g.w.major_version() < 55u16 && y.parent != g.c.r.sym
+}
+
 /// `invokespecial` of a constructor, whose receiver and arguments are on the stack.
-fn Gen.construct(mut g: Gen, mut q: langserve.Q, c: langserve.JCallee) needs { langserve.Stop } {
+fn Gen.construct(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JCallee) needs { langserve.Stop } {
     let ot = erased(mut q, c.site)
-    let o = g.w.cp.k_class(class_name(mut q, ot))
+    let o = g.w.cp.k_class(g.cname(mut q, ot))
     let n = g.w.cp.sym("<init>")
-    let d = g.w.cp.sym(if c.k == langserve.JM_DEFAULT_CTOR { "()V" } else { q.jattr_method_desc(c.r) ?? "" })
+    let written = if c.k == langserve.JM_DEFAULT_CTOR { "()V" } else { q.jattr_method_desc(c.r) ?? "" }
+    let full = g.ctor_desc(mut q, cx, mut a, c.site.r, written)
+    let d = g.w.cp.sym(full)
     let k = g.w.cp.k_method(o, n, d)
     g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, k)
 }
 
 fn Gen.new_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    if n.f != 0u8 { g.no(cx, n, "anonymous or inner class"); return langserve.JT_VOID }
+    if n.f & langserve.JF_BODY != 0u8 { return g.new_anon(mut q, cx, mut a, id) }
     let c = q.jattr_call(cx, mut a, id)
     if c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
     let y = q.w.x.sym(c.site.r)
-    if y.parent != langserve.NONE && y.flags & langserve.S_STATIC == 0u16 { g.no(cx, n, "inner class"); return langserve.JT_VOID }
+    if c.k == langserve.JM_CTOR && g.hidden_from(q, c.r) || c.k == langserve.JM_DEFAULT_CTOR && y.flags & langserve.S_PRIVATE != 0u16 && g.w.major_version() < 55u16 { g.no(cx, n, "private member of another class before Java 11"); return langserve.JT_VOID }
     let t = erased(mut q, c.site)
-    let k = g.w.cp.k_class(class_name(mut q, t))
+    let k = g.w.cp.k_class(g.cname(mut q, t))
     g.m.new_object(mut g.w.cp, k)
     g.m.emit(redeye.classfile.OP_DUP)
     let ks = kids(a, n)
-    g.args(mut q, cx, mut a, n, ks.view_of()[1..ks.len()], c)
-    g.construct(mut q, c)
+    let from: u64 = 1
+    if n.f & langserve.JF_RECV != 0u8 {
+        from = 2
+        let _ = g.value(mut q, cx, mut a, ks[1])
+        g.check_null(a, ks[1])
+    } else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_this(mut q, cx, n, ht) { return langserve.JT_VOID } }
+    g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len()], c)
+    g.push_caps(mut q, cx, mut a, n, c.site.r)
+    g.construct(mut q, cx, mut a, c)
     t
+}
+
+/// Throws when the value of `id` on the stack is null, unless it cannot be.
+fn Gen.check_null(mut g: Gen, a: langserve.JAttr, id: u32) {
+    let n = a.c.tree.node(id)
+    while n.k == langserve.J_PAREN { n = a.c.tree.node(a.c.tree.kid(n, 0)) }
+    if n.k != langserve.J_THIS && n.k != langserve.J_NEW && n.k != langserve.J_LIT { g.not_null() }
+}
+
+/// `new T(..) { .. }`.
+fn Gen.new_anon(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let ks = kids(a, n)
+    let r = declared(q, cx, a.c.tree.node(ks[ks.len() - 1]).a)
+    let me = q.jattr_binary(r)
+    if me.is_empty() { g.no(cx, n, "class name not certain"); return langserve.JT_VOID }
+    let k = g.w.cp.k_class(me)
+    g.m.new_object(mut g.w.cp, k)
+    g.m.emit(redeye.classfile.OP_DUP)
+    let d = "("
+    if g.inner(q, r) { let ht = q.jt.inst(holder(q, r), 0, 0); d.push(desc(mut q, ht)); if !g.outer_this(mut q, cx, n, ht) { return langserve.JT_VOID } }
+    let from: u64 = 1
+    let c = q.jattr_call(cx, mut a, id)
+    if n.f & langserve.JF_RECV != 0u8 {
+        from = 2
+        let t = g.value(mut q, cx, mut a, ks[1])
+        let ot = q.jt.inst(holder(q, c.site.r), 0, 0)
+        d.push(desc(mut q, ot))
+        g.check_null(a, ks[1])
+    }
+    if from < ks.len() - 1 {
+        if c.k != langserve.JM_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
+        g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len() - 1], c)
+        for p in c.params { let t = erased(mut q, p); d.push(desc(mut q, t)) }
+    }
+    g.push_caps(mut q, cx, mut a, n, r)
+    for l in g.caps_of(mut q, cx, mut a, r) { let t = g.local_type(mut q, cx, l); d.push(desc(mut q, t)) }
+    d.push(")V")
+    let m = g.method_const(me, "<init>", d)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, m)
+    q.jt.inst(r, 0, 0)
 }
 
 /// Makes an array of `e` with the length on the stack.
 fn Gen.array_op(mut g: Gen, mut q: langserve.Q, e: u32) needs { langserve.Stop } {
-    if is_ref(e) { let k = g.w.cp.k_class(class_name(mut q, e)); g.m.new_array(mut g.w.cp, k); return }
+    if is_ref(e) { let k = g.w.cp.k_class(g.cname(mut q, e)); g.m.new_array(mut g.w.cp, k); return }
     g.m.new_prim_array(mut g.w.cp, if e == langserve.JT_BOOL { redeye.classfile.T_BOOLEAN } else if e == langserve.JT_CHAR { redeye.classfile.T_CHAR } else if e == langserve.JT_FLOAT { redeye.classfile.T_FLOAT }
         else if e == langserve.JT_DOUBLE { redeye.classfile.T_DOUBLE } else if e == langserve.JT_BYTE { redeye.classfile.T_BYTE } else if e == langserve.JT_SHORT { redeye.classfile.T_SHORT }
         else if e == langserve.JT_INT { redeye.classfile.T_INT } else { redeye.classfile.T_LONG })
@@ -589,9 +657,10 @@ fn Gen.assign(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     } else {
         let r = q.jattr_name(cx, mut a, to)
         if r.k == langserve.JN_LOCAL {
-            slot = g.slots.get(r.local) ?? langserve.NONE
+            slot = g.slots.lookup(r.local) ?? langserve.NONE
             if slot == langserve.NONE { g.no(cx, n, "captured variable"); return t }
         } else if r.k == langserve.JN_FIELD {
+            if g.hidden_from(q, r.r) { g.no(cx, n, "private member of another class before Java 11"); return t }
             is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
             g.receiver(mut q, cx, mut a, tn, r.site, is_static)
             let o = g.owner(mut q, r.site, r.r)
