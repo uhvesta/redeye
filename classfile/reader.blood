@@ -75,6 +75,7 @@ pub struct JarEntryMeta {
 /// Parses only the ZIP Central Directory upfront, inflating and decoding
 /// `.class` / `.sig` entries on demand when looked up.
 pub struct LazyJarIndex {
+    pub file_path: str,
     pub bytes: Vec<u8>,
     pub zip_offset: u64,
     pub entries: Map<str, JarEntryMeta>,
@@ -131,11 +132,11 @@ priv fn read_u8_be_opt(bytes: [u8], mut cur: Cursor) -> Option<u64> {
     .Some((hi.to_u64() << 32u64) | lo.to_u64())
 }
 
-priv fn zip_u2_le(bytes: [u8], off: u64) -> u16 {
+pub fn zip_u2_le(bytes: [u8], off: u64) -> u16 {
     bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8u16)
 }
 
-priv fn zip_u4_le(bytes: [u8], off: u64) -> u32 {
+pub fn zip_u4_le(bytes: [u8], off: u64) -> u32 {
     bytes[off].to_u32()
         | (bytes[off + 1].to_u32() << 8u32)
         | (bytes[off + 2].to_u32() << 16u32)
@@ -672,6 +673,88 @@ priv fn find_eocd(jar_bytes: [u8]) -> Option<u64> {
     }
 }
 
+/// Locates the ZIP EOCD inside a tail slice and returns `(cd_offset, cd_size)`. Pure.
+pub fn find_zip_eocd_cd(tail: [u8]) -> Option<(u64, u64)> {
+    let .Some(eocd_off) = find_eocd(tail) else { return .None }
+    let cd_size = zip_u4_le(tail, eocd_off + 12).to_u64()
+    let cd_offset = zip_u4_le(tail, eocd_off + 16).to_u64()
+    .Some((cd_offset, cd_size))
+}
+
+/// Reads ONLY the tail EOCD (at most 65557 bytes) and Central Directory bytes of a
+/// `.jar`, `.jmod`, or `ct.sym` file on disk using `read_exact_at`.
+/// Returns `(resolved_path, zip_offset, cd_bytes)`.
+pub fn read_zip_cd_from_file(path: str, allow_jmod: bool) -> Option<(str, u64, Vec<u8>)> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    let st = std.sys.Fs.stat(real) ?? return .None
+    let size = st.len
+    if size < 22 {
+        return .None
+    }
+    let fd = std.sys.Fs.open(real, .Read) ?? return .None
+    let zip_offset: u64 = 0
+    if allow_jmod && size >= 26 {
+        let hdr = std.sys.Fs.read_exact_at(fd, 0, 4) ?? []
+        if hdr.len() == 4 && hdr[0] == 'J' && hdr[1] == 'M' {
+            zip_offset = 4
+        }
+    }
+    let zip_len = size - zip_offset
+    if zip_len < 22 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let tail_len: u64 = if zip_len < 65557 { zip_len } else { 65557 }
+    let tail = std.sys.Fs.read_exact_at(fd, size - tail_len, tail_len) ?? {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let .Some((cd_off, cd_size)) = find_zip_eocd_cd(tail) else {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let file_cd_off = zip_offset + cd_off
+    if file_cd_off + cd_size > size {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let cd = if cd_size == 0 {
+        []
+    } else {
+        std.sys.Fs.read_exact_at(fd, file_cd_off, cd_size) ?? {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Some((real, zip_offset, cd))
+}
+
+/// Decompresses raw ZIP entry payload bytes (STORE or RFC 1951 DEFLATE). Pure.
+priv fn decompress_zip_entry(data: [u8], method: u16, uncompressed_size: u32) -> Option<Vec<u8>> {
+    if method == ZIP_METHOD_STORE {
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        for b in data {
+            out.push(b)
+        }
+        .Some(out)
+    } else if method == ZIP_METHOD_DEFLATE {
+        let max_out = if uncompressed_size > 0u32 {
+            uncompressed_size.to_u64()
+        } else {
+            std.compress.deflate.DEFAULT_MAX_OUT
+        }
+        let inflated = try {
+            std.compress.deflate.inflate_raw(data, max_out)?
+        } catch {
+            _ => return .None
+        }
+        .Some(inflated)
+    } else {
+        .None
+    }
+}
+
 /// Lists all entries in a ZIP / `.jar` archive by reading its EOCD and Central Directory.
 /// Pure and bounds-checked; returns an empty vector on malformed archives.
 pub fn list_jar_entries(jar_bytes: [u8]) -> Vec<JarEntryMeta> {
@@ -823,8 +906,11 @@ pub fn LazyJarIndex.len(lazy: LazyJarIndex) -> u64 {
     lazy.entries.len()
 }
 
-/// Inflates and parses a single class on demand from a `LazyJarIndex`. Pure.
+/// Inflates and parses a single class on demand from an in-memory `LazyJarIndex`. Pure.
 pub fn LazyJarIndex.lookup_class(lazy: LazyJarIndex, internal_name: str) -> Option<ClassInfo> {
+    if lazy.bytes.len() == 0 {
+        return .None
+    }
     let .Some(meta) = lazy.entries.get_cloned(internal_name) else { return .None }
     if lazy.zip_offset > lazy.bytes.len() {
         return .None
@@ -832,6 +918,181 @@ pub fn LazyJarIndex.lookup_class(lazy: LazyJarIndex, internal_name: str) -> Opti
     let zip = lazy.bytes[lazy.zip_offset..lazy.bytes.len()]
     let .Some(cls_bytes) = read_jar_entry_bytes(zip, meta) else { return .None }
     read_class(cls_bytes)
+}
+
+/// Inflates and parses a single class on demand from either an in-memory or file-backed
+/// `LazyJarIndex` (reading only that entry's local header + compressed payload via `read_exact_at`).
+pub fn LazyJarIndex.lookup_class_fs(lazy: LazyJarIndex, internal_name: str) -> Option<ClassInfo> needs { std.sys.Fs } {
+    if lazy.bytes.len() > 0 {
+        return lazy.lookup_class(internal_name)
+    }
+    if lazy.file_path == "" {
+        return .None
+    }
+    let .Some(meta) = lazy.entries.get_cloned(internal_name) else { return .None }
+    if meta.compressed_size > 16000000u32 || meta.uncompressed_size > 64000000u32 {
+        return .None
+    }
+    let fd = std.sys.Fs.open(lazy.file_path, .Read) ?? return .None
+    let local_off = lazy.zip_offset + meta.local_header_offset.to_u64()
+    let lh = std.sys.Fs.read_exact_at(fd, local_off, 30) ?? {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    if lh.len() < 30 || zip_u4_le(lh, 0) != ZIP_LOCAL_HEADER_SIG {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let local_name_len = zip_u2_le(lh, 26).to_u64()
+    let local_extra_len = zip_u2_le(lh, 28).to_u64()
+    let data_start = local_off + 30 + local_name_len + local_extra_len
+    let csize = meta.compressed_size.to_u64()
+    let data = if csize == 0 {
+        []
+    } else {
+        std.sys.Fs.read_exact_at(fd, data_start, csize) ?? {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(cls_bytes) = decompress_zip_entry(data, meta.compression_method, meta.uncompressed_size) else {
+        return .None
+    }
+    read_class(cls_bytes)
+}
+
+/// Preloads a batch of classes (and their transitive superclasses/interfaces) from all
+/// lazy sources (in-memory or file-backed via `read_exact_at`) into `idx.classes` so that
+/// subsequent Pure `lookup_class` / `lookup_method` / `lookup_field` calls resolve them
+/// with zero filesystem I/O. Opens each file-backed archive at most once per BFS wave.
+pub fn ClasspathIndex.preload_classes(mut idx: ClasspathIndex, names: Vec<str>) -> u32 needs { std.sys.Fs } {
+    let loaded: u32 = 0u32
+    let visited: Set<str> = Set.new()
+    let wave: Vec<str> = []
+    for n in names {
+        if n != "" && !visited.contains(n) && (idx.classes.get_view(n) is .None) {
+            visited.insert(n.clone())
+            wave.push(n.clone())
+        }
+    }
+
+    while wave.len() > 0 {
+        let next_wave: Vec<str> = []
+        let remaining: Vec<str> = wave
+        for src in idx.lazy_sources {
+            if remaining.len() == 0 {
+                break
+            }
+            let matched: Vec<(str, JarEntryMeta)> = []
+            let still_rem: Vec<str> = []
+            for nm in remaining {
+                if src.entries.get_cloned(nm) is .Some(meta) {
+                    matched.push((nm.clone(), meta))
+                } else {
+                    still_rem.push(nm.clone())
+                }
+            }
+            remaining = still_rem
+            if matched.len() == 0 {
+                continue
+            }
+
+            if src.bytes.len() > 0 {
+                if src.zip_offset <= src.bytes.len() {
+                    let zip = src.bytes[src.zip_offset..src.bytes.len()]
+                    for pair in matched {
+                        if read_jar_entry_bytes(zip, pair.1) is .Some(cls_bytes) {
+                            if read_class(cls_bytes) is .Some(ci) {
+                                if ci.super_class != "" && !visited.contains(ci.super_class) && (idx.classes.get_view(ci.super_class) is .None) {
+                                    visited.insert(ci.super_class.clone())
+                                    next_wave.push(ci.super_class.clone())
+                                }
+                                for iface in ci.interfaces {
+                                    if iface != "" && !visited.contains(iface) && (idx.classes.get_view(iface) is .None) {
+                                        visited.insert(iface.clone())
+                                        next_wave.push(iface.clone())
+                                    }
+                                }
+                                idx.classes.insert(pair.0.clone(), ci)
+                                loaded += 1u32
+                            }
+                        }
+                    }
+                }
+            } else if src.file_path != "" {
+                let fd = std.sys.Fs.open(src.file_path, .Read) ?? continue
+                for pair in matched {
+                    let meta = pair.1
+                    if meta.compressed_size > 16000000u32 || meta.uncompressed_size > 64000000u32 {
+                        continue
+                    }
+                    let local_off = src.zip_offset + meta.local_header_offset.to_u64()
+                    let lh = std.sys.Fs.read_exact_at(fd, local_off, 30) ?? continue
+                    if lh.len() < 30 || zip_u4_le(lh, 0) != ZIP_LOCAL_HEADER_SIG {
+                        continue
+                    }
+                    let local_name_len = zip_u2_le(lh, 26).to_u64()
+                    let local_extra_len = zip_u2_le(lh, 28).to_u64()
+                    let data_start = local_off + 30 + local_name_len + local_extra_len
+                    let csize = meta.compressed_size.to_u64()
+                    let data = if csize == 0 {
+                        []
+                    } else {
+                        std.sys.Fs.read_exact_at(fd, data_start, csize) ?? continue
+                    }
+                    if decompress_zip_entry(data, meta.compression_method, meta.uncompressed_size) is .Some(cls_bytes) {
+                        if read_class(cls_bytes) is .Some(ci) {
+                            if ci.super_class != "" && !visited.contains(ci.super_class) && (idx.classes.get_view(ci.super_class) is .None) {
+                                visited.insert(ci.super_class.clone())
+                                next_wave.push(ci.super_class.clone())
+                            }
+                            for iface in ci.interfaces {
+                                if iface != "" && !visited.contains(iface) && (idx.classes.get_view(iface) is .None) {
+                                    visited.insert(iface.clone())
+                                    next_wave.push(iface.clone())
+                                }
+                            }
+                            idx.classes.insert(pair.0.clone(), ci)
+                            loaded += 1u32
+                        }
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+            }
+        }
+        wave = next_wave
+    }
+    loaded
+}
+
+/// Preloads a single class (and its transitive superclasses/interfaces) into `idx.classes`.
+pub fn ClasspathIndex.preload_class(mut idx: ClasspathIndex, internal_name: str) -> bool needs { std.sys.Fs } {
+    if idx.classes.get_view(internal_name) is .Some(_) {
+        return true
+    }
+    let names: Vec<str> = [internal_name.clone()]
+    let _ = idx.preload_classes(names)
+    idx.classes.get_view(internal_name) is .Some(_)
+}
+
+/// Preloads all classes under a package prefix (e.g. `"java/lang/"` or `"java/lang"`)
+/// from lazy sources into `idx.classes`.
+pub fn ClasspathIndex.preload_package(mut idx: ClasspathIndex, pkg_prefix: str) -> u32 needs { std.sys.Fs } {
+    let prefix = if pkg_prefix == "" || pkg_prefix.ends_with("/") {
+        pkg_prefix.clone()
+    } else {
+        "${pkg_prefix}/"
+    }
+    let names: Vec<str> = []
+    for src in idx.lazy_sources {
+        for k in src.entries.keys_view() {
+            if k.starts_with(prefix) && (idx.classes.get_view(k) is .None) {
+                names.push(k.clone())
+            }
+        }
+    }
+    idx.preload_classes(names)
 }
 
 pub fn ClasspathIndex.new() -> ClasspathIndex {

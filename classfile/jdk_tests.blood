@@ -315,3 +315,38 @@ test "index_ct_sym_bytes default release is 21 and index_jar_lazy supports rt.ja
     assert ts.len() == 1
     assert ts[0].descriptor == "()Ljava/lang/String;"
 }
+
+test "find_zip_eocd_cd and file-backed LazyJarIndex metadata work purely" {
+    let jmod = build_synthetic_jmod()
+    let zip = jmod_zip_slice(jmod)
+    let .Some((cd_off, cd_size)) = find_zip_eocd_cd(zip) else {
+        assert false
+        return
+    }
+    assert cd_off > 0 && cd_size > 0 && cd_off + cd_size <= zip.len()
+
+    // Malformed / truncated inputs return .None
+    let empty_buf: Vec<u8> = []
+    assert find_zip_eocd_cd(empty_buf) is .None
+    let tiny_buf: Vec<u8> = [0x50u8, 0x4bu8, 0x05u8, 0x06u8]
+    assert find_zip_eocd_cd(tiny_buf) is .None
+
+    // In-memory LazyJarIndex has empty file_path and non-empty bytes
+    let lazy_in_mem = LazyJarIndex.from_jmod_bytes(move jmod)
+    assert lazy_in_mem.file_path == ""
+    assert lazy_in_mem.bytes.len() > 0
+    assert lazy_in_mem.zip_offset == 4
+    assert lazy_in_mem.len() == 2
+
+    // File-backed LazyJarIndex shape (empty bytes) safely returns .None in Pure lookup_class
+    // while still exposing all indexed class keys in `entries`.
+    let file_backed = LazyJarIndex {
+        file_path: "/synthetic/java.base.jmod",
+        bytes: [],
+        zip_offset: 4,
+        entries: lazy_in_mem.entries.clone(),
+    }
+    assert file_backed.len() == 2
+    assert file_backed.entries.get_view("java/util/ArrayList") is .Some(_)
+    assert file_backed.lookup_class("java/util/ArrayList") is .None
+}
