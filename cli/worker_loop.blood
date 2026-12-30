@@ -226,6 +226,7 @@ priv fn finalize_incremental_compile(
     unchanged_header_units: Vec<redeye.emit.ParsedUnit>,
     body_only_hits: u32,
     request_id: i32,
+    cp_idx: redeye.classfile.ClasspathIndex,
 ) -> WorkerHandleResult {
     let major = effective_major_version(opts)
 
@@ -236,13 +237,13 @@ priv fn finalize_incremental_compile(
         all_classes.push((rc.name.clone(), clone_u8_vec(rc.bytecode)))
     }
 
-    // 2. Emit bytecode for all recompiled units together via emit_all_units
+    // 2. Emit bytecode for all recompiled units together via emit_all_units_with_cp
     let recompiled_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
     for info in recompiled_infos {
         recompiled_units.push(info.unit.clone())
     }
     let newly_emitted: Vec<(str, Vec<u8>)> = if recompiled_units.len() > 0 {
-        redeye.emit.emit_all_units(recompiled_units, major)
+        redeye.emit.emit_all_units_with_cp(recompiled_units, major, cp_idx)
     } else {
         Vec.new()
     }
@@ -569,6 +570,7 @@ pub fn handle_work_request_pure(
         unchanged_header_units,
         body_only_hits,
         req.request_id,
+        redeye.classfile.ClasspathIndex.new(),
     )
 }
 
@@ -657,26 +659,9 @@ priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { s
     .Ok(())
 }
 
-priv fn has_existing_classpath_entries(
-    cp: Vec<str>,
-    sandbox_dir: str,
-) -> bool needs { std.sys.Fs } {
-    for entry in cp {
-        let full = resolve_sandbox_path(sandbox_dir, entry)
-        if std.sys.Fs.exists(full) ?? false {
-            return true
-        }
-    }
-    false
-}
-
 priv fn worker_native_opts_eligible(
     opts: CompileOpts,
-    sandbox_dir: str,
-) -> bool needs { std.sys.Fs } {
-    if has_existing_classpath_entries(opts.classpath, sandbox_dir) {
-        return false
-    }
+) -> bool {
     if opts.module_path.len() > 0 {
         return false
     }
@@ -875,16 +860,18 @@ priv fn handle_work_request_fs(
     let target_key = target_cache_key(opts)
     let (tier, _) = choose_tier(opts)
 
-    // Route Hotish / Normal (or targets with existing external classpath / advanced flags)
+    // Route Hotish / Normal (or targets with advanced flags)
     // directly to the warm helper JVM with full .jar / Turbine .ijar / .jdeps generation.
     let use_helper_directly = match tier {
         .Hotish => true,
         .Normal => true,
-        _ => !worker_native_opts_eligible(opts, req.sandbox_dir),
+        _ => !worker_native_opts_eligible(opts),
     }
     if use_helper_directly {
         return compile_worker_via_helper(opts, req, target_key)
     }
+
+    let cp_idx = load_classpath_index(opts.classpath, req.sandbox_dir)
 
     let input_digests = build_input_digest_map(req.inputs)
     let plan_inputs: Vec<(str, u64)> = Vec.new()
@@ -943,7 +930,7 @@ priv fn handle_work_request_fs(
             has_lombok_src = true
         }
         let unit = redeye.emit.parse_java(content)
-        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit) is .Some(_)) {
+        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit, cp_idx) is .Some(_)) {
             needs_helper_fallback = true
             break
         }
@@ -995,7 +982,7 @@ priv fn handle_work_request_fs(
             has_lombok_src = true
         }
         let unit = redeye.emit.parse_java(content)
-        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit) is .Some(_)) {
+        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit, cp_idx) is .Some(_)) {
             needs_helper_fallback = true
             break
         }
@@ -1074,6 +1061,7 @@ priv fn handle_work_request_fs(
         unchanged_header_units,
         body_only_hits,
         req.request_id,
+        cp_idx,
     )
 
     // Safety net: if native emitter produced 0 classes, fall back cleanly to warm helper JVM

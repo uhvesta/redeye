@@ -305,3 +305,187 @@ test "emit_instance_field_initializers_in_default_and_explicit_ctors" {
     assert(contains_ascii(expl, "lock"))
     assert(contains_byte(expl, 181)) // putfield
 }
+
+test "emit_with_cp_external_class_methods_fields_and_ctor" {
+    // Build external class com/ext/Widget via ClassModel -> emit_header_class -> ClasspathIndex
+    let w_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_SUPER,
+        "com/ext/Widget",
+        "java/lang/Object",
+    )
+    w_model.fields.push(redeye.classfile.FieldModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "SCALE",
+        descriptor: "I",
+        attributes: [],
+    })
+    w_model.fields.push(redeye.classfile.FieldModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "value",
+        descriptor: "I",
+        attributes: [],
+    })
+    w_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "<init>",
+        descriptor: "(I)V",
+        code: .None,
+        attributes: [],
+    })
+    w_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "multiply",
+        descriptor: "(II)I",
+        code: .None,
+        attributes: [],
+    })
+    w_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "compute",
+        descriptor: "(I)I",
+        code: .None,
+        attributes: [],
+    })
+    let w_bytes = redeye.classfile.emit_header_class(mut w_model)
+
+    let cp_idx = redeye.classfile.ClasspathIndex.new()
+    redeye.classfile.index_class_bytes(mut cp_idx, w_bytes.view_of())
+
+    let src = "package app;\nimport com.ext.Widget;\npublic class UseWidget {\n  public static int run() {\n    Widget w = new Widget(10);\n    int a = Widget.multiply(Widget.SCALE, w.value);\n    return a + w.compute(5);\n  }\n}\n"
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(src))
+
+    let emitted = emit_all_units_with_cp(units, 65, cp_idx)
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+    assert(contains_ascii(cls_bytes, "com/ext/Widget"))
+    assert(contains_ascii(cls_bytes, "SCALE"))
+    assert(contains_ascii(cls_bytes, "value"))
+    assert(contains_ascii(cls_bytes, "multiply"))
+    assert(contains_ascii(cls_bytes, "(II)I"))
+    assert(contains_ascii(cls_bytes, "compute"))
+    assert(contains_ascii(cls_bytes, "(I)I"))
+    assert(contains_byte(cls_bytes, 178)) // getstatic
+    assert(contains_byte(cls_bytes, 180)) // getfield
+    assert(contains_byte(cls_bytes, 182)) // invokevirtual
+    assert(contains_byte(cls_bytes, 183)) // invokespecial
+    assert(contains_byte(cls_bytes, 184)) // invokestatic
+}
+
+test "emit_with_cp_external_interface_invokeinterface" {
+    // Build external interface com/ext/Greeter inside a .jar and index via index_jar_bytes
+    let g_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "com/ext/Greeter",
+        "java/lang/Object",
+    )
+    g_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "greet",
+        descriptor: "(Ljava/lang/String;J)Ljava/lang/String;",
+        code: .None,
+        attributes: [],
+    })
+    let g_bytes = redeye.classfile.emit_header_class(mut g_model)
+
+    let jb = redeye.classfile.JarBuilder.new()
+    jb.add_entry("com/ext/Greeter.class", g_bytes)
+    let jar_bytes = jb.finish()
+
+    let cp_idx = redeye.classfile.ClasspathIndex.new()
+    redeye.classfile.index_jar_bytes(mut cp_idx, jar_bytes.view_of())
+
+    let src = "package app;\nimport com.ext.Greeter;\npublic class UseGreeter {\n  public static String call(Greeter g) {\n    return g.greet(\"hello\", 7L);\n  }\n}\n"
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(src))
+
+    let emitted = emit_all_units_with_cp(units, 65, cp_idx)
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(contains_ascii(cls_bytes, "com/ext/Greeter"))
+    assert(contains_ascii(cls_bytes, "greet"))
+    assert(contains_ascii(cls_bytes, "(Ljava/lang/String;J)Ljava/lang/String;"))
+    assert(contains_byte(cls_bytes, 185)) // invokeinterface
+    // Verify constant pool has an InterfaceMethodref entry via read_class
+    let ci_opt = redeye.classfile.read_class(cls_bytes.view_of())
+    assert(ci_opt is .Some(_))
+    if ci_opt is .Some(ci) {
+        let has_imref = false
+        for entry in ci.cp {
+            if entry is redeye.classfile.CpEntry.InterfaceMethodref(_, _) {
+                has_imref = true
+            }
+        }
+        assert(has_imref)
+    }
+}
+
+test "emit_with_cp_boxing_int_to_object_and_unboxing" {
+    // Build java/util/List interface and java/util/ArrayList class in ClasspathIndex
+    let list_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/List",
+        "java/lang/Object",
+    )
+    list_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "add",
+        descriptor: "(Ljava/lang/Object;)Z",
+        code: .None,
+        attributes: [],
+    })
+    list_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "get",
+        descriptor: "(I)Ljava/lang/Object;",
+        code: .None,
+        attributes: [],
+    })
+    let list_bytes = redeye.classfile.emit_header_class(mut list_model)
+
+    let al_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_SUPER,
+        "java/util/ArrayList",
+        "java/lang/Object",
+    )
+    al_model.interfaces.push("java/util/List")
+    al_model.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "<init>",
+        descriptor: "()V",
+        code: .None,
+        attributes: [],
+    })
+    let al_bytes = redeye.classfile.emit_header_class(mut al_model)
+
+    let cp_idx = redeye.classfile.ClasspathIndex.new()
+    redeye.classfile.index_class_bytes(mut cp_idx, list_bytes.view_of())
+    redeye.classfile.index_class_bytes(mut cp_idx, al_bytes.view_of())
+
+    let src = "import java.util.List;\nimport java.util.ArrayList;\npublic class BoxDemo {\n  public static int run() {\n    List xs = new ArrayList();\n    xs.add(42);\n    int first = xs.get(0);\n    return first;\n  }\n}\n"
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(src))
+
+    let emitted = emit_all_units_with_cp(units, 65, cp_idx)
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+    assert(contains_ascii(cls_bytes, "java/util/List"))
+    assert(contains_ascii(cls_bytes, "java/util/ArrayList"))
+    assert(contains_ascii(cls_bytes, "(Ljava/lang/Object;)Z"))
+    assert(contains_ascii(cls_bytes, "(I)Ljava/lang/Object;"))
+    assert(contains_ascii(cls_bytes, "java/lang/Integer"))
+    assert(contains_ascii(cls_bytes, "valueOf"))
+    assert(contains_ascii(cls_bytes, "(I)Ljava/lang/Integer;"))
+    assert(contains_ascii(cls_bytes, "intValue"))
+    assert(contains_byte(cls_bytes, 185)) // invokeinterface
+    assert(contains_byte(cls_bytes, 192)) // checkcast
+}

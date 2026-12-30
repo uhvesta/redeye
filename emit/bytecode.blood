@@ -603,19 +603,23 @@ struct CodeEmitter {
     fields: Vec<FieldDecl>,
     methods: Vec<MethodDecl>,
     all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
     ret_desc: str,
 }
 
-fn resolve_internal_name_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+fn resolve_internal_name_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>, cp_idx: redeye.classfile.ClasspathIndex) -> str {
     // Check explicit/builtin/qualified resolution first
     let base = resolve_internal_name(ty, pkg, imports)
-    // If already matched a builtin, qualified name, or explicit import, or exists in all_types:
+    // If already matched in all_types or cp_idx, return base
     for i in 0..all_types.len() {
         if all_types[i].internal_name == base {
             return base
         }
     }
-    // Check wildcard imports `pkg.*` against all_types
+    if cp_idx.lookup_class(base) is .Some(_) {
+        return base
+    }
+    // Check wildcard imports `pkg.*` against all_types and cp_idx
     for i in 0..imports.len() {
         let imp = imports[i]
         if imp.len() > 2 && imp[imp.len() - 2..imp.len()] == ".*" {
@@ -626,14 +630,31 @@ fn resolve_internal_name_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec
                     return cand
                 }
             }
+            if cp_idx.lookup_class(cand) is .Some(_) {
+                return cand
+            }
+        }
+    }
+    // Check java/lang/<Name> in cp_idx for unqualified names
+    let has_dot = false
+    for i in 0..ty.len() {
+        if ty.byte(i) == 46 {
+            has_dot = true
+            break
+        }
+    }
+    if !has_dot {
+        let jl = "java/lang/${ty}"
+        if cp_idx.lookup_class(jl) is .Some(_) {
+            return jl
         }
     }
     base
 }
 
-fn type_to_desc_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+fn type_to_desc_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>, cp_idx: redeye.classfile.ClasspathIndex) -> str {
     if ty.len() >= 2 && ty[ty.len() - 2..ty.len()] == "[]" {
-        let elem = type_to_desc_in(ty[0..ty.len() - 2].clone(), pkg, imports, all_types)
+        let elem = type_to_desc_in(ty[0..ty.len() - 2].clone(), pkg, imports, all_types, cp_idx)
         return "[${elem}"
     }
     if ty == "void" { return "V" }
@@ -645,17 +666,17 @@ fn type_to_desc_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntr
     if ty == "long" { return "J" }
     if ty == "float" { return "F" }
     if ty == "double" { return "D" }
-    let internal = resolve_internal_name_in(ty, pkg, imports, all_types)
+    let internal = resolve_internal_name_in(ty, pkg, imports, all_types, cp_idx)
     "L${internal};"
 }
 
-fn method_desc_in(params: Vec<ParamDecl>, ret_ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+fn method_desc_in(params: Vec<ParamDecl>, ret_ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>, cp_idx: redeye.classfile.ClasspathIndex) -> str {
     let out = "("
     for i in 0..params.len() {
-        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types)
+        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types, cp_idx)
         out = "${out}${d}"
     }
-    let r = type_to_desc_in(ret_ty, pkg, imports, all_types)
+    let r = type_to_desc_in(ret_ty, pkg, imports, all_types, cp_idx)
     "${out})${r}"
 }
 
@@ -668,6 +689,7 @@ fn CodeEmitter.new(
     fields: Vec<FieldDecl>,
     methods: Vec<MethodDecl>,
     all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
     ret_desc: str,
     is_static: bool,
     params: Vec<ParamDecl>,
@@ -679,7 +701,7 @@ fn CodeEmitter.new(
         next_slot = 1
     }
     for i in 0..params.len() {
-        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types)
+        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types, cp_idx)
         locals.push(LocalSlot { name: params[i].name.clone(), slot: next_slot, desc: d.clone() })
         next_slot = next_slot + (if is_wide_desc(d) { 2 } else { 1 })
     }
@@ -708,6 +730,7 @@ fn CodeEmitter.new(
         fields: fields.clone(),
         methods: methods.clone(),
         all_types: all_types.clone(),
+        cp_idx: cp_idx.clone(),
         ret_desc: ret_desc.clone(),
     }
 }
@@ -901,11 +924,11 @@ fn CodeEmitter.find_type_entry(ce: CodeEmitter, internal_name: str) -> (bool, u6
 }
 
 fn CodeEmitter.resolve_type(ce: CodeEmitter, ty: str) -> str {
-    resolve_internal_name_in(ty, ce.pkg, ce.imports, ce.all_types)
+    resolve_internal_name_in(ty, ce.pkg, ce.imports, ce.all_types, ce.cp_idx)
 }
 
 fn CodeEmitter.type_desc(ce: CodeEmitter, ty: str) -> str {
-    type_to_desc_in(ty, ce.pkg, ce.imports, ce.all_types)
+    type_to_desc_in(ty, ce.pkg, ce.imports, ce.all_types, ce.cp_idx)
 }
 
 fn CodeEmitter.is_known_type_name(ce: CodeEmitter, name: str) -> bool {
@@ -916,7 +939,62 @@ fn CodeEmitter.is_known_type_name(ce: CodeEmitter, name: str) -> bool {
     }
     let internal = ce.resolve_type(name)
     let (found, _) = ce.find_type_entry(internal)
-    found
+    if found {
+        return true
+    }
+    ce.cp_idx.lookup_class(internal) is .Some(_)
+}
+
+fn expr_as_dotted_name(e: Expr) -> Option<str> {
+    match e {
+        Expr.Ident(n) => .Some(n.clone()),
+        Expr.FieldAccess(recv, member) => {
+            if recv.len() == 1 {
+                if expr_as_dotted_name(recv[0]) is .Some(prefix) {
+                    return .Some("${prefix}.${member}")
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn CodeEmitter.try_resolve_static_owner_expr(ce: CodeEmitter, e: Expr) -> Option<str> {
+    match e {
+        Expr.Ident(rn) => {
+            let (fl, _, _) = ce.find_local(rn)
+            let (ff, _, _) = ce.find_field(rn)
+            if !fl && !ff && ce.is_known_type_name(rn) {
+                return .Some(ce.resolve_type(rn))
+            }
+            .None
+        },
+        Expr.FieldAccess(_, _) => {
+            if expr_as_dotted_name(e) is .Some(dotted) {
+                // Ensure the root identifier is not a local variable or field
+                let dot_idx: u64 = 0
+                while dot_idx < dotted.len() && dotted.byte(dot_idx) != 46 {
+                    dot_idx = dot_idx + 1
+                }
+                let root = dotted[0..dot_idx].clone()
+                let (fl, _, _) = ce.find_local(root)
+                let (ff, _, _) = ce.find_field(root)
+                if !fl && !ff {
+                    let cand = replace_dots_with_slashes(dotted)
+                    let (found, _) = ce.find_type_entry(cand)
+                    if found {
+                        return .Some(cand)
+                    }
+                    if ce.cp_idx.lookup_class(cand) is .Some(_) {
+                        return .Some(cand)
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
 }
 
 fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) -> (bool, str, bool) {
@@ -925,19 +1003,23 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
     while depth < 16 {
         let (found_t, tidx) = ce.find_type_entry(cur)
         if !found_t {
+            if ce.cp_idx.lookup_field(cur, name) is .Some(fi) {
+                let is_st = (fi.access_flags & redeye.classfile.ACC_STATIC) != 0u16
+                return (true, fi.descriptor.clone(), is_st)
+            }
             break
         }
         let te = ce.all_types[tidx]
         for i in 0..te.td.fields.len() {
             if te.td.fields[i].name == name {
-                let d = type_to_desc_in(te.td.fields[i].ty, te.pkg, te.imports, ce.all_types)
+                let d = type_to_desc_in(te.td.fields[i].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                 let is_st = (te.td.fields[i].modifiers & ACC_STATIC) != 0
                 return (true, d, is_st)
             }
         }
         for i in 0..te.td.record_components.len() {
             if te.td.record_components[i].name == name {
-                let d = type_to_desc_in(te.td.record_components[i].ty, te.pkg, te.imports, ce.all_types)
+                let d = type_to_desc_in(te.td.record_components[i].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                 return (true, d, false)
             }
         }
@@ -949,7 +1031,7 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
         if te.td.super_name == "" || te.td.super_name == "java.lang.Object" {
             break
         }
-        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types, ce.cp_idx)
         depth = depth + 1
     }
     (false, "", false)
@@ -1080,7 +1162,128 @@ fn CodeEmitter.is_interface_type(ce: CodeEmitter, owner_internal: str) -> bool {
     if found {
         return (ce.all_types[idx].td.modifiers & ACC_INTERFACE) != 0
     }
+    if ce.cp_idx.lookup_class(owner_internal) is .Some(ci) {
+        return (ci.access_flags & redeye.classfile.ACC_INTERFACE) != 0u16
+    }
     false
+}
+
+fn parse_method_ret_desc(mdesc: str) -> str {
+    for i in 0..mdesc.len() {
+        if mdesc.byte(i) == 41 { // ')'
+            if i + 1 < mdesc.len() {
+                return mdesc[i + 1..mdesc.len()].clone()
+            }
+            return "V"
+        }
+    }
+    "V"
+}
+
+fn invokeinterface_arg_words(param_descs: Vec<str>) -> u8 {
+    let words: u32 = 1u32
+    for i in 0..param_descs.len() {
+        if is_wide_desc(param_descs[i]) {
+            words = words + 2u32
+        } else {
+            words = words + 1u32
+        }
+    }
+    words.to_u8()
+}
+
+fn param_arg_words(param_descs: Vec<str>) -> i32 {
+    let words: i32 = 0
+    for i in 0..param_descs.len() {
+        if is_wide_desc(param_descs[i]) {
+            words = words + 2
+        } else {
+            words = words + 1
+        }
+    }
+    words
+}
+
+fn boxed_desc_for_prim(prim: str) -> str {
+    if prim == "I" { return "Ljava/lang/Integer;" }
+    if prim == "J" { return "Ljava/lang/Long;" }
+    if prim == "D" { return "Ljava/lang/Double;" }
+    if prim == "F" { return "Ljava/lang/Float;" }
+    if prim == "Z" { return "Ljava/lang/Boolean;" }
+    if prim == "C" { return "Ljava/lang/Character;" }
+    if prim == "B" { return "Ljava/lang/Byte;" }
+    if prim == "S" { return "Ljava/lang/Short;" }
+    ""
+}
+
+fn score_cp_overload(param_descs: Vec<str>, arg_descs: Vec<str>) -> i32 {
+    if param_descs.len() != arg_descs.len() {
+        return -10000
+    }
+    let score: i32 = 0
+    for i in 0..param_descs.len() {
+        let pd = param_descs[i]
+        let ad = arg_descs[i]
+        if pd == ad {
+            score = score + 10
+        } else if !is_ref_desc(ad) && is_ref_desc(pd) {
+            let boxed = boxed_desc_for_prim(ad)
+            if pd == boxed {
+                score = score + 7
+            } else if pd == "Ljava/lang/Object;" || pd == "Ljava/lang/Number;" || pd == "Ljava/lang/Comparable;" {
+                score = score + 4
+            } else {
+                score = score - 50
+            }
+        } else if is_ref_desc(ad) && is_ref_desc(pd) {
+            if pd == "Ljava/lang/Object;" {
+                score = score + 5
+            } else {
+                score = score + 6
+            }
+        } else if !is_ref_desc(ad) && !is_ref_desc(pd) {
+            // Primitive widening compatibility
+            if (ad == "B" || ad == "S" || ad == "C") && (pd == "I" || pd == "J" || pd == "F" || pd == "D") {
+                score = score + 3
+            } else if ad == "I" && (pd == "J" || pd == "F" || pd == "D") {
+                score = score + 3
+            } else if ad == "J" && (pd == "F" || pd == "D") {
+                score = score + 3
+            } else if ad == "F" && pd == "D" {
+                score = score + 3
+            } else {
+                score = score - 50
+            }
+        } else {
+            // Reference passed to primitive (possible unboxing)
+            let boxed = boxed_desc_for_prim(pd)
+            if ad == boxed {
+                score = score + 6
+            } else if ad == "Ljava/lang/Object;" {
+                score = score + 2
+            } else {
+                score = score - 50
+            }
+        }
+    }
+    score
+}
+
+fn pick_best_cp_method(cands: Vec<redeye.classfile.MethodInfo>, arg_descs: Vec<str>) -> Option<redeye.classfile.MethodInfo> {
+    if cands.len() == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_score: i32 = -100000
+    for i in 0..cands.len() {
+        let pdescs = parse_method_param_descs(cands[i].descriptor)
+        let sc = score_cp_overload(pdescs, arg_descs)
+        if sc > best_score {
+            best_score = sc
+            best_idx = i
+        }
+    }
+    .Some(cands[best_idx].clone())
 }
 
 fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, arg_descs: Vec<str>) -> (bool, str, str, bool) {
@@ -1093,6 +1296,12 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         }
         let (found_t, tidx) = ce.find_type_entry(cur)
         if !found_t {
+            let cp_methods = ce.cp_idx.lookup_method(cur, name, arg_descs.len().to_u32())
+            if pick_best_cp_method(cp_methods, arg_descs) is .Some(best) {
+                let rdesc = parse_method_ret_desc(best.descriptor)
+                let is_st = (best.access_flags & redeye.classfile.ACC_STATIC) != 0u16
+                return (true, best.descriptor.clone(), rdesc, is_st)
+            }
             break
         }
         let te = ce.all_types[tidx]
@@ -1102,14 +1311,14 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
             if m.name == name && m.params.len() == arg_descs.len() {
                 let all_match = true
                 for pi in 0..m.params.len() {
-                    if type_to_desc_in(m.params[pi].ty, te.pkg, te.imports, ce.all_types) != arg_descs[pi] {
+                    if type_to_desc_in(m.params[pi].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx) != arg_descs[pi] {
                         all_match = false
                         break
                     }
                 }
                 if all_match {
-                    let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
-                    let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
+                    let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
+                    let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                     let is_st = (m.modifiers & ACC_STATIC) != 0
                     return (true, d, rd, is_st)
                 }
@@ -1119,8 +1328,8 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         for i in 0..te.td.methods.len() {
             let m = te.td.methods[i]
             if m.name == name && m.params.len() == arg_descs.len() {
-                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
-                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
+                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
+                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                 let is_st = (m.modifiers & ACC_STATIC) != 0
                 return (true, d, rd, is_st)
             }
@@ -1130,7 +1339,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
             for i in 0..te.td.record_components.len() {
                 let rc = te.td.record_components[i]
                 if rc.name == name {
-                    let rd = type_to_desc_in(rc.ty, te.pkg, te.imports, ce.all_types)
+                    let rd = type_to_desc_in(rc.ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                     return (true, "()${rd}", rd, false)
                 }
             }
@@ -1149,7 +1358,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         }
         // Check implemented interfaces for default/abstract methods
         for ii in 0..te.td.interfaces.len() {
-            let iface_int = resolve_internal_name_in(te.td.interfaces[ii], te.pkg, te.imports, ce.all_types)
+            let iface_int = resolve_internal_name_in(te.td.interfaces[ii], te.pkg, te.imports, ce.all_types, ce.cp_idx)
             let (ifound, im, ir, ist) = ce.find_method_in(iface_int, name, arg_descs)
             if ifound {
                 return (true, im, ir, ist)
@@ -1158,7 +1367,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         if te.td.super_name == "" {
             break
         }
-        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types, ce.cp_idx)
         depth = depth + 1
     }
     // Check Object methods as final fallback
@@ -1167,6 +1376,63 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         return (true, om, or_d, os)
     }
     (false, "()V", "V", false)
+}
+
+fn CodeEmitter.peek_method_overloads_params(ce: CodeEmitter, owner_internal: str, name: str, arity: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new()
+    let (found_t, tidx) = ce.find_type_entry(owner_internal)
+    if found_t {
+        let te = ce.all_types[tidx]
+        for i in 0..te.td.methods.len() {
+            let m = te.td.methods[i]
+            if m.name == name && m.params.len() == arity {
+                let ps: Vec<str> = Vec.new()
+                for pi in 0..m.params.len() {
+                    ps.push(type_to_desc_in(m.params[pi].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx))
+                }
+                out.push(ps)
+            }
+        }
+        if out.len() > 0 {
+            return out
+        }
+    }
+    let cp_methods = ce.cp_idx.lookup_method(owner_internal, name, arity.to_u32())
+    for i in 0..cp_methods.len() {
+        out.push(parse_method_param_descs(cp_methods[i].descriptor))
+    }
+    out
+}
+
+fn CodeEmitter.maybe_box_for_overloads(
+    mut ce: CodeEmitter,
+    mut cp: ConstPool,
+    actual: str,
+    arg_idx: u64,
+    overloads: Vec<Vec<str>>,
+) -> str {
+    if overloads.len() == 0 {
+        return actual.clone()
+    }
+    // If any overload accepts the actual descriptor directly at arg_idx, keep it as-is.
+    for oi in 0..overloads.len() {
+        if arg_idx < overloads[oi].len() && overloads[oi][arg_idx] == actual {
+            return actual.clone()
+        }
+    }
+    // Otherwise, if actual is primitive and an overload expects a compatible boxed/Object type, box it.
+    if !is_ref_desc(actual) {
+        let boxed = boxed_desc_for_prim(actual)
+        for oi in 0..overloads.len() {
+            if arg_idx < overloads[oi].len() {
+                let exp = overloads[oi][arg_idx]
+                if exp == boxed || exp == "Ljava/lang/Object;" || exp == "Ljava/lang/Number;" || exp == "Ljava/lang/Comparable;" {
+                    return ce.maybe_box(mut cp, actual, exp)
+                }
+            }
+        }
+    }
+    actual.clone()
 }
 
 fn CodeEmitter.find_varargs_method_in(
@@ -1193,11 +1459,11 @@ fn CodeEmitter.find_varargs_method_in(
         for i in 0..te.td.methods.len() {
             let m = te.td.methods[i]
             if m.name == name && (m.modifiers & ACC_VARARGS) != 0 && m.params.len() >= 1 && arg_count >= m.params.len() - 1 {
-                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
-                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
+                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
+                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                 let is_st = (m.modifiers & ACC_STATIC) != 0
                 let fixed = m.params.len() - 1
-                let arr_desc = type_to_desc_in(m.params[fixed].ty, te.pkg, te.imports, ce.all_types)
+                let arr_desc = type_to_desc_in(m.params[fixed].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx)
                 let elem_desc = if arr_desc.len() > 1 && arr_desc.byte(0) == 91 {
                     arr_desc[1..arr_desc.len()].clone()
                 } else {
@@ -1209,7 +1475,7 @@ fn CodeEmitter.find_varargs_method_in(
         if te.td.super_name == "" {
             break
         }
-        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types, ce.cp_idx)
         depth = depth + 1
     }
     (false, "()V", "V", false, 0, "")
@@ -1353,6 +1619,13 @@ fn CodeEmitter.superclass_chain(ce: CodeEmitter, internal_name: str) -> Vec<str>
         }
         let (ft, tidx) = ce.find_type_entry(cur)
         if !ft {
+            if ce.cp_idx.lookup_class(cur) is .Some(ci) {
+                if ci.super_class != "" {
+                    cur = ci.super_class.clone()
+                    depth = depth + 1
+                    continue
+                }
+            }
             chain.push("java/lang/Object")
             break
         }
@@ -1361,7 +1634,7 @@ fn CodeEmitter.superclass_chain(ce: CodeEmitter, internal_name: str) -> Vec<str>
             chain.push("java/lang/Object")
             break
         }
-        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types, ce.cp_idx)
         depth = depth + 1
     }
     chain
@@ -1397,9 +1670,9 @@ fn CodeEmitter.merge_descs(ce: CodeEmitter, d1: str, d2: str) -> str {
             let te1 = ce.all_types[i1]
             let te2 = ce.all_types[i2]
             for a in 0..te1.td.interfaces.len() {
-                let if1 = resolve_internal_name_in(te1.td.interfaces[a], te1.pkg, te1.imports, ce.all_types)
+                let if1 = resolve_internal_name_in(te1.td.interfaces[a], te1.pkg, te1.imports, ce.all_types, ce.cp_idx)
                 for b in 0..te2.td.interfaces.len() {
-                    let if2 = resolve_internal_name_in(te2.td.interfaces[b], te2.pkg, te2.imports, ce.all_types)
+                    let if2 = resolve_internal_name_in(te2.td.interfaces[b], te2.pkg, te2.imports, ce.all_types, ce.cp_idx)
                     if if1 == if2 {
                         return "L${if1};"
                     }
@@ -1412,17 +1685,23 @@ fn CodeEmitter.merge_descs(ce: CodeEmitter, d1: str, d2: str) -> str {
 
 fn CodeEmitter.find_ctor_params(ce: CodeEmitter, owner_internal: str, arity: u64) -> (bool, Vec<str>) {
     let (found, idx) = ce.find_type_entry(owner_internal)
-    if !found { return (false, Vec.new()) }
-    let te = ce.all_types[idx]
-    for ci in 0..te.td.constructors.len() {
-        let c = te.td.constructors[ci]
-        if c.params.len() == arity {
-            let out: Vec<str> = Vec.new()
-            for pi in 0..c.params.len() {
-                out.push(type_to_desc(c.params[pi].ty, te.pkg, te.imports))
+    if found {
+        let te = ce.all_types[idx]
+        for ci in 0..te.td.constructors.len() {
+            let c = te.td.constructors[ci]
+            if c.params.len() == arity {
+                let out: Vec<str> = Vec.new()
+                for pi in 0..c.params.len() {
+                    out.push(type_to_desc_in(c.params[pi].ty, te.pkg, te.imports, ce.all_types, ce.cp_idx))
+                }
+                return (true, out)
             }
-            return (true, out)
         }
+        return (false, Vec.new())
+    }
+    let cp_ctors = ce.cp_idx.lookup_method(owner_internal, "<init>", arity.to_u32())
+    if cp_ctors.len() > 0 {
+        return (true, parse_method_param_descs(cp_ctors[0].descriptor))
     }
     (false, Vec.new())
 }
@@ -1446,12 +1725,141 @@ fn parse_method_param_descs(mdesc: str) -> Vec<str> {
 }
 
 fn CodeEmitter.maybe_box(mut ce: CodeEmitter, mut cp: ConstPool, actual: str, expected: str) -> str {
-    if actual == "I" && (expected == "Ljava/lang/Integer;" || expected == "Ljava/lang/Object;" || expected == "Ljava/lang/Comparable;") {
+    let is_box_target = expected == "Ljava/lang/Object;" || expected == "Ljava/lang/Comparable;" || expected == "Ljava/lang/Number;"
+    if actual == "I" && (expected == "Ljava/lang/Integer;" || is_box_target) {
         let mref = cp.add_methodref("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
         ce.op_u2(184, mref, 0)
         return "Ljava/lang/Integer;"
     }
+    if actual == "J" && (expected == "Ljava/lang/Long;" || is_box_target) {
+        let mref = cp.add_methodref("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+        ce.op_u2(184, mref, -1)
+        return "Ljava/lang/Long;"
+    }
+    if actual == "D" && (expected == "Ljava/lang/Double;" || is_box_target) {
+        let mref = cp.add_methodref("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;")
+        ce.op_u2(184, mref, -1)
+        return "Ljava/lang/Double;"
+    }
+    if actual == "F" && (expected == "Ljava/lang/Float;" || is_box_target) {
+        let mref = cp.add_methodref("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;")
+        ce.op_u2(184, mref, 0)
+        return "Ljava/lang/Float;"
+    }
+    if actual == "Z" && (expected == "Ljava/lang/Boolean;" || expected == "Ljava/lang/Object;" || expected == "Ljava/lang/Comparable;") {
+        let mref = cp.add_methodref("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;")
+        ce.op_u2(184, mref, 0)
+        return "Ljava/lang/Boolean;"
+    }
+    if actual == "C" && (expected == "Ljava/lang/Character;" || expected == "Ljava/lang/Object;" || expected == "Ljava/lang/Comparable;") {
+        let mref = cp.add_methodref("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+        ce.op_u2(184, mref, 0)
+        return "Ljava/lang/Character;"
+    }
+    if actual == "B" && (expected == "Ljava/lang/Byte;" || is_box_target) {
+        let mref = cp.add_methodref("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+        ce.op_u2(184, mref, 0)
+        return "Ljava/lang/Byte;"
+    }
+    if actual == "S" && (expected == "Ljava/lang/Short;" || is_box_target) {
+        let mref = cp.add_methodref("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+        ce.op_u2(184, mref, 0)
+        return "Ljava/lang/Short;"
+    }
     actual.clone()
+}
+
+fn CodeEmitter.maybe_unbox_or_cast(mut ce: CodeEmitter, mut cp: ConstPool, actual: str, expected: str) -> str {
+    if actual == expected || expected == "" || expected == "V" {
+        return actual.clone()
+    }
+    // Unbox reference -> primitive
+    if is_ref_desc(actual) && !is_ref_desc(expected) {
+        if expected == "I" {
+            if actual != "Ljava/lang/Integer;" {
+                let cls = cp.add_class("java/lang/Integer")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Integer", "intValue", "()I")
+            ce.op_u2(182, mref, 0)
+            return "I"
+        }
+        if expected == "J" {
+            if actual != "Ljava/lang/Long;" {
+                let cls = cp.add_class("java/lang/Long")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Long", "longValue", "()J")
+            ce.op_u2(182, mref, 1)
+            return "J"
+        }
+        if expected == "D" {
+            if actual != "Ljava/lang/Double;" {
+                let cls = cp.add_class("java/lang/Double")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Double", "doubleValue", "()D")
+            ce.op_u2(182, mref, 1)
+            return "D"
+        }
+        if expected == "F" {
+            if actual != "Ljava/lang/Float;" {
+                let cls = cp.add_class("java/lang/Float")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Float", "floatValue", "()F")
+            ce.op_u2(182, mref, 0)
+            return "F"
+        }
+        if expected == "Z" {
+            if actual != "Ljava/lang/Boolean;" {
+                let cls = cp.add_class("java/lang/Boolean")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Boolean", "booleanValue", "()Z")
+            ce.op_u2(182, mref, 0)
+            return "Z"
+        }
+        if expected == "C" {
+            if actual != "Ljava/lang/Character;" {
+                let cls = cp.add_class("java/lang/Character")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Character", "charValue", "()C")
+            ce.op_u2(182, mref, 0)
+            return "C"
+        }
+        if expected == "B" {
+            if actual != "Ljava/lang/Byte;" {
+                let cls = cp.add_class("java/lang/Byte")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Byte", "byteValue", "()B")
+            ce.op_u2(182, mref, 0)
+            return "B"
+        }
+        if expected == "S" {
+            if actual != "Ljava/lang/Short;" {
+                let cls = cp.add_class("java/lang/Short")
+                ce.op_u2(192, cls, 0)
+            }
+            let mref = cp.add_methodref("java/lang/Short", "shortValue", "()S")
+            ce.op_u2(182, mref, 0)
+            return "S"
+        }
+    }
+    // Cast generic Object return to expected specific reference type
+    if actual == "Ljava/lang/Object;" && is_ref_desc(expected) && expected != "Ljava/lang/Object;" {
+        let cls_name = if expected.len() > 2 && expected.byte(0) == 76 && expected.byte(expected.len() - 1) == 59 {
+            expected[1..expected.len() - 1].clone()
+        } else {
+            expected.clone()
+        }
+        let cls = cp.add_class(cls_name)
+        ce.op_u2(192, cls, 0) // checkcast
+        return expected.clone()
+    }
+    ce.maybe_box(mut cp, actual, expected)
 }
 
 fn CodeEmitter.find_method(ce: CodeEmitter, name: str, arg_descs: Vec<str>) -> (bool, str, str, bool) {
@@ -1845,6 +2253,18 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     },
                     _ => {},
                 }
+                if ce.try_resolve_static_owner_expr(recv[0]) is .Some(owner) {
+                    if owner == "java/lang/Math" && (member == "PI" || member == "E") {
+                        let fref = cp.add_fieldref("java/lang/Math", member, "D")
+                        ce.op_u2(178, fref, 2)
+                        return "D"
+                    }
+                    let (sf, fdesc, _) = ce.find_field_in(owner, member)
+                    let desc = if sf { fdesc } else { "I" }
+                    let fref = cp.add_fieldref(owner, member, desc)
+                    ce.op_u2(178, fref, if is_wide_desc(desc) { 2 } else { 1 }) // getstatic
+                    return desc
+                }
                 let rdesc = ce.emit_expr(mut cp, recv[0])
                 if member == "length" && rdesc.len() > 0 && rdesc.byte(0) == 91 {
                     ce.op(190, 0) // arraylength
@@ -1855,10 +2275,15 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 } else {
                     ce.this_internal.clone()
                 }
-                let (found_f, fdesc, _) = ce.find_field_in(owner, member)
+                let (found_f, fdesc, is_st_f) = ce.find_field_in(owner, member)
                 let desc = if found_f { fdesc } else { "I" }
                 let fref = cp.add_fieldref(owner, member, desc)
-                ce.op_u2(180, fref, if is_wide_desc(desc) { 1 } else { 0 })
+                if is_st_f {
+                    ce.op(87, -1) // pop receiver
+                    ce.op_u2(178, fref, if is_wide_desc(desc) { 2 } else { 1 }) // getstatic
+                } else {
+                    ce.op_u2(180, fref, if is_wide_desc(desc) { 1 } else { 0 }) // getfield
+                }
                 return desc
             }
             ce.op(3, 1)
@@ -2172,20 +2597,39 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     },
                     Expr.FieldAccess(recv, member) => {
                         if recv.len() == 1 {
+                            if ce.try_resolve_static_owner_expr(recv[0]) is .Some(owner) {
+                                let (found_f, fdesc, _) = ce.find_field_in(owner, member)
+                                let desc = if found_f { fdesc } else { "I" }
+                                let fref = cp.add_fieldref(owner, member, desc)
+                                let vd = ce.emit_expr(mut cp, parts[1])
+                                let _ = ce.maybe_unbox_or_cast(mut cp, vd, desc)
+                                ce.op(if is_wide_desc(desc) { 92 } else { 89 }, if is_wide_desc(desc) { 2 } else { 1 })
+                                ce.op_u2(179, fref, if is_wide_desc(desc) { -2 } else { -1 }) // putstatic
+                                return desc
+                            }
                             let rdesc = ce.emit_expr(mut cp, recv[0])
                             let owner = if rdesc.len() > 2 && rdesc.byte(0) == 76 {
                                 rdesc[1..rdesc.len() - 1].clone()
                             } else {
                                 ce.this_internal.clone()
                             }
-                            let (found_f, fdesc, _) = ce.find_field_in(owner, member)
+                            let (found_f, fdesc, is_st_f) = ce.find_field_in(owner, member)
                             let desc = if found_f { fdesc } else { "I" }
                             let fref = cp.add_fieldref(owner, member, desc)
-                            ce.push_st(rdesc)
-                            let _ = ce.emit_expr(mut cp, parts[1])
-                            ce.pop_st()
-                            ce.op(90, 1) // dup_x1
-                            ce.op_u2(181, fref, -2)
+                            if is_st_f {
+                                ce.op(87, -1) // pop receiver
+                                let vd = ce.emit_expr(mut cp, parts[1])
+                                let _ = ce.maybe_unbox_or_cast(mut cp, vd, desc)
+                                ce.op(if is_wide_desc(desc) { 92 } else { 89 }, if is_wide_desc(desc) { 2 } else { 1 })
+                                ce.op_u2(179, fref, if is_wide_desc(desc) { -2 } else { -1 }) // putstatic
+                            } else {
+                                ce.push_st(rdesc)
+                                let vd = ce.emit_expr(mut cp, parts[1])
+                                let _ = ce.maybe_unbox_or_cast(mut cp, vd, desc)
+                                ce.pop_st()
+                                ce.op(if is_wide_desc(desc) { 93 } else { 90 }, if is_wide_desc(desc) { 2 } else { 1 }) // dup_x1 / dup2_x1
+                                ce.op_u2(181, fref, if is_wide_desc(desc) { -3 } else { -2 }) // putfield
+                            }
                             return desc
                         }
                     },
@@ -2225,16 +2669,31 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             ce.op(89, 1) // dup
             ce.push_st("U${new_pc}")
             ce.push_st("U${new_pc}")
+            let cp_ctors = ce.cp_idx.lookup_method(internal, "<init>", args.len().to_u32())
+            let ctor_overloads: Vec<Vec<str>> = Vec.new()
             let (has_ctor, expected_params) = ce.find_ctor_params(internal, args.len())
+            if cp_ctors.len() > 1 {
+                for ci in 0..cp_ctors.len() {
+                    ctor_overloads.push(parse_method_param_descs(cp_ctors[ci].descriptor))
+                }
+            }
+            let arg_descs_list: Vec<str> = Vec.new()
             let arg_descs = "("
             for i in 0..args.len() {
                 let ad = ce.emit_expr(mut cp, args[i])
-                if has_ctor && i < expected_params.len() {
+                if cp_ctors.len() > 1 {
+                    let final_ad = ce.maybe_box_for_overloads(mut cp, ad, i, ctor_overloads)
+                    ce.push_st(final_ad)
+                    arg_descs_list.push(final_ad.clone())
+                    arg_descs = "${arg_descs}${final_ad}"
+                } else if has_ctor && i < expected_params.len() {
                     let _ = ce.maybe_box(mut cp, ad, expected_params[i])
                     ce.push_st(expected_params[i])
+                    arg_descs_list.push(expected_params[i].clone())
                     arg_descs = "${arg_descs}${expected_params[i]}"
                 } else {
                     ce.push_st(ad)
+                    arg_descs_list.push(ad.clone())
                     arg_descs = "${arg_descs}${ad}"
                 }
             }
@@ -2243,9 +2702,17 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             }
             ce.pop_st()
             ce.pop_st()
-            let init_desc = "${arg_descs})V"
+            let init_desc = if cp_ctors.len() > 1 {
+                match pick_best_cp_method(cp_ctors, arg_descs_list) {
+                    .Some(best) => best.descriptor.clone(),
+                    .None => "${arg_descs})V",
+                }
+            } else {
+                "${arg_descs})V"
+            }
+            let init_words = param_arg_words(parse_method_param_descs(init_desc))
             let mref = cp.add_methodref(internal, "<init>", init_desc)
-            ce.op_u2(183, mref, -(args.len().to_i32() + 1))
+            ce.op_u2(183, mref, -(init_words + 1))
             "L${internal};"
         },
         Expr.NewArray(ty, dims) => {
@@ -2577,55 +3044,53 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                         ce.op_u2(183, mref, (if final_ret == "V" { 0 } else { 1 }) - args.len().to_i32() - 1)
                         return final_ret
                     },
-                    Expr.Ident(rn) => {
-                        let (fl, _, _) = ce.find_local(rn)
-                        let (ff, _, _) = ce.find_field(rn)
-                        if !fl && !ff && ce.is_known_type_name(rn) {
-                            // Static method call: ClassName.method(args)
-                            let owner = ce.resolve_type(rn)
-                            let (va_found, va_mdesc, va_rdesc, _, va_fixed, va_elem) = ce.find_varargs_method_in(owner, name, args.len())
-                            if va_found {
-                                let va_params = parse_method_param_descs(va_mdesc)
-                                for i in 0..va_fixed {
-                                    let ad = ce.emit_expr(mut cp, args[i])
-                                    let final_ad = if i < va_params.len() { ce.maybe_box(mut cp, ad, va_params[i]) } else { ad }
-                                    ce.push_st(final_ad)
-                                }
-                                ce.emit_varargs_pack(mut cp, args, va_fixed, va_elem)
-                                for _ in 0..va_fixed { ce.pop_st() }
-                                let jvm_argc = (va_fixed + 1).to_i32()
-                                let is_iface = ce.is_interface_type(owner)
-                                let mref = if is_iface {
-                                    cp.add_interface_methodref(owner, name, va_mdesc)
-                                } else {
-                                    cp.add_methodref(owner, name, va_mdesc)
-                                }
-                                let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
-                                ce.op_u2(184, mref, ret_delta - jvm_argc)
-                                return va_rdesc
-                            }
-                            let arg_descs: Vec<str> = Vec.new()
-                            for i in 0..args.len() {
-                                let ad = ce.emit_expr(mut cp, args[i])
-                                ce.push_st(ad)
-                                arg_descs.push(ad)
-                            }
-                            for _ in 0..args.len() { ce.pop_st() }
-                            let (found, mdesc, rdesc, _) = ce.find_method_in(owner, name, arg_descs)
-                            let final_desc = if found { mdesc } else { "()V" }
-                            let final_ret = if found { rdesc } else { "V" }
-                            let is_iface = ce.is_interface_type(owner)
-                            let mref = if is_iface {
-                                cp.add_interface_methodref(owner, name, final_desc)
-                            } else {
-                                cp.add_methodref(owner, name, final_desc)
-                            }
-                            let ret_delta: i32 = if final_ret == "V" { 0 } else if is_wide_desc(final_ret) { 2 } else { 1 }
-                            ce.op_u2(184, mref, ret_delta - args.len().to_i32()) // invokestatic
-                            return final_ret
-                        }
-                    },
                     _ => {},
+                }
+                if ce.try_resolve_static_owner_expr(recv[0]) is .Some(owner) {
+                    // Static method call: ClassName.method(args) or pkg.ClassName.method(args)
+                    let (va_found, va_mdesc, va_rdesc, _, va_fixed, va_elem) = ce.find_varargs_method_in(owner, name, args.len())
+                    if va_found {
+                        let va_params = parse_method_param_descs(va_mdesc)
+                        for i in 0..va_fixed {
+                            let ad = ce.emit_expr(mut cp, args[i])
+                            let final_ad = if i < va_params.len() { ce.maybe_box(mut cp, ad, va_params[i]) } else { ad }
+                            ce.push_st(final_ad)
+                        }
+                        ce.emit_varargs_pack(mut cp, args, va_fixed, va_elem)
+                        for _ in 0..va_fixed { ce.pop_st() }
+                        let jvm_argc = (va_fixed + 1).to_i32()
+                        let is_iface = ce.is_interface_type(owner)
+                        let mref = if is_iface {
+                            cp.add_interface_methodref(owner, name, va_mdesc)
+                        } else {
+                            cp.add_methodref(owner, name, va_mdesc)
+                        }
+                        let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
+                        ce.op_u2(184, mref, ret_delta - jvm_argc)
+                        return va_rdesc
+                    }
+                    let overloads = ce.peek_method_overloads_params(owner, name, args.len())
+                    let arg_descs: Vec<str> = Vec.new()
+                    for i in 0..args.len() {
+                        let ad = ce.emit_expr(mut cp, args[i])
+                        let final_ad = ce.maybe_box_for_overloads(mut cp, ad, i, overloads)
+                        ce.push_st(final_ad)
+                        arg_descs.push(final_ad)
+                    }
+                    for _ in 0..args.len() { ce.pop_st() }
+                    let (found, mdesc, rdesc, _) = ce.find_method_in(owner, name, arg_descs)
+                    let final_desc = if found { mdesc } else { "()V" }
+                    let final_ret = if found { rdesc } else { "V" }
+                    let is_iface = ce.is_interface_type(owner)
+                    let mref = if is_iface {
+                        cp.add_interface_methodref(owner, name, final_desc)
+                    } else {
+                        cp.add_methodref(owner, name, final_desc)
+                    }
+                    let ret_delta: i32 = if final_ret == "V" { 0 } else if is_wide_desc(final_ret) { 2 } else { 1 }
+                    let arg_words = param_arg_words(parse_method_param_descs(final_desc))
+                    ce.op_u2(184, mref, ret_delta - arg_words) // invokestatic
+                    return final_ret
                 }
                 let rdesc = ce.emit_expr(mut cp, recv[0])
                 ce.push_st(rdesc)
@@ -2649,7 +3114,7 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
                     if ce.is_interface_type(owner_pre) {
                         let imref = cp.add_interface_methodref(owner_pre, name, va_mdesc)
-                        let count: u8 = (1 + jvm_argc).to_u8()
+                        let count: u8 = invokeinterface_arg_words(va_params)
                         ce.code.push(185)
                         put_u2(mut ce.code, imref)
                         ce.code.push(count)
@@ -2661,13 +3126,15 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     }
                     return va_rdesc
                 }
+                let overloads = ce.peek_method_overloads_params(owner_pre, name, args.len())
                 let arg_descs_str = "("
                 let arg_descs: Vec<str> = Vec.new()
                 for i in 0..args.len() {
                     let ad = ce.emit_expr(mut cp, args[i])
-                    ce.push_st(ad)
-                    arg_descs.push(ad.clone())
-                    arg_descs_str = "${arg_descs_str}${ad}"
+                    let final_ad = ce.maybe_box_for_overloads(mut cp, ad, i, overloads)
+                    ce.push_st(final_ad)
+                    arg_descs.push(final_ad.clone())
+                    arg_descs_str = "${arg_descs_str}${final_ad}"
                 }
                 for _ in 0..args.len() { ce.pop_st() }
                 ce.pop_st()
@@ -2690,21 +3157,30 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 } else {
                     ce.this_internal.clone()
                 }
-                let (found, mdesc, ret_d, _) = ce.find_method_in(owner, name, arg_descs)
+                let (found, mdesc, ret_d, is_st) = ce.find_method_in(owner, name, arg_descs)
                 let final_desc = if found { mdesc } else { "${arg_descs_str})I" }
                 let final_ret = if found { ret_d } else { "I" }
+                let final_params = parse_method_param_descs(final_desc)
+                let arg_words = param_arg_words(final_params)
                 let ret_delta: i32 = if final_ret == "V" { 0 } else if is_wide_desc(final_ret) { 2 } else { 1 }
-                if ce.is_interface_type(owner) {
+                if is_st {
+                    let mref = if ce.is_interface_type(owner) {
+                        cp.add_interface_methodref(owner, name, final_desc)
+                    } else {
+                        cp.add_methodref(owner, name, final_desc)
+                    }
+                    ce.op_u2(184, mref, ret_delta - arg_words)
+                } else if ce.is_interface_type(owner) {
                     let imref = cp.add_interface_methodref(owner, name, final_desc)
-                    let count: u8 = (1 + args.len()).to_u8()
+                    let count: u8 = invokeinterface_arg_words(final_params)
                     ce.code.push(185) // invokeinterface
                     put_u2(mut ce.code, imref)
                     ce.code.push(count)
                     ce.code.push(0)
-                    ce.bump_stack(ret_delta - args.len().to_i32() - 1)
+                    ce.bump_stack(ret_delta - arg_words - 1)
                 } else {
                     let mref = cp.add_methodref(owner, name, final_desc)
-                    ce.op_u2(182, mref, ret_delta - args.len().to_i32() - 1)
+                    ce.op_u2(182, mref, ret_delta - arg_words - 1)
                 }
                 return final_ret
             }
@@ -2920,6 +3396,9 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 let init_d = ce.emit_expr(mut cp, init_e)
                 ce.target_ty = prev_target
                 let desc = if ty == "var" { init_d } else { ce.type_desc(ty) }
+                if ty != "var" {
+                    let _ = ce.maybe_unbox_or_cast(mut cp, init_d, desc)
+                }
                 let slot = ce.alloc_local(name, desc)
                 ce.emit_store(slot, desc)
             } else {
@@ -3272,7 +3751,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 ce.op(177, 0) // return
             } else {
                 let actual_d = ce.emit_expr(mut cp, e)
-                let _ = ce.maybe_box(mut cp, actual_d, ce.ret_desc)
+                let _ = ce.maybe_unbox_or_cast(mut cp, actual_d, ce.ret_desc)
                 for si in 0..ce.sync_locks.len() {
                     let idx = ce.sync_locks.len() - 1 - si
                     ce.emit_load(ce.sync_locks[idx].0, ce.sync_locks[idx].1)
@@ -3752,17 +4231,18 @@ fn emit_instance_field_inits(
     pkg: str,
     imports: Vec<str>,
     all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
 ) {
     for fi in 0..fields.len() {
         let f = fields[fi]
         if (f.modifiers & ACC_STATIC) == 0 && f.has_init {
-            let fdesc = type_to_desc_in(f.ty, pkg, imports, all_types)
+            let fdesc = type_to_desc_in(f.ty, pkg, imports, all_types, cp_idx)
             ce.op(42, 1) // aload_0
             let prev_target = ce.target_ty.clone()
             ce.target_ty = f.ty.clone()
             let init_d = ce.emit_expr(mut cp, f.init)
             ce.target_ty = prev_target
-            let _ = ce.maybe_box(mut cp, init_d, fdesc)
+            let _ = ce.maybe_unbox_or_cast(mut cp, init_d, fdesc)
             let fref = cp.add_fieldref(this_internal, f.name, fdesc)
             ce.op_u2(181, fref, if is_wide_desc(fdesc) { -3 } else { -2 }) // putfield
         }
@@ -3843,12 +4323,12 @@ fn type_uses_assert(td: TypeDecl) -> bool {
     false
 }
 
-fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, major_version: u16, header_only: bool) -> (Vec<u8>, Vec<TypeDecl>) {
+fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, cp_idx: redeye.classfile.ClasspathIndex, major_version: u16, header_only: bool) -> (Vec<u8>, Vec<TypeDecl>) {
     let cp = ConstPool.new()
-    let this_internal = resolve_internal_name_in(td.name, unit.package_name, unit.imports, all_types)
-    let super_internal = resolve_internal_name_in(td.super_name, unit.package_name, unit.imports, all_types)
+    let this_internal = resolve_internal_name_in(td.name, unit.package_name, unit.imports, all_types, cp_idx)
+    let super_internal = resolve_internal_name_in(td.super_name, unit.package_name, unit.imports, all_types, cp_idx)
     let enclosing_internal = if td.enclosing_type != "" {
-        resolve_internal_name_in(td.enclosing_type, unit.package_name, unit.imports, all_types)
+        resolve_internal_name_in(td.enclosing_type, unit.package_name, unit.imports, all_types, cp_idx)
     } else {
         ""
     }
@@ -3859,7 +4339,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
 
     let iface_idxs: Vec<u16> = Vec.new()
     for i in 0..td.interfaces.len() {
-        let iname = resolve_internal_name_in(td.interfaces[i], unit.package_name, unit.imports, all_types)
+        let iname = resolve_internal_name_in(td.interfaces[i], unit.package_name, unit.imports, all_types, cp_idx)
         iface_idxs.push(cp.add_class(iname))
     }
 
@@ -3923,7 +4403,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
     for i in 0..td.fields.len() {
         let f = td.fields[i]
         let f_name = cp.add_utf8(f.name)
-        let f_desc = cp.add_utf8(type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types))
+        let f_desc = cp.add_utf8(type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types, cp_idx))
         // Allow nested/anonymous classes in the same nest to read outer private fields directly
         let f_mods = if td.nested_types.len() > 0 { f.modifiers & 0xFFFD } else { f.modifiers }
         fields_out.push(EmittedField { access_flags: f_mods, name_idx: f_name, desc_idx: f_desc })
@@ -3952,13 +4432,13 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                 }
             }
         }
-        let ctor_desc_s = method_desc_in(ctor_params, "void", unit.package_name, unit.imports, all_types)
+        let ctor_desc_s = method_desc_in(ctor_params, "void", unit.package_name, unit.imports, all_types, cp_idx)
         let ctor_desc = cp.add_utf8(ctor_desc_s)
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only {
             let ce = CodeEmitter.new(
                 this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, "V", false, ctor_params,
+                td.fields, td.methods, all_types, cp_idx, "V", false, ctor_params,
             )
             if is_enum {
                 ce.op(42, 1) // aload_0
@@ -3979,7 +4459,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                 // Initialize record component fields
                 for ri in 0..td.record_components.len() {
                     let rc = td.record_components[ri]
-                    let rdesc = type_to_desc(rc.ty, unit.package_name, unit.imports)
+                    let rdesc = type_to_desc_in(rc.ty, unit.package_name, unit.imports, all_types, cp_idx)
                     let (found, slot, _) = ce.find_local(rc.name)
                     if found {
                         ce.op(42, 1)
@@ -3989,7 +4469,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                     }
                 }
             }
-            emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+            emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types, cp_idx)
             ce.op(177, 0) // return
             attrs.push(ce.build_code_attribute(mut cp))
             for ei in 0..ce.extra_types.len() {
@@ -4007,14 +4487,14 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
     // Record accessor methods + toString() + equals(Object) + hashCode()
     for ri in 0..td.record_components.len() {
         let rc = td.record_components[ri]
-        let rdesc = type_to_desc(rc.ty, unit.package_name, unit.imports)
+        let rdesc = type_to_desc_in(rc.ty, unit.package_name, unit.imports, all_types, cp_idx)
         let m_name = cp.add_utf8(rc.name)
         let m_desc = cp.add_utf8("()${rdesc}")
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only {
             let ce = CodeEmitter.new(
                 this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, rdesc, false, Vec.new(),
+                td.fields, td.methods, all_types, cp_idx, rdesc, false, Vec.new(),
             )
             ce.op(42, 1)
             let fref = cp.add_fieldref(this_internal, rc.name, rdesc)
@@ -4037,7 +4517,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         // Record toString(): "Point[x=3, y=4]"
         let ts_ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "Ljava/lang/String;", false, Vec.new(),
+            td.fields, td.methods, all_types, cp_idx, "Ljava/lang/String;", false, Vec.new(),
         )
         let sb_cls = cp.add_class("java/lang/StringBuilder")
         let sb_init = cp.add_methodref("java/lang/StringBuilder", "<init>", "()V")
@@ -4081,7 +4561,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         eq_params.push(ParamDecl { name: "o", ty: "Object" })
         let eq_ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "Z", false, eq_params,
+            td.fields, td.methods, all_types, cp_idx, "Z", false, eq_params,
         )
         eq_ce.op(43, 1) // aload_1
         eq_ce.op_u2(193, this_cls, 0) // instanceof This
@@ -4135,7 +4615,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         // Record hashCode()
         let hc_ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "I", false, Vec.new(),
+            td.fields, td.methods, all_types, cp_idx, "I", false, Vec.new(),
         )
         hc_ce.op(4, 1) // iconst_1
         for ri in 0..td.record_components.len() {
@@ -4181,12 +4661,12 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         for pi in 0..c.params.len() {
             eff_params.push(c.params[pi].clone())
         }
-        let m_desc = cp.add_utf8(method_desc_in(eff_params, "void", unit.package_name, unit.imports, all_types))
+        let m_desc = cp.add_utf8(method_desc_in(eff_params, "void", unit.package_name, unit.imports, all_types, cp_idx))
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only && c.has_body {
             let ce = CodeEmitter.new(
                 this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, "V", false, eff_params,
+                td.fields, td.methods, all_types, cp_idx, "V", false, eff_params,
             )
             if is_enum {
                 ce.op(42, 1) // aload_0
@@ -4200,7 +4680,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                     let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
                     ce.op_u2(181, tfref, -2) // putfield __this0
                 }
-                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types, cp_idx)
                 ce.emit_stmts(mut cp, c.body)
             } else if body_starts_with_this(c.body) {
                 ce.emit_stmts(mut cp, c.body)
@@ -4212,7 +4692,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                     let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
                     ce.op_u2(181, tfref, -2) // putfield __this0
                 }
-                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types, cp_idx)
                 for bi in 1..c.body.len() {
                     ce.emit_stmt(mut cp, c.body[bi])
                 }
@@ -4226,7 +4706,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                     let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
                     ce.op_u2(181, tfref, -2) // putfield __this0
                 }
-                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types, cp_idx)
                 ce.emit_stmts(mut cp, c.body)
             }
             if is_record {
@@ -4262,7 +4742,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         // public static ThisEnum[] values()
         let v_ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "[L${this_internal};", true, Vec.new(),
+            td.fields, td.methods, all_types, cp_idx, "[L${this_internal};", true, Vec.new(),
         )
         let vfref = cp.add_fieldref(this_internal, "__VALUES", "[L${this_internal};")
         v_ce.op_u2(178, vfref, 1) // getstatic $VALUES
@@ -4281,7 +4761,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         vo_params.push(ParamDecl { name: "name", ty: "String" })
         let vo_ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "L${this_internal};", true, vo_params,
+            td.fields, td.methods, all_types, cp_idx, "L${this_internal};", true, vo_params,
         )
         vo_ce.op_u2(19, this_cls, 1) // ldc_w ThisEnum.class
         vo_ce.op(42, 1) // aload_0 (name)
@@ -4305,7 +4785,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         let m_desc = cp.add_utf8("()V")
         let ce = CodeEmitter.new(
             this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, "V", true, Vec.new(),
+            td.fields, td.methods, all_types, cp_idx, "V", true, Vec.new(),
         )
         if is_enum {
             for ei in 0..td.enum_constants.len() {
@@ -4358,8 +4838,9 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         for fi in 0..td.fields.len() {
             let f = td.fields[fi]
             if (f.modifiers & ACC_STATIC) != 0 && f.has_init {
-                let fdesc = type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types)
-                let _ = ce.emit_expr(mut cp, f.init)
+                let fdesc = type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types, cp_idx)
+                let init_d = ce.emit_expr(mut cp, f.init)
+                let _ = ce.maybe_unbox_or_cast(mut cp, init_d, fdesc)
                 let fref = cp.add_fieldref(this_internal, f.name, fdesc)
                 ce.op_u2(179, fref, if is_wide_desc(fdesc) { -2 } else { -1 })
             }
@@ -4379,9 +4860,9 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
     for mi in 0..td.methods.len() {
         let m = td.methods[mi]
         let m_name = cp.add_utf8(m.name)
-        let m_desc_s = method_desc_in(m.params, m.return_ty, unit.package_name, unit.imports, all_types)
+        let m_desc_s = method_desc_in(m.params, m.return_ty, unit.package_name, unit.imports, all_types, cp_idx)
         let m_desc = cp.add_utf8(m_desc_s)
-        let rdesc = type_to_desc_in(m.return_ty, unit.package_name, unit.imports, all_types)
+        let rdesc = type_to_desc_in(m.return_ty, unit.package_name, unit.imports, all_types, cp_idx)
         let attrs: Vec<Vec<u8>> = Vec.new()
         let m_flags = m.modifiers
         if is_interface {
@@ -4394,7 +4875,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
             let is_st = (m_flags & ACC_STATIC) != 0
             let ce = CodeEmitter.new(
                 this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, rdesc, is_st, m.params,
+                td.fields, td.methods, all_types, cp_idx, rdesc, is_st, m.params,
             )
             ce.emit_stmts(mut cp, m.body)
             if rdesc == "V" {
@@ -4418,21 +4899,21 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         if !header_only && !is_interface && (m_flags & ACC_STATIC) == 0 && m.has_body && super_internal != "java/lang/Object" {
             let p_descs: Vec<str> = Vec.new()
             for pi in 0..m.params.len() {
-                p_descs.push(type_to_desc(m.params[pi].ty, unit.package_name, unit.imports))
+                p_descs.push(type_to_desc_in(m.params[pi].ty, unit.package_name, unit.imports, all_types, cp_idx))
             }
             let tmp_ce = CodeEmitter.new(
                 this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, rdesc, false, Vec.new(),
+                td.fields, td.methods, all_types, cp_idx, rdesc, false, Vec.new(),
             )
             let (sf, smdesc, srdesc, _) = tmp_ce.find_method_in(super_internal, m.name, p_descs)
             if sf && smdesc != m_desc_s && srdesc != rdesc && is_ref_desc(srdesc) && is_ref_desc(rdesc) {
                 let bce = CodeEmitter.new(
                     this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                    td.fields, td.methods, all_types, srdesc, false, m.params,
+                    td.fields, td.methods, all_types, cp_idx, srdesc, false, m.params,
                 )
                 bce.op(42, 1) // aload_0
                 for pi in 0..m.params.len() {
-                    let pd = type_to_desc(m.params[pi].ty, unit.package_name, unit.imports)
+                    let pd = type_to_desc_in(m.params[pi].ty, unit.package_name, unit.imports, all_types, cp_idx)
                     let (fl, slot, _) = bce.find_local(m.params[pi].name)
                     if fl { bce.emit_load(slot, pd) }
                 }
@@ -4457,7 +4938,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         let ps_name = cp.add_utf8("PermittedSubclasses")
         let ps_idxs: Vec<u16> = Vec.new()
         for pi in 0..td.permits.len() {
-            let pint = resolve_internal_name_in(td.permits[pi], unit.package_name, unit.imports, all_types)
+            let pint = resolve_internal_name_in(td.permits[pi], unit.package_name, unit.imports, all_types, cp_idx)
             ps_idxs.push(cp.add_class(pint))
         }
         let ps_attr: Vec<u8> = Vec.new()
@@ -4522,7 +5003,8 @@ pub fn emit_class(unit: ParsedUnit, major_version: u16) -> Vec<u8> {
     let units: Vec<ParsedUnit> = Vec.new()
     units.push(unit.clone())
     let all_types = collect_type_entries(units)
-    let (bytes, _) = emit_type_class(unit.types[0], unit, all_types, major_version, false)
+    let empty_cp = redeye.classfile.ClasspathIndex.new()
+    let (bytes, _) = emit_type_class(unit.types[0], unit, all_types, empty_cp, major_version, false)
     bytes
 }
 
@@ -4536,33 +5018,44 @@ fn emit_td_recursive(
     td: TypeDecl,
     unit: ParsedUnit,
     all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
     major_version: u16,
     mut out: Vec<(str, Vec<u8>)>,
 ) {
     let internal = resolve_internal_name(td.name, unit.package_name, unit.imports)
-    let (bytes, extras) = emit_type_class(td, unit, all_types, major_version, false)
+    let (bytes, extras) = emit_type_class(td, unit, all_types, cp_idx, major_version, false)
     out.push(("${internal}.class", bytes))
     for ni in 0..td.nested_types.len() {
-        emit_td_recursive(td.nested_types[ni], unit, all_types, major_version, mut out)
+        emit_td_recursive(td.nested_types[ni], unit, all_types, cp_idx, major_version, mut out)
     }
     for ei in 0..extras.len() {
         let ex_td = extras[ei]
         let ex_int = resolve_internal_name(ex_td.name, unit.package_name, unit.imports)
-        let (ex_bytes, _) = emit_type_class(ex_td, unit, all_types, major_version, false)
+        let (ex_bytes, _) = emit_type_class(ex_td, unit, all_types, cp_idx, major_version, false)
         out.push(("${ex_int}.class", ex_bytes))
     }
 }
 
-pub fn emit_all_units(units: Vec<ParsedUnit>, major_version: u16) -> Vec<(str, Vec<u8>)> {
+pub fn emit_all_units_with_cp(
+    units: Vec<ParsedUnit>,
+    major_version: u16,
+    cp: view redeye.classfile.ClasspathIndex,
+) -> Vec<(str, Vec<u8>)> {
     let all_types = collect_type_entries(units)
+    let cp_idx = cp.clone()
     let out: Vec<(str, Vec<u8>)> = Vec.new()
     for ui in 0..units.len() {
         let unit = units[ui]
         for i in 0..unit.types.len() {
-            emit_td_recursive(unit.types[i], unit, all_types, major_version, mut out)
+            emit_td_recursive(unit.types[i], unit, all_types, cp_idx, major_version, mut out)
         }
     }
     out
+}
+
+pub fn emit_all_units(units: Vec<ParsedUnit>, major_version: u16) -> Vec<(str, Vec<u8>)> {
+    let empty_cp = redeye.classfile.ClasspathIndex.new()
+    emit_all_units_with_cp(units, major_version, empty_cp)
 }
 
 pub fn emit_header_only_class(unit: ParsedUnit, major_version: u16) -> Vec<u8> {
@@ -4572,6 +5065,7 @@ pub fn emit_header_only_class(unit: ParsedUnit, major_version: u16) -> Vec<u8> {
     let units: Vec<ParsedUnit> = Vec.new()
     units.push(unit.clone())
     let all_types = collect_type_entries(units)
-    let (bytes, _) = emit_type_class(unit.types[0], unit, all_types, major_version, true)
+    let empty_cp = redeye.classfile.ClasspathIndex.new()
+    let (bytes, _) = emit_type_class(unit.types[0], unit, all_types, empty_cp, major_version, true)
     bytes
 }

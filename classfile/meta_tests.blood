@@ -1,0 +1,442 @@
+namespace redeye.classfile
+
+test "Annotations encode all 13 JVMS element_value tags, invisible, param, and default attributes" {
+    let cp = ConstPool.new()
+
+    let all_tags_ann = AnnEntry {
+        type_desc: "Lcom/example/AllTags;",
+        pairs: [
+            AnnPair { name: "b", value: .Byte(-5i8) },
+            AnnPair { name: "c", value: .Char(65u16) },
+            AnnPair { name: "d", value: .Double(0x400921FB54442D18u64) },
+            AnnPair { name: "f", value: .Float(0x3F800000u32) },
+            AnnPair { name: "i", value: .Int(42) },
+            AnnPair { name: "j", value: .Long(9_000_000_000i64) },
+            AnnPair { name: "s", value: .Short(1024i16) },
+            AnnPair { name: "z", value: .Bool(true) },
+            AnnPair { name: "str", value: .Str("hello") },
+            AnnPair { name: "en", value: .Enum("Lcom/example/Mode;", "FAST") },
+            AnnPair { name: "cls", value: .Class("[Ljava/lang/String;") },
+            AnnPair {
+                name: "nested",
+                value: .Annotation(AnnEntry {
+                    type_desc: "Lcom/example/Tag;",
+                    pairs: [AnnPair { name: "value", value: .Int(7) }],
+                }),
+            },
+            AnnPair {
+                name: "arr",
+                value: .Array([.Int(1), .Str("two"), .Class("I"), .Bool(false)]),
+            },
+        ],
+    }
+
+    // RuntimeVisibleAnnotations
+    let vis = build_runtime_visible_annotations(mut cp, [all_tags_ann.clone()])
+    match vis {
+        .RuntimeVisibleAnnotations(anns) => {
+            assert anns.len() == 1
+            assert anns[0].pairs.len() == 13
+            assert anns[0].pairs[0].1 is .Const(t0, _) && t0 == 'B'
+            assert anns[0].pairs[1].1 is .Const(t1, _) && t1 == 'C'
+            assert anns[0].pairs[2].1 is .Const(t2, _) && t2 == 'D'
+            assert anns[0].pairs[3].1 is .Const(t3, _) && t3 == 'F'
+            assert anns[0].pairs[4].1 is .Const(t4, _) && t4 == 'I'
+            assert anns[0].pairs[5].1 is .Const(t5, _) && t5 == 'J'
+            assert anns[0].pairs[6].1 is .Const(t6, _) && t6 == 'S'
+            assert anns[0].pairs[7].1 is .Const(t7, _) && t7 == 'Z'
+            assert anns[0].pairs[8].1 is .Const(t8, _) && t8 == 's'
+            assert anns[0].pairs[9].1 is .EnumConst(_, _)
+            assert anns[0].pairs[10].1 is .ClassInfo(_)
+            assert anns[0].pairs[11].1 is .Nested(_)
+            assert anns[0].pairs[12].1 is .Array(elems) && elems.len() == 4
+        }
+        _ => assert false
+    }
+
+    // RuntimeInvisibleAnnotations
+    let invis = build_runtime_invisible_annotations(mut cp, [all_tags_ann.clone()])
+    match invis {
+        .Raw(name, payload) => {
+            assert name == "RuntimeInvisibleAnnotations"
+            assert read_u2(payload, 0) == 1u16 // num_annotations
+            assert read_u2(payload, 4) == 13u16 // num_element_value_pairs
+        }
+        _ => assert false
+    }
+
+    // RuntimeVisibleParameterAnnotations (2 params: 1st has 1 ann, 2nd has 0 anns)
+    let param_ann = AnnEntry {
+        type_desc: "Lorg/jspecify/annotations/Nullable;",
+        pairs: [],
+    }
+    let vis_p = build_runtime_visible_param_annotations(mut cp, [[param_ann.clone()], []])
+    match vis_p {
+        .Raw(name, payload) => {
+            assert name == "RuntimeVisibleParameterAnnotations"
+            assert payload[0] == 2u8 // num_parameters
+            assert read_u2(payload, 1) == 1u16 // param 0: 1 annotation
+            // param 0 annotation is 4 bytes (u2 type_idx + u2 num_pairs=0), so param 1 starts at offset 7
+            assert read_u2(payload, 7) == 0u16 // param 1: 0 annotations
+            assert payload.len() == 9
+        }
+        _ => assert false
+    }
+
+    // RuntimeInvisibleParameterAnnotations
+    let invis_p = build_runtime_invisible_param_annotations(mut cp, [[], [param_ann]])
+    match invis_p {
+        .Raw(name, payload) => {
+            assert name == "RuntimeInvisibleParameterAnnotations"
+            assert payload[0] == 2u8
+            assert read_u2(payload, 1) == 0u16 // param 0: 0 annotations
+            assert read_u2(payload, 3) == 1u16 // param 1: 1 annotation
+            assert payload.len() == 9
+        }
+        _ => assert false
+    }
+
+    // AnnotationDefault
+    let def_attr = build_annotation_default(mut cp, .Str("default-val"))
+    match def_attr {
+        .Raw(name, payload) => {
+            assert name == "AnnotationDefault"
+            assert payload.len() == 3
+            assert payload[0] == 's'
+            assert read_u2(payload, 1) == cp.utf8("default-val")
+        }
+        _ => assert false
+    }
+}
+
+test "Generic Signature encoders match JVMS 4.7.9.1 grammar" {
+    // 1. ClassSignature:
+    // class Box<T extends Object & Comparable<T>, U extends Serializable> extends AbstractBox<T> implements List<U>
+    let tp_t = TypeParamSig {
+        name: "T",
+        class_bound: .Some(.Class(ClassTypeSig.simple("java/lang/Object"))),
+        iface_bounds: [
+            .Class(ClassTypeSig.parameterized("java/lang/Comparable", [.Exact(.TypeVar("T"))])),
+        ],
+    }
+    let tp_u = TypeParamSig {
+        name: "U",
+        class_bound: .None,
+        iface_bounds: [.Class(ClassTypeSig.simple("java/io/Serializable"))],
+    }
+    let cls_sig = encode_class_signature(
+        [tp_t, tp_u],
+        ClassTypeSig.parameterized("com/example/AbstractBox", [.Exact(.TypeVar("T"))]),
+        [ClassTypeSig.parameterized("java/util/List", [.Exact(.TypeVar("U"))])],
+    )
+    assert cls_sig == "<T:Ljava/lang/Object;:Ljava/lang/Comparable<TT;>;U::Ljava/io/Serializable;>Lcom/example/AbstractBox<TT;>;Ljava/util/List<TU;>;"
+
+    // 2. MethodSignature with wildcards, nested parameterized inner class, arrays, primitives, and throws:
+    // <E extends Throwable> Outer<T>.Inner<U> transform(List<?>, List<? extends Number>, List<? super Integer>, T[], int[][], boolean) throws IOException, E
+    let tp_e = TypeParamSig {
+        name: "E",
+        class_bound: .Some(.Class(ClassTypeSig.simple("java/lang/Throwable"))),
+        iface_bounds: [],
+    }
+    let ret_inner = ClassTypeSig {
+        internal_name: "com/example/Outer",
+        type_args: [.Exact(.TypeVar("T"))],
+        inner_suffixes: [
+            InnerClassTypeSig {
+                name: "Inner",
+                type_args: [.Exact(.TypeVar("U"))],
+            },
+        ],
+    }
+    let meth_sig = encode_method_signature(
+        [tp_e],
+        [
+            .Ref(.Class(ClassTypeSig.parameterized("java/util/List", [.Wildcard]))),
+            .Ref(.Class(ClassTypeSig.parameterized("java/util/List", [.Extends(.Class(ClassTypeSig.simple("java/lang/Number")))]))),
+            .Ref(.Class(ClassTypeSig.parameterized("java/util/List", [.Super(.Class(ClassTypeSig.simple("java/lang/Integer")))]))),
+            .Ref(.Array(1u32, .TypeVar("T"))),
+            .Ref(.Array(2u32, .Prim(.Int))),
+            .Prim(.Bool),
+        ],
+        .Type(.Ref(.Class(ret_inner))),
+        [
+            .Class(ClassTypeSig.simple("java/io/IOException")),
+            .TypeVar("E"),
+        ],
+    )
+    assert meth_sig == "<E:Ljava/lang/Throwable;>(Ljava/util/List<*>;Ljava/util/List<+Ljava/lang/Number;>;Ljava/util/List<-Ljava/lang/Integer;>;[TT;[[IZ)Lcom/example/Outer<TT;>.Inner<TU;>;^Ljava/io/IOException;^TE;"
+
+    // 3. FieldSignature: Map<String, T[]>
+    let field_sig = encode_field_signature(.Class(ClassTypeSig.parameterized(
+        "java/util/Map",
+        [
+            .Exact(.Class(ClassTypeSig.simple("java/lang/String"))),
+            .Exact(.Array(1u32, .TypeVar("T"))),
+        ],
+    )))
+    assert field_sig == "Ljava/util/Map<Ljava/lang/String;[TT;>;"
+
+    // 4. build_signature_attr
+    let cp = ConstPool.new()
+    let attr = build_signature_attr(mut cp, field_sig)
+    assert attr is .Signature(s) && s == "Ljava/util/Map<Ljava/lang/String;[TT;>;"
+}
+
+test "InnerClasses, NestHost, NestMembers, EnclosingMethod, MethodParameters, and PermittedSubclasses" {
+    let cp = ConstPool.new()
+
+    // InnerClasses: member inner class + anonymous class (outer_class="" and inner_name="")
+    let ic_attr = build_inner_classes_attr(mut cp, [
+        InnerClassEntry {
+            inner_class: "com/example/Outer$$Inner",
+            outer_class: "com/example/Outer",
+            inner_name: "Inner",
+            access_flags: ACC_PUBLIC | ACC_STATIC,
+        },
+        InnerClassEntry {
+            inner_class: "com/example/Outer$$1",
+            outer_class: "",
+            inner_name: "",
+            access_flags: 0u16,
+        },
+    ])
+    match ic_attr {
+        .InnerClasses(infos) => {
+            assert infos.len() == 2
+            assert infos[0].inner_class_cp > 0u16
+            assert infos[0].outer_class_cp > 0u16
+            assert infos[0].inner_name_cp > 0u16
+            assert infos[0].access_flags == (ACC_PUBLIC | ACC_STATIC)
+            assert infos[1].inner_class_cp > 0u16
+            assert infos[1].outer_class_cp == 0u16
+            assert infos[1].inner_name_cp == 0u16
+        }
+        _ => assert false
+    }
+
+    // NestHost & NestMembers
+    let nh = build_nest_host_attr(mut cp, "com/example/Outer")
+    assert nh is .NestHost(hcp) && hcp == cp.class_info("com/example/Outer")
+
+    let nm = build_nest_members_attr(mut cp, ["com/example/Outer$$Inner", "com/example/Outer$$1"])
+    assert nm is .NestMembers(ms) && ms.len() == 2
+
+    // EnclosingMethod: with method vs without method (initializer/field)
+    let em1 = build_enclosing_method_attr(mut cp, "com/example/Outer", "make", "()Ljava/lang/Runnable;")
+    assert em1 is .EnclosingMethod(c1, m1) && c1 > 0u16 && m1 > 0u16
+
+    let em2 = build_enclosing_method_attr(mut cp, "com/example/Outer", "", "")
+    assert em2 is .EnclosingMethod(c2, m2) && c2 > 0u16 && m2 == 0u16
+
+    // MethodParameters: named final + unnamed synthetic
+    let mp = build_method_parameters_attr(mut cp, [
+        MethodParamEntry { name: "x", access_flags: ACC_FINAL },
+        MethodParamEntry { name: "", access_flags: ACC_SYNTHETIC },
+    ])
+    match mp {
+        .Raw(name, payload) => {
+            assert name == "MethodParameters"
+            assert payload.len() == 9 // 1 + 2*4
+            assert payload[0] == 2u8
+            assert read_u2(payload, 1) == cp.utf8("x")
+            assert read_u2(payload, 3) == ACC_FINAL
+            assert read_u2(payload, 5) == 0u16
+            assert read_u2(payload, 7) == ACC_SYNTHETIC
+        }
+        _ => assert false
+    }
+
+    // PermittedSubclasses
+    let ps = build_permitted_subclasses_attr(mut cp, ["com/example/Circle", "com/example/Rect"])
+    assert ps is .PermittedSubclasses(subs) && subs.len() == 2
+}
+
+test "BsmTable deduplicates LambdaMetafactory, StringConcatFactory, and ObjectMethods entries" {
+    let cp = ConstPool.new()
+    let bsm = BsmTable.new()
+    assert bsm.is_empty()
+
+    // 1. LambdaMetafactory (index 0) and deduplication of index 0!
+    let idx0 = bsm.add_lambda_metafactory(
+        mut cp,
+        "()V",
+        REF_INVOKESTATIC,
+        "com/example/App",
+        "lambda$$main$$0",
+        "()V",
+        "()V",
+    )
+    let idx0_dup = bsm.add_lambda_metafactory(
+        mut cp,
+        "()V",
+        REF_INVOKESTATIC,
+        "com/example/App",
+        "lambda$$main$$0",
+        "()V",
+        "()V",
+    )
+    assert idx0 == 0u16
+    assert idx0_dup == 0u16
+    assert bsm.len() == 1
+
+    // 2. StringConcatFactory (index 1) and deduplication
+    let idx1 = bsm.add_string_concat_bsm(mut cp, "Hello, \u{0001}!")
+    let idx1_dup = bsm.add_string_concat_bsm(mut cp, "Hello, \u{0001}!")
+    assert idx1 == 1u16
+    assert idx1_dup == 1u16
+    assert bsm.len() == 2
+
+    // 3. ObjectMethods.bootstrap for record Point(int x, int y) (index 2)
+    let idx2 = bsm.add_object_methods_bsm(
+        mut cp,
+        "com/example/Point",
+        "x;y",
+        [
+            RecordFieldGetter { owner: "com/example/Point", name: "x", desc: "I" },
+            RecordFieldGetter { owner: "com/example/Point", name: "y", desc: "I" },
+        ],
+    )
+    assert idx2 == 2u16
+    assert bsm.len() == 3
+
+    let attr = bsm.build_bootstrap_methods_attr(mut cp)
+    match attr {
+        .BootstrapMethods(entries) => {
+            assert entries.len() == 3
+            assert entries[0].arguments.len() == 3 // samMT, implMH, instMT
+            assert entries[1].arguments.len() == 1 // recipe
+            assert entries[2].arguments.len() == 4 // recordClass, names, getter_x, getter_y
+        }
+        _ => assert false
+    }
+}
+
+test "Full .class round-trip with all JVMS metadata attributes via emit_class and read_class" {
+    let m = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_SUPER,
+        "com/example/MetaDemo",
+        "java/lang/Object",
+    )
+    m.interfaces.push("java/lang/Comparable")
+
+    // Class Signature
+    let cls_sig = encode_class_signature(
+        [TypeParamSig {
+            name: "T",
+            class_bound: .Some(.Class(ClassTypeSig.simple("java/lang/Object"))),
+            iface_bounds: [.Class(ClassTypeSig.parameterized("java/lang/Comparable", [.Exact(.TypeVar("T"))]))],
+        }],
+        ClassTypeSig.simple("java/lang/Object"),
+        [ClassTypeSig.parameterized("java/lang/Comparable", [.Exact(.Class(ClassTypeSig.parameterized("com/example/MetaDemo", [.Exact(.TypeVar("T"))])))])],
+    )
+    m.attributes.push(build_signature_attr(mut m.cp, cls_sig))
+    m.attributes.push(.SourceFile("MetaDemo.java"))
+
+    // Class RuntimeVisibleAnnotations + RuntimeInvisibleAnnotations
+    m.attributes.push(build_runtime_visible_annotations(mut m.cp, [
+        AnnEntry {
+            type_desc: "Ljava/lang/Deprecated;",
+            pairs: [
+                AnnPair { name: "since", value: .Str("21") },
+                AnnPair { name: "forRemoval", value: .Bool(true) },
+            ],
+        },
+    ]))
+    m.attributes.push(build_runtime_invisible_annotations(mut m.cp, [
+        AnnEntry {
+            type_desc: "Lcom/example/InternalNote;",
+            pairs: [AnnPair { name: "level", value: .Int(3) }],
+        },
+    ]))
+
+    // InnerClasses, NestMembers, PermittedSubclasses
+    m.attributes.push(build_inner_classes_attr(mut m.cp, [
+        InnerClassEntry {
+            inner_class: "com/example/MetaDemo$$Helper",
+            outer_class: "com/example/MetaDemo",
+            inner_name: "Helper",
+            access_flags: ACC_PUBLIC | ACC_STATIC,
+        },
+    ]))
+    m.attributes.push(build_nest_members_attr(mut m.cp, ["com/example/MetaDemo$$Helper"]))
+    m.attributes.push(build_permitted_subclasses_attr(mut m.cp, ["com/example/MetaDemo$$Helper"]))
+
+    // BootstrapMethods + invokedynamic
+    let bsm = BsmTable.new()
+    let concat_bsm = bsm.add_string_concat_bsm(mut m.cp, "val=\u{0001}")
+    let indy_cp = m.cp.invoke_dynamic(concat_bsm, "makeConcatWithConstants", "(I)Ljava/lang/String;")
+    m.attributes.push(bsm.build_bootstrap_methods_attr(mut m.cp))
+
+    // Field with generic Signature + RuntimeVisibleAnnotations
+    let fld_sig = encode_field_signature(.Class(ClassTypeSig.parameterized("java/util/List", [.Exact(.TypeVar("T"))])))
+    let fld_sig_attr = build_signature_attr(mut m.cp, fld_sig)
+    let fld_ann_attr = build_runtime_visible_annotations(mut m.cp, [
+        AnnEntry { type_desc: "Lcom/example/Marker;", pairs: [] },
+    ])
+    m.fields.push(FieldModel {
+        access_flags: ACC_PRIVATE,
+        name: "items",
+        descriptor: "Ljava/util/List;",
+        attributes: [fld_sig_attr, fld_ann_attr],
+    })
+
+    // Method with Code (invokedynamic), Signature, MethodParameters, ParamAnnotations, RuntimeVisibleAnnotations
+    let cb = CodeBuilder.new(2u16)
+    cb.iload(1u16)
+    cb.invokedynamic(indy_cp, 0)
+    cb.insn(OP_ARETURN, -1)
+    let code_data = cb.finish(.None)
+
+    let meth_sig = encode_method_signature(
+        [],
+        [.Prim(.Int)],
+        .Type(.Ref(.Class(ClassTypeSig.simple("java/lang/String")))),
+        [],
+    )
+    let meth_sig_attr = build_signature_attr(mut m.cp, meth_sig)
+    let meth_params_attr = build_method_parameters_attr(mut m.cp, [
+        MethodParamEntry { name: "n", access_flags: ACC_FINAL },
+    ])
+    let meth_vis_pann = build_runtime_visible_param_annotations(mut m.cp, [
+        [AnnEntry { type_desc: "Lcom/example/NonNeg;", pairs: [] }],
+    ])
+    let meth_vis_ann = build_runtime_visible_annotations(mut m.cp, [
+        AnnEntry { type_desc: "Ljava/lang/Override;", pairs: [] },
+    ])
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "format",
+        descriptor: "(I)Ljava/lang/String;",
+        code: .Some(code_data),
+        attributes: [meth_sig_attr, meth_params_attr, meth_vis_pann, meth_vis_ann],
+    })
+
+    let bytes = emit_class(mut m)
+    let .Some(ci) = read_class(bytes) else {
+        assert false
+        return
+    }
+
+    assert ci.major_version == JAVA_21
+    assert ci.this_class == "com/example/MetaDemo"
+    assert ci.super_class == "java/lang/Object"
+    assert ci.interfaces.len() == 1 && ci.interfaces[0] == "java/lang/Comparable"
+    assert ci.source_file is .Some(sf) && sf == "MetaDemo.java"
+    assert ci.signature is .Some(cs) && cs == cls_sig
+    assert ci.annotations.len() == 1
+    assert ci.annotations[0].descriptor == "Ljava/lang/Deprecated;"
+    assert ci.annotations[0].element_names.len() == 2
+
+    assert ci.fields.len() == 1
+    assert ci.fields[0].name == "items"
+    assert ci.fields[0].signature is .Some(fs) && fs == "Ljava/util/List<TT;>;"
+    assert ci.fields[0].annotations.len() == 1
+    assert ci.fields[0].annotations[0].descriptor == "Lcom/example/Marker;"
+
+    assert ci.methods.len() == 1
+    assert ci.methods[0].name == "format"
+    assert ci.methods[0].signature is .Some(ms) && ms == "(I)Ljava/lang/String;"
+    assert ci.methods[0].annotations.len() == 1
+    assert ci.methods[0].annotations[0].descriptor == "Ljava/lang/Override;"
+}
