@@ -1,0 +1,185 @@
+namespace redeye.gen
+
+/// Reserves a slot for the variable named at token `t`.
+fn Gen.declare(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: u32, ty: u32) -> u32 needs { langserve.Stop } {
+    let v = g.vtype(mut q, ty)
+    let s = g.m.new_local(v)
+    g.slots.insert(local_at(cx, t), s)
+    s
+}
+
+fn Gen.block(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let first = g.m.next_local()
+    for s in kids(a, n) { g.stmt(mut q, cx, mut a, s) }
+    g.m.end_scopes(first)
+}
+
+/// A statement that is the whole body of another: its variables end with it.
+fn Gen.body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+    let first = g.m.next_local()
+    g.stmt(mut q, cx, mut a, id)
+    g.m.end_scopes(first)
+}
+
+fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+    if !g.why.is_empty() { return }
+    let n = a.c.tree.node(id)
+    let label = g.label
+    g.label = 0u32
+    let ks = kids(a, n)
+    match n.k {
+        langserve.J_EMPTY => {}
+        langserve.J_BLOCK => g.block(mut q, cx, mut a, n)
+        langserve.J_LOCAL => {
+            for i in 1..ks.len() {
+                let v = a.c.tree.node(ks[i])
+                let l = local_at(cx, v.t)
+                if l == langserve.NONE { g.no(cx, v, "variable not found"); return }
+                let ty = q.local_ty(cx, l)
+                let t = erased(mut q, ty)
+                if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, v, "variable type not certain"); return }
+                let s = g.declare(mut q, cx, v.t, t)
+                if v.n == 0u32 { continue }
+                g.line(cx, v.a)
+                g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
+                g.m.store(s)
+            }
+        }
+        langserve.J_EXPR => { g.line(cx, n.a); g.effect(mut q, cx, mut a, ks[0]) }
+        langserve.J_IF => {
+            g.line(cx, n.a)
+            let c = g.cond(mut q, cx, mut a, ks[0])
+            let no = g.jump_false(c)
+            let out: u32 = 0u32
+            if !c.never() {
+                g.m.land_here(c.t)
+                g.body(mut q, cx, mut a, ks[1])
+                if ks.len() > 2 { out = g.m.branch(redeye.classfile.OP_GOTO) }
+            }
+            if no != 0u32 {
+                g.m.land_here(no)
+                if ks.len() > 2 { g.body(mut q, cx, mut a, ks[2]) }
+            }
+            g.m.land_here(out)
+        }
+        langserve.J_WHILE => g.loop_(mut q, cx, mut a, .Some(ks[0]), [], ks[1], true, label)
+        langserve.J_DO => g.loop_(mut q, cx, mut a, .Some(ks[1]), [], ks[0], false, label)
+        langserve.J_FOR => {
+            let first = g.m.next_local()
+            for s in kids(a, a.c.tree.node(ks[0])) { g.stmt(mut q, cx, mut a, s) }
+            let c: Option<u32> = if a.c.tree.node(ks[1]).k == langserve.J_EMPTY { .None } else { .Some(ks[1]) }
+            let ups = kids(a, a.c.tree.node(ks[2]))
+            g.loop_(mut q, cx, mut a, c, ups, ks[3], true, label)
+            g.m.end_scopes(first)
+        }
+        langserve.J_RETURN => {
+            g.line(cx, n.a)
+            let ran: Vec<u64> = []
+            for i in 0..g.exits.len() { if g.exits[i].what == X_LAST && (g.exits[i].last != langserve.NONE || g.exits[i].lock != langserve.NONE) { ran.push(i) } }
+            let kept = langserve.NONE
+            let first = g.m.next_local()
+            if ks.len() > 0 { let t = g.ret; g.expr(mut q, cx, mut a, ks[0], t) }
+            if ran.len() > 0 {
+                if ks.len() > 0 { kept = g.m.new_local(g.vtype(mut q, g.ret)); g.m.store(kept) }
+                let i = ran.len()
+                while i > 0 { i -= 1; g.run_last(mut q, cx, mut a, ran[i]) }
+                g.line(cx, n.a)
+                if kept != langserve.NONE { g.m.load(kept) }
+            }
+            if ks.len() == 0 { g.m.emit(redeye.classfile.OP_RETURN) } else {
+                let t = g.ret
+                g.m.emit(if is_ref(t) { redeye.classfile.OP_ARETURN } else { redeye.classfile.OP_IRETURN + fam(t) })
+            }
+            for r in ran { g.end_gap(r) }
+            g.m.end_scopes(first)
+        }
+        langserve.J_THROW => {
+            g.line(cx, n.a)
+            let _ = g.value(mut q, cx, mut a, ks[0])
+            g.line(cx, n.a)
+            g.m.emit(redeye.classfile.OP_ATHROW)
+        }
+        langserve.J_LABEL => {
+            let h = cx.toks[n.a.to_u64()].h
+            let k = a.c.tree.node(ks[0]).k
+            if k == langserve.J_FOREACH || k == langserve.J_WHILE || k == langserve.J_DO || k == langserve.J_FOR { g.label = h; g.stmt(mut q, cx, mut a, ks[0]) } else {
+                let first = g.m.next_local()
+                g.exits.push(Exit { label: h, brk: 0u32, cont: 0u32, first, what: X_PLAIN, last: langserve.NONE, lock: langserve.NONE, gaps: [] })
+                g.stmt(mut q, cx, mut a, ks[0])
+                g.leave()
+            }
+        }
+        langserve.J_BREAK => g.jump_out(mut q, cx, mut a, n, true)
+        langserve.J_CONTINUE => g.jump_out(mut q, cx, mut a, n, false)
+        langserve.J_FOREACH => g.for_each(mut q, cx, mut a, n, label)
+        langserve.J_SWITCH => g.switch_(mut q, cx, mut a, n)
+        langserve.J_TRY => g.try_(mut q, cx, mut a, n)
+        langserve.J_SYNC => g.sync_(mut q, cx, mut a, n)
+        _ => g.no(cx, n, "statement kind ${n.k}")
+    }
+}
+
+/// Ends the innermost exit: its `break`s land here.
+fn Gen.leave(mut g: Gen) {
+    let top = g.exits.len() - 1
+    let (brk, first) = (g.exits[top].brk, g.exits[top].first)
+    g.exits.truncate(top)
+    g.m.land_here(brk)
+    g.m.exclude_locals(brk, first)
+}
+
+fn Gen.jump_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, is_break: bool) needs { langserve.Stop } {
+    let ran: Vec<u64> = []
+    let want = if n.x == langserve.NONE { 0u32 } else { cx.toks[n.x.to_u64()].h }
+    g.line(cx, n.a)
+    let i = g.exits.len()
+    while i > 0 {
+        i -= 1
+        let w = g.exits[i].what
+        if w == X_LAST { g.run_last(mut q, cx, mut a, i); ran.push(i); continue }
+        let hit = if want == 0u32 { w == X_LOOP || is_break && w == X_SWITCH } else { g.exits[i].label == want }
+        if !hit { continue }
+        if ran.len() > 0 { g.line(cx, n.a) }
+        let j = g.m.branch(redeye.classfile.OP_GOTO)
+        let had = if is_break { g.exits[i].brk } else { g.exits[i].cont }
+        let all = g.m.merge_chains(had, j)
+        if is_break { g.exits[i].brk = all } else { g.exits[i].cont = all }
+        for r in ran { g.end_gap(r) }
+        return
+    }
+    g.no(cx, n, "jump without a target")
+}
+
+/// Every loop. `test_first` is false for `do`.
+fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: Option<u32>, ups: Vec<u32>, body: u32, test_first: bool, label: u32) needs { langserve.Stop } {
+    let first = g.m.next_local()
+    let head = g.m.entry_point()
+    g.exits.push(Exit { label, brk: 0u32, cont: 0u32, first, what: X_LOOP, last: langserve.NONE, lock: langserve.NONE, gaps: [] })
+    let top = g.exits.len() - 1
+    if test_first {
+        let r = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
+        if c is .Some(e) { g.line(cx, a.c.tree.node(e).a); r = g.cond(mut q, cx, mut a, e) }
+        let no = g.jump_false(r)
+        g.m.land_here(r.t)
+        g.body(mut q, cx, mut a, body)
+        g.m.land_here(g.exits[top].cont)
+        for u in ups { g.stmt(mut q, cx, mut a, u) }
+        let back = g.m.branch(redeye.classfile.OP_GOTO)
+        g.m.jump_back(back, head)
+        g.m.land_here(no)
+        g.m.exclude_locals(no, first)
+    } else {
+        g.body(mut q, cx, mut a, body)
+        g.m.land_here(g.exits[top].cont)
+        if g.m.is_alive() {
+            if c is .Some(e) {
+                g.line(cx, a.c.tree.node(e).a)
+                let r = g.cond(mut q, cx, mut a, e)
+                let yes = g.jump_true(r)
+                g.m.jump_back(yes, head)
+                g.m.land_here(r.f)
+            }
+        }
+    }
+    g.leave()
+}

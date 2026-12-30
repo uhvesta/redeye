@@ -1,0 +1,109 @@
+namespace redeye.gen
+
+const BOXES: [(u32, str, str); 8] = [
+    (langserve.JT_INT, "Integer", "int"), (langserve.JT_LONG, "Long", "long"), (langserve.JT_BOOL, "Boolean", "boolean"), (langserve.JT_BYTE, "Byte", "byte"),
+    (langserve.JT_CHAR, "Character", "char"), (langserve.JT_SHORT, "Short", "short"), (langserve.JT_FLOAT, "Float", "float"), (langserve.JT_DOUBLE, "Double", "double"),
+]
+
+/// The primitive in wrapper class `t`; `t` itself for any other type.
+fn unboxed(mut q: langserve.Q, t: u32) -> u32 needs { langserve.Stop } {
+    if t <= langserve.JT_NULL { return t }
+    for b in BOXES { if q.java_lang_j(b.1) == t { return b.0 } }
+    t
+}
+
+/// The wrapper class of primitive `t`.
+fn boxed(mut q: langserve.Q, t: u32) -> u32 {
+    for b in BOXES { if b.0 == t { return q.java_lang_j(b.1) } }
+    t
+}
+
+fn Gen.method_const(mut g: Gen, owner: str, name: str, d: str) -> u32 {
+    let o = g.w.cp.k_class(owner)
+    let n = g.w.cp.sym(name)
+    let k = g.w.cp.sym(d)
+    g.w.cp.k_method(o, n, k)
+}
+
+fn Gen.virtual_(mut g: Gen, owner: str, name: str, d: str) {
+    let k = g.method_const(owner, name, d)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, k)
+}
+
+fn Gen.static_(mut g: Gen, owner: str, name: str, d: str) {
+    let k = g.method_const(owner, name, d)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESTATIC, k)
+}
+
+/// Wraps the primitive `t` on top of the stack.
+fn Gen.wrap(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
+    let b = boxed(mut q, t)
+    let c = class_name(mut q, b)
+    let p = desc(mut q, t)
+    g.static_(c, "valueOf", "($p)L$c;")
+}
+
+/// Unwraps the wrapper of `t` on top of the stack.
+fn Gen.unwrap(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
+    let b = boxed(mut q, t)
+    let c = class_name(mut q, b)
+    let p = desc(mut q, t)
+    for x in BOXES { if x.0 == t { g.virtual_(c, "${x.2}Value", "()$p") } }
+}
+
+/// Collects the operands of a string concatenation, left to right.
+fn Gen.parts(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_PAREN {
+        let i = a.c.tree.kid(n, 0)
+        let ik = a.c.tree.node(i)
+        if ik.k == langserve.J_PAREN || ik.k == langserve.J_BIN { g.parts(mut q, cx, mut a, i, mut out); return }
+    }
+    if n.k == langserve.J_BIN && n.x == 43u32 && q.jattr_const(cx, mut a, id) is .None {
+        if is_ref(g.type_of(mut q, cx, mut a, id)) {
+            let ks = kids(a, n)
+            g.parts(mut q, cx, mut a, ks[0], mut out)
+            g.parts(mut q, cx, mut a, ks[1], mut out)
+            return
+        }
+    }
+    out.push(id)
+}
+
+/// Joins `ids` into a string; with `first` one is already on the stack.
+fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ids: Vec<u32>, first: bool) needs { langserve.Stop } {
+    if g.w.major_version() < 53u16 { g.no(cx, n, "string concatenation before Java 9"); return }
+    if ids.len() + 1 > 200 { g.no(cx, n, "string concatenation of over 200 parts"); return }
+    let string = "Ljava/lang/String;"
+    let recipe = if first { "\u{1}" } else { "" }
+    let d = if first { "($string" } else { "(" }
+    for id in ids {
+        let c = q.jattr_const(cx, mut a, id)
+        if c is .Unknown { g.no(cx, n, "constant not certain"); return }
+        let t = g.type_of(mut q, cx, mut a, id)
+        if !g.why.is_empty() { return }
+        if t == langserve.JT_NULL { recipe.push("null"); continue }
+        if !(c is .None) {
+            let s = q.jattr_const_text(c) ?? "\u{1}"
+            for ch in s.chars() { if ch == 1 || ch == 2 { g.no(cx, n, "marker characters in a concatenation"); return } }
+            recipe.push(s)
+            continue
+        }
+        let _ = g.value(mut q, cx, mut a, id)
+        recipe.push("\u{1}")
+        if t < langserve.JT_NULL { d.push(desc(mut q, t)); continue }
+        let u = unboxed(mut q, t)
+        if u != t { d.push(desc(mut q, t)); continue }
+        if desc(mut q, t) != string { g.static_("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;") }
+        d.push(string)
+    }
+    d.push(")$string")
+    let h0 = g.method_const("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+    let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, h0)
+    let r = g.w.cp.k_string(std.bytes.of_str(recipe))
+    let b = g.w.cp.bootstrap(h, [r])
+    let name = g.w.cp.sym("makeConcatWithConstants")
+    let dk = g.w.cp.sym(d)
+    let k = g.w.cp.k_invoke_dynamic(b, name, dk)
+    g.m.invoke_dynamic(mut g.w.cp, k)
+}

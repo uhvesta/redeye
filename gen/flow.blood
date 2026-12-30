@@ -1,0 +1,359 @@
+/// Statements with handlers, tables and hidden variables: `try`, `synchronized`, `switch`, for-each.
+namespace redeye.gen
+
+/// Runs the last-block of exit `i` for a jump that leaves it. What is inside it is out of sight meanwhile.
+fn Gen.run_last(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, i: u64) needs { langserve.Stop } {
+    let inner: Vec<Exit> = []
+    while g.exits.len() > i { inner.push(g.exits[g.exits.len() - 1].clone()); g.exits.truncate(g.exits.len() - 1) }
+    let e = inner[inner.len() - 1].clone()
+    let from = g.m.pc()
+    if e.lock != langserve.NONE {
+        g.m.load(e.lock)
+        g.m.emit(redeye.classfile.OP_MONITOREXIT)
+    } else if e.last != langserve.NONE {
+        g.block(mut q, cx, mut a, a.c.tree.node(e.last))
+    }
+    while inner.len() > 0 { g.exits.push(inner[inner.len() - 1].clone()); inner.truncate(inner.len() - 1) }
+    // A monitor is still guarded while it is let go.
+    let at = if e.lock != langserve.NONE { g.m.pc() } else { from }
+    g.exits[i].gaps.push(at)
+}
+
+/// Ends the gap that `run_last` opened, once the jump is out.
+fn Gen.end_gap(mut g: Gen, i: u64) {
+    let p = g.m.pc()
+    g.exits[i].gaps.push(p)
+}
+
+/// Registers `handler` for `[from, to)` without the gaps.
+fn Gen.guard(mut g: Gen, from: u32, to: u32, gaps: Vec<u32>, handler: u32, kind: u32) {
+    let at = from
+    let i: u64 = 0
+    while i + 1 < gaps.len() {
+        if gaps[i] >= from && gaps[i] < to {
+            if gaps[i] > at { g.m.add_catch(mut g.w.cp, at, gaps[i], handler, kind) }
+            at = gaps[i + 1]
+        }
+        i += 2
+    }
+    if at < to { g.m.add_catch(mut g.w.cp, at, to, handler, kind) }
+}
+
+fn Gen.throwable(mut g: Gen) -> u32 { g.w.cp.v_class("java/lang/Throwable") }
+
+fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let ks = kids(a, n)
+    let (res, catches) = ((n.x >> 16).to_u64(), (n.x & 0xFFFFu32).to_u64())
+    if res > 0 { g.no(cx, n, "try with resources"); return }
+    let last = if n.f & langserve.JF_BODY != 0u8 { ks[ks.len() - 1] } else { langserve.NONE }
+    let first = g.m.next_local()
+    let start = g.m.pc()
+    let state = g.m.save_state()
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_LAST, last, lock: langserve.NONE, gaps: [] })
+    let me = g.exits.len() - 1
+    let body = a.c.tree.node(ks[0])
+    g.block(mut q, cx, mut a, body)
+    let end = g.m.pc()
+    let out = g.after_part(mut q, cx, mut a, me, body, last)
+    let body_gaps = g.exits[me].gaps.clone()
+    if start == end {
+        g.exits.truncate(me)
+        g.m.land_here(out)
+        return
+    }
+    for i in 1..catches + 1 {
+        let c = a.c.tree.node(ks[i])
+        let cs = kids(a, c)
+        let block = a.c.tree.node(cs[cs.len() - 1])
+        let kinds: Vec<u32> = []
+        for j in 0..cs.len() - 1 { let t = g.type_of(mut q, cx, mut a, cs[j]); if !g.why.is_empty() { return }; kinds.push(g.w.cp.k_class(class_name(mut q, t))) }
+        let l = local_at(cx, c.t)
+        let vt = erased(mut q, q.local_ty(cx, l))
+        if vt == langserve.JT_UNK { g.no(cx, c, "exception type not certain"); return }
+        let v = g.vtype(mut q, vt)
+        g.line(cx, c.a)
+        let h = g.m.entry_handler(state, v)
+        for k in kinds { g.guard(start, end, body_gaps, h, k) }
+        let slot = g.declare(mut q, cx, c.t, vt)
+        g.m.store(slot)
+        g.block(mut q, cx, mut a, block)
+        let done = if i == catches && last == langserve.NONE { 0u32 } else { g.after_part(mut q, cx, mut a, me, block, last) }
+        out = g.m.merge_chains(out, done)
+        g.m.end_scopes(first)
+    }
+    if last != langserve.NONE {
+        let all = g.exits[me].gaps.clone()
+        let stop = g.m.pc()
+        g.exits.truncate(me)
+        g.m.new_reg_segment()
+        let ln = a.c.tree.node(last)
+        let v = g.throwable()
+        g.line(cx, if ln.n > 0u32 { a.c.tree.node(a.c.tree.kid(ln, 0)).a } else { ln.b - 1u32 })
+        let h = g.m.entry_handler(state, v)
+        // One row for the block and one for each `catch`, each without its gaps.
+        g.guard(start, end, all, h, 0u32)
+        g.guard(if all.len() > 1 && body_gaps.len() > 0 && body_gaps[body_gaps.len() - 1] > end { body_gaps[body_gaps.len() - 1] } else { end }, stop, all, h, 0u32)
+        let s = g.m.new_local(v)
+        g.m.store(s)
+        g.block(mut q, cx, mut a, ln)
+        if g.m.is_alive() {
+            g.line(cx, ln.b - 1u32)
+            g.m.load(s)
+            g.m.emit(redeye.classfile.OP_ATHROW)
+        }
+    } else { g.exits.truncate(me) }
+    g.m.end_scopes(first)
+    g.m.land_here(out)
+}
+
+/// Leaves the block or a `catch` of a `try` at its end: the last block, then a jump past the handlers.
+fn Gen.after_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, me: u64, part: langserve.JNode, last: u32) -> u32 needs { langserve.Stop } {
+    if !g.m.is_alive() { return 0u32 }
+    g.line(cx, part.b - 1u32)
+    if last != langserve.NONE {
+        g.run_last(mut q, cx, mut a, me)
+        g.line(cx, a.c.tree.node(last).b - 1u32)
+    }
+    let j = g.m.branch(redeye.classfile.OP_GOTO)
+    if last != langserve.NONE { g.end_gap(me) }
+    j
+}
+
+fn Gen.sync_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let ks = kids(a, n)
+    let first = g.m.next_local()
+    let ov = g.w.cp.v_class("java/lang/Object")
+    g.line(cx, n.a)
+    let t = g.type_of(mut q, cx, mut a, ks[0])
+    g.expr(mut q, cx, mut a, ks[0], t)
+    let lock = g.m.new_local(ov)
+    g.m.emit(redeye.classfile.OP_DUP)
+    g.m.store(lock)
+    g.m.emit(redeye.classfile.OP_MONITORENTER)
+    let start = g.m.pc()
+    let state = g.m.save_state()
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_LAST, last: langserve.NONE, lock, gaps: [] })
+    let me = g.exits.len() - 1
+    let body = a.c.tree.node(ks[1])
+    g.block(mut q, cx, mut a, body)
+    let out: u32 = 0u32
+    if g.m.is_alive() {
+        g.line(cx, body.b - 1u32)
+        g.run_last(mut q, cx, mut a, me)
+        out = g.m.branch(redeye.classfile.OP_GOTO)
+        g.end_gap(me)
+    }
+    let gaps = g.exits[me].gaps.clone()
+    let end = g.m.pc()
+    g.exits.truncate(me)
+    g.m.new_reg_segment()
+    let v = g.throwable()
+    let h = g.m.entry_handler(state, v)
+    g.guard(start, end, gaps, h, 0u32)
+    let s = g.m.new_local(v)
+    g.m.store(s)
+    g.m.load(lock)
+    g.m.emit(redeye.classfile.OP_MONITOREXIT)
+    let past = g.m.pc()
+    g.m.add_catch(mut g.w.cp, h, past, h, 0u32)
+    g.m.load(s)
+    g.m.emit(redeye.classfile.OP_ATHROW)
+    g.m.end_scopes(first)
+    g.m.land_here(out)
+}
+
+/// `String.hashCode` of a constant.
+@overflow(wrap)
+fn java_hash(s: str) -> i32 {
+    let h: i32 = 0i32
+    for c in s.chars() {
+        let v = c
+        if v > 0xFFFFu32 {
+            let w = v - 0x10000u32
+            h = h * 31i32 + (0xD800u32 + (w >> 10)).to_i32()
+            h = h * 31i32 + (0xDC00u32 + (w & 0x3FFu32)).to_i32()
+        } else { h = h * 31i32 + v.to_i32() }
+    }
+    h
+}
+
+/// A `switch` statement on an integer or a string.
+fn Gen.switch_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let ks = kids(a, n)
+    let first = g.m.next_local()
+    let t = g.type_of(mut q, cx, mut a, ks[0])
+    if !g.why.is_empty() { return }
+    let u = unboxed(mut q, t)
+    let text = is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
+    if !is_intlike(u) && !text { g.no(cx, n, "switch on an object"); return }
+    // The constants of each case, as ints; strings are numbered in the order written.
+    let rows: Vec<Vec<i32>> = []
+    let keys: Vec<i32> = []
+    let words: Vec<(str, i32)> = []
+    for i in 1..ks.len() {
+        let c = a.c.tree.node(ks[i])
+        if c.f & langserve.JF_GUARD != 0u8 { g.no(cx, c, "guarded case"); return }
+        let row: Vec<i32> = []
+        for j in 0..c.x.to_u64() {
+            let e = a.c.tree.kid(c, j)
+            let ek = a.c.tree.node(e).k
+            if ek == langserve.J_PAT || ek == langserve.J_RECPAT { g.no(cx, c, "pattern"); return }
+            let v = q.jattr_const(cx, mut a, e)
+            match v {
+                .Int(x) => row.push(x), .Char(x) => row.push(x.to_i32()), .Byte(x) => row.push(x.to_i32()), .Short(x) => row.push(x.to_i32()),
+                .Str(s) => { row.push(words.len().to_i32()); let h = java_hash(s); words.push((s.clone(), h)) }
+                _ => { g.no(cx, c, "case label"); return }
+            }
+        }
+        for k in row { keys.push(k) }
+        rows.push(row)
+    }
+    g.line(cx, n.a)
+    if text { g.string_index(mut q, cx, mut a, ks[0], words) } else { g.expr(mut q, cx, mut a, ks[0], langserve.JT_INT) }
+    let id = g.m.switch_begin(keys.view_of())
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_SWITCH, last: langserve.NONE, lock: langserve.NONE, gaps: [] })
+    let top = g.exits.len() - 1
+    let has_default = false
+    for i in 1..ks.len() {
+        let c = a.c.tree.node(ks[i])
+        for k in rows[i - 1] { g.m.switch_case(id, k) }
+        if c.f & langserve.JF_DEFAULT != 0u8 { has_default = true; g.m.switch_default(id) }
+        let arrow = c.f & langserve.JF_ARROW != 0u8
+        let inner = g.m.next_local()
+        for j in c.x.to_u64()..c.n.to_u64() { g.stmt(mut q, cx, mut a, a.c.tree.kid(c, j)) }
+        if arrow {
+            g.m.end_scopes(inner)
+            if g.m.is_alive() { let j = g.m.branch(redeye.classfile.OP_GOTO); let b = g.exits[top].brk; let all = g.m.merge_chains(b, j); g.exits[top].brk = all }
+        }
+    }
+    g.m.end_scopes(first)
+    g.leave()
+    g.m.switch_end(id)
+}
+
+/// Pushes the number of the word that equals string `id`, or -1.
+fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, words: Vec<(str, i32)>) needs { langserve.Stop } {
+    let sv = g.w.cp.v_class("java/lang/String")
+    let s = g.m.new_local(sv)
+    let t = g.type_of(mut q, cx, mut a, id)
+    g.expr(mut q, cx, mut a, id, t)
+    g.m.store(s)
+    let at = g.m.new_local(redeye.classfile.V_INT)
+    g.m.push_int(mut g.w.cp, -1i32)
+    g.m.store(at)
+    g.m.load(s)
+    g.virtual_("java/lang/String", "hashCode", "()I")
+    let hashes: Vec<i32> = []
+    for w in words { let seen = false; for h in hashes { if h == w.1 { seen = true } }; if !seen { hashes.push(w.1) } }
+    let sw = g.m.switch_begin(hashes.view_of())
+    let out: u32 = 0u32
+    for h in hashes {
+        g.m.switch_case(sw, h)
+        let i = words.len()
+        let more: u64 = 0
+        for w in words { if w.1 == h { more += 1 } }
+        while i > 0 {
+            i -= 1
+            if words[i].1 != h { continue }
+            more -= 1
+            g.m.load(s)
+            let k = g.w.cp.k_string(std.bytes.of_str(words[i].0))
+            g.m.ldc(mut g.w.cp, k)
+            g.virtual_("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+            let no = g.m.branch(redeye.classfile.OP_IFEQ)
+            g.m.push_int(mut g.w.cp, i.to_i32())
+            g.m.store(at)
+            if more > 0 { let j = g.m.branch(redeye.classfile.OP_GOTO); out = g.m.merge_chains(out, j); g.m.land_here(no) } else { out = g.m.merge_chains(out, no) }
+        }
+        let j = g.m.branch(redeye.classfile.OP_GOTO)
+        out = g.m.merge_chains(out, j)
+    }
+    g.m.land_here(out)
+    g.m.switch_end(sw)
+    g.m.load(at)
+}
+
+fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, label: u32) needs { langserve.Stop } {
+    let ks = kids(a, n)
+    let first = g.m.next_local()
+    let p = a.c.tree.node(ks[0])
+    let vt = erased(mut q, q.local_ty(cx, local_at(cx, p.t)))
+    let t = g.type_of(mut q, cx, mut a, ks[1])
+    if vt == langserve.JT_UNK { g.no(cx, n, "variable type not certain") }
+    if !g.why.is_empty() { return }
+    g.line(cx, n.a)
+    let is_array = t > langserve.JT_NULL && q.jt.nodes[t.to_u64()].k == langserve.JK_ARRAY
+    let elem_t = vt
+    let (src, len, at): (u32, u32, u32) = (0u32, 0u32, 0u32)
+    g.expr(mut q, cx, mut a, ks[1], t)
+    if is_array {
+        elem_t = q.jt.nodes[t.to_u64()].list
+        src = g.m.new_local(g.vtype(mut q, t))
+        g.m.store(src)
+        len = g.m.new_local(redeye.classfile.V_INT)
+        g.m.load(src)
+        g.m.emit(redeye.classfile.OP_ARRAYLENGTH)
+        g.m.store(len)
+        at = g.m.new_local(redeye.classfile.V_INT)
+        g.m.push_int(mut g.w.cp, 0i32)
+        g.m.store(at)
+    } else {
+        if !is_ref(vt) {
+            // The iterator gives wrappers: which ones, the type argument says.
+            let it = q.java_lang("Iterable")
+            let full = q.jattr_ty(cx, mut a, ks[1])
+            match q.java_as(full, it.r) {
+                .Some(up) => { if up.args.len() == 1 { elem_t = erased(mut q, up.args[0]) } }
+                .None => {}
+            }
+            if unboxed(mut q, elem_t) == elem_t { g.no(cx, n, "element type not certain"); return }
+        }
+        let cn = class_name(mut q, t)
+        let iface = q.w.x.sym(langserve.Ref { file: q.jt.nodes[t.to_u64()].file, sym: q.jt.nodes[t.to_u64()].sym }).kind == langserve.K_INTERFACE
+        if iface { g.interface_call(cn, "iterator", "()Ljava/util/Iterator;") } else { g.virtual_(cn, "iterator", "()Ljava/util/Iterator;") }
+        src = g.m.new_local(g.w.cp.v_class("java/util/Iterator"))
+        g.m.store(src)
+    }
+    let head = g.m.entry_point()
+    g.exits.push(Exit { label, brk: 0u32, cont: 0u32, first: g.m.next_local(), what: X_LOOP, last: langserve.NONE, lock: langserve.NONE, gaps: [] })
+    let top = g.exits.len() - 1
+    let no: u32 = 0u32
+    if is_array {
+        g.m.load(at)
+        g.m.load(len)
+        no = g.m.branch(redeye.classfile.OP_IF_ICMPGE)
+        g.m.load(src)
+        g.m.load(at)
+        let _ = g.load_elem(elem_t)
+    } else {
+        g.m.load(src)
+        g.interface_call("java/util/Iterator", "hasNext", "()Z")
+        no = g.m.branch(redeye.classfile.OP_IFEQ)
+        g.m.load(src)
+        g.interface_call("java/util/Iterator", "next", "()Ljava/lang/Object;")
+        let cn = class_name(mut q, elem_t)
+        if cn != "java/lang/Object" { let k = g.w.cp.k_class(cn); g.m.checkcast(mut g.w.cp, k) }
+    }
+    g.coerce(mut q, cx, n, elem_t, vt)
+    let v = g.declare(mut q, cx, p.t, vt)
+    g.m.store(v)
+    g.body(mut q, cx, mut a, ks[2])
+    g.m.land_here(g.exits[top].cont)
+    if g.m.is_alive() {
+        let b = a.c.tree.node(ks[2])
+        if is_array { g.line(cx, n.a); g.m.iinc(mut g.w.cp, at, 1i32) } else if b.k == langserve.J_BLOCK { g.line(cx, b.b - 1u32) }
+    }
+    let back = g.m.branch(redeye.classfile.OP_GOTO)
+    g.m.jump_back(back, head)
+    g.m.land_here(no)
+    g.leave()
+    g.m.end_scopes(first)
+}
+
+fn Gen.interface_call(mut g: Gen, owner: str, name: str, d: str) {
+    let o = g.w.cp.k_class(owner)
+    let n = g.w.cp.sym(name)
+    let k = g.w.cp.sym(d)
+    let m = g.w.cp.k_interface_method(o, n, k)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEINTERFACE, m)
+}
