@@ -182,16 +182,28 @@ priv fn cp_has_package_prefix(cp_idx: redeye.classfile.ClasspathIndex, prefix: s
             return true
         }
     }
+    for src in cp_idx.lazy_sources {
+        for k in src.entries.keys_view() {
+            if k.starts_with(prefix) {
+                return true
+            }
+        }
+    }
     false
 }
 
-/// Loads all `.jar`, `.zip`, `.class` files, and class directories from `classpath`
+/// Loads the JDK standard library (via lazy `.jmod` / `ct.sym` / `rt.jar`) plus
+/// all user `.jar`, `.zip`, `.class` files, and class directories from `classpath`
 /// into an in-memory `ClasspathIndex`.
 fn load_classpath_index(
     classpath: Vec<str>,
     sandbox_dir: str,
-) -> redeye.classfile.ClasspathIndex needs { std.sys.Fs } {
-    let idx = redeye.classfile.ClasspathIndex.new()
+    release: u32,
+) -> redeye.classfile.ClasspathIndex needs { std.sys.Host } {
+    let idx = match redeye.ap.detect_java_home() {
+        .Some(jh) => redeye.classfile.load_jdk_classpath(jh, release),
+        .None => redeye.classfile.ClasspathIndex.new(),
+    }
     for entry in classpath {
         if entry == "" {
             continue
@@ -204,7 +216,7 @@ fn load_classpath_index(
         if full.ends_with(".jar") || full.ends_with(".zip") {
             try {
                 let data = std.sys.Fs.read(full)?
-                redeye.classfile.index_jar_bytes(mut idx, data.view_of())
+                let _ = idx.index_jar_lazy(move data)
             } catch {
                 std.sys.IoError { .. } => {}
             }
@@ -241,7 +253,7 @@ priv fn is_native_supported_import(imp: str, cp_idx: redeye.classfile.ClasspathI
     if imp.starts_with("java.util.function.") {
         return true
     }
-    if imp.starts_with("java.lang.") && !imp.starts_with("java.lang.annotation.") && !imp.starts_with("java.lang.reflect.") && !imp.starts_with("java.lang.invoke.") {
+    if imp.starts_with("java.lang.") && !imp.starts_with("java.lang.invoke.") {
         return true
     }
     let internal = imp_to_internal_name(imp)
@@ -405,18 +417,13 @@ fn source_needs_helper_jvm(
         }
     }
     // Unsupported syntax or standard library references outside the native core set
-    if src.contains("@interface ") || src.contains("@Retention") || src.contains("@Target")
-        || src.contains("@Documented") || src.contains("@Inherited")
-    {
-        return .Some("annotation type or meta-annotation requires warm helper JVM")
+    if src.contains("javax.") {
+        return .Some("javax.* reference requires warm helper JVM")
     }
-    if src.contains("java.nio.") || src.contains("java.util.stream.")
-        || src.contains("java.util.concurrent.")
-        || src.contains("java.net.") || src.contains("java.time.")
-        || src.contains("java.lang.reflect.") || src.contains("java.lang.annotation.")
-        || src.contains("javax.")
+    if src.contains("java.util.stream.") || src.contains("java.util.concurrent.")
+        || src.contains(".stream()") || src.contains(".parallelStream()")
     {
-        return .Some("standard library type reference requires warm helper JVM")
+        return .Some("advanced java.util.stream/concurrent requires warm helper JVM")
     }
     if src.contains("java.io.") && !cp_has_package_prefix(cp_idx, "java/io/") {
         return .Some("java.io reference not in ClasspathIndex requires warm helper JVM")
@@ -435,9 +442,6 @@ fn source_needs_helper_jvm(
     }
     if src.contains("java.util.Collections") && (cp_idx.lookup_class("java/util/Collections") is .None) {
         return .Some("java.util.Collections not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("yield ") {
-        return .Some("advanced Java language construct requires warm helper JVM")
     }
     .None
 }
@@ -514,7 +518,7 @@ fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDi
 
 priv fn compile_native_units(
     opts: CompileOpts,
-    units: Vec<redeye.emit.ParsedUnit>,
+    rich_units: Vec<redeye.emit.RichParsedUnit>,
     major: u16,
     cp_idx: redeye.classfile.ClasspathIndex,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -522,7 +526,8 @@ priv fn compile_native_units(
     let need_header = opts.ijar_path is .Some(_)
 
     if need_header {
-        for unit in units {
+        for ru in rich_units {
+            let unit = ru.unit
             let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
             if hdr_bytes.len() > 0 && unit.types.len() > 0 {
                 let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
@@ -531,7 +536,7 @@ priv fn compile_native_units(
         }
     }
 
-    let all_classes = redeye.emit.emit_all_units_with_cp(units, major, cp_idx)
+    let all_classes = redeye.emit.emit_all_rich_units_with_cp(rich_units, major, cp_idx)
     if all_classes.len() == 0 {
         return .Err("native emitter produced 0 class files")
     }
@@ -815,6 +820,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
     // Read and parse source files once for native eligibility, Hot-tier checks, or ijar generation.
     let sources_text: Vec<str> = []
     let units: Vec<redeye.emit.ParsedUnit> = []
+    let rich_units: Vec<redeye.emit.RichParsedUnit> = []
     let has_lombok_src = false
     for src_path in opts.sources {
         let content = std.sys.Fs.read_text(src_path) ?? {
@@ -824,9 +830,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
         if redeye.ir.has_lombok_annotation_in_source(content) {
             has_lombok_src = true
         }
-        let unit = redeye.emit.parse_java(content)
+        let rich_unit = redeye.emit.parse_java_rich(content)
         sources_text.push(content)
-        units.push(unit)
+        units.push(rich_unit.unit.clone())
+        rich_units.push(rich_unit)
+    }
+
+    let effective_rel: u32 = match opts.release {
+        .Some(r) => r.to_u32(),
+        .None => 24u32,
     }
 
     // Upgrade Hottest -> Hot if Lombok annotations are detected in source without unknown APs.
@@ -837,7 +849,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
 
     match routed_tier {
         .Hottest => {
-            let cp_idx = load_classpath_index(opts.classpath, "")
+            let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
             if check_native_eligibility(opts, sources_text, units, cp_idx) is .Some(fallback_reason) {
                 if opts.verbose {
                     std.sys.Stdio.eprintln("[redeye] Hottest -> Normal fallback: $fallback_reason")
@@ -845,7 +857,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
                 return compile_via_helper(opts, major, units, .Normal)
             }
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            match compile_native_units(opts, units, major, cp_idx) {
+            match compile_native_units(opts, rich_units, major, cp_idx) {
                 .Ok(_) => {
                     emit_tier_trace(.Hottest)
                     0
@@ -875,9 +887,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
             }
             // If sources are natively eligible and don't require external Lombok classpath codegen, emit natively;
             // otherwise fall back seamlessly to the warm helper JVM.
-            let cp_idx = load_classpath_index(opts.classpath, "")
+            let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
             if !has_lombok_src && (check_native_eligibility(opts, sources_text, units, cp_idx) is .None) {
-                match compile_native_units(opts, units, major, cp_idx) {
+                match compile_native_units(opts, rich_units, major, cp_idx) {
                     .Ok(_) => {
                         emit_tier_trace(.Hot)
                         return 0

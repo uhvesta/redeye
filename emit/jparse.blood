@@ -407,6 +407,10 @@ pub struct RichParsedUnit {
     pub type_param_decls: Vec<(str, Vec<TypeParamDecl>)>,
     pub method_type_param_decls: Vec<(str, str, Vec<TypeParamDecl>)>,
     pub local_types: Vec<(str, str, TypeDecl)>,
+    pub super_type_asts: Vec<(str, TypeRefAst)>,
+    pub iface_type_asts: Vec<(str, Vec<TypeRefAst>)>,
+    pub field_type_asts: Vec<(str, str, TypeRefAst)>,
+    pub method_sig_asts: Vec<(str, str, Vec<TypeRefAst>, TypeRefAst)>,
 }
 
 pub struct CatchClause {
@@ -520,6 +524,10 @@ struct Parser {
     method_type_param_decls: Vec<(str, str, Vec<TypeParamDecl>)>,
     local_types: Vec<(str, str, TypeDecl)>,
     pending_local_types: Vec<TypeDecl>,
+    super_type_asts: Vec<(str, TypeRefAst)>,
+    iface_type_asts: Vec<(str, Vec<TypeRefAst>)>,
+    field_type_asts: Vec<(str, str, TypeRefAst)>,
+    method_sig_asts: Vec<(str, str, Vec<TypeRefAst>, TypeRefAst)>,
 }
 
 fn Parser.new(move tokens: Vec<Token>) -> Parser {
@@ -538,6 +546,10 @@ fn Parser.new(move tokens: Vec<Token>) -> Parser {
         method_type_param_decls: Vec.new(),
         local_types: Vec.new(),
         pending_local_types: Vec.new(),
+        super_type_asts: Vec.new(),
+        iface_type_asts: Vec.new(),
+        field_type_asts: Vec.new(),
+        method_sig_asts: Vec.new(),
     }
 }
 
@@ -993,9 +1005,10 @@ fn Parser.parse_annotations_and_mods(mut p: Parser) -> (Vec<str>, u16) {
     (anns, mods)
 }
 
-fn Parser.parse_params_varargs_rich(mut p: Parser) -> (Vec<ParamDecl>, Vec<(str, Vec<AnnUse>)>, bool) {
+fn Parser.parse_params_varargs_rich_asts(mut p: Parser) -> (Vec<ParamDecl>, Vec<(str, Vec<AnnUse>)>, Vec<TypeRefAst>, bool) {
     let params: Vec<ParamDecl> = Vec.new()
     let param_anns: Vec<(str, Vec<AnnUse>)> = Vec.new()
+    let param_asts: Vec<TypeRefAst> = Vec.new()
     let is_varargs = false
     let _ = p.eat("(")
     while !p.is_eof() && !p.at(")") {
@@ -1010,16 +1023,23 @@ fn Parser.parse_params_varargs_rich(mut p: Parser) -> (Vec<ParamDecl>, Vec<(str,
         while p.at("[") && p.peek_at(1).text == "]" {
             p.pos = p.pos + 2
             ty = "${ty}[]"
+            ty_ast.array_dims = ty_ast.array_dims + 1
         }
         if ranns.len() > 0 {
             param_anns.push((name.clone(), ranns))
         }
+        param_asts.push(ty_ast)
         params.push(ParamDecl { name: name, ty: ty })
         if !p.eat(",") {
             break
         }
     }
     let _ = p.eat(")")
+    (params, param_anns, param_asts, is_varargs)
+}
+
+fn Parser.parse_params_varargs_rich(mut p: Parser) -> (Vec<ParamDecl>, Vec<(str, Vec<AnnUse>)>, bool) {
+    let (params, param_anns, _, is_varargs) = p.parse_params_varargs_rich_asts()
     (params, param_anns, is_varargs)
 }
 
@@ -1155,25 +1175,38 @@ fn Parser.parse_type_decl_after_mods(
     }
     let interfaces: Vec<str> = Vec.new()
 
+    let iface_asts: Vec<TypeRefAst> = Vec.new()
     if p.eat("extends") {
-        let first = p.parse_type_ref()
+        let first_ast = p.parse_type_ref_ast()
+        let first = type_ref_erased(first_ast)
         match kind {
             TypeKind.Interface => {
+                iface_asts.push(first_ast)
                 interfaces.push(first)
                 while p.eat(",") {
-                    interfaces.push(p.parse_type_ref())
+                    let ia = p.parse_type_ref_ast()
+                    interfaces.push(type_ref_erased(ia))
+                    iface_asts.push(ia)
                 }
             },
             _ => {
                 super_name = first
+                p.super_type_asts.push((name.clone(), first_ast))
             },
         }
     }
     if p.eat("implements") {
-        interfaces.push(p.parse_type_ref())
+        let ia0 = p.parse_type_ref_ast()
+        interfaces.push(type_ref_erased(ia0))
+        iface_asts.push(ia0)
         while p.eat(",") {
-            interfaces.push(p.parse_type_ref())
+            let ia = p.parse_type_ref_ast()
+            interfaces.push(type_ref_erased(ia))
+            iface_asts.push(ia)
         }
+    }
+    if iface_asts.len() > 0 {
+        p.iface_type_asts.push((name.clone(), iface_asts))
     }
     let permits: Vec<str> = Vec.new()
     if p.eat("permits") {
@@ -1342,10 +1375,11 @@ fn Parser.parse_type_decl_after_mods(
             continue
         }
 
-        let ty = erase_type_name(p.parse_type_ref(), method_tp_bounds)
+        let raw_ty_ast = p.parse_type_ref_ast()
+        let ty = erase_type_name(type_ref_erased(raw_ty_ast), method_tp_bounds)
         let mname = p.advance().text
         if p.at("(") {
-            let (raw_params, p_anns, is_va) = p.parse_params_varargs_rich()
+            let (raw_params, p_anns, p_asts, is_va) = p.parse_params_varargs_rich_asts()
             let eff_mmods = if is_va { mmods | ACC_VARARGS } else { mmods }
             let params: Vec<ParamDecl> = Vec.new()
             for pi in 0..raw_params.len() {
@@ -1363,6 +1397,7 @@ fn Parser.parse_type_decl_after_mods(
             if method_tp_decls.len() > 0 {
                 p.method_type_param_decls.push((name.clone(), mname.clone(), method_tp_decls))
             }
+            p.method_sig_asts.push((name.clone(), mname.clone(), p_asts, raw_ty_ast))
             if p.eat("throws") {
                 let _ = p.parse_type_ref()
                 while p.eat(",") {
@@ -1412,6 +1447,7 @@ fn Parser.parse_type_decl_after_mods(
             if mrich_anns.len() > 0 {
                 p.field_annotations.push((name.clone(), mname.clone(), mrich_anns.clone()))
             }
+            p.field_type_asts.push((name.clone(), mname.clone(), raw_ty_ast.clone()))
             fields.push(FieldDecl {
                 name: mname,
                 ty: fty,
@@ -2787,6 +2823,10 @@ pub fn parse_java_rich(src: str) -> RichParsedUnit {
         type_param_decls: p.type_param_decls,
         method_type_param_decls: p.method_type_param_decls,
         local_types: p.local_types,
+        super_type_asts: p.super_type_asts,
+        iface_type_asts: p.iface_type_asts,
+        field_type_asts: p.field_type_asts,
+        method_sig_asts: p.method_sig_asts,
     }
 }
 
