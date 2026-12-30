@@ -1,0 +1,429 @@
+namespace redeye
+
+pub enum ProcMode {
+    Full
+    Only
+    None
+}
+
+pub enum DebugInfo {
+    Default
+    All
+    None
+    Custom(str)
+}
+
+pub struct CompileOpts {
+    pub classpath: Vec<str>
+    pub module_path: Vec<str>
+    pub release: Option<u16>
+    pub source_ver: Option<u16>
+    pub target_ver: Option<u16>
+    pub output_dir: Option<str>
+    pub source_out_dir: Option<str>
+    pub proc_mode: ProcMode
+    pub processors: Vec<str>
+    pub processor_path: Vec<str>
+    pub xlint: Vec<str>
+    pub xplugins: Vec<str>
+    pub debug_info: DebugInfo
+    pub nowarn: bool
+    pub werror: bool
+    pub parameters: bool
+    pub ijar_path: Option<str>
+    pub jdeps_path: Option<str>
+    pub output_jar: Option<str>
+    pub persistent_worker: bool
+    pub incremental: bool
+    pub verbose: bool
+    pub explain_tier: bool
+    pub show_help: bool
+    pub show_version: bool
+    pub sources: Vec<str>
+    pub extra_flags: Vec<str>
+}
+
+pub fn default_opts() -> CompileOpts {
+    CompileOpts {
+        classpath: [],
+        module_path: [],
+        release: .None,
+        source_ver: .None,
+        target_ver: .None,
+        output_dir: .None,
+        source_out_dir: .None,
+        proc_mode: .Full,
+        processors: [],
+        processor_path: [],
+        xlint: [],
+        xplugins: [],
+        debug_info: .Default,
+        nowarn: false,
+        werror: false,
+        parameters: false,
+        ijar_path: .None,
+        jdeps_path: .None,
+        output_jar: .None,
+        persistent_worker: false,
+        incremental: false,
+        verbose: false,
+        explain_tier: false,
+        show_help: false,
+        show_version: false,
+        sources: [],
+        extra_flags: [],
+    }
+}
+
+/// Parses a Java version string such as "8", "1.8", "11", "17", "21", "24", "25".
+pub fn parse_java_version(raw: str) -> Option<u16> {
+    let s = std.text.trim(raw)
+    if s.len() == 0 { return .None }
+    let trimmed = if s.starts_with("1.") {
+        s[2..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let bs = std.bytes.of_str(trimmed)
+    if bs.len() == 0 { return .None }
+    let val: u16 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 48 || b > 57 { return .None }
+        let digit = (b - 48).to_u16()
+        if val > 6000 { return .None }
+        val = val * 10 + digit
+        i += 1
+    }
+    if val == 0 { return .None }
+    .Some(val)
+}
+
+/// Maps a Java feature release version (5..=25) to its exact JVM classfile major version.
+/// Examples: 8 -> 52, 11 -> 55, 17 -> 61, 21 -> 65, 24 -> 68, 25 -> 69.
+pub fn classfile_major_version(java_version: u16) -> Option<u16> {
+    if java_version < 5 || java_version > 25 { return .None }
+    .Some(java_version + 44)
+}
+
+/// Returns the effective JVM classfile major version for a parsed CompileOpts.
+/// Precedence: --release > -target > -source > default Java 21 (major 65).
+pub fn effective_major_version(opts: CompileOpts) -> u16 {
+    if opts.release is .Some(v) {
+        if classfile_major_version(v) is .Some(m) { return m }
+    }
+    if opts.target_ver is .Some(v) {
+        if classfile_major_version(v) is .Some(m) { return m }
+    }
+    if opts.source_ver is .Some(v) {
+        if classfile_major_version(v) is .Some(m) { return m }
+    }
+    65
+}
+
+/// Splits a classpath/module-path/processorpath string on ':' and appends non-empty entries.
+priv fn push_path_entries(mut dst: Vec<str>, raw: str) {
+    for part in std.text.split(raw, ":") {
+        let p = std.text.trim(part)
+        if p.len() > 0 { dst.push(p) }
+    }
+}
+
+/// Splits a comma-separated list (e.g. -processor A,B) and appends non-empty entries.
+priv fn push_csv_entries(mut dst: Vec<str>, raw: str) {
+    for part in std.text.split(raw, ",") {
+        let p = std.text.trim(part)
+        if p.len() > 0 { dst.push(p) }
+    }
+}
+
+/// Tokenizes the contents of a javac `@argfile`, supporting:
+/// - whitespace separation (space, tab, CR, LF)
+/// - single-quoted ('...') and double-quoted ("...") tokens with spaces
+/// - backslash escapes inside and outside quotes, plus line continuations
+/// - '#' comments outside quotes until end of line
+pub fn tokenize_argfile(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(content)
+    let cur: Vec<u8> = []
+    let in_token = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if quote != 0 {
+            if b == 92 && i + 1 < bs.len() {
+                // Backslash escape inside quotes
+                let next = bs[i + 1]
+                if next == 10 {
+                    // Line continuation: skip backslash and newline
+                    i += 2
+                    continue
+                } else if next == 13 && i + 2 < bs.len() && bs[i + 2] == 10 {
+                    i += 3
+                    continue
+                } else if next == 110 {
+                    cur.push(10)
+                } else if next == 114 {
+                    cur.push(13)
+                } else if next == 116 {
+                    cur.push(9)
+                } else {
+                    cur.push(next)
+                }
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+                i += 1
+                continue
+            }
+            cur.push(b)
+            i += 1
+            continue
+        }
+        // Outside quotes
+        if b == 35 && !in_token {
+            // '#' comment to end of line
+            while i < bs.len() && bs[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if in_token {
+                out.push(std.text.from_utf8_lossy(cur))
+                cur.clear()
+                in_token = false
+            }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            in_token = true
+            i += 1
+            continue
+        }
+        if b == 92 && i + 1 < bs.len() {
+            let next = bs[i + 1]
+            if next == 10 {
+                i += 2
+                continue
+            } else if next == 13 && i + 2 < bs.len() && bs[i + 2] == 10 {
+                i += 3
+                continue
+            }
+            cur.push(next)
+            in_token = true
+            i += 2
+            continue
+        }
+        cur.push(b)
+        in_token = true
+        i += 1
+    }
+    if in_token {
+        out.push(std.text.from_utf8_lossy(cur))
+    }
+    out
+}
+
+/// Recursively expands `@argfile` arguments using a pure resolver function.
+pub fn expand_argfiles_pure(args: Vec<str>, resolver: fn(str) -> Option<str>) -> Result<Vec<str>, str> {
+    expand_argfiles_depth(args, resolver, 0)
+}
+
+priv fn expand_argfiles_depth(args: Vec<str>, resolver: fn(str) -> Option<str>, depth: u32) -> Result<Vec<str>, str> {
+    if depth > 16 {
+        return .Err("argfile expansion exceeded maximum nesting depth (16)")
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("@") && a.len() > 1 {
+            let path = a[1..a.len()].clone()
+            let content = match resolver(path) {
+                .Some(c) => c
+                .None => return .Err("could not read argfile: $path")
+            }
+            let tokens = tokenize_argfile(content)
+            let expanded = expand_argfiles_depth(tokens, resolver, depth + 1)?
+            for tok in expanded {
+                out.push(tok.clone())
+            }
+        } else {
+            out.push(a)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Parses a full `javac` + Bazel `JavaBuilder` argument list (after `@argfile` expansion).
+pub fn parse_flags(args: Vec<str>) -> Result<CompileOpts, str> {
+    let opts = default_opts()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+
+        if a == "-cp" || a == "-classpath" || a == "--class-path" {
+            if i >= args.len() { return .Err("$a requires a value") }
+            push_path_entries(mut opts.classpath, args[i])
+            i += 1
+        } else if a.starts_with("--class-path=") {
+            push_path_entries(mut opts.classpath, a[13..a.len()])
+        } else if a == "-p" || a == "--module-path" {
+            if i >= args.len() { return .Err("$a requires a value") }
+            push_path_entries(mut opts.module_path, args[i])
+            i += 1
+        } else if a.starts_with("--module-path=") {
+            push_path_entries(mut opts.module_path, a[14..a.len()])
+        } else if a == "--release" {
+            if i >= args.len() { return .Err("--release requires a value") }
+            let raw = args[i].clone()
+            i += 1
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid --release version: $raw")
+            }
+            if classfile_major_version(v) is .None {
+                return .Err("unsupported --release version: $raw")
+            }
+            opts.release = .Some(v)
+        } else if a.starts_with("--release=") {
+            let raw = a[10..a.len()]
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid --release version: $raw")
+            }
+            if classfile_major_version(v) is .None {
+                return .Err("unsupported --release version: $raw")
+            }
+            opts.release = .Some(v)
+        } else if a == "-source" || a == "--source" {
+            if i >= args.len() { return .Err("$a requires a value") }
+            let raw = args[i].clone()
+            i += 1
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid -source version: $raw")
+            }
+            opts.source_ver = .Some(v)
+        } else if a.starts_with("--source=") {
+            let raw = a[9..a.len()]
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid --source version: $raw")
+            }
+            opts.source_ver = .Some(v)
+        } else if a == "-target" || a == "--target" {
+            if i >= args.len() { return .Err("$a requires a value") }
+            let raw = args[i].clone()
+            i += 1
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid -target version: $raw")
+            }
+            if classfile_major_version(v) is .None {
+                return .Err("unsupported -target version: $raw")
+            }
+            opts.target_ver = .Some(v)
+        } else if a.starts_with("--target=") {
+            let raw = a[9..a.len()]
+            let v = match parse_java_version(raw) {
+                .Some(n) => n
+                .None => return .Err("invalid --target version: $raw")
+            }
+            if classfile_major_version(v) is .None {
+                return .Err("unsupported --target version: $raw")
+            }
+            opts.target_ver = .Some(v)
+        } else if a == "-d" {
+            if i >= args.len() { return .Err("-d requires a directory") }
+            opts.output_dir = .Some(args[i].clone())
+            i += 1
+        } else if a == "-s" {
+            if i >= args.len() { return .Err("-s requires a directory") }
+            opts.source_out_dir = .Some(args[i].clone())
+            i += 1
+        } else if a == "-proc:none" {
+            opts.proc_mode = .None
+        } else if a == "-proc:only" {
+            opts.proc_mode = .Only
+        } else if a == "-proc:full" {
+            opts.proc_mode = .Full
+        } else if a.starts_with("-proc:") {
+            return .Err("unknown -proc mode: $a")
+        } else if a == "-processor" {
+            if i >= args.len() { return .Err("-processor requires a comma-separated list") }
+            push_csv_entries(mut opts.processors, args[i])
+            i += 1
+        } else if a == "-processorpath" || a == "--processor-path" {
+            if i >= args.len() { return .Err("$a requires a path") }
+            push_path_entries(mut opts.processor_path, args[i])
+            i += 1
+        } else if a.starts_with("--processor-path=") {
+            push_path_entries(mut opts.processor_path, a[17..a.len()])
+        } else if a == "-Xlint" {
+            opts.xlint.push("all")
+        } else if a.starts_with("-Xlint:") {
+            push_csv_entries(mut opts.xlint, a[7..a.len()])
+        } else if a.starts_with("-Xplugin:") {
+            opts.xplugins.push(a[9..a.len()].clone())
+        } else if a == "-g" {
+            opts.debug_info = .All
+        } else if a == "-g:none" {
+            opts.debug_info = .None
+        } else if a.starts_with("-g:") {
+            opts.debug_info = .Custom(a[3..a.len()].clone())
+        } else if a == "-nowarn" {
+            opts.nowarn = true
+        } else if a == "-Werror" {
+            opts.werror = true
+        } else if a == "-parameters" {
+            opts.parameters = true
+        } else if a == "--ijar" {
+            if i >= args.len() { return .Err("--ijar requires a path") }
+            opts.ijar_path = .Some(args[i].clone())
+            i += 1
+        } else if a.starts_with("--ijar=") {
+            opts.ijar_path = .Some(a[7..a.len()].clone())
+        } else if a == "--jdeps" {
+            if i >= args.len() { return .Err("--jdeps requires a path") }
+            opts.jdeps_path = .Some(args[i].clone())
+            i += 1
+        } else if a.starts_with("--jdeps=") {
+            opts.jdeps_path = .Some(a[8..a.len()].clone())
+        } else if a == "--output" {
+            if i >= args.len() { return .Err("--output requires a path") }
+            opts.output_jar = .Some(args[i].clone())
+            i += 1
+        } else if a.starts_with("--output=") {
+            opts.output_jar = .Some(a[9..a.len()].clone())
+        } else if a == "--persistent_worker" {
+            opts.persistent_worker = true
+        } else if a == "--incremental" {
+            opts.incremental = true
+        } else if a == "--verbose" || a == "-verbose" {
+            opts.verbose = true
+        } else if a == "--explain-tier" {
+            opts.explain_tier = true
+        } else if a == "--help" || a == "-h" || a == "-help" {
+            opts.show_help = true
+        } else if a == "--version" || a == "-version" {
+            opts.show_version = true
+        } else if a.ends_with(".java") {
+            opts.sources.push(a)
+        } else if a.starts_with("-") {
+            opts.extra_flags.push(a)
+        } else {
+            opts.sources.push(a)
+        }
+    }
+    .Ok(opts)
+}

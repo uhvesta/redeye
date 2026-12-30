@@ -1,0 +1,144 @@
+namespace redeye.ap
+
+/// Idle GC threshold: 15 seconds -> trigger a single System.gc().
+pub const IDLE_GC_MS: u64 = 15000
+
+/// Idle exit threshold: 180 seconds -> exit cleanly to 0 MB.
+pub const IDLE_EXIT_MS: u64 = 180000
+
+/// Recycle helper JVM after 64 requests or when metaspace exceeds 256 MB.
+pub const RECYCLE_MAX_REQS: u32 = 64
+pub const RECYCLE_MAX_METASPACE_MB: u32 = 256
+
+/// Pure 64-bit wyhash-style mixing function for content fingerprinting.
+fn wymix(a: u64, b: u64) -> u64 {
+    let lo = a.wrapping_mul(b)
+    let hi = (a >> 32).wrapping_mul(b >> 32) ^ (a.wrapping_mul(b >> 32) >> 32) ^ ((a >> 32).wrapping_mul(b) >> 32)
+    lo ^ hi
+}
+
+fn read_u64_le_at(data: [u8], pos: u64) -> u64 {
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1].to_u64() << 8
+    let b2 = data[pos + 2].to_u64() << 16
+    let b3 = data[pos + 3].to_u64() << 24
+    let b4 = data[pos + 4].to_u64() << 32
+    let b5 = data[pos + 5].to_u64() << 40
+    let b6 = data[pos + 6].to_u64() << 48
+    let b7 = data[pos + 7].to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+pub fn wyhash(data: [u8], seed: u64) -> u64 {
+    let s0: u64 = 0xA0761D6478BD642F
+    let s1: u64 = 0xE7037ED1A0B428DB
+    let s2: u64 = 0x8EBC6AF09C88C6E3
+    let s3: u64 = 0x589965CC75374CC3
+
+    let h: u64 = seed ^ wymix(seed ^ s0, s1)
+    let len = data.len()
+    let i: u64 = 0
+
+    while i + 8 <= len {
+        let chunk = read_u64_le_at(data, i)
+        h = wymix(h ^ chunk, s2)
+        i += 8
+    }
+
+    let tail: u64 = 0
+    let shift: u64 = 0
+    while i < len {
+        tail = tail | (data[i].to_u64() << shift)
+        shift += 8
+        i += 1
+    }
+    h = wymix(h ^ tail ^ len, s3)
+    wymix(h ^ len, s0)
+}
+
+fn hex_nibble(n: u64) -> str {
+    if n == 0 { "0" }
+    else if n == 1 { "1" }
+    else if n == 2 { "2" }
+    else if n == 3 { "3" }
+    else if n == 4 { "4" }
+    else if n == 5 { "5" }
+    else if n == 6 { "6" }
+    else if n == 7 { "7" }
+    else if n == 8 { "8" }
+    else if n == 9 { "9" }
+    else if n == 10 { "a" }
+    else if n == 11 { "b" }
+    else if n == 12 { "c" }
+    else if n == 13 { "d" }
+    else if n == 14 { "e" }
+    else { "f" }
+}
+
+fn u64_to_hex(v: u64) -> str {
+    let out = ""
+    let shift: i32 = 60
+    while shift >= 0 {
+        let nib = (v >> shift.to_u64()) & 0xF
+        out.push(hex_nibble(nib))
+        shift -= 4
+    }
+    out
+}
+
+/// Content-fingerprinted pool key for a helper JVM.
+/// Hashes `<JAVA_HOME>/release` bytes via `wyhash` so multiple Bazel workspaces
+/// using identical remote JDKs share ONE warm helper JVM regardless of `jdk_home` path.
+/// Falls back to hashing `jdk_home` only when `release_text` is empty.
+pub fn jdk_pool_key(jdk_home: str, release_text: str) -> str {
+    let seed: u64 = 0x5245444559454A44
+    let h = if release_text.len() > 0 {
+        let rb = std.bytes.of_str(release_text)
+        wyhash(rb.view_of(), seed)
+    } else {
+        let hb = std.bytes.of_str(jdk_home)
+        wyhash(hb.view_of(), seed ^ 0x1)
+    }
+    "jdk-${u64_to_hex(h)}"
+}
+
+/// Java 8 through JDK 25+ safe helper JVM startup flags.
+/// - No `-XX:TieredStopAtLevel=1` so active APs run at full C2 JIT speed.
+/// - No unguarded JDK-12+ flags that crash Java 8/11.
+/// - No flags removed in JDK 25.
+pub fn helper_jvm_flags() -> Vec<str> {
+    let flags: Vec<str> = Vec.new()
+    flags.push("-Xms16m")
+    flags.push("-Xmx512m")
+    flags.push("-Xshare:auto")
+    flags.push("-Djava.awt.headless=true")
+    flags
+}
+
+/// Returns true when the helper JVM has been idle for at least 15s and should run a single System.gc().
+pub fn should_idle_gc(idle_ms: u64) -> bool {
+    idle_ms >= IDLE_GC_MS
+}
+
+/// Returns true when the helper JVM has been idle for at least 180s and should exit to 0 MB.
+pub fn should_idle_exit(idle_ms: u64) -> bool {
+    idle_ms >= IDLE_EXIT_MS
+}
+
+/// Returns true when the helper JVM should cleanly recycle (64 requests or metaspace > 256 MB).
+pub fn should_recycle(reqs: u32, metaspace_mb: u32) -> bool {
+    reqs >= RECYCLE_MAX_REQS || metaspace_mb > RECYCLE_MAX_METASPACE_MB
+}
+
+/// Content-hashed URLClassLoader cache key over `(jar_path, content_hash)` pairs.
+/// Identical processor classpaths across 50 targets reuse the same hot C2-JIT'd URLClassLoader,
+/// while any changed jar path or content hash produces a distinct key so stale loaders are closed.
+pub fn processor_cp_key(jars: [(str, u64)]) -> u64 {
+    let h: u64 = 0x50524F4343504B59
+    for entry in jars {
+        let pb = std.bytes.of_str(entry.0)
+        let path_hash = wyhash(pb.view_of(), h)
+        h = wymix(h ^ path_hash, entry.1 ^ 0x9E3779B97F4A7C15)
+    }
+    h
+}

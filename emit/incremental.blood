@@ -1,0 +1,228 @@
+namespace redeye.emit
+
+// ============================================================================
+// Intra-Target AST/Signature-Incremental .jar Compiler
+// ============================================================================
+
+pub struct CachedFile {
+    pub path: str,
+    pub content_hash: u64,
+    pub abi_hash: u64,
+    pub defined_types: Vec<str>,
+    pub ref_names: Vec<str>,
+    pub emitted_classes: Vec<(str, Vec<u8>)>,
+}
+
+pub struct IncStats {
+    pub total_files: u32,
+    pub recompiled_files: u32,
+    pub reused_files: u32,
+    pub body_only_hits: u32,
+}
+
+pub struct IncResult {
+    pub classes: Vec<(str, Vec<u8>)>,
+    pub stats: IncStats,
+}
+
+pub struct IncrementalTarget {
+    pub cache: Vec<CachedFile>,
+}
+
+pub fn IncrementalTarget.new() -> IncrementalTarget {
+    IncrementalTarget { cache: Vec.new() }
+}
+
+fn unit_defined_names(unit: ParsedUnit) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..unit.types.len() {
+        let name = unit.types[i].name
+        out.push(name.clone())
+        if unit.package_name != "" {
+            out.push("${unit.package_name}.${name}")
+        }
+    }
+    out
+}
+
+fn str_list_contains(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn str_lists_intersect(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..a.len() {
+        if str_list_contains(b, a[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_cached_index(cache: Vec<CachedFile>, path: str) -> (bool, u64) {
+    for i in 0..cache.len() {
+        if cache[i].path == path {
+            return (true, i)
+        }
+    }
+    (false, 0)
+}
+
+// Per-file compile status:
+// 0 = Unchanged (0 parse, 0 emit)
+// 1 = BodyOnly (ABI unchanged -> re-emit only this file)
+// 2 = AbiChanged (ABI changed -> re-emit this file + dependents)
+// 3 = DepRecompile (unchanged file referencing a changed ABI type)
+struct FileWork {
+    path: str,
+    src: str,
+    content_hash: u64,
+    status: u8,
+    cached_idx: u64,
+    has_cached: bool,
+    abi_hash: u64,
+    defined_types: Vec<str>,
+    ref_names: Vec<str>,
+    parsed: ParsedUnit,
+    has_parsed: bool,
+}
+
+fn empty_unit() -> ParsedUnit {
+    ParsedUnit { package_name: "", imports: Vec.new(), types: Vec.new() }
+}
+
+pub fn IncrementalTarget.compile(
+    mut target: IncrementalTarget,
+    files: Vec<(str, str)>,
+    major_version: u16,
+) -> IncResult {
+    let work: Vec<FileWork> = Vec.new()
+    let changed_abi_names: Vec<str> = Vec.new()
+    let body_only_hits: u32 = 0
+
+    // Pass 1: Hash check + parse only modified files + detect ABI changes
+    for i in 0..files.len() {
+        let (path, src) = files[i]
+        let ch = fnv1a_str(src)
+        let (found, cidx) = find_cached_index(target.cache, path)
+        if found && target.cache[cidx].content_hash == ch {
+            // Unchanged: 0 parse, 0 emit!
+            work.push(FileWork {
+                path: path.clone(),
+                src: src.clone(),
+                content_hash: ch,
+                status: 0,
+                cached_idx: cidx,
+                has_cached: true,
+                abi_hash: target.cache[cidx].abi_hash,
+                defined_types: target.cache[cidx].defined_types.clone(),
+                ref_names: target.cache[cidx].ref_names.clone(),
+                parsed: empty_unit(),
+                has_parsed: false,
+            })
+        } else {
+            let unit = parse_java(src)
+            let abi = file_abi_hash(unit)
+            let refs = file_ref_names(unit)
+            let defs = unit_defined_names(unit)
+            let is_body_only = found && target.cache[cidx].abi_hash == abi
+            if is_body_only {
+                body_only_hits = body_only_hits + 1
+            } else {
+                for di in 0..defs.len() {
+                    if !str_list_contains(changed_abi_names, defs[di]) {
+                        changed_abi_names.push(defs[di].clone())
+                    }
+                }
+                if found {
+                    let old_defs = target.cache[cidx].defined_types
+                    for di in 0..old_defs.len() {
+                        if !str_list_contains(changed_abi_names, old_defs[di]) {
+                            changed_abi_names.push(old_defs[di].clone())
+                        }
+                    }
+                }
+            }
+            work.push(FileWork {
+                path: path.clone(),
+                src: src.clone(),
+                content_hash: ch,
+                status: if is_body_only { 1 } else { 2 },
+                cached_idx: cidx,
+                has_cached: found,
+                abi_hash: abi,
+                defined_types: defs,
+                ref_names: refs,
+                parsed: unit,
+                has_parsed: true,
+            })
+        }
+    }
+
+    // Pass 2: Invalidate unchanged files whose ref_names mention a changed ABI type
+    if changed_abi_names.len() > 0 {
+        for i in 0..work.len() {
+            if work[i].status == 0 {
+                if str_lists_intersect(work[i].ref_names, changed_abi_names) {
+                    work[i].status = 3
+                    work[i].parsed = parse_java(work[i].src)
+                    work[i].has_parsed = true
+                }
+            }
+        }
+    }
+
+    // Pass 3: Emit recompiled files, reuse cached .class bytes for unchanged files
+    let all_classes: Vec<(str, Vec<u8>)> = Vec.new()
+    let new_cache: Vec<CachedFile> = Vec.new()
+    let recompiled: u32 = 0
+    let reused: u32 = 0
+
+    for i in 0..work.len() {
+        let w = work[i]
+        if w.status == 0 && w.has_cached {
+            reused = reused + 1
+            let cached_classes = target.cache[w.cached_idx].emitted_classes.clone()
+            for ci in 0..cached_classes.len() {
+                all_classes.push(cached_classes[ci].clone())
+            }
+            new_cache.push(CachedFile {
+                path: w.path.clone(),
+                content_hash: w.content_hash,
+                abi_hash: w.abi_hash,
+                defined_types: w.defined_types.clone(),
+                ref_names: w.ref_names.clone(),
+                emitted_classes: cached_classes,
+            })
+        } else {
+            recompiled = recompiled + 1
+            let emitted = emit_all_classes(w.parsed, major_version)
+            for ci in 0..emitted.len() {
+                all_classes.push(emitted[ci].clone())
+            }
+            new_cache.push(CachedFile {
+                path: w.path.clone(),
+                content_hash: w.content_hash,
+                abi_hash: w.abi_hash,
+                defined_types: w.defined_types.clone(),
+                ref_names: w.ref_names.clone(),
+                emitted_classes: emitted,
+            })
+        }
+    }
+
+    target.cache = new_cache
+    IncResult {
+        classes: all_classes,
+        stats: IncStats {
+            total_files: files.len().to_u32(),
+            recompiled_files: recompiled,
+            reused_files: reused,
+            body_only_hits: body_only_hits,
+        },
+    }
+}

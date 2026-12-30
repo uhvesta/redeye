@@ -1,0 +1,1212 @@
+namespace redeye.ir
+
+// ============================================================================
+// Full Java 8-25 Desugaring Pipeline
+// ============================================================================
+
+struct DesugarCtx {
+    owner: str,
+    method_name: str,
+    lambda_counter: i64,
+    temp_counter: i64,
+    synth_methods: Vec<JMethod>,
+    needs_assertions_field: bool,
+}
+
+fn new_ctx(owner: str, method_name: str) -> DesugarCtx {
+    DesugarCtx {
+        owner: owner.clone(),
+        method_name: method_name.clone(),
+        lambda_counter: 0,
+        temp_counter: 0,
+        synth_methods: [],
+        needs_assertions_field: false,
+    }
+}
+
+fn has_method(methods: Vec<JMethod>, name: str) -> bool {
+    for m in methods {
+        if m.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn has_field(fields: Vec<JField>, name: str) -> bool {
+    for f in fields {
+        if f.name == name {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 1. Enum Desugaring
+// ============================================================================
+
+pub fn desugar_enum(cls: JClass) -> JClass {
+    match cls.kind {
+        ClassKind.Enum => {},
+        _ => return cls.clone(),
+    }
+
+    let cls_ty = jref(cls.name)
+    let arr_ty = JType.Array { elem: cls_ty.clone() }
+    let str_ty = jref("java/lang/String")
+
+    let fields = cls.fields.clone()
+    let methods = cls.methods.clone()
+    let clinit_stmts: Vec<JStmt> = []
+    let val_elems: Vec<JExpr> = []
+
+    let ordinal: i64 = 0
+    for ec in cls.enum_constants {
+        if !has_field(fields, ec.name) {
+            fields.push(make_field(
+                ec.name,
+                cls_ty,
+                MOD_PUBLIC | MOD_STATIC | MOD_FINAL | MOD_ENUM,
+            ))
+        }
+        let ctor_args: Vec<JExpr> = [
+            JExpr.Lit { val: JConst.CStr(ec.name.clone()) },
+            JExpr.Lit { val: JConst.CInt(ordinal) },
+        ]
+        let param_tys: Vec<JType> = [str_ty.clone(), JType.Int]
+        for a in ec.args {
+            ctor_args.push(a.clone())
+            param_tys.push(expr_type(a))
+        }
+        let ctor_desc = jmethod_desc(param_tys, JType.Void)
+        clinit_stmts.push(JStmt.ExprStmt { expr: JExpr.FieldSet {
+            target: .None,
+            owner: cls.name.clone(),
+            name: ec.name.clone(),
+            ty: cls_ty.clone(),
+            value: JExpr.New { class_name: cls.name.clone(), ctor_desc: ctor_desc, args: ctor_args },
+        } })
+        val_elems.push(JExpr.FieldGet { target: .None, owner: cls.name.clone(), name: ec.name.clone(), ty: cls_ty.clone() })
+        ordinal = ordinal + 1
+    }
+
+    if !has_field(fields, "$$VALUES") {
+        fields.push(make_field(
+            "$$VALUES",
+            arr_ty,
+            MOD_PRIVATE | MOD_STATIC | MOD_FINAL | MOD_SYNTHETIC,
+        ))
+    }
+    clinit_stmts.push(JStmt.ExprStmt { expr: JExpr.FieldSet {
+        target: .None,
+        owner: cls.name.clone(),
+        name: "$$VALUES",
+        ty: arr_ty.clone(),
+        value: JExpr.NewArray { elem_ty: cls_ty.clone(), size: .None, elements: val_elems },
+    } })
+
+    if !has_method(methods, "<init>") {
+        let super_call = JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(JExpr.Super { owner: "java/lang/Enum" }),
+            owner: "java/lang/Enum",
+            name: "<init>",
+            desc: "(Ljava/lang/String;I)V",
+            args: [JExpr.Var { name: "$$name", ty: str_ty.clone() }, JExpr.Var { name: "$$ordinal", ty: JType.Int }],
+            ret_ty: JType.Void,
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } }
+        methods.push(make_method(
+            "<init>",
+            MOD_PRIVATE,
+            [jparam("$$name", str_ty), jparam("$$ordinal", JType.Int)],
+            JType.Void,
+            .Some([super_call]),
+        ))
+    }
+
+    if !has_method(methods, "values") {
+        let clone_call = JExpr.Cast {
+            target_ty: arr_ty.clone(),
+            expr: JExpr.Call {
+                target: .Some(JExpr.FieldGet { target: .None, owner: cls.name.clone(), name: "$$VALUES", ty: arr_ty.clone() }),
+                owner: jtype_desc(arr_ty),
+                name: "clone",
+                desc: "()Ljava/lang/Object;",
+                args: [],
+                ret_ty: jref("java/lang/Object"),
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            },
+        }
+        methods.push(make_method(
+            "values",
+            MOD_PUBLIC | MOD_STATIC,
+            [],
+            arr_ty,
+            .Some([JStmt.Return { value: .Some(clone_call) }]),
+        ))
+    }
+
+    if !has_method(methods, "valueOf") {
+        let val_of = JExpr.Cast {
+            target_ty: cls_ty.clone(),
+            expr: JExpr.Call {
+                target: .None,
+                owner: "java/lang/Enum",
+                name: "valueOf",
+                desc: "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;",
+                args: [JExpr.ClassLit { ty: cls_ty.clone() }, JExpr.Var { name: "name", ty: str_ty.clone() }],
+                ret_ty: jref("java/lang/Enum"),
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            },
+        }
+        methods.push(make_method(
+            "valueOf",
+            MOD_PUBLIC | MOD_STATIC,
+            [jparam("name", str_ty)],
+            cls_ty,
+            .Some([JStmt.Return { value: .Some(val_of) }]),
+        ))
+    }
+
+    if !has_method(methods, "<clinit>") {
+        methods.push(make_method("<clinit>", MOD_STATIC, [], JType.Void, .Some(clinit_stmts)))
+    }
+
+    JClass {
+        kind: ClassKind.Enum,
+        modifiers: cls.modifiers | MOD_ENUM | MOD_FINAL,
+        name: cls.name.clone(),
+        type_params: cls.type_params.clone(),
+        super_name: "java/lang/Enum",
+        interfaces: cls.interfaces.clone(),
+        annotations: cls.annotations.clone(),
+        fields: fields,
+        methods: methods,
+        inner_classes: cls.inner_classes.clone(),
+        permitted_subclasses: cls.permitted_subclasses.clone(),
+        record_components: cls.record_components.clone(),
+        enum_constants: cls.enum_constants.clone(),
+    }
+}
+
+// ============================================================================
+// 2. Record Desugaring
+// ============================================================================
+
+pub fn desugar_record(cls: JClass) -> JClass {
+    match cls.kind {
+        ClassKind.Record => {},
+        _ => return cls.clone(),
+    }
+
+    let cls_ty = jref(cls.name)
+    let cls_desc = jtype_desc(cls_ty)
+    let obj_ty = jref("java/lang/Object")
+    let str_ty = jref("java/lang/String")
+
+    let fields = cls.fields.clone()
+    let methods = cls.methods.clone()
+    let ctor_params: Vec<JParam> = []
+    let ctor_body: Vec<JStmt> = [
+        JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(JExpr.Super { owner: "java/lang/Record" }),
+            owner: "java/lang/Record",
+            name: "<init>",
+            desc: "()V",
+            args: [],
+            ret_ty: JType.Void,
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } },
+    ]
+    let comp_names = ""
+    let bsm_getters: Vec<str> = []
+
+    for rc in cls.record_components {
+        if !has_field(fields, rc.name) {
+            fields.push(make_field(rc.name, rc.ty, MOD_PRIVATE | MOD_FINAL))
+        }
+        ctor_params.push(jparam(rc.name, rc.ty))
+        ctor_body.push(JStmt.ExprStmt { expr: JExpr.FieldSet {
+            target: .Some(JExpr.This { owner: cls.name.clone() }),
+            owner: cls.name.clone(),
+            name: rc.name.clone(),
+            ty: rc.ty.clone(),
+            value: JExpr.Var { name: rc.name.clone(), ty: rc.ty.clone() },
+        } })
+
+        if !has_method(methods, rc.name) {
+            methods.push(make_method(
+                rc.name,
+                MOD_PUBLIC,
+                [],
+                rc.ty,
+                .Some([JStmt.Return { value: .Some(JExpr.FieldGet {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: rc.name.clone(),
+                    ty: rc.ty.clone(),
+                }) }]),
+            ))
+        }
+
+        if comp_names != "" {
+            comp_names = "${comp_names};"
+        }
+        comp_names = "${comp_names}${rc.name}"
+        let rcd = jtype_desc(rc.ty)
+        bsm_getters.push("GETFIELD:${cls.name}.${rc.name}:${rcd}")
+    }
+
+    if !has_method(methods, "<init>") {
+        methods.push(make_method("<init>", MOD_PUBLIC, ctor_params, JType.Void, .Some(ctor_body)))
+    }
+
+    let bsm_owner = "java/lang/runtime/ObjectMethods"
+    let bsm_name = "bootstrap"
+    let bsm_desc = "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;"
+    let bsm_args: Vec<str> = [cls.name.clone(), comp_names]
+    for g in bsm_getters {
+        bsm_args.push(g.clone())
+    }
+
+    if !has_method(methods, "equals") {
+        let indy = JExpr.InvokeDynamic {
+            name: "equals",
+            desc: "(${cls_desc}Ljava/lang/Object;)Z",
+            bsm_owner: bsm_owner.clone(),
+            bsm_name: bsm_name.clone(),
+            bsm_desc: bsm_desc.clone(),
+            bsm_args: bsm_args.clone(),
+            args: [JExpr.This { owner: cls.name.clone() }, JExpr.Var { name: "other", ty: obj_ty.clone() }],
+            ret_ty: JType.Bool,
+        }
+        methods.push(make_method(
+            "equals",
+            MOD_PUBLIC | MOD_FINAL,
+            [jparam("other", obj_ty)],
+            JType.Bool,
+            .Some([JStmt.Return { value: .Some(indy) }]),
+        ))
+    }
+
+    if !has_method(methods, "hashCode") {
+        let indy = JExpr.InvokeDynamic {
+            name: "hashCode",
+            desc: "(${cls_desc})I",
+            bsm_owner: bsm_owner.clone(),
+            bsm_name: bsm_name.clone(),
+            bsm_desc: bsm_desc.clone(),
+            bsm_args: bsm_args.clone(),
+            args: [JExpr.This { owner: cls.name.clone() }],
+            ret_ty: JType.Int,
+        }
+        methods.push(make_method(
+            "hashCode",
+            MOD_PUBLIC | MOD_FINAL,
+            [],
+            JType.Int,
+            .Some([JStmt.Return { value: .Some(indy) }]),
+        ))
+    }
+
+    if !has_method(methods, "toString") {
+        let indy = JExpr.InvokeDynamic {
+            name: "toString",
+            desc: "(${cls_desc})Ljava/lang/String;",
+            bsm_owner: bsm_owner.clone(),
+            bsm_name: bsm_name.clone(),
+            bsm_desc: bsm_desc.clone(),
+            bsm_args: bsm_args.clone(),
+            args: [JExpr.This { owner: cls.name.clone() }],
+            ret_ty: str_ty.clone(),
+        }
+        methods.push(make_method(
+            "toString",
+            MOD_PUBLIC | MOD_FINAL,
+            [],
+            str_ty,
+            .Some([JStmt.Return { value: .Some(indy) }]),
+        ))
+    }
+
+    JClass {
+        kind: ClassKind.Record,
+        modifiers: cls.modifiers | MOD_FINAL,
+        name: cls.name.clone(),
+        type_params: cls.type_params.clone(),
+        super_name: "java/lang/Record",
+        interfaces: cls.interfaces.clone(),
+        annotations: cls.annotations.clone(),
+        fields: fields,
+        methods: methods,
+        inner_classes: cls.inner_classes.clone(),
+        permitted_subclasses: cls.permitted_subclasses.clone(),
+        record_components: cls.record_components.clone(),
+        enum_constants: cls.enum_constants.clone(),
+    }
+}
+
+// ============================================================================
+// 3. Inner / Local / Anonymous Class Desugaring
+// ============================================================================
+
+pub fn desugar_inner_classes(cls: JClass) -> JClass {
+    let new_inners: Vec<JClass> = []
+    let outer_methods = cls.methods.clone()
+
+    for inner in cls.inner_classes {
+        let is_non_static = !has_mod(inner.modifiers, MOD_STATIC) &&
+            !has_mod(inner.modifiers, MOD_INTERFACE) &&
+            !has_mod(inner.modifiers, MOD_ENUM)
+
+        if is_non_static {
+            let outer_ty = jref(cls.name)
+            let inner_fields = inner.fields.clone()
+            if !has_field(inner_fields, "this$$0") {
+                inner_fields.push(make_field("this$$0", outer_ty, MOD_FINAL | MOD_SYNTHETIC))
+            }
+
+            let inner_methods: Vec<JMethod> = []
+            let saw_ctor = false
+            for m in inner.methods {
+                if m.name == "<init>" {
+                    saw_ctor = true
+                    let new_params: Vec<JParam> = [jparam("$$outer", outer_ty)]
+                    for p in m.params {
+                        new_params.push(p.clone())
+                    }
+                    let new_body: Vec<JStmt> = [
+                        JStmt.ExprStmt { expr: JExpr.FieldSet {
+                            target: .Some(JExpr.This { owner: inner.name.clone() }),
+                            owner: inner.name.clone(),
+                            name: "this$$0",
+                            ty: outer_ty.clone(),
+                            value: JExpr.Var { name: "$$outer", ty: outer_ty.clone() },
+                        } },
+                    ]
+                    match m.body {
+                        .Some(stmts) => {
+                            for s in stmts {
+                                new_body.push(s.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                    inner_methods.push(JMethod {
+                        name: m.name.clone(),
+                        modifiers: m.modifiers,
+                        type_params: m.type_params.clone(),
+                        params: new_params,
+                        ret_ty: m.ret_ty.clone(),
+                        throws: m.throws.clone(),
+                        annotations: m.annotations.clone(),
+                        body: .Some(new_body),
+                        bridge_for_desc: m.bridge_for_desc.clone(),
+                    })
+                } else {
+                    inner_methods.push(m.clone())
+                }
+            }
+            if !saw_ctor {
+                let init_this0 = JStmt.ExprStmt { expr: JExpr.FieldSet {
+                    target: .Some(JExpr.This { owner: inner.name.clone() }),
+                    owner: inner.name.clone(),
+                    name: "this$$0",
+                    ty: outer_ty.clone(),
+                    value: JExpr.Var { name: "$$outer", ty: outer_ty.clone() },
+                } }
+                inner_methods.push(make_method(
+                    "<init>",
+                    MOD_PUBLIC,
+                    [jparam("$$outer", outer_ty)],
+                    JType.Void,
+                    .Some([init_this0]),
+                ))
+            }
+
+            let acc_idx: i64 = 0
+            for f in cls.fields {
+                if has_mod(f.modifiers, MOD_PRIVATE) {
+                    let acc_num = acc_idx * 100
+                    let acc_name = "access$$${acc_num}"
+                    if !has_method(outer_methods, acc_name) {
+                        let getter_body = JStmt.Return { value: .Some(JExpr.FieldGet {
+                            target: if has_mod(f.modifiers, MOD_STATIC) { .None } else { .Some(JExpr.Var { name: "$$x0", ty: outer_ty.clone() }) },
+                            owner: cls.name.clone(),
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                        }) }
+                        let acc_params: Vec<JParam> = if has_mod(f.modifiers, MOD_STATIC) { [] } else { [jparam("$$x0", outer_ty)] }
+                        outer_methods.push(make_method(
+                            acc_name,
+                            MOD_STATIC | MOD_SYNTHETIC,
+                            acc_params,
+                            f.ty,
+                            .Some([getter_body]),
+                        ))
+                    }
+                    acc_idx = acc_idx + 1
+                }
+            }
+
+            new_inners.push(desugar_class(JClass {
+                kind: inner.kind.clone(),
+                modifiers: inner.modifiers,
+                name: inner.name.clone(),
+                type_params: inner.type_params.clone(),
+                super_name: inner.super_name.clone(),
+                interfaces: inner.interfaces.clone(),
+                annotations: inner.annotations.clone(),
+                fields: inner_fields,
+                methods: inner_methods,
+                inner_classes: inner.inner_classes.clone(),
+                permitted_subclasses: inner.permitted_subclasses.clone(),
+                record_components: inner.record_components.clone(),
+                enum_constants: inner.enum_constants.clone(),
+            }))
+        } else {
+            new_inners.push(desugar_class(inner))
+        }
+    }
+
+    JClass {
+        kind: cls.kind.clone(),
+        modifiers: cls.modifiers,
+        name: cls.name.clone(),
+        type_params: cls.type_params.clone(),
+        super_name: cls.super_name.clone(),
+        interfaces: cls.interfaces.clone(),
+        annotations: cls.annotations.clone(),
+        fields: cls.fields.clone(),
+        methods: outer_methods,
+        inner_classes: new_inners,
+        permitted_subclasses: cls.permitted_subclasses.clone(),
+        record_components: cls.record_components.clone(),
+        enum_constants: cls.enum_constants.clone(),
+    }
+}
+
+// ============================================================================
+// 4. Generic Bridge Method Synthesis
+// ============================================================================
+
+pub fn synthesize_bridges(cls: JClass) -> JClass {
+    let out_methods = cls.methods.clone()
+    for m in cls.methods {
+        match m.bridge_for_desc {
+            .Some(_) => {
+                let call_args: Vec<JExpr> = []
+                let bridge_params: Vec<JParam> = []
+                for p in m.params {
+                    let erased_ty = jtype_erased(p.ty)
+                    bridge_params.push(jparam(p.name, erased_ty))
+                    let var_e = JExpr.Var { name: p.name.clone(), ty: erased_ty.clone() }
+                    if jtype_eq(erased_ty, p.ty) {
+                        call_args.push(var_e)
+                    } else {
+                        call_args.push(JExpr.Cast { target_ty: p.ty.clone(), expr: var_e })
+                    }
+                }
+                let fwd = JExpr.Call {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: m.name.clone(),
+                    desc: method_desc(m),
+                    args: call_args,
+                    ret_ty: m.ret_ty.clone(),
+                    is_interface: false,
+                    is_varargs: false,
+                    varargs_elem_ty: .None,
+                }
+                let body_stmt = match m.ret_ty {
+                    JType.Void => JStmt.ExprStmt { expr: fwd },
+                    _ => JStmt.Return { value: .Some(fwd) },
+                }
+                out_methods.push(make_method(
+                    m.name,
+                    (m.modifiers | MOD_BRIDGE | MOD_SYNTHETIC),
+                    bridge_params,
+                    jtype_erased(m.ret_ty),
+                    .Some([body_stmt]),
+                ))
+            },
+            .None => {},
+        }
+    }
+    JClass {
+        kind: cls.kind.clone(),
+        modifiers: cls.modifiers,
+        name: cls.name.clone(),
+        type_params: cls.type_params.clone(),
+        super_name: cls.super_name.clone(),
+        interfaces: cls.interfaces.clone(),
+        annotations: cls.annotations.clone(),
+        fields: cls.fields.clone(),
+        methods: out_methods,
+        inner_classes: cls.inner_classes.clone(),
+        permitted_subclasses: cls.permitted_subclasses.clone(),
+        record_components: cls.record_components.clone(),
+        enum_constants: cls.enum_constants.clone(),
+    }
+}
+
+// ============================================================================
+// 5. Expression & Statement Desugaring
+// ============================================================================
+
+fn flatten_concat(e: JExpr, mut out: Vec<JExpr>) {
+    match e {
+        JExpr.BinOp { op: JBinOp.Add, lhs, rhs, ty } => {
+            if jtype_is_string(ty) {
+                flatten_concat(lhs, mut out)
+                flatten_concat(rhs, mut out)
+            } else {
+                out.push(e.clone())
+            }
+        },
+        JExpr.StringConcat { parts } => {
+            for p in parts {
+                flatten_concat(p, mut out)
+            }
+        },
+        other => out.push(other.clone()),
+    }
+}
+
+fn lower_string_concat(parts: Vec<JExpr>, mut ctx: DesugarCtx) -> JExpr {
+    let recipe = ""
+    let dyn_args: Vec<JExpr> = []
+    let arg_tys: Vec<JType> = []
+
+    for p in parts {
+        let lp = desugar_expr(p, mut ctx)
+        match lp {
+            JExpr.Lit { val: JConst.CStr(s) } => {
+                recipe = "${recipe}${s}"
+            },
+            other => {
+                recipe = "${recipe}\u{0001}"
+                arg_tys.push(expr_type(other))
+                dyn_args.push(other.clone())
+            },
+        }
+    }
+
+    if dyn_args.is_empty() {
+        return JExpr.Lit { val: JConst.CStr(recipe) }
+    }
+
+    JExpr.InvokeDynamic {
+        name: "makeConcatWithConstants",
+        desc: jmethod_desc(arg_tys, jref("java/lang/String")),
+        bsm_owner: "java/lang/invoke/StringConcatFactory",
+        bsm_name: "makeConcatWithConstants",
+        bsm_desc: "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        bsm_args: [recipe],
+        args: dyn_args,
+        ret_ty: jref("java/lang/String"),
+    }
+}
+
+fn desugar_expr(expr: JExpr, mut ctx: DesugarCtx) -> JExpr {
+    match expr {
+        JExpr.Box { expr: inner, prim_ty } => {
+            let di = desugar_expr(inner, mut ctx)
+            let box_owner = boxed_internal_name(prim_ty)
+            let box_ty = jref(box_owner)
+            let pd = jtype_desc(prim_ty)
+            let bd = jtype_desc(box_ty)
+            JExpr.Call {
+                target: .None,
+                owner: box_owner,
+                name: "valueOf",
+                desc: "(${pd})${bd}",
+                args: [di],
+                ret_ty: box_ty,
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            }
+        },
+        JExpr.Unbox { expr: inner, prim_ty } => {
+            let di = desugar_expr(inner, mut ctx)
+            let box_owner = boxed_internal_name(prim_ty)
+            let pd = jtype_desc(prim_ty)
+            JExpr.Call {
+                target: .Some(di),
+                owner: box_owner,
+                name: unbox_method_name(prim_ty),
+                desc: "()${pd}",
+                args: [],
+                ret_ty: prim_ty.clone(),
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            }
+        },
+        JExpr.StringConcat { parts } => lower_string_concat(parts, mut ctx),
+        JExpr.BinOp { op, lhs, rhs, ty } => {
+            match op {
+                JBinOp.Add => {
+                    if jtype_is_string(ty) {
+                        let parts: Vec<JExpr> = []
+                        flatten_concat(lhs, mut parts)
+                        flatten_concat(rhs, mut parts)
+                        return lower_string_concat(parts, mut ctx)
+                    }
+                },
+                _ => {},
+            }
+            JExpr.BinOp { op: op.clone(), lhs: desugar_expr(lhs, mut ctx), rhs: desugar_expr(rhs, mut ctx), ty: ty.clone() }
+        },
+        JExpr.UnOp { op, operand, ty } => {
+            JExpr.UnOp { op: op.clone(), operand: desugar_expr(operand, mut ctx), ty: ty.clone() }
+        },
+        JExpr.Ternary { cond, then_expr, else_expr, ty } => {
+            JExpr.Ternary { cond: desugar_expr(cond, mut ctx), then_expr: desugar_expr(then_expr, mut ctx), else_expr: desugar_expr(else_expr, mut ctx), ty: ty.clone() }
+        },
+        JExpr.FieldGet { target, owner, name, ty } => {
+            let dt: Option<JExpr> = match target { .Some(t) => .Some(desugar_expr(t, mut ctx)), .None => .None }
+            JExpr.FieldGet { target: dt, owner: owner.clone(), name: name.clone(), ty: ty.clone() }
+        },
+        JExpr.FieldSet { target, owner, name, ty, value } => {
+            let dt: Option<JExpr> = match target { .Some(t) => .Some(desugar_expr(t, mut ctx)), .None => .None }
+            JExpr.FieldSet { target: dt, owner: owner.clone(), name: name.clone(), ty: ty.clone(), value: desugar_expr(value, mut ctx) }
+        },
+        JExpr.Assign { target, value } => {
+            JExpr.Assign { target: desugar_expr(target, mut ctx), value: desugar_expr(value, mut ctx) }
+        },
+        JExpr.Call { target, owner, name, desc, args, ret_ty, is_interface, is_varargs, varargs_elem_ty } => {
+            let dt: Option<JExpr> = match target { .Some(t) => .Some(desugar_expr(t, mut ctx)), .None => .None }
+            let dargs: Vec<JExpr> = []
+            for a in args {
+                dargs.push(desugar_expr(a, mut ctx))
+            }
+            if is_varargs {
+                let elem_ty = match varargs_elem_ty {
+                    .Some(et) => et.clone(),
+                    .None => jref("java/lang/Object"),
+                }
+                let packed = JExpr.NewArray { elem_ty: elem_ty, size: .None, elements: dargs }
+                JExpr.Call {
+                    target: dt,
+                    owner: owner.clone(),
+                    name: name.clone(),
+                    desc: desc.clone(),
+                    args: [packed],
+                    ret_ty: ret_ty.clone(),
+                    is_interface: is_interface,
+                    is_varargs: false,
+                    varargs_elem_ty: .None,
+                }
+            } else {
+                JExpr.Call {
+                    target: dt,
+                    owner: owner.clone(),
+                    name: name.clone(),
+                    desc: desc.clone(),
+                    args: dargs,
+                    ret_ty: ret_ty.clone(),
+                    is_interface: is_interface,
+                    is_varargs: false,
+                    varargs_elem_ty: .None,
+                }
+            }
+        },
+        JExpr.New { class_name, ctor_desc, args } => {
+            let dargs: Vec<JExpr> = []
+            for a in args {
+                dargs.push(desugar_expr(a, mut ctx))
+            }
+            JExpr.New { class_name: class_name.clone(), ctor_desc: ctor_desc.clone(), args: dargs }
+        },
+        JExpr.NewArray { elem_ty, size, elements } => {
+            let ds: Option<JExpr> = match size { .Some(s) => .Some(desugar_expr(s, mut ctx)), .None => .None }
+            let delems: Vec<JExpr> = []
+            for e in elements {
+                delems.push(desugar_expr(e, mut ctx))
+            }
+            JExpr.NewArray { elem_ty: elem_ty.clone(), size: ds, elements: delems }
+        },
+        JExpr.ArrayGet { array, index, elem_ty } => {
+            JExpr.ArrayGet { array: desugar_expr(array, mut ctx), index: desugar_expr(index, mut ctx), elem_ty: elem_ty.clone() }
+        },
+        JExpr.ArraySet { array, index, value, elem_ty } => {
+            JExpr.ArraySet { array: desugar_expr(array, mut ctx), index: desugar_expr(index, mut ctx), value: desugar_expr(value, mut ctx), elem_ty: elem_ty.clone() }
+        },
+        JExpr.ArrayLen { array } => JExpr.ArrayLen { array: desugar_expr(array, mut ctx) },
+        JExpr.Cast { target_ty, expr: inner } => JExpr.Cast { target_ty: target_ty.clone(), expr: desugar_expr(inner, mut ctx) },
+        JExpr.InstanceOf { expr: inner, target_ty, pattern_var } => {
+            JExpr.InstanceOf { expr: desugar_expr(inner, mut ctx), target_ty: target_ty.clone(), pattern_var: pattern_var.clone() }
+        },
+        JExpr.Lambda { params, body, sam_owner, sam_name, sam_desc, instantiated_desc, captures, is_serializable } => {
+            let idx = ctx.lambda_counter
+            ctx.lambda_counter = ctx.lambda_counter + 1
+            let synth_name = "lambda$$${ctx.method_name}$$${idx}"
+
+            let all_params: Vec<JParam> = []
+            let cap_args: Vec<JExpr> = []
+            let cap_tys: Vec<JType> = []
+            for c in captures {
+                all_params.push(c.clone())
+                cap_args.push(JExpr.Var { name: c.name.clone(), ty: c.ty.clone() })
+                cap_tys.push(c.ty.clone())
+            }
+            for p in params {
+                all_params.push(p.clone())
+            }
+
+            let lowered_body = desugar_stmts(body, mut ctx)
+            let synth_method = make_method(
+                synth_name,
+                MOD_PRIVATE | MOD_STATIC | MOD_SYNTHETIC,
+                all_params,
+                jref("java/lang/Object"),
+                .Some(lowered_body),
+            )
+            let synth_desc = method_desc(synth_method)
+            ctx.synth_methods.push(synth_method)
+
+            let bsm_name = if is_serializable { "altMetafactory" } else { "metafactory" }
+            let bsm_desc = if is_serializable {
+                "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+            } else {
+                "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"
+            }
+
+            JExpr.InvokeDynamic {
+                name: sam_name.clone(),
+                desc: jmethod_desc(cap_tys, jref(sam_owner)),
+                bsm_owner: "java/lang/invoke/LambdaMetafactory",
+                bsm_name: bsm_name,
+                bsm_desc: bsm_desc,
+                bsm_args: [sam_desc.clone(), "INVOKESTATIC:${ctx.owner}.${synth_name}:${synth_desc}", instantiated_desc.clone()],
+                args: cap_args,
+                ret_ty: jref(sam_owner),
+            }
+        },
+        JExpr.MethodRef { target, owner, name, desc, sam_owner, sam_name, sam_desc, is_static } => {
+            let indy_args: Vec<JExpr> = []
+            let indy_param_tys: Vec<JType> = []
+            match target {
+                .Some(t) => {
+                    let dt = desugar_expr(t, mut ctx)
+                    indy_param_tys.push(expr_type(dt))
+                    indy_args.push(dt)
+                },
+                .None => {},
+            }
+            let handle_kind = if is_static { "INVOKESTATIC" } else { "INVOKEVIRTUAL" }
+            JExpr.InvokeDynamic {
+                name: sam_name.clone(),
+                desc: jmethod_desc(indy_param_tys, jref(sam_owner)),
+                bsm_owner: "java/lang/invoke/LambdaMetafactory",
+                bsm_name: "metafactory",
+                bsm_desc: "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                bsm_args: [sam_desc.clone(), "${handle_kind}:${owner}.${name}:${desc}", desc.clone()],
+                args: indy_args,
+                ret_ty: jref(sam_owner),
+            }
+        },
+        JExpr.SwitchExpr { selector, cases, ty } => {
+            let dsel = desugar_expr(selector, mut ctx)
+            let acc: JExpr = JExpr.Lit { val: JConst.CNull }
+            for c in cases {
+                if c.is_default {
+                    match c.expr {
+                        .Some(e) => { acc = desugar_expr(e, mut ctx) },
+                        .None => {},
+                    }
+                }
+            }
+            let i: i64 = cases.len().to_i64() - 1
+            while i >= 0 {
+                let c = cases[i.to_u64()]
+                if !c.is_default {
+                    let branch_val = match c.expr {
+                        .Some(e) => desugar_expr(e, mut ctx),
+                        .None => JExpr.Lit { val: JConst.CNull },
+                    }
+                    let cond = match c.pattern_ty {
+                        .Some(pty) => {
+                            let inst = JExpr.InstanceOf { expr: dsel.clone(), target_ty: pty.clone(), pattern_var: c.pattern_var.clone() }
+                            match c.guard {
+                                .Some(g) => JExpr.BinOp { op: JBinOp.And, lhs: inst, rhs: desugar_expr(g, mut ctx), ty: JType.Bool },
+                                .None => inst,
+                            }
+                        },
+                        .None => {
+                            if !c.labels.is_empty() {
+                                JExpr.BinOp { op: JBinOp.Eq, lhs: dsel.clone(), rhs: desugar_expr(c.labels[0], mut ctx), ty: JType.Bool }
+                            } else {
+                                JExpr.Lit { val: JConst.CBool(false) }
+                            }
+                        },
+                    }
+                    acc = JExpr.Ternary { cond: cond, then_expr: branch_val, else_expr: acc, ty: ty.clone() }
+                }
+                i = i - 1
+            }
+            acc
+        },
+        other => other.clone(),
+    }
+}
+
+fn desugar_enhanced_for(var_name: str, var_ty: JType, iterable: JExpr, iterable_ty: JType, body: JStmt, mut ctx: DesugarCtx) -> JStmt {
+    let tid = ctx.temp_counter
+    ctx.temp_counter = ctx.temp_counter + 1
+    let d_iter = desugar_expr(iterable, mut ctx)
+    let d_body = desugar_stmt(body, mut ctx)
+
+    match iterable_ty {
+        JType.Array { elem: elem_ty } => {
+            let arr_name = "$$arr$$${tid}"
+            let idx_name = "$$i$$${tid}"
+            let arr_var = JExpr.Var { name: arr_name.clone(), ty: iterable_ty.clone() }
+            let idx_var = JExpr.Var { name: idx_name.clone(), ty: JType.Int }
+
+            let init_arr = JStmt.LocalVar { name: arr_name, ty: iterable_ty.clone(), init: .Some(d_iter), is_final: true, annotations: [] }
+            let init_idx = JStmt.LocalVar { name: idx_name, ty: JType.Int, init: .Some(JExpr.Lit { val: JConst.CInt(0) }), is_final: false, annotations: [] }
+            let cond = JExpr.BinOp { op: JBinOp.Lt, lhs: idx_var.clone(), rhs: JExpr.ArrayLen { array: arr_var.clone() }, ty: JType.Bool }
+            let step = JExpr.Assign {
+                target: idx_var.clone(),
+                value: JExpr.BinOp { op: JBinOp.Add, lhs: idx_var.clone(), rhs: JExpr.Lit { val: JConst.CInt(1) }, ty: JType.Int },
+            }
+            let bind_elem = JStmt.LocalVar {
+                name: var_name.clone(),
+                ty: var_ty.clone(),
+                init: .Some(JExpr.ArrayGet { array: arr_var, index: idx_var, elem_ty: elem_ty.clone() }),
+                is_final: false,
+                annotations: [],
+            }
+            JStmt.For {
+                init: [init_arr, init_idx],
+                cond: .Some(cond),
+                update: [step],
+                body: JStmt.Block { stmts: [bind_elem, d_body] },
+            }
+        },
+        _ => {
+            let it_name = "$$it$$${tid}"
+            let it_ty = jref("java/util/Iterator")
+            let it_var = JExpr.Var { name: it_name.clone(), ty: it_ty.clone() }
+
+            let init_it = JStmt.LocalVar {
+                name: it_name,
+                ty: it_ty.clone(),
+                init: .Some(JExpr.Call {
+                    target: .Some(d_iter),
+                    owner: "java/lang/Iterable",
+                    name: "iterator",
+                    desc: "()Ljava/util/Iterator;",
+                    args: [],
+                    ret_ty: it_ty,
+                    is_interface: true,
+                    is_varargs: false,
+                    varargs_elem_ty: .None,
+                }),
+                is_final: false,
+                annotations: [],
+            }
+            let has_next = JExpr.Call {
+                target: .Some(it_var.clone()),
+                owner: "java/util/Iterator",
+                name: "hasNext",
+                desc: "()Z",
+                args: [],
+                ret_ty: JType.Bool,
+                is_interface: true,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            }
+            let next_val = JExpr.Cast {
+                target_ty: var_ty.clone(),
+                expr: JExpr.Call {
+                    target: .Some(it_var),
+                    owner: "java/util/Iterator",
+                    name: "next",
+                    desc: "()Ljava/lang/Object;",
+                    args: [],
+                    ret_ty: jref("java/lang/Object"),
+                    is_interface: true,
+                    is_varargs: false,
+                    varargs_elem_ty: .None,
+                },
+            }
+            let bind_var = JStmt.LocalVar { name: var_name.clone(), ty: var_ty.clone(), init: .Some(next_val), is_final: false, annotations: [] }
+            JStmt.Block { stmts: [
+                init_it,
+                JStmt.While { cond: has_next, body: JStmt.Block { stmts: [bind_var, d_body] } },
+            ] }
+        },
+    }
+}
+
+fn desugar_twr(resources: Vec<JResource>, body: Vec<JStmt>, catches: Vec<JCatchClause>, finally_body: Option<Vec<JStmt>>, mut ctx: DesugarCtx) -> JStmt {
+    let throwable_ty = jref("java/lang/Throwable")
+    let inner_stmts = desugar_stmts(body, mut ctx)
+
+    let i: i64 = resources.len().to_i64() - 1
+    while i >= 0 {
+        let res = resources[i.to_u64()]
+        let tid = ctx.temp_counter
+        ctx.temp_counter = ctx.temp_counter + 1
+        let primary_name = "$$primaryExc$$${tid}"
+        let sup_name = "$$suppressed$$${tid}"
+        let res_var = JExpr.Var { name: res.name.clone(), ty: res.ty.clone() }
+        let primary_var = JExpr.Var { name: primary_name.clone(), ty: throwable_ty.clone() }
+
+        let close_call = JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(res_var),
+            owner: "java/lang/AutoCloseable",
+            name: "close",
+            desc: "()V",
+            args: [],
+            ret_ty: JType.Void,
+            is_interface: true,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } }
+        let add_sup = JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(primary_var.clone()),
+            owner: "java/lang/Throwable",
+            name: "addSuppressed",
+            desc: "(Ljava/lang/Throwable;)V",
+            args: [JExpr.Var { name: sup_name.clone(), ty: throwable_ty.clone() }],
+            ret_ty: JType.Void,
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } }
+        let safe_close = JStmt.Try {
+            body: [close_call.clone()],
+            catches: [JCatchClause {
+                var_name: sup_name,
+                catch_types: ["java/lang/Throwable"],
+                body: [add_sup],
+            }],
+            finally_body: .None,
+        }
+        let catch_primary = JCatchClause {
+            var_name: primary_name,
+            catch_types: ["java/lang/Throwable"],
+            body: [safe_close, JStmt.Throw { expr: primary_var }],
+        }
+        let res_decl = JStmt.LocalVar {
+            name: res.name.clone(),
+            ty: res.ty.clone(),
+            init: .Some(desugar_expr(res.init, mut ctx)),
+            is_final: true,
+            annotations: [],
+        }
+        let try_res = JStmt.Try {
+            body: inner_stmts,
+            catches: [catch_primary],
+            finally_body: .Some([close_call]),
+        }
+        inner_stmts = [res_decl, try_res]
+        i = i - 1
+    }
+
+    if !catches.is_empty() || finally_body.is_some() {
+        let dcatches: Vec<JCatchClause> = []
+        for c in catches {
+            dcatches.push(JCatchClause {
+                var_name: c.var_name.clone(),
+                catch_types: c.catch_types.clone(),
+                body: desugar_stmts(c.body, mut ctx),
+            })
+        }
+        let dfin: Option<Vec<JStmt>> = match finally_body {
+            .Some(fb) => .Some(desugar_stmts(fb, mut ctx)),
+            .None => .None,
+        }
+        JStmt.Try { body: inner_stmts, catches: dcatches, finally_body: dfin }
+    } else {
+        JStmt.Block { stmts: inner_stmts }
+    }
+}
+
+fn desugar_stmt(stmt: JStmt, mut ctx: DesugarCtx) -> JStmt {
+    match stmt {
+        JStmt.Block { stmts } => JStmt.Block { stmts: desugar_stmts(stmts, mut ctx) },
+        JStmt.LocalVar { name, ty, init, is_final, annotations } => {
+            let di: Option<JExpr> = match init { .Some(e) => .Some(desugar_expr(e, mut ctx)), .None => .None }
+            JStmt.LocalVar { name: name.clone(), ty: ty.clone(), init: di, is_final: is_final, annotations: annotations.clone() }
+        },
+        JStmt.ExprStmt { expr } => JStmt.ExprStmt { expr: desugar_expr(expr, mut ctx) },
+        JStmt.Return { value } => {
+            let dv: Option<JExpr> = match value { .Some(e) => .Some(desugar_expr(e, mut ctx)), .None => .None }
+            JStmt.Return { value: dv }
+        },
+        JStmt.If { cond, then_branch, else_branch } => {
+            let de: Option<JStmt> = match else_branch { .Some(el) => .Some(desugar_stmt(el, mut ctx)), .None => .None }
+            JStmt.If { cond: desugar_expr(cond, mut ctx), then_branch: desugar_stmt(then_branch, mut ctx), else_branch: de }
+        },
+        JStmt.While { cond, body } => JStmt.While { cond: desugar_expr(cond, mut ctx), body: desugar_stmt(body, mut ctx) },
+        JStmt.For { init, cond, update, body } => {
+            let di = desugar_stmts(init, mut ctx)
+            let dc: Option<JExpr> = match cond { .Some(c) => .Some(desugar_expr(c, mut ctx)), .None => .None }
+            let du: Vec<JExpr> = []
+            for u in update {
+                du.push(desugar_expr(u, mut ctx))
+            }
+            JStmt.For { init: di, cond: dc, update: du, body: desugar_stmt(body, mut ctx) }
+        },
+        JStmt.EnhancedFor { var_name, var_ty, iterable, iterable_ty, body } => {
+            desugar_enhanced_for(var_name, var_ty, iterable, iterable_ty, body, mut ctx)
+        },
+        JStmt.TryWithResources { resources, body, catches, finally_body } => {
+            desugar_twr(resources, body, catches, finally_body, mut ctx)
+        },
+        JStmt.Try { body, catches, finally_body } => {
+            let dcatches: Vec<JCatchClause> = []
+            for c in catches {
+                dcatches.push(JCatchClause {
+                    var_name: c.var_name.clone(),
+                    catch_types: c.catch_types.clone(),
+                    body: desugar_stmts(c.body, mut ctx),
+                })
+            }
+            let dfin: Option<Vec<JStmt>> = match finally_body { .Some(fb) => .Some(desugar_stmts(fb, mut ctx)), .None => .None }
+            JStmt.Try { body: desugar_stmts(body, mut ctx), catches: dcatches, finally_body: dfin }
+        },
+        JStmt.SwitchStmt { selector, cases } => {
+            let dsel = desugar_expr(selector, mut ctx)
+            let dcases: Vec<JSwitchCase> = []
+            for c in cases {
+                let dlabels: Vec<JExpr> = []
+                for l in c.labels {
+                    dlabels.push(desugar_expr(l, mut ctx))
+                }
+                let dguard: Option<JExpr> = match c.guard { .Some(g) => .Some(desugar_expr(g, mut ctx)), .None => .None }
+                let dexpr: Option<JExpr> = match c.expr { .Some(e) => .Some(desugar_expr(e, mut ctx)), .None => .None }
+                dcases.push(JSwitchCase {
+                    labels: dlabels,
+                    pattern_ty: c.pattern_ty.clone(),
+                    pattern_var: c.pattern_var.clone(),
+                    guard: dguard,
+                    body: desugar_stmts(c.body, mut ctx),
+                    expr: dexpr,
+                    is_default: c.is_default,
+                })
+            }
+            JStmt.SwitchStmt { selector: dsel, cases: dcases }
+        },
+        JStmt.Throw { expr } => JStmt.Throw { expr: desugar_expr(expr, mut ctx) },
+        JStmt.Assert { cond, msg } => {
+            ctx.needs_assertions_field = true
+            let disabled = JExpr.FieldGet { target: .None, owner: ctx.owner.clone(), name: "$$assertionsDisabled", ty: JType.Bool }
+            let not_disabled = JExpr.UnOp { op: JUnOp.Not, operand: disabled, ty: JType.Bool }
+            let not_cond = JExpr.UnOp { op: JUnOp.Not, operand: desugar_expr(cond, mut ctx), ty: JType.Bool }
+            let check = JExpr.BinOp { op: JBinOp.And, lhs: not_disabled, rhs: not_cond, ty: JType.Bool }
+            let err_new = match msg {
+                .Some(m) => JExpr.New { class_name: "java/lang/AssertionError", ctor_desc: "(Ljava/lang/Object;)V", args: [desugar_expr(m, mut ctx)] },
+                .None => JExpr.New { class_name: "java/lang/AssertionError", ctor_desc: "()V", args: [] },
+            }
+            JStmt.If { cond: check, then_branch: JStmt.Throw { expr: err_new }, else_branch: .None }
+        },
+        JStmt.Sync { lock, body } => JStmt.Sync { lock: desugar_expr(lock, mut ctx), body: desugar_stmts(body, mut ctx) },
+        other => other.clone(),
+    }
+}
+
+fn desugar_stmts(stmts: Vec<JStmt>, mut ctx: DesugarCtx) -> Vec<JStmt> {
+    let out: Vec<JStmt> = []
+    for s in stmts {
+        out.push(desugar_stmt(s, mut ctx))
+    }
+    out
+}
+
+// ============================================================================
+// Top-Level Desugaring Entry Points
+// ============================================================================
+
+pub fn desugar_class(cls: JClass) -> JClass {
+    let c1 = fold_class_constants(cls)
+    let c2 = desugar_enum(c1)
+    let c3 = desugar_record(c2)
+    let c4 = desugar_inner_classes(c3)
+    let c5 = synthesize_bridges(c4)
+
+    let fields = c5.fields.clone()
+    let out_methods: Vec<JMethod> = []
+    let all_synth: Vec<JMethod> = []
+    let needs_assert_field = false
+
+    for m in c5.methods {
+        let ctx = new_ctx(c5.name, m.name)
+        let new_body: Option<Vec<JStmt>> = match m.body {
+            .Some(stmts) => .Some(desugar_stmts(stmts, mut ctx)),
+            .None => .None,
+        }
+        if ctx.needs_assertions_field {
+            needs_assert_field = true
+        }
+        for sm in ctx.synth_methods {
+            all_synth.push(sm.clone())
+        }
+        out_methods.push(JMethod {
+            name: m.name.clone(),
+            modifiers: m.modifiers,
+            type_params: m.type_params.clone(),
+            params: m.params.clone(),
+            ret_ty: m.ret_ty.clone(),
+            throws: m.throws.clone(),
+            annotations: m.annotations.clone(),
+            body: new_body,
+            bridge_for_desc: m.bridge_for_desc.clone(),
+        })
+    }
+
+    for sm in all_synth {
+        out_methods.push(sm.clone())
+    }
+
+    if needs_assert_field && !has_field(fields, "$$assertionsDisabled") {
+        fields.push(make_field(
+            "$$assertionsDisabled",
+            JType.Bool,
+            MOD_STATIC | MOD_FINAL | MOD_SYNTHETIC,
+        ))
+    }
+
+    JClass {
+        kind: c5.kind.clone(),
+        modifiers: c5.modifiers,
+        name: c5.name.clone(),
+        type_params: c5.type_params.clone(),
+        super_name: c5.super_name.clone(),
+        interfaces: c5.interfaces.clone(),
+        annotations: c5.annotations.clone(),
+        fields: fields,
+        methods: out_methods,
+        inner_classes: c5.inner_classes.clone(),
+        permitted_subclasses: c5.permitted_subclasses.clone(),
+        record_components: c5.record_components.clone(),
+        enum_constants: c5.enum_constants.clone(),
+    }
+}
+
+pub fn desugar_unit(unit: JUnit) -> JUnit {
+    let out: Vec<JClass> = []
+    for c in unit.classes {
+        out.push(desugar_class(c))
+    }
+    JUnit {
+        package_name: unit.package_name.clone(),
+        source_file: unit.source_file.clone(),
+        classes: out,
+    }
+}

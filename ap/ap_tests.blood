@@ -1,0 +1,236 @@
+namespace redeye.ap
+
+test "shm frame round-trip across opcodes" {
+    let payload: Vec<u8> = [1, 2, 3, 4, 255]
+    let encoded = encode_frame(OP_RUN_AP, 42, payload.view_of())
+    let decoded = decode_frame(encoded.view_of()).value()?
+    assert(decoded.magic == SHM_MAGIC)
+    assert(decoded.version == SHM_VERSION)
+    assert(decoded.opcode == OP_RUN_AP)
+    assert(decoded.seq == 42)
+    assert(decoded.payload.len() == 5)
+    assert(decoded.payload[0] == 1)
+    assert(decoded.payload[4] == 255)
+
+    let ping = encode_frame(OP_PING, 7, [])
+    let ping_dec = decode_frame(ping.view_of()).value()?
+    assert(ping_dec.opcode == OP_PING)
+    assert(ping_dec.seq == 7)
+    assert(ping_dec.payload.len() == 0)
+}
+
+test "shm frame rejects corruption" {
+    let payload: Vec<u8> = [10, 20, 30]
+    let bad_magic = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    bad_magic[0] = 0x00
+    assert(decode_frame(bad_magic.view_of()).is_err())
+
+    let bad_version = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    bad_version[5] = 99
+    assert(decode_frame(bad_version.view_of()).is_err())
+
+    let bad_checksum = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    bad_checksum[16] = bad_checksum[16] ^ 0xFF
+    assert(decode_frame(bad_checksum.view_of()).is_err())
+
+    let truncated: Vec<u8> = [0x52, 0x45, 0x44, 0x41]
+    assert(decode_frame(truncated.view_of()).is_err())
+}
+
+test "shm u32 handle table and ap request round-trip" {
+    let handles: Vec<HandleEntry> = Vec.new()
+    handles.push(HandleEntry {
+        handle: 100,
+        kind: HANDLE_TYPE_ELEMENT,
+        name: "com.example.AppComponent",
+        owner_handle: 0,
+    })
+    handles.push(HandleEntry {
+        handle: 101,
+        kind: HANDLE_EXECUTABLE_ELEMENT,
+        name: "provideService",
+        owner_handle: 100,
+    })
+    handles.push(HandleEntry {
+        handle: 102,
+        kind: HANDLE_VARIABLE_ELEMENT,
+        name: "ctx",
+        owner_handle: 101,
+    })
+    handles.push(HandleEntry {
+        handle: 103,
+        kind: HANDLE_DECLARED_TYPE,
+        name: "com.example.Service",
+        owner_handle: 0,
+    })
+
+    let req = ApRequest {
+        processor_cp_key: 0xDEADBEEFCAFEBABE,
+        processor_classes: ["dagger.internal.codegen.ComponentProcessor"],
+        source_paths: ["src/main/java/com/example/AppComponent.java"],
+        options: ["-Adagger.fastInit=enabled"],
+        handles: handles,
+    }
+    let bytes = encode_ap_request(req)
+    let frame = encode_frame(OP_RUN_AP, 9, bytes.view_of())
+    let dec_frame = decode_frame(frame.view_of()).value()?
+    let dec_req = decode_ap_request(dec_frame.payload.view_of()).value()?
+
+    assert(dec_req.processor_cp_key == 0xDEADBEEFCAFEBABE)
+    assert(dec_req.processor_classes.len() == 1)
+    assert(dec_req.processor_classes[0] == "dagger.internal.codegen.ComponentProcessor")
+    assert(dec_req.source_paths.len() == 1)
+    assert(dec_req.options.len() == 1)
+    assert(dec_req.handles.len() == 4)
+    assert(dec_req.handles[0].handle == 100)
+    assert(dec_req.handles[0].kind == HANDLE_TYPE_ELEMENT)
+    assert(dec_req.handles[1].owner_handle == 100)
+    assert(dec_req.handles[3].kind == HANDLE_DECLARED_TYPE)
+}
+
+test "shm handle query and ap response round-trip" {
+    let q = HandleQuery {
+        target_handle: 100,
+        filter_kind: HANDLE_EXECUTABLE_ELEMENT,
+        query_name: "getEnclosedElements",
+    }
+    let q_bytes = encode_handle_query(q)
+    let q_dec = decode_handle_query(q_bytes.view_of()).value()?
+    assert(q_dec.target_handle == 100)
+    assert(q_dec.filter_kind == HANDLE_EXECUTABLE_ELEMENT)
+    assert(q_dec.query_name == "getEnclosedElements")
+
+    let generated: Vec<GeneratedSource> = Vec.new()
+    generated.push(GeneratedSource {
+        path: "com/example/DaggerAppComponent.java",
+        content: "package com.example; public final class DaggerAppComponent {}",
+    })
+    let diagnostics: Vec<ApDiagnostic> = Vec.new()
+    diagnostics.push(ApDiagnostic {
+        severity: DIAG_NOTE,
+        message: "generated DaggerAppComponent",
+        file_path: "AppComponent.java",
+        line: 12,
+        col: 5,
+    })
+    let resp = ApResponse {
+        ok: true,
+        generated: generated,
+        diagnostics: diagnostics,
+    }
+    let r_bytes = encode_ap_response(resp)
+    let r_dec = decode_ap_response(r_bytes.view_of()).value()?
+    assert(r_dec.ok)
+    assert(r_dec.generated.len() == 1)
+    assert(r_dec.generated[0].path == "com/example/DaggerAppComponent.java")
+    assert(r_dec.diagnostics.len() == 1)
+    assert(r_dec.diagnostics[0].line == 12)
+    assert(r_dec.diagnostics[0].col == 5)
+}
+
+test "mmap bridge ring capacity tracking" {
+    let b = mmap_bridge_new(4096)
+    assert(mmap_bridge_used(b) == 0)
+    assert(mmap_bridge_available(b) == 4096)
+}
+
+test "jdk_pool_key deduplicates identical release across Bazel output bases" {
+    let release = "JAVA_VERSION=\"21.0.5\"\nOS_NAME=\"Darwin\"\nOS_ARCH=\"aarch64\"\n"
+    let key1 = jdk_pool_key("/private/var/tmp/_bazel_a/111111/external/remotejdk21_macos_aarch64", release)
+    let key2 = jdk_pool_key("/private/var/tmp/_bazel_b/222222/external/remotejdk21_macos_aarch64", release)
+    assert(key1 == key2)
+
+    let release_jdk17 = "JAVA_VERSION=\"17.0.12\"\nOS_NAME=\"Darwin\"\nOS_ARCH=\"aarch64\"\n"
+    let key17 = jdk_pool_key("/private/var/tmp/_bazel_a/111111/external/remotejdk17_macos_aarch64", release_jdk17)
+    assert(key1 != key17)
+}
+
+test "helper_jvm_flags are JDK 8-25+ safe with full C2 JIT" {
+    let flags = helper_jvm_flags()
+    assert(flags.len() == 4)
+
+    let has_xms = false
+    let has_xmx = false
+    let has_xshare = false
+    let has_headless = false
+
+    for f in flags {
+        if f == "-Xms16m" { has_xms = true }
+        if f == "-Xmx512m" { has_xmx = true }
+        if f == "-Xshare:auto" { has_xshare = true }
+        if f == "-Djava.awt.headless=true" { has_headless = true }
+
+        // Must NOT throttle C2 JIT
+        assert(f != "-XX:TieredStopAtLevel=1")
+        // Must NOT use unguarded JDK-12+ flags that crash Java 8/11
+        assert(f != "-XX:+UseZGC")
+        assert(f != "-XX:SoftMaxHeapSize=256m")
+        assert(f != "-XX:+ZUncommit")
+        // Must NOT use flags removed in JDK 25
+        assert(f != "-XX:+UseConcMarkSweepGC")
+        assert(f != "-XX:+UseBiasedLocking")
+        assert(f != "-XX:MaxPermSize=256m")
+    }
+
+    assert(has_xms)
+    assert(has_xmx)
+    assert(has_xshare)
+    assert(has_headless)
+}
+
+test "warm helper JVM lifecycle policies" {
+    assert(!should_idle_gc(0))
+    assert(!should_idle_gc(14999))
+    assert(should_idle_gc(15000))
+    assert(should_idle_gc(60000))
+
+    assert(!should_idle_exit(15000))
+    assert(!should_idle_exit(179999))
+    assert(should_idle_exit(180000))
+
+    assert(!should_recycle(0, 64))
+    assert(!should_recycle(63, 256))
+    assert(should_recycle(64, 64))
+    assert(should_recycle(1, 257))
+}
+
+test "processor_cp_key stability and invalidation" {
+    let cp1: Vec<(str, u64)> = [
+        ("dagger-compiler.jar", 0x1111222233334444),
+        ("auto-value.jar", 0x5555666677778888),
+    ]
+    let cp2: Vec<(str, u64)> = [
+        ("dagger-compiler.jar", 0x1111222233334444),
+        ("auto-value.jar", 0x5555666677778888),
+    ]
+    let cp_changed_hash: Vec<(str, u64)> = [
+        ("dagger-compiler.jar", 0x1111222233334445),
+        ("auto-value.jar", 0x5555666677778888),
+    ]
+    let cp_extra_jar: Vec<(str, u64)> = [
+        ("dagger-compiler.jar", 0x1111222233334444),
+        ("auto-value.jar", 0x5555666677778888),
+        ("immutables.jar", 0x9999AAAABBBBCCCC),
+    ]
+
+    let k1 = processor_cp_key(cp1.view_of())
+    let k2 = processor_cp_key(cp2.view_of())
+    let k3 = processor_cp_key(cp_changed_hash.view_of())
+    let k4 = processor_cp_key(cp_extra_jar.view_of())
+
+    assert(k1 == k2)
+    assert(k1 != k3)
+    assert(k1 != k4)
+}
+
+test "embedded RedeyeHelper.java contains required JDK 8-25+ primitives" {
+    let src = redeye_helper_java_source()
+    assert(src.len() > 1000)
+    assert(src.contains("MappedByteBuffer"))
+    assert(src.contains("URLClassLoader"))
+    assert(src.contains("System.gc()"))
+    assert(src.contains("System.exit(0)"))
+    assert(src.contains("ToolProvider.getSystemJavaCompiler()"))
+    assert(src.contains("javax.annotation.processing"))
+    assert(src.contains("MemoryPoolMXBean"))
+}

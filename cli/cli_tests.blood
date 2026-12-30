@@ -1,0 +1,258 @@
+namespace redeye
+
+priv fn must_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn must_expand(args: Vec<str>, resolver: fn(str) -> Option<str>) -> Vec<str> {
+    match expand_argfiles_pure(args, resolver) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+test "parse complex javac and Bazel JavaBuilder flags" {
+    let args: Vec<str> = [
+        "-cp", "lib/a.jar:lib/b.jar",
+        "--module-path", "mods/m1.jar:mods/m2.jar",
+        "--release", "21",
+        "-d", "out/classes",
+        "-s", "out/gensrc",
+        "-proc:full",
+        "-processor", "com.example.ProcA,com.example.ProcB",
+        "-processorpath", "ap/a.jar:ap/b.jar",
+        "-Xlint:all,-serial",
+        "-Xplugin:ErrorProne -Xep:NullAway:ERROR",
+        "-g",
+        "-nowarn",
+        "-Werror",
+        "-parameters",
+        "--ijar", "out/lib-hjar.jar",
+        "--jdeps", "out/lib.jdeps",
+        "--output", "out/lib.jar",
+        "--persistent_worker",
+        "--incremental",
+        "src/Main.java",
+        "src/Util.java",
+    ]
+    let opts = must_parse(args)
+    assert opts.classpath.len() == 2
+    assert opts.classpath[0] == "lib/a.jar"
+    assert opts.classpath[1] == "lib/b.jar"
+    assert opts.module_path.len() == 2
+    assert opts.module_path[0] == "mods/m1.jar"
+    assert opts.module_path[1] == "mods/m2.jar"
+    assert opts.release is .Some(21)
+    assert effective_major_version(opts) == 65
+    assert opts.output_dir is .Some("out/classes")
+    assert opts.source_out_dir is .Some("out/gensrc")
+    assert opts.proc_mode is .Full
+    assert opts.processors.len() == 2
+    assert opts.processors[0] == "com.example.ProcA"
+    assert opts.processors[1] == "com.example.ProcB"
+    assert opts.processor_path.len() == 2
+    assert opts.xlint.len() == 2
+    assert opts.xlint[0] == "all"
+    assert opts.xlint[1] == "-serial"
+    assert opts.xplugins.len() == 1
+    assert opts.xplugins[0] == "ErrorProne -Xep:NullAway:ERROR"
+    assert opts.debug_info is .All
+    assert opts.nowarn
+    assert opts.werror
+    assert opts.parameters
+    assert opts.ijar_path is .Some("out/lib-hjar.jar")
+    assert opts.jdeps_path is .Some("out/lib.jdeps")
+    assert opts.output_jar is .Some("out/lib.jar")
+    assert opts.persistent_worker
+    assert opts.incremental
+    assert opts.sources.len() == 2
+    assert opts.sources[0] == "src/Main.java"
+    assert opts.sources[1] == "src/Util.java"
+}
+
+test "release and target version to JVM classfile major version mapping" {
+    assert classfile_major_version(8) is .Some(52)
+    assert classfile_major_version(11) is .Some(55)
+    assert classfile_major_version(17) is .Some(61)
+    assert classfile_major_version(21) is .Some(65)
+    assert classfile_major_version(24) is .Some(68)
+    assert classfile_major_version(25) is .Some(69)
+    assert classfile_major_version(4) is .None
+    assert classfile_major_version(26) is .None
+
+    assert parse_java_version("1.8") is .Some(8)
+    assert parse_java_version("25") is .Some(25)
+    assert parse_java_version("abc") is .None
+
+    let o8 = must_parse(["-source", "1.8", "-target", "1.8", "A.java"])
+    assert effective_major_version(o8) == 52
+
+    let o11 = must_parse(["--release=11", "A.java"])
+    assert effective_major_version(o11) == 55
+
+    let o17 = must_parse(["--release", "17", "A.java"])
+    assert effective_major_version(o17) == 61
+
+    let o24 = must_parse(["--release", "24", "A.java"])
+    assert effective_major_version(o24) == 68
+
+    let o25 = must_parse(["--release", "25", "A.java"])
+    assert effective_major_version(o25) == 69
+}
+
+test "argfile tokenization with spaces, quotes, escapes, and comments" {
+    let content = "# Leading comment\n--release 21\n-d \"out/my classes\"\n-cp 'lib/a b.jar:lib/c.jar'\n# Another comment\nsrc/My\\ File.java\nsrc/App.java\n"
+    let toks = tokenize_argfile(content)
+    assert toks.len() == 8
+    assert toks[0] == "--release"
+    assert toks[1] == "21"
+    assert toks[2] == "-d"
+    assert toks[3] == "out/my classes"
+    assert toks[4] == "-cp"
+    assert toks[5] == "lib/a b.jar:lib/c.jar"
+    assert toks[6] == "src/My File.java"
+    assert toks[7] == "src/App.java"
+}
+
+priv fn mock_argfile_resolver(path: str) -> Option<str> {
+    if path == "outer.params" {
+        return .Some("--release 17\n@inner.params\n\"src/Hello World.java\"\n")
+    }
+    if path == "inner.params" {
+        return .Some("-Werror\n-parameters\n--output=out/app.jar\n")
+    }
+    if path == "cycle.params" {
+        return .Some("@cycle.params\n")
+    }
+    .None
+}
+
+test "argfile recursive expansion and cycle protection" {
+    let expanded = must_expand(["@outer.params", "-nowarn"], mock_argfile_resolver)
+    let opts = must_parse(expanded)
+    assert opts.release is .Some(17)
+    assert opts.werror
+    assert opts.parameters
+    assert opts.nowarn
+    assert opts.output_jar is .Some("out/app.jar")
+    assert opts.sources.len() == 1
+    assert opts.sources[0] == "src/Hello World.java"
+
+    let cycle = expand_argfiles_pure(["@cycle.params"], mock_argfile_resolver)
+    assert cycle is .Err(_)
+
+    let missing = expand_argfiles_pure(["@does_not_exist.params"], mock_argfile_resolver)
+    assert missing is .Err(_)
+}
+
+test "4-tier router: Hottest (pure native, zero JVM)" {
+    let opts = must_parse(["--release", "21", "-d", "out", "Main.java"])
+    let (tier, reason) = choose_tier(opts)
+    assert tier is .Hottest
+    assert reason.contains("zero JVM")
+
+    // -proc:none disables processors and stays on Hottest!
+    let opts_disabled = must_parse([
+        "-proc:none",
+        "-processor", "dagger.internal.codegen.ComponentProcessor",
+        "Main.java",
+    ])
+    let (tier2, _) = choose_tier(opts_disabled)
+    assert tier2 is .Hottest
+}
+
+test "4-tier router: Hot (native Lombok and ErrorProne, zero JVM)" {
+    let lombok_opts = must_parse([
+        "-processor", "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor",
+        "User.java",
+    ])
+    let (t1, r1) = choose_tier(lombok_opts)
+    assert t1 is .Hot
+    assert r1.contains("Lombok")
+    assert r1.contains("zero JVM")
+
+    let ep_opts = must_parse([
+        "-Xplugin:ErrorProne -Xep:MissingOverride:ERROR",
+        "User.java",
+    ])
+    let (t2, r2) = choose_tier(ep_opts)
+    assert t2 is .Hot
+    assert r2.contains("ErrorProne")
+
+    let both_opts = must_parse([
+        "-processor", "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor",
+        "-Xplugin:ErrorProne",
+        "User.java",
+    ])
+    let (t3, r3) = choose_tier(both_opts)
+    assert t3 is .Hot
+    assert r3.contains("Lombok") && r3.contains("ErrorProne")
+}
+
+test "4-tier router: Hotish (Dagger, AutoValue, Immutables, MapStruct, Hilt)" {
+    let dagger_opts = must_parse([
+        "-processor", "dagger.internal.codegen.ComponentProcessor",
+        "AppComponent.java",
+    ])
+    let (t1, r1) = choose_tier(dagger_opts)
+    assert t1 is .Hotish
+    assert r1.contains("mmap")
+
+    let av_opts = must_parse([
+        "-processor", "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor,com.google.auto.value.processor.AutoValueProcessor",
+        "Value.java",
+    ])
+    let (t2, _) = choose_tier(av_opts)
+    assert t2 is .Hotish
+
+    // Non-native processor path with implicit service discovery -> Hotish
+    let pp_opts = must_parse([
+        "-processorpath", "third_party/mapstruct-processor.jar",
+        "Mapper.java",
+    ])
+    let (t3, _) = choose_tier(pp_opts)
+    assert t3 is .Hotish
+}
+
+test "4-tier router: Normal (exotic -Xplugin private-AST plugin)" {
+    let exotic_opts = must_parse([
+        "-Xplugin:CustomJCTreePlugin",
+        "Main.java",
+    ])
+    let (t1, r1) = choose_tier(exotic_opts)
+    assert t1 is .Normal
+    assert r1.contains("CustomJCTreePlugin")
+    assert r1.contains("javac")
+
+    // Exotic plugin overrides even native Lombok / ErrorProne
+    let mixed_opts = must_parse([
+        "-processor", "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor",
+        "-Xplugin:ErrorProne",
+        "-Xplugin:CustomJCTreePlugin --strict",
+        "Main.java",
+    ])
+    let (t2, _) = choose_tier(mixed_opts)
+    assert t2 is .Normal
+}
+
+test "explain-tier formatting and help/version flags" {
+    let opts = must_parse(["--release", "25", "--explain-tier", "Main.java"])
+    assert opts.explain_tier
+    let msg = format_tier_explanation(opts)
+    assert msg.contains("tier=Hottest")
+    assert msg.contains("major=69")
+
+    let v = must_parse(["--version"])
+    assert v.show_version
+    let h = must_parse(["--help"])
+    assert h.show_help
+}

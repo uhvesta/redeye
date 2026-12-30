@@ -1,0 +1,166 @@
+namespace redeye.emit
+
+fn read_be_u16(b: Vec<u8>, off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+fn has_cafebabe(b: Vec<u8>) -> bool {
+    b.len() >= 10 &&
+    b[0] == 0xCA &&
+    b[1] == 0xFE &&
+    b[2] == 0xBA &&
+    b[3] == 0xBE
+}
+
+fn contains_ascii(haystack: Vec<u8>, needle: str) -> bool {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "parse_and_emit_multi_method_class" {
+    let src = "package com.example;\npublic class Calc {\n  private int base;\n  public static int COUNT = 10;\n  public Calc(int b) {\n    this.base = b;\n  }\n  public int add(int a, int b) {\n    return a + b + base;\n  }\n  public int fact(int n) {\n    if (n <= 1) {\n      return 1;\n    } else {\n      return n * fact(n - 1);\n    }\n  }\n  public int sumTo(int n) {\n    int s = 0;\n    for (int i = 0; i < n; i++) {\n      s += i;\n    }\n    int j = 0;\n    while (j < 3) {\n      s = s + 1;\n      j++;\n    }\n    return s;\n  }\n  public String greet(String name) {\n    String msg = \"Hello \" + name;\n    System.out.println(msg);\n    return msg;\n  }\n  public int safeDiv(int a, int b) {\n    try {\n      return a / b;\n    } catch (Exception e) {\n      return 0;\n    }\n  }\n}\n"
+
+    let unit = parse_java(src)
+    assert(unit.package_name == "com.example")
+    assert(unit.types.len() == 1)
+    assert(unit.types[0].name == "Calc")
+    assert(unit.types[0].fields.len() == 2)
+    assert(unit.types[0].constructors.len() == 1)
+    assert(unit.types[0].methods.len() == 5)
+
+    let bytes = emit_class(unit, 65)
+    assert(has_cafebabe(bytes))
+    assert(read_be_u16(bytes, 4) == 0)   // minor
+    assert(read_be_u16(bytes, 6) == 65)  // Java 21 major
+    assert(read_be_u16(bytes, 8) > 20)   // constant pool count
+    assert(contains_ascii(bytes, "com/example/Calc"))
+    assert(contains_ascii(bytes, "Code"))
+    assert(contains_ascii(bytes, "LineNumberTable"))
+    assert(contains_ascii(bytes, "StackMapTable"))
+    assert(contains_ascii(bytes, "java/lang/StringBuilder"))
+    assert(contains_ascii(bytes, "java/io/PrintStream"))
+}
+
+test "emit_header_only_abi_class" {
+    let src = "package com.example;\npublic class Service {\n  public int compute(int x, int y) {\n    int z = x * y + 42;\n    if (z > 100) { return z - 10; }\n    return z;\n  }\n}\n"
+    let unit = parse_java(src)
+    let full = emit_class(unit, 61)
+    let hdr = emit_header_only_class(unit, 61)
+    assert(has_cafebabe(full))
+    assert(has_cafebabe(hdr))
+    assert(read_be_u16(hdr, 6) == 61)
+    assert(hdr.len() < full.len())
+    assert(contains_ascii(hdr, "com/example/Service"))
+    assert(contains_ascii(hdr, "compute"))
+}
+
+test "emit_enum_and_record" {
+    let rec_src = "package com.example;\npublic record Point(int x, int y) {}\n"
+    let rec_unit = parse_java(rec_src)
+    let rec_bytes = emit_class(rec_unit, 65)
+    assert(has_cafebabe(rec_bytes))
+    assert(contains_ascii(rec_bytes, "java/lang/Record"))
+
+    let enum_src = "package com.example;\npublic enum Color { RED, GREEN, BLUE }\n"
+    let enum_unit = parse_java(enum_src)
+    let enum_bytes = emit_class(enum_unit, 65)
+    assert(has_cafebabe(enum_bytes))
+    assert(contains_ascii(enum_bytes, "java/lang/Enum"))
+    assert(contains_ascii(enum_bytes, "RED"))
+}
+
+test "file_abi_hash_ignores_method_bodies" {
+    let v1 = "package p;\npublic class Foo {\n  public int bar(int x) { return x + 1; }\n}\n"
+    let v2 = "package p;\npublic class Foo {\n  public int bar(int x) { int y = x * 2; return y + 99; }\n}\n"
+    let v3 = "package p;\npublic class Foo {\n  public long bar(int x) { return x + 1; }\n}\n"
+
+    let h1 = file_abi_hash(parse_java(v1))
+    let h2 = file_abi_hash(parse_java(v2))
+    let h3 = file_abi_hash(parse_java(v3))
+    assert(h1 == h2)
+    assert(h1 != h3)
+}
+
+test "incremental_target_full_lifecycle" {
+    let target = IncrementalTarget.new()
+
+    let a_v1 = "package app;\npublic class A {\n  public int val() { return 1; }\n}\n"
+    let b_src = "package app;\npublic class B {\n  public int useA(A a) { return a.val() + 1; }\n}\n"
+    let c_src = "package app;\npublic class C {\n  public int id(int x) { return x; }\n}\n"
+    let d_src = "package app;\npublic class D {\n  public int dbl(int x) { return x + x; }\n}\n"
+    let e_src = "package app;\npublic class E {\n  public int zero() { return 0; }\n}\n"
+
+    // 1. Initial compile of 5-file target -> recompiled == 5
+    let files1: Vec<(str, str)> = Vec.new()
+    files1.push(("A.java", a_v1))
+    files1.push(("B.java", b_src.clone()))
+    files1.push(("C.java", c_src.clone()))
+    files1.push(("D.java", d_src.clone()))
+    files1.push(("E.java", e_src.clone()))
+
+    let r1 = target.compile(files1, 65)
+    assert(r1.stats.total_files == 5)
+    assert(r1.stats.recompiled_files == 5)
+    assert(r1.stats.reused_files == 0)
+    assert(r1.stats.body_only_hits == 0)
+    assert(r1.classes.len() == 5)
+    for i in 0..r1.classes.len() {
+        let (_, bytes) = r1.classes[i]
+        assert(has_cafebabe(bytes))
+    }
+
+    // 2. Body-only edit to A.java -> recompiled == 1, reused == 4, body_only_hits == 1
+    let a_v2 = "package app;\npublic class A {\n  public int val() { int t = 40; return t + 2; }\n}\n"
+    let files2: Vec<(str, str)> = Vec.new()
+    files2.push(("A.java", a_v2))
+    files2.push(("B.java", b_src.clone()))
+    files2.push(("C.java", c_src.clone()))
+    files2.push(("D.java", d_src.clone()))
+    files2.push(("E.java", e_src.clone()))
+
+    let r2 = target.compile(files2, 65)
+    assert(r2.stats.total_files == 5)
+    assert(r2.stats.recompiled_files == 1)
+    assert(r2.stats.reused_files == 4)
+    assert(r2.stats.body_only_hits == 1)
+    assert(r2.classes.len() == 5)
+
+    // 3. Signature edit to A.java (referenced by B.java only) -> recompiled == 2, reused == 3
+    let a_v3 = "package app;\npublic class A {\n  public int val(int scale) { return 42 * scale; }\n}\n"
+    let files3: Vec<(str, str)> = Vec.new()
+    files3.push(("A.java", a_v3))
+    files3.push(("B.java", b_src))
+    files3.push(("C.java", c_src))
+    files3.push(("D.java", d_src))
+    files3.push(("E.java", e_src))
+
+    let r3 = target.compile(files3, 65)
+    assert(r3.stats.total_files == 5)
+    assert(r3.stats.recompiled_files == 2)
+    assert(r3.stats.reused_files == 3)
+    assert(r3.stats.body_only_hits == 0)
+    assert(r3.classes.len() == 5)
+
+    // 4. Unchanged rebuild -> recompiled == 0, reused == 5
+    let r4 = target.compile(files3, 65)
+    assert(r4.stats.total_files == 5)
+    assert(r4.stats.recompiled_files == 0)
+    assert(r4.stats.reused_files == 5)
+    assert(r4.stats.body_only_hits == 0)
+    assert(r4.classes.len() == 5)
+}

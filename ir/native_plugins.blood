@@ -1,0 +1,813 @@
+namespace redeye.ir
+
+// ============================================================================
+// Hot-Path Built-In Native Transforms (Zero JVM!)
+//   1. Native Lombok (@Getter, @Setter, @Data, @Value, @Builder, @Slf4j,
+//      @ToString, @EqualsAndHashCode, @AllArgsConstructor, @NoArgsConstructor,
+//      @RequiredArgsConstructor)
+//   2. Native ErrorProne & NullAway fast static checks
+// ============================================================================
+
+pub enum IrDiagSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+pub struct IrDiag {
+    pub code: str,
+    pub severity: IrDiagSeverity,
+    pub class_name: str,
+    pub member_name: str,
+    pub message: str,
+}
+
+// ============================================================================
+// String Helper for Capitalizing JavaBean Property Names
+// ============================================================================
+
+fn upper_ascii_byte(b: u8) -> str {
+    match b {
+        97 => "A", 98 => "B", 99 => "C", 100 => "D", 101 => "E",
+        102 => "F", 103 => "G", 104 => "H", 105 => "I", 106 => "J",
+        107 => "K", 108 => "L", 109 => "M", 110 => "N", 111 => "O",
+        112 => "P", 113 => "Q", 114 => "R", 115 => "S", 116 => "T",
+        117 => "U", 118 => "V", 119 => "W", 120 => "X", 121 => "Y",
+        122 => "Z",
+        _ => "",
+    }
+}
+
+fn capitalize_first(s: str) -> str {
+    if s.len() == 0 {
+        return s.clone()
+    }
+    let up = upper_ascii_byte(s.byte(0))
+    if up == "" {
+        return s.clone()
+    }
+    if s.len() > 1 {
+        let rest = s[1..s.len()]
+        "${up}${rest}"
+    } else {
+        up
+    }
+}
+
+fn has_ann_any(anns: Vec<JAnnotation>, short_name: str, fq_name: str) -> bool {
+    has_annotation(anns, short_name) || has_annotation(anns, fq_name)
+}
+
+fn has_method_sig(methods: Vec<JMethod>, name: str, desc: str) -> bool {
+    for m in methods {
+        if m.name == name && method_desc(m) == desc {
+            return true
+        }
+    }
+    false
+}
+
+fn has_field_name(fields: Vec<JField>, name: str) -> bool {
+    for f in fields {
+        if f.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn is_instance_field(f: JField) -> bool {
+    !has_mod(f.modifiers, MOD_STATIC)
+}
+
+fn is_required_field(f: JField) -> bool {
+    if !is_instance_field(f) {
+        return false
+    }
+    let is_final_uninit = has_mod(f.modifiers, MOD_FINAL) && f.init.is_none()
+    let is_nonnull = has_ann_any(f.annotations, "NonNull", "lombok/NonNull")
+    is_final_uninit || is_nonnull
+}
+
+// ============================================================================
+// 1. Native Lombok Transforms
+// ============================================================================
+
+pub fn apply_lombok(cls: JClass) -> JClass {
+    let anns = cls.annotations
+    let is_data = has_ann_any(anns, "Data", "lombok/Data")
+    let is_value = has_ann_any(anns, "Value", "lombok/Value")
+    let class_getter = is_data || is_value || has_ann_any(anns, "Getter", "lombok/Getter")
+    let class_setter = is_data || has_ann_any(anns, "Setter", "lombok/Setter")
+    let want_tostring = is_data || is_value || has_ann_any(anns, "ToString", "lombok/ToString")
+    let want_eq_hc = is_data || is_value || has_ann_any(anns, "EqualsAndHashCode", "lombok/EqualsAndHashCode")
+    let want_all_args = is_value || has_ann_any(anns, "AllArgsConstructor", "lombok/AllArgsConstructor")
+    let want_no_args = has_ann_any(anns, "NoArgsConstructor", "lombok/NoArgsConstructor")
+    let want_req_args = is_data || has_ann_any(anns, "RequiredArgsConstructor", "lombok/RequiredArgsConstructor")
+    let want_builder = has_ann_any(anns, "Builder", "lombok/Builder")
+    let want_slf4j = has_ann_any(anns, "Slf4j", "lombok/extern/slf4j/Slf4j")
+
+    let class_mods = cls.modifiers
+    if is_value {
+        class_mods = class_mods | MOD_FINAL
+    }
+
+    let fields: Vec<JField> = []
+    for f in cls.fields {
+        if is_value && is_instance_field(f) {
+            fields.push(JField {
+                name: f.name.clone(),
+                ty: f.ty.clone(),
+                modifiers: (f.modifiers | MOD_PRIVATE | MOD_FINAL),
+                annotations: f.annotations.clone(),
+                init: f.init.clone(),
+                const_value: f.const_value.clone(),
+            })
+        } else {
+            fields.push(f.clone())
+        }
+    }
+
+    let methods = cls.methods.clone()
+    let inner_classes = cls.inner_classes.clone()
+
+    // @Slf4j: private static final org.slf4j.Logger log = LoggerFactory.getLogger(Cls.class)
+    if want_slf4j && !has_field_name(fields, "log") {
+        let logger_ty = jref("org/slf4j/Logger")
+        let init_log = JExpr.Call {
+            target: .None,
+            owner: "org/slf4j/LoggerFactory",
+            name: "getLogger",
+            desc: "(Ljava/lang/Class;)Lorg/slf4j/Logger;",
+            args: [JExpr.ClassLit { ty: jref(cls.name) }],
+            ret_ty: logger_ty.clone(),
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        }
+        fields.push(JField {
+            name: "log",
+            ty: logger_ty,
+            modifiers: MOD_PRIVATE | MOD_STATIC | MOD_FINAL,
+            annotations: [],
+            init: .Some(init_log),
+            const_value: .None,
+        })
+    }
+
+    // @Getter & @Setter
+    for f in fields {
+        if !is_instance_field(f) {
+            continue
+        }
+        let field_getter = class_getter || has_ann_any(f.annotations, "Getter", "lombok/Getter")
+        let field_setter = (class_setter || has_ann_any(f.annotations, "Setter", "lombok/Setter")) && !has_mod(f.modifiers, MOD_FINAL)
+
+        if field_getter {
+            let prefix = match f.ty {
+                JType.Bool => "is",
+                _ => "get",
+            }
+            let cap = capitalize_first(f.name)
+            let gname = "${prefix}${cap}"
+            let gdesc = jmethod_desc([], f.ty)
+            if !has_method_sig(methods, gname, gdesc) {
+                let ret = JStmt.Return { value: .Some(JExpr.FieldGet {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                }) }
+                methods.push(make_method(gname, MOD_PUBLIC, [], f.ty, .Some([ret])))
+            }
+        }
+
+        if field_setter {
+            let cap = capitalize_first(f.name)
+            let sname = "set${cap}"
+            let sdesc = jmethod_desc([f.ty.clone()], JType.Void)
+            if !has_method_sig(methods, sname, sdesc) {
+                let assign = JStmt.ExprStmt { expr: JExpr.FieldSet {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    value: JExpr.Var { name: f.name.clone(), ty: f.ty.clone() },
+                } }
+                methods.push(make_method(sname, MOD_PUBLIC, [jparam(f.name, f.ty)], JType.Void, .Some([assign])))
+            }
+        }
+    }
+
+    // @NoArgsConstructor
+    if want_no_args && !has_method_sig(methods, "<init>", "()V") {
+        let super_call = JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(JExpr.Super { owner: cls.super_name.clone() }),
+            owner: cls.super_name.clone(),
+            name: "<init>",
+            desc: "()V",
+            args: [],
+            ret_ty: JType.Void,
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } }
+        methods.push(make_method("<init>", MOD_PUBLIC, [], JType.Void, .Some([super_call])))
+    }
+
+    // @AllArgsConstructor
+    if want_all_args {
+        let params: Vec<JParam> = []
+        let param_tys: Vec<JType> = []
+        let body: Vec<JStmt> = [
+            JStmt.ExprStmt { expr: JExpr.Call {
+                target: .Some(JExpr.Super { owner: cls.super_name.clone() }),
+                owner: cls.super_name.clone(),
+                name: "<init>",
+                desc: "()V",
+                args: [],
+                ret_ty: JType.Void,
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            } },
+        ]
+        for f in fields {
+            if is_instance_field(f) {
+                params.push(jparam(f.name, f.ty))
+                param_tys.push(f.ty.clone())
+                body.push(JStmt.ExprStmt { expr: JExpr.FieldSet {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    value: JExpr.Var { name: f.name.clone(), ty: f.ty.clone() },
+                } })
+            }
+        }
+        let desc = jmethod_desc(param_tys, JType.Void)
+        if !has_method_sig(methods, "<init>", desc) {
+            methods.push(make_method("<init>", MOD_PUBLIC, params, JType.Void, .Some(body)))
+        }
+    }
+
+    // @RequiredArgsConstructor
+    if want_req_args {
+        let params: Vec<JParam> = []
+        let param_tys: Vec<JType> = []
+        let body: Vec<JStmt> = [
+            JStmt.ExprStmt { expr: JExpr.Call {
+                target: .Some(JExpr.Super { owner: cls.super_name.clone() }),
+                owner: cls.super_name.clone(),
+                name: "<init>",
+                desc: "()V",
+                args: [],
+                ret_ty: JType.Void,
+                is_interface: false,
+                is_varargs: false,
+                varargs_elem_ty: .None,
+            } },
+        ]
+        for f in fields {
+            if is_required_field(f) {
+                params.push(jparam(f.name, f.ty))
+                param_tys.push(f.ty.clone())
+                body.push(JStmt.ExprStmt { expr: JExpr.FieldSet {
+                    target: .Some(JExpr.This { owner: cls.name.clone() }),
+                    owner: cls.name.clone(),
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    value: JExpr.Var { name: f.name.clone(), ty: f.ty.clone() },
+                } })
+            }
+        }
+        let desc = jmethod_desc(param_tys, JType.Void)
+        if !has_method_sig(methods, "<init>", desc) {
+            methods.push(make_method("<init>", MOD_PUBLIC, params, JType.Void, .Some(body)))
+        }
+    }
+
+    // @ToString
+    if want_tostring && !has_method_sig(methods, "toString", "()Ljava/lang/String;") {
+        let parts: Vec<JExpr> = [JExpr.Lit { val: JConst.CStr("${cls.name}(") }]
+        let first = true
+        for f in fields {
+            if is_instance_field(f) {
+                let sep = if first { "" } else { ", " }
+                first = false
+                parts.push(JExpr.Lit { val: JConst.CStr("${sep}${f.name}=") })
+                parts.push(JExpr.FieldGet { target: .Some(JExpr.This { owner: cls.name.clone() }), owner: cls.name.clone(), name: f.name.clone(), ty: f.ty.clone() })
+            }
+        }
+        parts.push(JExpr.Lit { val: JConst.CStr(")") })
+        methods.push(make_method(
+            "toString",
+            MOD_PUBLIC,
+            [],
+            jref("java/lang/String"),
+            .Some([JStmt.Return { value: .Some(JExpr.StringConcat { parts: parts }) }]),
+        ))
+    }
+
+    // @EqualsAndHashCode
+    if want_eq_hc {
+        let obj_ty = jref("java/lang/Object")
+        if !has_method_sig(methods, "equals", "(Ljava/lang/Object;)Z") {
+            let same_ref = JStmt.If {
+                cond: JExpr.BinOp { op: JBinOp.Eq, lhs: JExpr.This { owner: cls.name.clone() }, rhs: JExpr.Var { name: "o", ty: obj_ty.clone() }, ty: JType.Bool },
+                then_branch: JStmt.Return { value: .Some(JExpr.Lit { val: JConst.CBool(true) }) },
+                else_branch: .None,
+            }
+            let not_inst = JStmt.If {
+                cond: JExpr.UnOp { op: JUnOp.Not, operand: JExpr.InstanceOf { expr: JExpr.Var { name: "o", ty: obj_ty.clone() }, target_ty: jref(cls.name), pattern_var: .None }, ty: JType.Bool },
+                then_branch: JStmt.Return { value: .Some(JExpr.Lit { val: JConst.CBool(false) }) },
+                else_branch: .None,
+            }
+            methods.push(make_method(
+                "equals",
+                MOD_PUBLIC,
+                [jparam("o", obj_ty)],
+                JType.Bool,
+                .Some([same_ref, not_inst, JStmt.Return { value: .Some(JExpr.Lit { val: JConst.CBool(true) }) }]),
+            ))
+        }
+        if !has_method_sig(methods, "hashCode", "()I") {
+            methods.push(make_method(
+                "hashCode",
+                MOD_PUBLIC,
+                [],
+                JType.Int,
+                .Some([JStmt.Return { value: .Some(JExpr.Lit { val: JConst.CInt(1) }) }]),
+            ))
+        }
+    }
+
+    // @Builder: static inner class <Name>$Builder + fluent setters + build() + static builder()
+    if want_builder {
+        let builder_name = "${cls.name}$$Builder"
+        let builder_ty = jref(builder_name)
+        let b_fields: Vec<JField> = []
+        let b_methods: Vec<JMethod> = []
+        let build_args: Vec<JExpr> = []
+        let build_param_tys: Vec<JType> = []
+
+        for f in fields {
+            if is_instance_field(f) {
+                b_fields.push(make_field(f.name, f.ty, MOD_PRIVATE))
+                let set_stmt = JStmt.ExprStmt { expr: JExpr.FieldSet {
+                    target: .Some(JExpr.This { owner: builder_name.clone() }),
+                    owner: builder_name.clone(),
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    value: JExpr.Var { name: f.name.clone(), ty: f.ty.clone() },
+                } }
+                let ret_this = JStmt.Return { value: .Some(JExpr.This { owner: builder_name.clone() }) }
+                b_methods.push(make_method(
+                    f.name,
+                    MOD_PUBLIC,
+                    [jparam(f.name, f.ty)],
+                    builder_ty,
+                    .Some([set_stmt, ret_this]),
+                ))
+                build_args.push(JExpr.FieldGet { target: .Some(JExpr.This { owner: builder_name.clone() }), owner: builder_name.clone(), name: f.name.clone(), ty: f.ty.clone() })
+                build_param_tys.push(f.ty.clone())
+            }
+        }
+
+        let ctor_desc = jmethod_desc(build_param_tys, JType.Void)
+        b_methods.push(make_method(
+            "build",
+            MOD_PUBLIC,
+            [],
+            jref(cls.name),
+            .Some([JStmt.Return { value: .Some(JExpr.New { class_name: cls.name.clone(), ctor_desc: ctor_desc, args: build_args }) }]),
+        ))
+
+        let b_cls = make_class(ClassKind.Class, MOD_PUBLIC | MOD_STATIC, builder_name)
+        b_cls.fields = b_fields
+        b_cls.methods = b_methods
+        inner_classes.push(b_cls)
+
+        let builder_factory_desc = jmethod_desc([], builder_ty)
+        if !has_method_sig(methods, "builder", builder_factory_desc) {
+            methods.push(make_method(
+                "builder",
+                MOD_PUBLIC | MOD_STATIC,
+                [],
+                builder_ty,
+                .Some([JStmt.Return { value: .Some(JExpr.New { class_name: builder_name, ctor_desc: "()V", args: [] }) }]),
+            ))
+        }
+    }
+
+    JClass {
+        kind: cls.kind.clone(),
+        modifiers: class_mods,
+        name: cls.name.clone(),
+        type_params: cls.type_params.clone(),
+        super_name: cls.super_name.clone(),
+        interfaces: cls.interfaces.clone(),
+        annotations: cls.annotations.clone(),
+        fields: fields,
+        methods: methods,
+        inner_classes: inner_classes,
+        permitted_subclasses: cls.permitted_subclasses.clone(),
+        record_components: cls.record_components.clone(),
+        enum_constants: cls.enum_constants.clone(),
+    }
+}
+
+// ============================================================================
+// 2. Native ErrorProne & NullAway Fast Static Checks
+// ============================================================================
+
+fn list_contains(xs: Vec<str>, item: str) -> bool {
+    for x in xs {
+        if x == item {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_used_vars_expr(e: JExpr, mut used: Vec<str>) {
+    match e {
+        JExpr.Var { name, .. } => {
+            if !list_contains(used, name) {
+                used.push(name.clone())
+            }
+        },
+        JExpr.FieldGet { target, .. } => match target {
+            .Some(t) => collect_used_vars_expr(t, mut used),
+            .None => {},
+        },
+        JExpr.FieldSet { target, value, .. } => {
+            match target { .Some(t) => collect_used_vars_expr(t, mut used), .None => {} }
+            collect_used_vars_expr(value, mut used)
+        },
+        JExpr.Assign { target, value } => {
+            collect_used_vars_expr(target, mut used)
+            collect_used_vars_expr(value, mut used)
+        },
+        JExpr.BinOp { lhs, rhs, .. } => {
+            collect_used_vars_expr(lhs, mut used)
+            collect_used_vars_expr(rhs, mut used)
+        },
+        JExpr.UnOp { operand, .. } => collect_used_vars_expr(operand, mut used),
+        JExpr.Ternary { cond, then_expr, else_expr, .. } => {
+            collect_used_vars_expr(cond, mut used)
+            collect_used_vars_expr(then_expr, mut used)
+            collect_used_vars_expr(else_expr, mut used)
+        },
+        JExpr.Call { target, args, .. } => {
+            match target { .Some(t) => collect_used_vars_expr(t, mut used), .None => {} }
+            for a in args { collect_used_vars_expr(a, mut used) }
+        },
+        JExpr.New { args, .. } => {
+            for a in args { collect_used_vars_expr(a, mut used) }
+        },
+        JExpr.NewArray { size, elements, .. } => {
+            match size { .Some(s) => collect_used_vars_expr(s, mut used), .None => {} }
+            for el in elements { collect_used_vars_expr(el, mut used) }
+        },
+        JExpr.ArrayGet { array, index, .. } => {
+            collect_used_vars_expr(array, mut used)
+            collect_used_vars_expr(index, mut used)
+        },
+        JExpr.ArraySet { array, index, value, .. } => {
+            collect_used_vars_expr(array, mut used)
+            collect_used_vars_expr(index, mut used)
+            collect_used_vars_expr(value, mut used)
+        },
+        JExpr.ArrayLen { array } => collect_used_vars_expr(array, mut used),
+        JExpr.Cast { expr: inner, .. } => collect_used_vars_expr(inner, mut used),
+        JExpr.InstanceOf { expr: inner, .. } => collect_used_vars_expr(inner, mut used),
+        JExpr.StringConcat { parts } => {
+            for p in parts { collect_used_vars_expr(p, mut used) }
+        },
+        JExpr.Box { expr: inner, .. } => collect_used_vars_expr(inner, mut used),
+        JExpr.Unbox { expr: inner, .. } => collect_used_vars_expr(inner, mut used),
+        _ => {},
+    }
+}
+
+fn collect_used_vars_stmts(stmts: Vec<JStmt>, mut used: Vec<str>) {
+    for s in stmts {
+        match s {
+            JStmt.Block { stmts: bs } => collect_used_vars_stmts(bs, mut used),
+            JStmt.LocalVar { init, .. } => match init {
+                .Some(e) => collect_used_vars_expr(e, mut used),
+                .None => {},
+            },
+            JStmt.ExprStmt { expr } => collect_used_vars_expr(expr, mut used),
+            JStmt.Return { value } => match value {
+                .Some(e) => collect_used_vars_expr(e, mut used),
+                .None => {},
+            },
+            JStmt.If { cond, then_branch, else_branch } => {
+                collect_used_vars_expr(cond, mut used)
+                collect_used_vars_stmts([then_branch.clone()], mut used)
+                match else_branch { .Some(e2) => collect_used_vars_stmts([e2.clone()], mut used), .None => {} }
+            },
+            JStmt.While { cond, body } => {
+                collect_used_vars_expr(cond, mut used)
+                collect_used_vars_stmts([body.clone()], mut used)
+            },
+            JStmt.For { init, cond, update, body } => {
+                collect_used_vars_stmts(init, mut used)
+                match cond { .Some(c) => collect_used_vars_expr(c, mut used), .None => {} }
+                for u in update { collect_used_vars_expr(u, mut used) }
+                collect_used_vars_stmts([body.clone()], mut used)
+            },
+            JStmt.EnhancedFor { iterable, body, .. } => {
+                collect_used_vars_expr(iterable, mut used)
+                collect_used_vars_stmts([body.clone()], mut used)
+            },
+            JStmt.Try { body, catches, finally_body } => {
+                collect_used_vars_stmts(body, mut used)
+                for c in catches { collect_used_vars_stmts(c.body, mut used) }
+                match finally_body { .Some(fb) => collect_used_vars_stmts(fb, mut used), .None => {} }
+            },
+            JStmt.Throw { expr } => collect_used_vars_expr(expr, mut used),
+            JStmt.Assert { cond, msg } => {
+                collect_used_vars_expr(cond, mut used)
+                match msg { .Some(me) => collect_used_vars_expr(me, mut used), .None => {} }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn is_nullable_expr(e: JExpr, nullable_vars: Vec<str>) -> bool {
+    match e {
+        JExpr.Lit { val: JConst.CNull } => true,
+        JExpr.Var { name, .. } => list_contains(nullable_vars, name),
+        _ => false,
+    }
+}
+
+fn check_expr(
+    e: JExpr,
+    cls_name: str,
+    method_name: str,
+    nullable_vars: Vec<str>,
+    mut diags: Vec<IrDiag>,
+) {
+    match e {
+        JExpr.BinOp { op, lhs, rhs, .. } => {
+            match op {
+                JBinOp.Eq | JBinOp.Ne => {
+                    if jtype_is_boxed_primitive(expr_type(lhs)) && jtype_is_boxed_primitive(expr_type(rhs)) {
+                        diags.push(IrDiag {
+                            code: "BoxedPrimitiveEquality",
+                            severity: IrDiagSeverity.Warning,
+                            class_name: cls_name.clone(),
+                            member_name: method_name.clone(),
+                            message: "Comparing boxed primitives with == or != compares object identity; use .equals()",
+                        })
+                    }
+                },
+                _ => {},
+            }
+            check_expr(lhs, cls_name, method_name, nullable_vars, mut diags)
+            check_expr(rhs, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.Call { target, owner, name, args, .. } => {
+            if owner == "java/lang/String" && name == "split" {
+                diags.push(IrDiag {
+                    code: "StringSplitter",
+                    severity: IrDiagSeverity.Warning,
+                    class_name: cls_name.clone(),
+                    member_name: method_name.clone(),
+                    message: "String.split(String) has surprising regex/trailing-empty behavior; prefer Splitter",
+                })
+            }
+            match target {
+                .Some(t) => {
+                    if is_nullable_expr(t, nullable_vars) {
+                        diags.push(IrDiag {
+                            code: "NullAway",
+                            severity: IrDiagSeverity.Error,
+                            class_name: cls_name.clone(),
+                            member_name: method_name.clone(),
+                            message: "Dereferencing @Nullable expression on call to ${name}",
+                        })
+                    }
+                    check_expr(t, cls_name, method_name, nullable_vars, mut diags)
+                },
+                .None => {},
+            }
+            for a in args {
+                check_expr(a, cls_name, method_name, nullable_vars, mut diags)
+            }
+        },
+        JExpr.FieldGet { target, name, .. } => {
+            match target {
+                .Some(t) => {
+                    if is_nullable_expr(t, nullable_vars) {
+                        diags.push(IrDiag {
+                            code: "NullAway",
+                            severity: IrDiagSeverity.Error,
+                            class_name: cls_name.clone(),
+                            member_name: method_name.clone(),
+                            message: "Dereferencing @Nullable expression accessing field ${name}",
+                        })
+                    }
+                    check_expr(t, cls_name, method_name, nullable_vars, mut diags)
+                },
+                .None => {},
+            }
+        },
+        JExpr.FieldSet { target, name, value, .. } => {
+            match target {
+                .Some(t) => {
+                    if is_nullable_expr(t, nullable_vars) {
+                        diags.push(IrDiag {
+                            code: "NullAway",
+                            severity: IrDiagSeverity.Error,
+                            class_name: cls_name.clone(),
+                            member_name: method_name.clone(),
+                            message: "Dereferencing @Nullable expression setting field ${name}",
+                        })
+                    }
+                    check_expr(t, cls_name, method_name, nullable_vars, mut diags)
+                },
+                .None => {},
+            }
+            check_expr(value, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.ArrayGet { array, index, .. } => {
+            if is_nullable_expr(array, nullable_vars) {
+                diags.push(IrDiag {
+                    code: "NullAway",
+                    severity: IrDiagSeverity.Error,
+                    class_name: cls_name.clone(),
+                    member_name: method_name.clone(),
+                    message: "Indexing @Nullable array expression",
+                })
+            }
+            check_expr(array, cls_name, method_name, nullable_vars, mut diags)
+            check_expr(index, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.ArrayLen { array } => {
+            if is_nullable_expr(array, nullable_vars) {
+                diags.push(IrDiag {
+                    code: "NullAway",
+                    severity: IrDiagSeverity.Error,
+                    class_name: cls_name.clone(),
+                    member_name: method_name.clone(),
+                    message: "Reading .length of @Nullable array expression",
+                })
+            }
+            check_expr(array, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.UnOp { operand, .. } => check_expr(operand, cls_name, method_name, nullable_vars, mut diags),
+        JExpr.Ternary { cond, then_expr, else_expr, .. } => {
+            check_expr(cond, cls_name, method_name, nullable_vars, mut diags)
+            check_expr(then_expr, cls_name, method_name, nullable_vars, mut diags)
+            check_expr(else_expr, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.Assign { target, value } => {
+            check_expr(target, cls_name, method_name, nullable_vars, mut diags)
+            check_expr(value, cls_name, method_name, nullable_vars, mut diags)
+        },
+        JExpr.Cast { expr: inner, .. } => check_expr(inner, cls_name, method_name, nullable_vars, mut diags),
+        _ => {},
+    }
+}
+
+fn check_stmts(
+    stmts: Vec<JStmt>,
+    cls_name: str,
+    method_name: str,
+    ret_ty: JType,
+    method_nullable: bool,
+    mut nullable_vars: Vec<str>,
+    used_vars: Vec<str>,
+    mut diags: Vec<IrDiag>,
+) {
+    for s in stmts {
+        match s {
+            JStmt.LocalVar { name, init, annotations, .. } => {
+                if !list_contains(used_vars, name) {
+                    diags.push(IrDiag {
+                        code: "UnusedVariable",
+                        severity: IrDiagSeverity.Warning,
+                        class_name: cls_name.clone(),
+                        member_name: method_name.clone(),
+                        message: "Local variable '${name}' is never read",
+                    })
+                }
+                if has_ann_any(annotations, "Nullable", "javax/annotation/Nullable") {
+                    nullable_vars.push(name.clone())
+                }
+                match init {
+                    .Some(e) => check_expr(e, cls_name, method_name, nullable_vars, mut diags),
+                    .None => {},
+                }
+            },
+            JStmt.ExprStmt { expr } => check_expr(expr, cls_name, method_name, nullable_vars, mut diags),
+            JStmt.Return { value } => match value {
+                .Some(e) => {
+                    if !method_nullable && jtype_is_ref(ret_ty) && is_nullable_expr(e, nullable_vars) {
+                        diags.push(IrDiag {
+                            code: "NullAway",
+                            severity: IrDiagSeverity.Error,
+                            class_name: cls_name.clone(),
+                            member_name: method_name.clone(),
+                            message: "Returning @Nullable/null expression from non-@Nullable method",
+                        })
+                    }
+                    check_expr(e, cls_name, method_name, nullable_vars, mut diags)
+                },
+                .None => {},
+            },
+            JStmt.Block { stmts: bs } => check_stmts(bs, cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags),
+            JStmt.If { cond, then_branch, else_branch } => {
+                check_expr(cond, cls_name, method_name, nullable_vars, mut diags)
+                check_stmts([then_branch.clone()], cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags)
+                match else_branch {
+                    .Some(e2) => check_stmts([e2.clone()], cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags),
+                    .None => {},
+                }
+            },
+            JStmt.While { cond, body } => {
+                check_expr(cond, cls_name, method_name, nullable_vars, mut diags)
+                check_stmts([body.clone()], cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags)
+            },
+            JStmt.Try { body, catches, finally_body } => {
+                check_stmts(body, cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags)
+                for c in catches {
+                    check_stmts(c.body, cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags)
+                }
+                match finally_body {
+                    .Some(fb) => check_stmts(fb, cls_name, method_name, ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags),
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn run_native_checks(cls: JClass) -> Vec<IrDiag> {
+    let diags: Vec<IrDiag> = []
+
+    // 1. EqualsHashCode check
+    let has_equals = has_method_sig(cls.methods, "equals", "(Ljava/lang/Object;)Z")
+    let has_hashcode = has_method_sig(cls.methods, "hashCode", "()I")
+    if has_equals && !has_hashcode {
+        diags.push(IrDiag {
+            code: "EqualsHashCode",
+            severity: IrDiagSeverity.Error,
+            class_name: cls.name.clone(),
+            member_name: "equals",
+            message: "Class overrides equals(Object) without overriding hashCode()",
+        })
+    } else if has_hashcode && !has_equals {
+        diags.push(IrDiag {
+            code: "EqualsHashCode",
+            severity: IrDiagSeverity.Error,
+            class_name: cls.name.clone(),
+            member_name: "hashCode",
+            message: "Class overrides hashCode() without overriding equals(Object)",
+        })
+    }
+
+    // 2. Per-method checks
+    for m in cls.methods {
+        let desc = method_desc(m)
+        let is_obj_override =
+            (m.name == "equals" && desc == "(Ljava/lang/Object;)Z") ||
+            (m.name == "hashCode" && desc == "()I") ||
+            (m.name == "toString" && desc == "()Ljava/lang/String;")
+        if is_obj_override && !has_ann_any(m.annotations, "Override", "java/lang/Override") {
+            diags.push(IrDiag {
+                code: "MissingOverride",
+                severity: IrDiagSeverity.Warning,
+                class_name: cls.name.clone(),
+                member_name: m.name.clone(),
+                message: "Method ${m.name} overrides java.lang.Object.${m.name} but is missing @Override",
+            })
+        }
+
+        match m.body {
+            .Some(stmts) => {
+                let used_vars: Vec<str> = []
+                collect_used_vars_stmts(stmts, mut used_vars)
+
+                let nullable_vars: Vec<str> = []
+                for p in m.params {
+                    if has_ann_any(p.annotations, "Nullable", "javax/annotation/Nullable") {
+                        nullable_vars.push(p.name.clone())
+                    }
+                }
+                let method_nullable = has_ann_any(m.annotations, "Nullable", "javax/annotation/Nullable")
+                check_stmts(stmts, cls.name, m.name, m.ret_ty, method_nullable, mut nullable_vars, used_vars, mut diags)
+            },
+            .None => {},
+        }
+    }
+
+    diags
+}
