@@ -82,6 +82,8 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if !anon { g.plain_mods(cx, n, n.a, n.t) }
     if !g.why.is_empty() { return }
     g.mentioned.clear()
+    g.own_types.clear()
+    g.head_types.clear()
     let kind = y.kind
     let me = q.jattr_binary(r)
     if me.is_empty() { g.no(cx, n, "class name not certain"); return }
@@ -137,6 +139,9 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let sk = g.w.cp.k_class(sup)
     g.heads.push(sk)
     for i in ifs { let k = g.w.cp.k_class(i); g.w.interface(k); g.heads.push(k) }
+    g.note_params(mut q, r)
+    for b in bases { g.note_type(mut q, b) }
+    std.mem.swap(mut g.own_types, mut g.head_types)
     g.in_lambda = false
     g.find_lambdas(mut q, cx, mut a, ks)
     if !g.why.is_empty() { return }
@@ -262,14 +267,26 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
     let rows: Vec<langserve.Ref> = []
     for s in 1u16..g.w.cp.count() {
         let k = g.w.cp.constant_at(s)
-        if k == 0u32 || g.w.cp.tag_of(k) != redeye.classfile.TAG_CLASS { continue }
+        if k == 0u32 { continue }
+        let tag = g.w.cp.tag_of(k)
+        if tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF {
+            let d = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.member_of(k).2))
+            if d.contains("$$") { for t in d.split(";") { let at = std.text.find(t, "L") ?? t.len(); if at < t.len() {
+                let m = names.lookup(t[at + 1..t.len()].clone()) ?? g.mentioned.lookup(t[at + 1..t.len()].clone()) ?? NOWHERE
+                if m.sym != langserve.NONE { g.add_row(q, m, mut rows) }
+            } } }
+            continue
+        }
+        if tag != redeye.classfile.TAG_CLASS { continue }
         let t = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.name_of(k)))
         if !t.contains("$$") { continue }
         let m = names.lookup(t) ?? g.mentioned.lookup(t) ?? NOWHERE
         if m.sym != langserve.NONE { g.add_row(q, m, mut rows) }
     }
+    for c in g.own_types { g.add_row(q, c, mut rows) }
     for c in g.classes_of(q, cx, a, r) { g.add_row(q, c, mut rows) }
     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
+    for c in g.head_types { g.add_row(q, c, mut rows) }
     if major >= 55u16 {
         for m in members { g.add_row(q, m, mut rows) }
         if host.sym != r.sym { let k = g.w.cp.k_class(q.jattr_binary(host)); g.w.attrs.ref_attr(mut g.w.cp, "NestHost", k) }
@@ -315,7 +332,7 @@ fn Gen.add_row(g: Gen, q: langserve.Q, r: langserve.Ref, mut rows: Vec<langserve
     let h = holder(q, r)
     if h.sym == langserve.NONE { return }
     for x in rows { if x.file == r.file && x.sym == r.sym { return } }
-    if g.spot_of(r) == 0u8 { g.add_row(q, h, mut rows) }
+    g.add_row(q, h, mut rows)
     rows.push(r)
 }
 
@@ -445,15 +462,18 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
     above(mut q, g.c.r, mut ups)
     let had: Vec<str> = []
     let own: Vec<langserve.Ref> = []
+    let own_nodes: Vec<u32> = []
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k != langserve.J_METHOD || c.f & langserve.JF_CTOR != 0u8 { continue }
         let r = declared(q, cx, c.t)
         own.push(r)
+        own_nodes.push(k)
         had.push("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}")
     }
     let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
-    for r in own {
+    for oi in 0..own.len() {
+        let r = own[oi]
         let y = q.w.x.sym(r)
         if y.flags & (langserve.S_STATIC | langserve.S_PRIVATE) != 0u16 { continue }
         
@@ -487,7 +507,17 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
                 g.m.emit(if rt == langserve.JT_VOID { redeye.classfile.OP_RETURN } else if is_ref(rt) { redeye.classfile.OP_ARETURN } else { redeye.classfile.OP_IRETURN + fam(rt) })
                 let tries: u8 = 1u8
                 let _ = g.seal(cx, n, mut tries)
-                if ps.len() > 0 { let fs: Vec<u16> = Vec.filled(ps.len(), 0x1000u16); g.param_flags(fs) }
+                let (ts, sure) = q.java_throws(s)
+                if !sure { g.no(cx, n, "throws clause"); return }
+                let fails: Vec<u32> = []
+                for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
+                if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
+                if ps.len() > 0 {
+                    let fs: Vec<u16> = []
+                    let mk = kids(a, a.c.tree.node(own_nodes[oi]))
+                    for j in 0..ps.len() { fs.push(if a.c.tree.node(mk[j]).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
+                    g.param_flags(fs)
+                }
                 g.w.end_method()
             }
         }

@@ -34,6 +34,9 @@ pub struct Gen {
     indy: bool,
     /// The superclass and interfaces, as constants.
     heads: Vec<u32>,
+    /// Nested classes in the types of its members, and of its header.
+    own_types: Vec<langserve.Ref>,
+    head_types: Vec<langserve.Ref>,
     /// Classes still to write, as nodes.
     todo: Vec<u32>,
     /// Inner classes whose outer instance is used; once `outer_known`, the others do without the field.
@@ -66,7 +69,7 @@ pub fn Gen.new() -> Gen {
     Gen {
         w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
-        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], todo: [],
+        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], own_types: [], head_types: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
         lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), lam_out: [],
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
@@ -150,11 +153,32 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
     let e = t
     while q.jt.nodes[e.to_u64()].k == langserve.JK_ARRAY { e = q.jt.nodes[e.to_u64()].list }
     let x = q.jt.nodes[e.to_u64()]
-    if e == t && x.k == langserve.JK_INST {
+    if x.k == langserve.JK_INST {
         let r = langserve.Ref { file: x.file, sym: x.sym }
-        if holder(q, r).sym != langserve.NONE && !g.mentioned.contains(s) { g.mentioned.insert(s.clone(), r) }
+        if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
     }
     s
+}
+
+/// Notes the nested classes in the type of a member someone uses.
+fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
+    for t in q.java_params_of(r) { let e = erased(mut q, t); let _ = g.cname(mut q, e) }
+    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
+}
+
+/// Lists the nested classes written in a type of the class's own.
+fn Gen.note_type(mut g: Gen, mut q: langserve.Q, t: langserve.Ty) needs { langserve.Stop } {
+    if t.k == langserve.TY_INST { if holder(q, t.r).sym != langserve.NONE { g.own_types.push(t.r) } }
+    for x in t.args { g.note_type(mut q, x) }
+}
+
+fn Gen.note_params(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
+    if q.w.x.sym(r).tparams.len == 0u32 { return }
+    for i in 0..255u8 {
+        let name = q.jty_var_name(r, i)
+        if name.is_empty() { break }
+        for b in q.java_bounds(langserve.Ty { k: langserve.TY_VAR, r, name: name.clone(), ptr: i }) { g.note_type(mut q, b) }
+    }
 }
 
 fn Gen.vtype(mut g: Gen, mut q: langserve.Q, t: u32) -> u32 needs { langserve.Stop } {
@@ -217,6 +241,8 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     g.why.is_empty()
 }
 
+fn mods_private(q: langserve.Q, r: langserve.Ref) -> bool { q.w.x.sym(r).flags & langserve.S_PRIVATE != 0u16 }
+
 /// The symbol declared by the name at token `t`.
 fn declared(q: langserve.Q, cx: langserve.Cx, t: u32) -> langserve.Ref {
     let at = cx.toks[t.to_u64()].at
@@ -238,6 +264,7 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         let ty = q.java_sig(r)
         let d = q.jattr_method_desc(r) ?? ""
         if d.is_empty() { g.no(cx, v, "field type not certain"); return false }
+        g.note_type(mut q, ty)
         let name = g.w.cp.sym(q.w.x.name(r))
         let dk = g.w.cp.sym(d)
         g.w.begin_field(mods & 0x00DFu16, name, dk)
@@ -308,6 +335,7 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 /// The pool constant of field or method `r` as a member of class constant `owner`.
 fn Gen.member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref, owner: u32) -> u32 needs { langserve.Stop } {
     let y = q.w.x.sym(r)
+    g.note_member(mut q, r)
     let d = g.w.cp.sym(q.jattr_method_desc(r) ?? "")
     if y.kind == langserve.K_CTOR { let n = g.w.cp.sym("<init>"); return g.w.cp.k_method(owner, n, d) }
     let n = g.w.cp.sym(q.w.x.name(r))
@@ -365,6 +393,9 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         d = q.jattr_method_desc(r) ?? ""
         if d.is_empty() { g.no(cx, n, "method type not certain"); return }
         if !ctor { name = q.w.x.name(r).clone(); g.ret = erased(mut q, q.java_sig(r)) }
+        g.note_params(mut q, r)
+        for t in q.java_params_of(r) { g.note_type(mut q, t) }
+        if !ctor { let rt = q.java_sig(r).clone(); g.note_type(mut q, rt) }
         ps = kids(a, n)
         let last = if ps.len() > 0 { a.c.tree.node(ps[ps.len() - 1]).b } else { n.t + 3u32 }
         let end = if n.f & langserve.JF_BODY != 0u8 { let b = ps[ps.len() - 1]; body = .Some(b); ps.truncate(ps.len() - 1); a.c.tree.node(b).a } else { n.b }
@@ -383,7 +414,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let written = d.clone()
     if ctor {
         d = g.ctor_desc(mut q, cx, mut a, g.c.r, d)
-        if g.c.kind == langserve.K_ENUM { hidden = [0x1000u16, 0x1000u16] } else if g.c.outer != 0u32 { hidden = [0x8010u16] }
+        if g.c.kind == langserve.K_ENUM { hidden = [0x1000u16, 0x1000u16] } else if g.c.outer != 0u32 { hidden = [if mods_private(q, g.c.r) && g.spot_of(g.c.r) == 0u8 { 0x1010u16 } else { 0x8010u16 }] }
     }
     let caps = if ctor { g.caps_of(mut q, cx, mut a, g.c.r) } else { [] }
     // Hidden parameters after the written ones make the signature differ from the descriptor.
@@ -435,7 +466,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if !g.why.is_empty() { return }
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
-    if hidden.len() > 0 { for p in ps { hidden.push(0u16) }; for l in caps { hidden.push(0x1010u16) }; g.param_flags(hidden) }
+    if hidden.len() > 0 { for p in ps { hidden.push(if a.c.tree.node(p).f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 }) }; for l in caps { hidden.push(0x1010u16) }; g.param_flags(hidden) }
     g.method_sig(sig)
     g.w.end_method()
 }

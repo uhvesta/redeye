@@ -216,7 +216,6 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             g.expr(mut q, cx, mut a, ks[0], t)
             let shift = n.x == langserve.JO_SHL || n.x == langserve.JO_SHR || n.x == langserve.JO_USHR
             if shift { g.shift_by(mut q, cx, mut a, ks[1]) } else { g.expr(mut q, cx, mut a, ks[1], t) }
-            g.line(cx, n.t)
             g.arith(cx, n, n.x, t)
             t
         }
@@ -228,12 +227,14 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let out: u32 = 0u32
             if !r.never() {
                 g.m.land_here(r.t)
+                g.line(cx, spot(a.c.tree.node(ks[1])))
                 g.expr(mut q, cx, mut a, ks[1], t)
                 if v != 0u32 && g.m.is_alive() { g.m.force_stack_top(v) }
                 out = g.m.branch(redeye.classfile.OP_GOTO)
             }
             if no != 0u32 {
                 g.m.land_here(no)
+                g.line(cx, spot(a.c.tree.node(ks[2])))
                 g.expr(mut q, cx, mut a, ks[2], t)
                 if v != 0u32 && g.m.is_alive() { g.m.force_stack_top(v) }
             }
@@ -268,6 +269,13 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_MREF => g.mref(mut q, cx, mut a, id)
         _ => { g.no(cx, n, "expression kind ${n.k}"); langserve.JT_VOID }
     }
+}
+
+/// The token whose line an expression is on.
+fn spot(n: langserve.JNode) -> u32 {
+    if n.k == langserve.J_CALL { return n.x }
+    if n.t != langserve.NONE && (n.k == langserve.J_BIN || n.k == langserve.J_FIELD || n.k == langserve.J_ASSIGN || n.k == langserve.J_INDEX || n.k == langserve.J_COND || n.k == langserve.J_INSTOF || n.k == langserve.J_POST || n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF) { return n.t }
+    n.a
 }
 
 /// The distance of a shift: an `int`, whatever its written type.
@@ -379,7 +387,6 @@ fn Gen.compare(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         else if t == langserve.JT_DOUBLE { g.m.emit(if less { redeye.classfile.OP_DCMPG } else { redeye.classfile.OP_DCMPL }) }
         else { op = redeye.classfile.OP_IF_ICMPEQ + rel }
     }
-    g.line(cx, n.t)
     Cond { op, t: 0u32, f: 0u32 }
 }
 
@@ -494,6 +501,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     g.loose = false
     g.receiver(mut q, cx, mut a, n, c.site, is_static)
     g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len()], c)
+    g.note_member(mut q, c.r)
     let o = g.owner(mut q, c.site, c.r)
     // What the receiver is decides, not where the method is written.
     let st = erased(mut q, c.site)
@@ -507,7 +515,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let mine = c.r.file == g.this_ref.file && y.parent == g.this_ref.sym && y.flags & langserve.S_PRIVATE != 0u16
     let op = if is_static { redeye.classfile.OP_INVOKESTATIC } else if sup || mine && g.w.major_version() < 55u16 { redeye.classfile.OP_INVOKESPECIAL }
         else if iface { redeye.classfile.OP_INVOKEINTERFACE } else { redeye.classfile.OP_INVOKEVIRTUAL }
-    g.line(cx, n.t)
+    g.line(cx, n.x)
     g.m.invoke(mut g.w.cp, op, k)
     let raw = erased(mut q, c.ret)
     if raw == langserve.JT_VOID || loose { return raw }
@@ -525,6 +533,7 @@ fn Gen.hidden_from(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
 
 /// `invokespecial` of a constructor, whose receiver and arguments are on the stack.
 fn Gen.construct(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JCallee) needs { langserve.Stop } {
+    if c.k == langserve.JM_CTOR { g.note_member(mut q, c.r) }
     let ot = erased(mut q, c.site)
     let o = g.w.cp.k_class(g.cname(mut q, ot))
     let n = g.w.cp.sym("<init>")
