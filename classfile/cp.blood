@@ -1,0 +1,250 @@
+namespace redeye.classfile
+
+/// Constant pool tag constants (JVMS §4.4).
+pub const TAG_UTF8: u8 = 1u8
+pub const TAG_INTEGER: u8 = 3u8
+pub const TAG_FLOAT: u8 = 4u8
+pub const TAG_LONG: u8 = 5u8
+pub const TAG_DOUBLE: u8 = 6u8
+pub const TAG_CLASS: u8 = 7u8
+pub const TAG_STRING: u8 = 8u8
+pub const TAG_FIELDREF: u8 = 9u8
+pub const TAG_METHODREF: u8 = 10u8
+pub const TAG_INTERFACE_METHODREF: u8 = 11u8
+pub const TAG_NAME_AND_TYPE: u8 = 12u8
+pub const TAG_METHOD_HANDLE: u8 = 15u8
+pub const TAG_METHOD_TYPE: u8 = 16u8
+pub const TAG_DYNAMIC: u8 = 17u8
+pub const TAG_INVOKE_DYNAMIC: u8 = 18u8
+
+/// MethodHandle reference_kind constants (JVMS §5.4.3.5).
+pub const REF_GETFIELD: u8 = 1u8
+pub const REF_GETSTATIC: u8 = 2u8
+pub const REF_PUTFIELD: u8 = 3u8
+pub const REF_PUTSTATIC: u8 = 4u8
+pub const REF_INVOKEVIRTUAL: u8 = 5u8
+pub const REF_INVOKESTATIC: u8 = 6u8
+pub const REF_INVOKESPECIAL: u8 = 7u8
+pub const REF_NEWINVOKESPECIAL: u8 = 8u8
+pub const REF_INVOKEINTERFACE: u8 = 9u8
+
+/// Single entry in the JVM constant pool.
+pub enum CpEntry {
+    /// Unused slot 0 or second slot of a 2-slot Long/Double entry.
+    Placeholder,
+    Utf8(str),
+    Integer(i32),
+    Float(u32),
+    Long(i64),
+    Double(u64),
+    Class(u16),
+    String(u16),
+    Fieldref(u16, u16),
+    Methodref(u16, u16),
+    InterfaceMethodref(u16, u16),
+    NameAndType(u16, u16),
+    MethodHandle(u8, u16),
+    MethodType(u16),
+    Dynamic(u16, u16),
+    InvokeDynamic(u16, u16),
+}
+
+/// Deduplicated JVM constant pool with proper 2-slot Long/Double indexing.
+pub struct ConstPool {
+    pub entries: Vec<CpEntry>,
+    index: Map<str, u16>,
+}
+
+/// Encodes a UTF-8 string into JVM Modified UTF-8 (JVMS §4.4.7).
+pub fn encode_mutf8(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 0u8 {
+            out.push(0xC0u8)
+            out.push(0x80u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+pub fn ConstPool.new() -> ConstPool {
+    // Index 0 is reserved by the JVM specification; real entries start at 1.
+    ConstPool {
+        entries: [.Placeholder],
+        index: Map.new(),
+    }
+}
+
+/// Number of constant pool slots (`constant_pool_count` in classfile header).
+pub fn ConstPool.count(cp: ConstPool) -> u16 {
+    cp.entries.len().to_u16()
+}
+
+fn ConstPool.intern(mut cp: ConstPool, key: str, entry: CpEntry, two_slot: bool) -> u16 {
+    let existing = cp.index.get(key) ?? 0u16
+    if existing != 0u16 {
+        return existing
+    }
+    let idx = cp.entries.len().to_u16()
+    cp.entries.push(entry.clone())
+    if two_slot {
+        cp.entries.push(.Placeholder)
+    }
+    cp.index.insert(key.clone(), idx)
+    idx
+}
+
+pub fn ConstPool.utf8(mut cp: ConstPool, s: str) -> u16 {
+    cp.intern("U:$s", .Utf8(s.clone()), false)
+}
+
+pub fn ConstPool.integer(mut cp: ConstPool, v: i32) -> u16 {
+    cp.intern("I:$v", .Integer(v), false)
+}
+
+pub fn ConstPool.float_bits(mut cp: ConstPool, bits: u32) -> u16 {
+    cp.intern("F:$bits", .Float(bits), false)
+}
+
+pub fn ConstPool.long(mut cp: ConstPool, v: i64) -> u16 {
+    cp.intern("L:$v", .Long(v), true)
+}
+
+pub fn ConstPool.double_bits(mut cp: ConstPool, bits: u64) -> u16 {
+    cp.intern("D:$bits", .Double(bits), true)
+}
+
+pub fn ConstPool.class_info(mut cp: ConstPool, internal_name: str) -> u16 {
+    let name_idx = cp.utf8(internal_name)
+    cp.intern("C:$name_idx", .Class(name_idx), false)
+}
+
+pub fn ConstPool.string_info(mut cp: ConstPool, s: str) -> u16 {
+    let utf8_idx = cp.utf8(s)
+    cp.intern("S:$utf8_idx", .String(utf8_idx), false)
+}
+
+pub fn ConstPool.name_and_type(mut cp: ConstPool, name: str, desc: str) -> u16 {
+    let name_idx = cp.utf8(name)
+    let desc_idx = cp.utf8(desc)
+    cp.intern("NAT:$name_idx:$desc_idx", .NameAndType(name_idx, desc_idx), false)
+}
+
+pub fn ConstPool.fieldref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    let cls_idx = cp.class_info(owner)
+    let nat_idx = cp.name_and_type(name, desc)
+    cp.intern("FR:$cls_idx:$nat_idx", .Fieldref(cls_idx, nat_idx), false)
+}
+
+pub fn ConstPool.methodref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    let cls_idx = cp.class_info(owner)
+    let nat_idx = cp.name_and_type(name, desc)
+    cp.intern("MR:$cls_idx:$nat_idx", .Methodref(cls_idx, nat_idx), false)
+}
+
+pub fn ConstPool.interface_methodref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    let cls_idx = cp.class_info(owner)
+    let nat_idx = cp.name_and_type(name, desc)
+    cp.intern("IMR:$cls_idx:$nat_idx", .InterfaceMethodref(cls_idx, nat_idx), false)
+}
+
+pub fn ConstPool.method_handle(mut cp: ConstPool, ref_kind: u8, ref_idx: u16) -> u16 {
+    cp.intern("MH:$ref_kind:$ref_idx", .MethodHandle(ref_kind, ref_idx), false)
+}
+
+pub fn ConstPool.method_type(mut cp: ConstPool, desc: str) -> u16 {
+    let desc_idx = cp.utf8(desc)
+    cp.intern("MT:$desc_idx", .MethodType(desc_idx), false)
+}
+
+pub fn ConstPool.dynamic(mut cp: ConstPool, bsm_idx: u16, name: str, desc: str) -> u16 {
+    let nat_idx = cp.name_and_type(name, desc)
+    cp.intern("DYN:$bsm_idx:$nat_idx", .Dynamic(bsm_idx, nat_idx), false)
+}
+
+pub fn ConstPool.invoke_dynamic(mut cp: ConstPool, bsm_idx: u16, name: str, desc: str) -> u16 {
+    let nat_idx = cp.name_and_type(name, desc)
+    cp.intern("INDY:$bsm_idx:$nat_idx", .InvokeDynamic(bsm_idx, nat_idx), false)
+}
+
+/// Writes `constant_pool_count` followed by all constant pool entries in big-endian.
+pub fn ConstPool.write_to(cp: ConstPool, mut out: Vec<u8>) {
+    put_u2(mut out, cp.entries.len().to_u16())
+    for i in 1..cp.entries.len() {
+        match cp.entries[i] {
+            .Placeholder => {}
+            .Utf8(s) => {
+                let bytes = encode_mutf8(s)
+                put_u1(mut out, TAG_UTF8)
+                put_u2(mut out, bytes.len().to_u16())
+                put_bytes(mut out, bytes)
+            }
+            .Integer(v) => {
+                put_u1(mut out, TAG_INTEGER)
+                put_u4(mut out, v.to_u32())
+            }
+            .Float(bits) => {
+                put_u1(mut out, TAG_FLOAT)
+                put_u4(mut out, bits)
+            }
+            .Long(v) => {
+                put_u1(mut out, TAG_LONG)
+                put_u8(mut out, v.to_u64())
+            }
+            .Double(bits) => {
+                put_u1(mut out, TAG_DOUBLE)
+                put_u8(mut out, bits)
+            }
+            .Class(name_idx) => {
+                put_u1(mut out, TAG_CLASS)
+                put_u2(mut out, name_idx)
+            }
+            .String(str_idx) => {
+                put_u1(mut out, TAG_STRING)
+                put_u2(mut out, str_idx)
+            }
+            .Fieldref(cls_idx, nat_idx) => {
+                put_u1(mut out, TAG_FIELDREF)
+                put_u2(mut out, cls_idx)
+                put_u2(mut out, nat_idx)
+            }
+            .Methodref(cls_idx, nat_idx) => {
+                put_u1(mut out, TAG_METHODREF)
+                put_u2(mut out, cls_idx)
+                put_u2(mut out, nat_idx)
+            }
+            .InterfaceMethodref(cls_idx, nat_idx) => {
+                put_u1(mut out, TAG_INTERFACE_METHODREF)
+                put_u2(mut out, cls_idx)
+                put_u2(mut out, nat_idx)
+            }
+            .NameAndType(name_idx, desc_idx) => {
+                put_u1(mut out, TAG_NAME_AND_TYPE)
+                put_u2(mut out, name_idx)
+                put_u2(mut out, desc_idx)
+            }
+            .MethodHandle(kind, ref_idx) => {
+                put_u1(mut out, TAG_METHOD_HANDLE)
+                put_u1(mut out, kind)
+                put_u2(mut out, ref_idx)
+            }
+            .MethodType(desc_idx) => {
+                put_u1(mut out, TAG_METHOD_TYPE)
+                put_u2(mut out, desc_idx)
+            }
+            .Dynamic(bsm_idx, nat_idx) => {
+                put_u1(mut out, TAG_DYNAMIC)
+                put_u2(mut out, bsm_idx)
+                put_u2(mut out, nat_idx)
+            }
+            .InvokeDynamic(bsm_idx, nat_idx) => {
+                put_u1(mut out, TAG_INVOKE_DYNAMIC)
+                put_u2(mut out, bsm_idx)
+                put_u2(mut out, nat_idx)
+            }
+        }
+    }
+}

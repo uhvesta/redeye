@@ -1,0 +1,501 @@
+namespace redeye.classfile
+
+/// InnerClasses attribute entry (JVMS §4.7.6).
+pub struct InnerClassInfo {
+    pub inner_class_cp: u16,
+    pub outer_class_cp: u16,
+    pub inner_name_cp: u16,
+    pub access_flags: u16,
+}
+
+/// BootstrapMethods attribute entry (JVMS §4.7.23).
+pub struct BootstrapMethod {
+    pub method_ref_cp: u16,
+    pub arguments: Vec<u16>,
+}
+
+/// Annotation element_value (JVMS §4.7.16.1).
+pub enum ElementValue {
+    Const(u8, u16),
+    EnumConst(u16, u16),
+    ClassInfo(u16),
+    Nested(Annotation),
+    Array(Vec<ElementValue>),
+}
+
+/// Single runtime-visible annotation (JVMS §4.7.16).
+pub struct Annotation {
+    pub type_desc_cp: u16,
+    pub pairs: Vec<(u16, ElementValue)>,
+}
+
+/// Record component info (JVMS §4.7.30).
+pub struct RecordComponent {
+    pub name_cp: u16,
+    pub desc_cp: u16,
+    pub attributes: Vec<Attr>,
+}
+
+/// Module requires/exports/opens/provides entries (JVMS §4.7.25).
+pub struct ModuleRequires {
+    pub module_cp: u16,
+    pub flags: u16,
+    pub version_cp: u16,
+}
+
+pub struct ModuleExports {
+    pub package_cp: u16,
+    pub flags: u16,
+    pub to_modules: Vec<u16>,
+}
+
+pub struct ModuleOpens {
+    pub package_cp: u16,
+    pub flags: u16,
+    pub to_modules: Vec<u16>,
+}
+
+pub struct ModuleProvides {
+    pub service_cp: u16,
+    pub with_impls: Vec<u16>,
+}
+
+pub struct ModuleAttr {
+    pub module_name_cp: u16,
+    pub module_flags: u16,
+    pub module_version_cp: u16,
+    pub mod_requires: Vec<ModuleRequires>,
+    pub exports: Vec<ModuleExports>,
+    pub opens: Vec<ModuleOpens>,
+    pub uses: Vec<u16>,
+    pub provides: Vec<ModuleProvides>,
+}
+
+/// JVM classfile attribute (JVMS §4.7).
+pub enum Attr {
+    SourceFile(str),
+    Signature(str),
+    ConstantValue(u16),
+    Exceptions(Vec<u16>),
+    InnerClasses(Vec<InnerClassInfo>),
+    EnclosingMethod(u16, u16),
+    BootstrapMethods(Vec<BootstrapMethod>),
+    LineNumberTable(Vec<LineNumberEntry>),
+    LocalVariableTable(Vec<LocalVarEntry>),
+    RuntimeVisibleAnnotations(Vec<Annotation>),
+    Record(Vec<RecordComponent>),
+    NestHost(u16),
+    NestMembers(Vec<u16>),
+    PermittedSubclasses(Vec<u16>),
+    Module(ModuleAttr),
+    Raw(str, Vec<u8>),
+}
+
+/// JVM field_info model (JVMS §4.5).
+pub struct FieldModel {
+    pub access_flags: u16,
+    pub name: str,
+    pub descriptor: str,
+    pub attributes: Vec<Attr>,
+}
+
+/// JVM method_info model (JVMS §4.6).
+pub struct MethodModel {
+    pub access_flags: u16,
+    pub name: str,
+    pub descriptor: str,
+    pub code: Option<CodeData>,
+    pub attributes: Vec<Attr>,
+}
+
+/// Complete JVM ClassFile model (JVMS §4.1).
+pub struct ClassModel {
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub access_flags: u16,
+    pub this_class: str,
+    pub super_class: str,
+    pub interfaces: Vec<str>,
+    pub fields: Vec<FieldModel>,
+    pub methods: Vec<MethodModel>,
+    pub attributes: Vec<Attr>,
+    pub cp: ConstPool,
+}
+
+pub fn ClassModel.new(major_version: u16, access_flags: u16, this_class: str, super_class: str) -> ClassModel {
+    ClassModel {
+        minor_version: 0u16,
+        major_version: major_version,
+        access_flags: access_flags,
+        this_class: this_class.clone(),
+        super_class: super_class.clone(),
+        interfaces: [],
+        fields: [],
+        methods: [],
+        attributes: [],
+        cp: ConstPool.new(),
+    }
+}
+
+fn write_element_value(mut out: Vec<u8>, ev: ElementValue) {
+    match ev {
+        .Const(tag, cp_idx) => {
+            put_u1(mut out, tag)
+            put_u2(mut out, cp_idx)
+        }
+        .EnumConst(type_cp, const_cp) => {
+            put_u1(mut out, 0x65u8) // 'e'
+            put_u2(mut out, type_cp)
+            put_u2(mut out, const_cp)
+        }
+        .ClassInfo(class_cp) => {
+            put_u1(mut out, 0x63u8) // 'c'
+            put_u2(mut out, class_cp)
+        }
+        .Nested(ann) => {
+            put_u1(mut out, 0x40u8) // '@'
+            write_annotation(mut out, ann)
+        }
+        .Array(elems) => {
+            put_u1(mut out, 0x5Bu8) // '['
+            put_u2(mut out, elems.len().to_u16())
+            for e in elems {
+                write_element_value(mut out, e)
+            }
+        }
+    }
+}
+
+fn write_annotation(mut out: Vec<u8>, ann: Annotation) {
+    put_u2(mut out, ann.type_desc_cp)
+    put_u2(mut out, ann.pairs.len().to_u16())
+    for p in ann.pairs {
+        put_u2(mut out, p.0)
+        write_element_value(mut out, p.1)
+    }
+}
+
+fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
+    let payload: Vec<u8> = []
+    match attr {
+        .SourceFile(name) => {
+            let attr_name = cp.utf8("SourceFile")
+            let file_idx = cp.utf8(name)
+            put_u2(mut payload, file_idx)
+            (attr_name, payload)
+        }
+        .Signature(sig) => {
+            let attr_name = cp.utf8("Signature")
+            let sig_idx = cp.utf8(sig)
+            put_u2(mut payload, sig_idx)
+            (attr_name, payload)
+        }
+        .ConstantValue(val_cp) => {
+            let attr_name = cp.utf8("ConstantValue")
+            put_u2(mut payload, val_cp)
+            (attr_name, payload)
+        }
+        .Exceptions(excs) => {
+            let attr_name = cp.utf8("Exceptions")
+            put_u2(mut payload, excs.len().to_u16())
+            for e in excs {
+                put_u2(mut payload, e)
+            }
+            (attr_name, payload)
+        }
+        .InnerClasses(entries) => {
+            let attr_name = cp.utf8("InnerClasses")
+            put_u2(mut payload, entries.len().to_u16())
+            for ic in entries {
+                put_u2(mut payload, ic.inner_class_cp)
+                put_u2(mut payload, ic.outer_class_cp)
+                put_u2(mut payload, ic.inner_name_cp)
+                put_u2(mut payload, ic.access_flags)
+            }
+            (attr_name, payload)
+        }
+        .EnclosingMethod(cls_cp, meth_cp) => {
+            let attr_name = cp.utf8("EnclosingMethod")
+            put_u2(mut payload, cls_cp)
+            put_u2(mut payload, meth_cp)
+            (attr_name, payload)
+        }
+        .BootstrapMethods(bsms) => {
+            let attr_name = cp.utf8("BootstrapMethods")
+            put_u2(mut payload, bsms.len().to_u16())
+            for b in bsms {
+                put_u2(mut payload, b.method_ref_cp)
+                put_u2(mut payload, b.arguments.len().to_u16())
+                for a in b.arguments {
+                    put_u2(mut payload, a)
+                }
+            }
+            (attr_name, payload)
+        }
+        .LineNumberTable(lines) => {
+            let attr_name = cp.utf8("LineNumberTable")
+            put_u2(mut payload, lines.len().to_u16())
+            for l in lines {
+                put_u2(mut payload, l.start_pc)
+                put_u2(mut payload, l.line_number)
+            }
+            (attr_name, payload)
+        }
+        .LocalVariableTable(vars) => {
+            let attr_name = cp.utf8("LocalVariableTable")
+            put_u2(mut payload, vars.len().to_u16())
+            for v in vars {
+                put_u2(mut payload, v.start_pc)
+                put_u2(mut payload, v.length)
+                put_u2(mut payload, v.name_cp)
+                put_u2(mut payload, v.desc_cp)
+                put_u2(mut payload, v.index)
+            }
+            (attr_name, payload)
+        }
+        .RuntimeVisibleAnnotations(anns) => {
+            let attr_name = cp.utf8("RuntimeVisibleAnnotations")
+            put_u2(mut payload, anns.len().to_u16())
+            for a in anns {
+                write_annotation(mut payload, a)
+            }
+            (attr_name, payload)
+        }
+        .Record(comps) => {
+            let attr_name = cp.utf8("Record")
+            put_u2(mut payload, comps.len().to_u16())
+            for c in comps {
+                put_u2(mut payload, c.name_cp)
+                put_u2(mut payload, c.desc_cp)
+                let encoded = encode_attrs(mut cp, c.attributes)
+                write_encoded_attrs(mut payload, encoded)
+            }
+            (attr_name, payload)
+        }
+        .NestHost(host_cp) => {
+            let attr_name = cp.utf8("NestHost")
+            put_u2(mut payload, host_cp)
+            (attr_name, payload)
+        }
+        .NestMembers(members) => {
+            let attr_name = cp.utf8("NestMembers")
+            put_u2(mut payload, members.len().to_u16())
+            for m in members {
+                put_u2(mut payload, m)
+            }
+            (attr_name, payload)
+        }
+        .PermittedSubclasses(subs) => {
+            let attr_name = cp.utf8("PermittedSubclasses")
+            put_u2(mut payload, subs.len().to_u16())
+            for s in subs {
+                put_u2(mut payload, s)
+            }
+            (attr_name, payload)
+        }
+        .Module(m) => {
+            let attr_name = cp.utf8("Module")
+            put_u2(mut payload, m.module_name_cp)
+            put_u2(mut payload, m.module_flags)
+            put_u2(mut payload, m.module_version_cp)
+            put_u2(mut payload, m.mod_requires.len().to_u16())
+            for r in m.mod_requires {
+                put_u2(mut payload, r.module_cp)
+                put_u2(mut payload, r.flags)
+                put_u2(mut payload, r.version_cp)
+            }
+            put_u2(mut payload, m.exports.len().to_u16())
+            for e in m.exports {
+                put_u2(mut payload, e.package_cp)
+                put_u2(mut payload, e.flags)
+                put_u2(mut payload, e.to_modules.len().to_u16())
+                for tm in e.to_modules {
+                    put_u2(mut payload, tm)
+                }
+            }
+            put_u2(mut payload, m.opens.len().to_u16())
+            for o in m.opens {
+                put_u2(mut payload, o.package_cp)
+                put_u2(mut payload, o.flags)
+                put_u2(mut payload, o.to_modules.len().to_u16())
+                for tm in o.to_modules {
+                    put_u2(mut payload, tm)
+                }
+            }
+            put_u2(mut payload, m.uses.len().to_u16())
+            for u in m.uses {
+                put_u2(mut payload, u)
+            }
+            put_u2(mut payload, m.provides.len().to_u16())
+            for p in m.provides {
+                put_u2(mut payload, p.service_cp)
+                put_u2(mut payload, p.with_impls.len().to_u16())
+                for wi in p.with_impls {
+                    put_u2(mut payload, wi)
+                }
+            }
+            (attr_name, payload)
+        }
+        .Raw(name, data) => {
+            let attr_name = cp.utf8(name)
+            (attr_name, data.clone())
+        }
+    }
+}
+
+fn encode_attrs(mut cp: ConstPool, attrs: Vec<Attr>) -> Vec<(u16, Vec<u8>)> {
+    let out: Vec<(u16, Vec<u8>)> = []
+    for a in attrs {
+        out.push(encode_attr(mut cp, a))
+    }
+    out
+}
+
+fn write_encoded_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) {
+    put_u2(mut out, attrs.len().to_u16())
+    for a in attrs {
+        put_u2(mut out, a.0)
+        put_u4(mut out, a.1.len().to_u32())
+        put_bytes(mut out, a.1)
+    }
+}
+
+fn encode_code_attr(mut cp: ConstPool, code: CodeData) -> (u16, Vec<u8>) {
+    let code_name = cp.utf8("Code")
+    let payload: Vec<u8> = []
+    put_u2(mut payload, code.max_stack)
+    put_u2(mut payload, code.max_locals)
+    put_u4(mut payload, code.code.len().to_u32())
+    put_bytes(mut payload, code.code)
+    put_u2(mut payload, code.exceptions.len().to_u16())
+    for ex in code.exceptions {
+        put_u2(mut payload, ex.start_pc)
+        put_u2(mut payload, ex.end_pc)
+        put_u2(mut payload, ex.handler_pc)
+        put_u2(mut payload, ex.catch_type_cp)
+    }
+    let sub_attrs: Vec<(u16, Vec<u8>)> = []
+    if !code.line_numbers.is_empty() {
+        sub_attrs.push(encode_attr(mut cp, .LineNumberTable(code.line_numbers.clone())))
+    }
+    if !code.local_vars.is_empty() {
+        sub_attrs.push(encode_attr(mut cp, .LocalVariableTable(code.local_vars.clone())))
+    }
+    match code.stack_map {
+        .Some(smt) => {
+            let smt_name = cp.utf8("StackMapTable")
+            sub_attrs.push((smt_name, smt.clone()))
+        }
+        .None => {}
+    }
+    write_encoded_attrs(mut payload, sub_attrs)
+    (code_name, payload)
+}
+
+struct EncodedField {
+    access_flags: u16,
+    name_cp: u16,
+    desc_cp: u16,
+    attrs: Vec<(u16, Vec<u8>)>,
+}
+
+struct EncodedMethod {
+    access_flags: u16,
+    name_cp: u16,
+    desc_cp: u16,
+    attrs: Vec<(u16, Vec<u8>)>,
+}
+
+fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
+    // 1. Intern all class/interface/field/method/attribute constant pool entries first
+    //    so the constant pool is complete before writing the header.
+    let this_cp = model.cp.class_info(model.this_class)
+    let super_cp: u16 = if model.super_class == "" {
+        0u16
+    } else {
+        model.cp.class_info(model.super_class)
+    }
+    let iface_cps: Vec<u16> = []
+    for iface in model.interfaces {
+        iface_cps.push(model.cp.class_info(iface))
+    }
+
+    let enc_fields: Vec<EncodedField> = []
+    for f in model.fields {
+        let name_cp = model.cp.utf8(f.name)
+        let desc_cp = model.cp.utf8(f.descriptor)
+        let attrs = encode_attrs(mut model.cp, f.attributes)
+        enc_fields.push(EncodedField {
+            access_flags: f.access_flags,
+            name_cp: name_cp,
+            desc_cp: desc_cp,
+            attrs: attrs,
+        })
+    }
+
+    let enc_methods: Vec<EncodedMethod> = []
+    for m in model.methods {
+        let name_cp = model.cp.utf8(m.name)
+        let desc_cp = model.cp.utf8(m.descriptor)
+        let attrs = encode_attrs(mut model.cp, m.attributes)
+        if !strip_code {
+            match m.code {
+                .Some(cd) => {
+                    attrs.push(encode_code_attr(mut model.cp, cd))
+                }
+                .None => {}
+            }
+        }
+        enc_methods.push(EncodedMethod {
+            access_flags: m.access_flags,
+            name_cp: name_cp,
+            desc_cp: desc_cp,
+            attrs: attrs,
+        })
+    }
+
+    let enc_class_attrs = encode_attrs(mut model.cp, model.attributes)
+
+    // 2. Serialize complete ClassFile binary.
+    let out: Vec<u8> = []
+    put_u4(mut out, CLASS_MAGIC)
+    put_u2(mut out, model.minor_version)
+    put_u2(mut out, model.major_version)
+    model.cp.write_to(mut out)
+    put_u2(mut out, model.access_flags)
+    put_u2(mut out, this_cp)
+    put_u2(mut out, super_cp)
+    put_u2(mut out, iface_cps.len().to_u16())
+    for icp in iface_cps {
+        put_u2(mut out, icp)
+    }
+    put_u2(mut out, enc_fields.len().to_u16())
+    for ef in enc_fields {
+        put_u2(mut out, ef.access_flags)
+        put_u2(mut out, ef.name_cp)
+        put_u2(mut out, ef.desc_cp)
+        write_encoded_attrs(mut out, ef.attrs)
+    }
+    put_u2(mut out, enc_methods.len().to_u16())
+    for em in enc_methods {
+        put_u2(mut out, em.access_flags)
+        put_u2(mut out, em.name_cp)
+        put_u2(mut out, em.desc_cp)
+        write_encoded_attrs(mut out, em.attrs)
+    }
+    write_encoded_attrs(mut out, enc_class_attrs)
+    out
+}
+
+/// Emits a full JVM `.class` binary including method `Code` attributes.
+pub fn emit_class(mut model: ClassModel) -> Vec<u8> {
+    emit_class_internal(mut model, false)
+}
+
+/// Emits a native Turbine `.ijar` header-only `.class` binary:
+/// strips method `Code` attributes while preserving all ABI signatures,
+/// `ConstantValue`, `Exceptions`, `RuntimeVisibleAnnotations`, `InnerClasses`,
+/// `Record`, `PermittedSubclasses`, `NestHost`/`NestMembers`, and `Module`.
+pub fn emit_header_class(mut model: ClassModel) -> Vec<u8> {
+    emit_class_internal(mut model, true)
+}

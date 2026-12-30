@@ -1,0 +1,149 @@
+namespace redeye.classfile
+
+/// Standard ZIP signatures (little-endian).
+pub const ZIP_LOCAL_HEADER_SIG: u32 = 0x04034B50u32
+pub const ZIP_CENTRAL_DIR_SIG: u32 = 0x02014B50u32
+pub const ZIP_EOCD_SIG: u32 = 0x06054B50u32
+
+/// Deterministic DOS timestamp: 1980-01-01 00:00:00 (reproducible JARs).
+pub const DOS_TIME_ZERO: u16 = 0x0000u16
+pub const DOS_DATE_1980: u16 = 0x0021u16
+
+/// Computes standard IEEE 802.3 CRC32 (polynomial 0xEDB88320).
+pub fn crc32(data: Vec<u8>) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+struct JarEntry {
+    path: str,
+    data: Vec<u8>,
+}
+
+struct CentralDirRecord {
+    path_bytes: Vec<u8>,
+    crc: u32,
+    size: u32,
+    local_header_offset: u32,
+}
+
+/// Deterministic, zero-dependency `.jar` / `.ijar` ZIP archive writer.
+pub struct JarBuilder {
+    entries: Vec<JarEntry>,
+}
+
+pub fn JarBuilder.new() -> JarBuilder {
+    JarBuilder { entries: [] }
+}
+
+pub fn JarBuilder.add_entry(mut jb: JarBuilder, path: str, data: Vec<u8>) {
+    jb.entries.push(JarEntry { path: path.clone(), data: data.clone() })
+}
+
+/// Adds a standard `META-INF/MANIFEST.MF` entry.
+pub fn JarBuilder.set_manifest(mut jb: JarBuilder, main_class: str, extra_headers: Vec<(str, str)>) {
+    let text = "Manifest-Version: 1.0\r\nCreated-By: redeye\r\n"
+    if main_class != "" {
+        text = "${text}Main-Class: $main_class\r\n"
+    }
+    for h in extra_headers {
+        text = "${text}${h.0}: ${h.1}\r\n"
+    }
+    text = "${text}\r\n"
+    jb.add_entry("META-INF/MANIFEST.MF", std.bytes.of_str(text))
+}
+
+/// Serializes all entries into a deterministic ZIP archive (STORE method 0,
+/// deterministic DOS timestamps, `META-INF/MANIFEST.MF` placed first if present).
+pub fn JarBuilder.finish(mut jb: JarBuilder) -> Vec<u8> {
+    // Sort deterministically: META-INF/MANIFEST.MF first, then lexicographical path.
+    jb.entries.sort_by { a, b =>
+        let a_mf = a.path == "META-INF/MANIFEST.MF"
+        let b_mf = b.path == "META-INF/MANIFEST.MF"
+        if a_mf && !b_mf {
+            (-1i64).cmp(0i64)
+        } else if !a_mf && b_mf {
+            1i64.cmp(0i64)
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+
+    let out: Vec<u8> = []
+    let records: Vec<CentralDirRecord> = []
+
+    for entry in jb.entries {
+        let local_offset = out.len().to_u32()
+        let path_bytes = std.bytes.of_str(entry.path)
+        let crc = crc32(entry.data)
+        let size = entry.data.len().to_u32()
+
+        // Local file header (30 bytes + filename)
+        put_u4_le(mut out, ZIP_LOCAL_HEADER_SIG)
+        put_u2_le(mut out, 20u16)           // version needed to extract (2.0)
+        put_u2_le(mut out, 0x0800u16)       // UTF-8 filename flag
+        put_u2_le(mut out, 0u16)            // compression method: STORE
+        put_u2_le(mut out, DOS_TIME_ZERO)
+        put_u2_le(mut out, DOS_DATE_1980)
+        put_u4_le(mut out, crc)
+        put_u4_le(mut out, size)
+        put_u4_le(mut out, size)
+        put_u2_le(mut out, path_bytes.len().to_u16())
+        put_u2_le(mut out, 0u16)            // extra field length
+        put_bytes(mut out, path_bytes.clone())
+        put_bytes(mut out, entry.data)
+
+        records.push(CentralDirRecord {
+            path_bytes: path_bytes,
+            crc: crc,
+            size: size,
+            local_header_offset: local_offset,
+        })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for rec in records {
+        // Central directory file header (46 bytes + filename)
+        put_u4_le(mut out, ZIP_CENTRAL_DIR_SIG)
+        put_u2_le(mut out, 20u16)           // version made by
+        put_u2_le(mut out, 20u16)           // version needed
+        put_u2_le(mut out, 0x0800u16)       // UTF-8 filename flag
+        put_u2_le(mut out, 0u16)            // compression method: STORE
+        put_u2_le(mut out, DOS_TIME_ZERO)
+        put_u2_le(mut out, DOS_DATE_1980)
+        put_u4_le(mut out, rec.crc)
+        put_u4_le(mut out, rec.size)
+        put_u4_le(mut out, rec.size)
+        put_u2_le(mut out, rec.path_bytes.len().to_u16())
+        put_u2_le(mut out, 0u16)            // extra field length
+        put_u2_le(mut out, 0u16)            // file comment length
+        put_u2_le(mut out, 0u16)            // disk number start
+        put_u2_le(mut out, 0u16)            // internal file attributes
+        put_u4_le(mut out, 0u32)            // external file attributes
+        put_u4_le(mut out, rec.local_header_offset)
+        put_bytes(mut out, rec.path_bytes)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+
+    // End of Central Directory record (22 bytes)
+    put_u4_le(mut out, ZIP_EOCD_SIG)
+    put_u2_le(mut out, 0u16)                // disk number
+    put_u2_le(mut out, 0u16)                // disk where central dir starts
+    put_u2_le(mut out, records.len().to_u16())
+    put_u2_le(mut out, records.len().to_u16())
+    put_u4_le(mut out, cd_size)
+    put_u4_le(mut out, cd_offset)
+    put_u2_le(mut out, 0u16)                // comment length
+
+    out
+}

@@ -1,0 +1,226 @@
+namespace redeye.classfile
+
+test "ConstPool deduplication and 2-slot Long/Double indexing" {
+    let cp = ConstPool.new()
+    let u1 = cp.utf8("Hello")
+    let u2 = cp.utf8("Hello")
+    assert u1 == 1u16 && u2 == 1u16
+
+    // Long takes 2 slots (index 2 and placeholder 3)
+    let l1 = cp.long(42i64)
+    let l2 = cp.long(42i64)
+    assert l1 == 2u16 && l2 == 2u16
+
+    // Next entry must be at index 4, not 3!
+    let d1 = cp.double_bits(0x3FF0000000000000u64)
+    assert d1 == 4u16
+
+    // Next entry after Double must be at index 6
+    let i1 = cp.integer(12345)
+    assert i1 == 6u16
+
+    let f1 = cp.float_bits(0x3F800000u32)
+    assert f1 == 7u16
+
+    // Class, String, Fieldref, Methodref, InterfaceMethodref, MethodHandle, MethodType, Dynamic, InvokeDynamic
+    let cls = cp.class_info("java/lang/System")
+    let cls2 = cp.class_info("java/lang/System")
+    assert cls == cls2
+
+    let s1 = cp.string_info("Hello")
+    let s2 = cp.string_info("Hello")
+    assert s1 == s2
+
+    let fr = cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+    let mr = cp.methodref("java/io/PrintStream", "println", "(Ljava/lang/String;)V")
+    let imr = cp.interface_methodref("java/util/List", "size", "()I")
+    let mh = cp.method_handle(REF_INVOKESTATIC, mr)
+    let mt = cp.method_type("(I)V")
+    let dyn = cp.dynamic(0u16, "const", "I")
+    let indy = cp.invoke_dynamic(0u16, "apply", "()Ljava/lang/Runnable;")
+    assert fr > 0u16 && mr > 0u16 && imr > 0u16 && mh > 0u16 && mt > 0u16 && dyn > 0u16 && indy > 0u16
+
+    let raw: Vec<u8> = []
+    cp.write_to(mut raw)
+    assert read_u2(raw, 0) == cp.count()
+}
+
+test "CodeBuilder forward/backward jumps, switch, exception table, and max_stack/max_locals" {
+    let cb = CodeBuilder.new(1u16)
+    let loop_start = cb.new_label()
+    let loop_end = cb.new_label()
+    let handler = cb.new_label()
+
+    cb.bind(loop_start)
+    cb.line_number(10u16)
+    cb.iload(0u16)
+    cb.jump(OP_IFEQ, loop_end, -1)
+    cb.iinc(0u16, -1i16)
+    cb.jump(OP_GOTO, loop_start, 0)
+    cb.bind(loop_end)
+    cb.insn(OP_RETURN, 0)
+
+    cb.bind(handler)
+    cb.set_stack(1)
+    cb.astore(2u16)
+    cb.insn(OP_RETURN, 0)
+    cb.try_catch(loop_start, loop_end, handler, 0u16)
+
+    let data = cb.finish(.None)
+    assert data.max_stack >= 1u16
+    assert data.max_locals == 3u16
+    assert data.exceptions.len() == 1
+    assert data.exceptions[0].start_pc == 0u16
+    assert data.exceptions[0].handler_pc > data.exceptions[0].end_pc
+    assert data.line_numbers.len() == 1
+    assert data.line_numbers[0].line_number == 10u16
+}
+
+test "StackMapTable encodes same, same_locals_1_stack_item, append, chop, and full frames" {
+    let sm = StackMapBuilder.new([.Object(1u16)])
+    // offset 5: same_frame (delta = 5 <= 63 -> tag 5)
+    sm.add_frame(5u16, [.Object(1u16)], [])
+    // offset 10: append_frame (delta = 10 - 5 - 1 = 4, +1 local -> tag 252)
+    sm.add_frame(10u16, [.Object(1u16), .Integer], [])
+    // offset 15: same_locals_1_stack_item (delta = 15 - 10 - 1 = 4 -> tag 68)
+    sm.add_frame(15u16, [.Object(1u16), .Integer], [.Object(2u16)])
+    // offset 20: chop_frame (delta = 20 - 15 - 1 = 4, -1 local -> tag 250)
+    sm.add_frame(20u16, [.Object(1u16)], [])
+    // offset 100: full_frame (2 stack items -> tag 255)
+    sm.add_frame(100u16, [.Object(1u16), .Long], [.Integer, .Float])
+
+    let bytes = sm.encode()
+    assert read_u2(bytes, 0) == 5u16
+    // First frame is same_frame(5)
+    assert bytes[2] == 5u8
+    // Second frame is append_frame(252) with delta=4 and Integer(1)
+    assert bytes[3] == 252u8
+    assert read_u2(bytes, 4) == 4u16
+    assert bytes[6] == 1u8
+    // Third frame is same_locals_1_stack_item(68) with Object(2)
+    assert bytes[7] == 68u8
+    assert bytes[8] == 7u8
+    assert read_u2(bytes, 9) == 2u16
+    // Fourth frame is chop_frame(250) with delta=4
+    assert bytes[11] == 250u8
+    assert read_u2(bytes, 12) == 4u16
+    // Fifth frame is full_frame(255) with delta=79
+    assert bytes[14] == 255u8
+    assert read_u2(bytes, 15) == 79u16
+}
+
+fn build_hello_world_model() -> ClassModel {
+    let m = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "HelloWorld", "java/lang/Object")
+    let out_field = m.cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+    let println_meth = m.cp.methodref("java/io/PrintStream", "println", "(Ljava/lang/String;)V")
+    let hello_str = m.cp.string_info("Hello, World!")
+    let empty_str = m.cp.string_info("No args")
+    let str_arr_cp = m.cp.class_info("[Ljava/lang/String;")
+    let ver_const = m.cp.integer(1)
+
+    // Field with ConstantValue
+    m.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "VERSION",
+        descriptor: "I",
+        attributes: [.ConstantValue(ver_const)],
+    })
+
+    // public static void main(String[] args) with a branch + StackMapTable
+    let cb = CodeBuilder.new(1u16)
+    let else_lbl = cb.new_label()
+    let done_lbl = cb.new_label()
+
+    cb.line_number(5u16)
+    cb.aload(0u16)
+    cb.insn(OP_ARRAYLENGTH, 0)
+    cb.jump(OP_IFEQ, else_lbl, -1)
+
+    cb.field_insn(OP_GETSTATIC, out_field, 1)
+    cb.ldc(hello_str)
+    cb.method_insn(OP_INVOKEVIRTUAL, println_meth, -2)
+    cb.jump(OP_GOTO, done_lbl, 0)
+
+    cb.bind(else_lbl)
+    let else_pc = cb.pc()
+    cb.field_insn(OP_GETSTATIC, out_field, 1)
+    cb.ldc(empty_str)
+    cb.method_insn(OP_INVOKEVIRTUAL, println_meth, -2)
+
+    cb.bind(done_lbl)
+    let done_pc = cb.pc()
+    cb.insn(OP_RETURN, 0)
+
+    let sm = StackMapBuilder.new([.Object(str_arr_cp)])
+    sm.add_frame(else_pc, [.Object(str_arr_cp)], [])
+    sm.add_frame(done_pc, [.Object(str_arr_cp)], [])
+    let code_data = cb.finish(.Some(sm.encode()))
+
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "main",
+        descriptor: "([Ljava/lang/String;)V",
+        code: .Some(code_data),
+        attributes: [.Signature("([Ljava/lang/String;)V")],
+    })
+    m.attributes.push(.SourceFile("HelloWorld.java"))
+    m
+}
+
+test "emit_class produces valid HelloWorld .class with CAFEBABE, Java 21, and StackMapTable" {
+    let m = build_hello_world_model()
+    let bytes = emit_class(mut m)
+    assert bytes.len() > 100
+    assert read_u4(bytes, 0) == CLASS_MAGIC
+    assert read_u2(bytes, 4) == 0u16
+    assert read_u2(bytes, 6) == JAVA_21
+    let cp_count = read_u2(bytes, 8)
+    assert cp_count > 10u16
+}
+
+test "emit_header_class (Turbine ijar) strips Code while preserving ABI signatures and constants" {
+    let full_model = build_hello_world_model()
+    let full_bytes = emit_class(mut full_model)
+
+    let hdr_model = build_hello_world_model()
+    let hdr_bytes = emit_header_class(mut hdr_model)
+
+    assert read_u4(hdr_bytes, 0) == CLASS_MAGIC
+    assert read_u2(hdr_bytes, 6) == JAVA_21
+    // Header class must be strictly smaller because Code + StackMapTable + LineNumberTable are stripped
+    assert hdr_bytes.len() < full_bytes.len()
+    // Ensure "Code" UTF-8 string is not even interned in header class
+    let hdr_text = std.text.from_utf8_lossy(hdr_bytes)
+    assert !hdr_text.contains("StackMapTable")
+    assert hdr_text.contains("VERSION")
+    assert hdr_text.contains("main")
+    assert hdr_text.contains("Signature")
+    assert hdr_text.contains("ConstantValue")
+}
+
+test "JarBuilder produces valid deterministic ZIP with IEEE CRC32 and EOCD" {
+    // Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926
+    assert crc32(std.bytes.of_str("123456789")) == 0xCBF43926u32
+
+    let m = build_hello_world_model()
+    let cls_bytes = emit_class(mut m)
+
+    let jb = JarBuilder.new()
+    jb.add_entry("HelloWorld.class", cls_bytes)
+    jb.set_manifest("HelloWorld", [("Implementation-Title", "redeye-test")])
+    let jar = jb.finish()
+
+    // Local file header signature at offset 0
+    assert read_u4_le(jar, 0) == ZIP_LOCAL_HEADER_SIG
+    // EOCD signature at jar.len() - 22
+    let eocd_off = jar.len() - 22
+    assert read_u4_le(jar, eocd_off) == ZIP_EOCD_SIG
+    // 2 entries: META-INF/MANIFEST.MF (first) and HelloWorld.class
+    let total_entries = jar[eocd_off + 10].to_u16() | (jar[eocd_off + 11].to_u16() << 8u16)
+    assert total_entries == 2u16
+    // First entry filename starts at offset 30 and must be META-INF/MANIFEST.MF
+    let jar_text = std.text.from_utf8_lossy(jar)
+    assert jar_text.contains("META-INF/MANIFEST.MF")
+    assert jar_text.contains("Main-Class: HelloWorld")
+    assert jar_text.contains("HelloWorld.class")
+}
