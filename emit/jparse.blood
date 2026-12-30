@@ -301,9 +301,12 @@ pub struct TypeDecl {
     pub interfaces: Vec<str>,
     pub record_components: Vec<ParamDecl>,
     pub enum_constants: Vec<str>,
+    pub enum_const_args: Vec<Vec<Expr>>,
     pub fields: Vec<FieldDecl>,
     pub constructors: Vec<MethodDecl>,
     pub methods: Vec<MethodDecl>,
+    pub nested_types: Vec<TypeDecl>,
+    pub enclosing_type: str,
     pub line: u32,
 }
 
@@ -325,6 +328,12 @@ pub struct SwitchCase {
     pub body: Vec<Stmt>,
 }
 
+pub struct SwitchExprArm {
+    pub is_default: bool,
+    pub labels: Vec<Expr>,
+    pub expr: Expr,
+}
+
 pub enum Stmt {
     Empty,
     Block(Vec<Stmt>),
@@ -334,6 +343,7 @@ pub enum Stmt {
     While(Expr, Vec<Stmt>, u32),
     DoWhile(Vec<Stmt>, Expr, u32),
     For(Vec<Stmt>, bool, Expr, bool, Expr, Vec<Stmt>, u32),
+    ForEach(str, str, Expr, Vec<Stmt>, u32),
     Return(bool, Expr, u32),
     Throw(Expr, u32),
     Try(Vec<Stmt>, Vec<CatchClause>, Vec<Stmt>, u32),
@@ -358,6 +368,7 @@ pub enum Expr {
     Call(Vec<Expr>, str, Vec<Expr>),
     NewObj(str, Vec<Expr>),
     NewArray(str, Vec<Expr>),
+    ArrayInit(str, Vec<Expr>),
     ArrayAccess(Vec<Expr>),
     Unary(str, Vec<Expr>),
     PostUnary(str, Vec<Expr>),
@@ -367,6 +378,10 @@ pub enum Expr {
     Cast(str, Vec<Expr>),
     InstanceOf(Vec<Expr>, str),
     Lambda(Vec<str>, Vec<Stmt>, Expr, bool),
+    SwitchExpr(Vec<Expr>, Vec<SwitchExprArm>),
+    QualifiedNew(Vec<Expr>, str, Vec<Expr>),
+    AnonClass(str, Vec<Expr>, Vec<MethodDecl>),
+    MethodRef(str, str),
 }
 
 // ============================================================================
@@ -451,9 +466,69 @@ fn Parser.skip_balanced(mut p: Parser, open: str, close: str) {
             depth = depth + 1
         } else if p.at(close) {
             depth = depth - 1
+        } else if close == ">" && p.at(">>") {
+            depth = depth - 2
+        } else if close == ">" && p.at(">>>") {
+            depth = depth - 3
         }
         p.pos = p.pos + 1
     }
+}
+
+fn Parser.parse_type_params_with_bounds(mut p: Parser) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if !p.eat("<") {
+        return out
+    }
+    let depth: i32 = 1
+    while !p.is_eof() && depth > 0 {
+        if p.at(">") {
+            p.pos = p.pos + 1
+            depth = depth - 1
+            break
+        }
+        if p.at(">>") {
+            p.pos = p.pos + 1
+            depth = depth - 2
+            break
+        }
+        let tp_name = p.advance().text
+        let bound = "Object"
+        if p.eat("extends") {
+            bound = p.parse_type_ref()
+            if p.pos > 0 && (p.tokens[p.pos - 1].text == ">>" || p.tokens[p.pos - 1].text == ">>>") {
+                out.push((tp_name, bound))
+                break
+            }
+            while p.eat("&") {
+                let _ = p.parse_type_ref()
+            }
+        }
+        out.push((tp_name, bound))
+        if p.eat(",") {
+            continue
+        }
+        if p.at(">") {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.at(">>") {
+            p.pos = p.pos + 1
+            break
+        }
+        // Fallback: skip unexpected token
+        p.pos = p.pos + 1
+    }
+    out
+}
+
+fn erase_type_name(ty: str, bounds: Vec<(str, str)>) -> str {
+    for i in 0..bounds.len() {
+        if bounds[i].0 == ty {
+            return bounds[i].1.clone()
+        }
+    }
+    ty.clone()
 }
 
 fn Parser.parse_type_ref(mut p: Parser) -> str {
@@ -600,9 +675,12 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
             interfaces: Vec.new(),
             record_components: Vec.new(),
             enum_constants: Vec.new(),
+            enum_const_args: Vec.new(),
             fields: Vec.new(),
             constructors: Vec.new(),
             methods: Vec.new(),
+            nested_types: Vec.new(),
+            enclosing_type: "",
             line: line,
         }
     }
@@ -669,9 +747,11 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
     }
 
     let enum_constants: Vec<str> = Vec.new()
+    let enum_const_args: Vec<Vec<Expr>> = Vec.new()
     let fields: Vec<FieldDecl> = Vec.new()
     let constructors: Vec<MethodDecl> = Vec.new()
     let methods: Vec<MethodDecl> = Vec.new()
+    let nested_types: Vec<TypeDecl> = Vec.new()
 
     let _ = p.eat("{")
 
@@ -682,7 +762,9 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
                 let cname = p.advance().text
                 enum_constants.push(cname)
                 if p.at("(") {
-                    p.skip_balanced("(", ")")
+                    enum_const_args.push(p.parse_arg_list())
+                } else {
+                    enum_const_args.push(Vec.new())
                 }
                 if p.at("{") {
                     p.skip_balanced("{", "}")
@@ -707,19 +789,58 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
             let _ = p.parse_block()
             continue
         }
-        // Nested type declaration - skip cleanly
+        // Nested type declaration
         if p.at("class") || p.at("interface") || p.at("enum") || p.at("record") {
-            let _ = p.parse_type_decl()
+            let nested = p.parse_type_decl()
+            if nested.name != "" {
+                let d = "$$"
+                nested.name = "${name}${d}${nested.name}"
+                nested.modifiers = nested.modifiers | mmods
+                if (mmods & ACC_STATIC) == 0 {
+                    nested.enclosing_type = name.clone()
+                }
+                nested_types.push(nested)
+            }
             continue
         }
         // Generic method type params
+        let method_tp_bounds: Vec<(str, str)> = Vec.new()
+        for tpi in 0..type_params.len() {
+            method_tp_bounds.push((type_params[tpi].clone(), "Object"))
+        }
         if p.at("<") {
-            p.skip_balanced("<", ">")
+            let mtps = p.parse_type_params_with_bounds()
+            for mi in 0..mtps.len() {
+                method_tp_bounds.push(mtps[mi].clone())
+            }
+        }
+        // Compact record constructor: RecordName { ... }
+        if p.peek().text == name && p.peek_at(1).text == "{" {
+            let _ = p.advance()
+            let body = p.parse_block()
+            constructors.push(MethodDecl {
+                name: "<init>",
+                return_ty: "void",
+                modifiers: mmods | ACC_PUBLIC,
+                annotations: manns,
+                params: record_components.clone(),
+                body: body,
+                has_body: true,
+                line: mline,
+            })
+            continue
         }
         // Constructor: ClassName(...)
         if p.peek().text == name && p.peek_at(1).text == "(" {
             let _ = p.advance()
-            let params = p.parse_params()
+            let raw_params = p.parse_params()
+            let params: Vec<ParamDecl> = Vec.new()
+            for pi in 0..raw_params.len() {
+                params.push(ParamDecl {
+                    name: raw_params[pi].name.clone(),
+                    ty: erase_type_name(raw_params[pi].ty, method_tp_bounds),
+                })
+            }
             if p.eat("throws") {
                 let _ = p.parse_type_ref()
                 while p.eat(",") {
@@ -747,10 +868,17 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
             continue
         }
 
-        let ty = p.parse_type_ref()
+        let ty = erase_type_name(p.parse_type_ref(), method_tp_bounds)
         let mname = p.advance().text
         if p.at("(") {
-            let params = p.parse_params()
+            let raw_params = p.parse_params()
+            let params: Vec<ParamDecl> = Vec.new()
+            for pi in 0..raw_params.len() {
+                params.push(ParamDecl {
+                    name: raw_params[pi].name.clone(),
+                    ty: erase_type_name(raw_params[pi].ty, method_tp_bounds),
+                })
+            }
             if p.eat("throws") {
                 let _ = p.parse_type_ref()
                 while p.eat(",") {
@@ -825,9 +953,12 @@ fn Parser.parse_type_decl(mut p: Parser) -> TypeDecl {
         interfaces: interfaces,
         record_components: record_components,
         enum_constants: enum_constants,
+        enum_const_args: enum_const_args,
         fields: fields,
         constructors: constructors,
         methods: methods,
+        nested_types: nested_types,
+        enclosing_type: "",
         line: line,
     }
 }
@@ -939,6 +1070,12 @@ fn Parser.parse_stmt(mut p: Parser) -> Stmt {
                 let _ = p.eat("final")
                 let ty = p.parse_type_ref()
                 let vname = p.advance().text
+                if p.eat(":") {
+                    let iter_e = p.parse_expr()
+                    let _ = p.eat(")")
+                    let body = p.parse_stmt_or_block()
+                    return Stmt.ForEach(vname, ty, iter_e, body, line)
+                }
                 let has_init = false
                 let init_e = Expr.NoneExpr
                 if p.eat("=") {
@@ -1254,6 +1391,33 @@ fn Parser.parse_unary(mut p: Parser) -> Expr {
         v.push(sub)
         return Expr.Cast(ty, v)
     }
+    // Reference cast: `(Dog) d`
+    if t == "(" && p.peek_at(2).text == ")" {
+        let is_id = match p.peek_at(1).kind {
+            TokenKind.Ident => true,
+            _ => false,
+        }
+        let next3 = p.peek_at(3)
+        let starts_expr = match next3.kind {
+            TokenKind.Ident => true,
+            TokenKind.IntLit => true,
+            TokenKind.FloatLit => true,
+            TokenKind.CharLit => true,
+            TokenKind.StringLit => true,
+            _ => next3.text == "(" || next3.text == "new" || next3.text == "this" ||
+                 next3.text == "super" || next3.text == "null" || next3.text == "true" ||
+                 next3.text == "false" || next3.text == "!" || next3.text == "~",
+        }
+        if is_id && starts_expr {
+            p.pos = p.pos + 1
+            let ty = p.advance().text
+            let _ = p.eat(")")
+            let sub = p.parse_unary()
+            let v: Vec<Expr> = Vec.new()
+            v.push(sub)
+            return Expr.Cast(ty, v)
+        }
+    }
     p.parse_postfix()
 }
 
@@ -1273,17 +1437,33 @@ fn Parser.parse_arg_list(mut p: Parser) -> Vec<Expr> {
 fn Parser.parse_postfix(mut p: Parser) -> Expr {
     let expr = p.parse_primary()
     while !p.is_eof() {
-        if p.eat(".") {
-            let member = p.advance().text
-            if p.at("(") {
+        if p.eat("::") {
+            let mname = p.advance().text
+            let owner = match expr {
+                Expr.Ident(n) => n,
+                _ => "Object",
+            }
+            expr = Expr.MethodRef(owner, mname)
+        } else if p.eat(".") {
+            if p.eat("new") {
+                let inner_name = p.advance().text
+                if p.at("<") { p.skip_balanced("<", ">") }
                 let args = p.parse_arg_list()
                 let recv: Vec<Expr> = Vec.new()
                 recv.push(expr)
-                expr = Expr.Call(recv, member, args)
+                expr = Expr.QualifiedNew(recv, inner_name, args)
             } else {
-                let recv: Vec<Expr> = Vec.new()
-                recv.push(expr)
-                expr = Expr.FieldAccess(recv, member)
+                let member = p.advance().text
+                if p.at("(") {
+                    let args = p.parse_arg_list()
+                    let recv: Vec<Expr> = Vec.new()
+                    recv.push(expr)
+                    expr = Expr.Call(recv, member, args)
+                } else {
+                    let recv: Vec<Expr> = Vec.new()
+                    recv.push(expr)
+                    expr = Expr.FieldAccess(recv, member)
+                }
             }
         } else if p.eat("[") {
             let idx = p.parse_expr()
@@ -1302,6 +1482,31 @@ fn Parser.parse_postfix(mut p: Parser) -> Expr {
         }
     }
     expr
+}
+
+fn Parser.parse_array_init_elems(mut p: Parser, full_ty: str) -> Vec<Expr> {
+    let elems: Vec<Expr> = Vec.new()
+    if !p.eat("{") {
+        return elems
+    }
+    let elem_ty = if full_ty.len() >= 2 && full_ty[full_ty.len() - 2..full_ty.len()] == "[]" {
+        full_ty[0..full_ty.len() - 2].clone()
+    } else {
+        full_ty.clone()
+    }
+    while !p.is_eof() && !p.at("}") {
+        if p.at("{") {
+            let sub = p.parse_array_init_elems(elem_ty)
+            elems.push(Expr.ArrayInit(elem_ty.clone(), sub))
+        } else {
+            elems.push(p.parse_expr())
+        }
+        if !p.eat(",") {
+            break
+        }
+    }
+    let _ = p.eat("}")
+    elems
 }
 
 fn Parser.parse_primary(mut p: Parser) -> Expr {
@@ -1353,31 +1558,155 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
         }
         return Expr.SuperExpr
     }
+    if tok.text == "switch" {
+        p.pos = p.pos + 1
+        let _ = p.eat("(")
+        let scrut = p.parse_expr()
+        let _ = p.eat(")")
+        let _ = p.eat("{")
+        let arms: Vec<SwitchExprArm> = Vec.new()
+        while !p.is_eof() && !p.at("}") {
+            if p.eat("case") {
+                let lbls: Vec<Expr> = Vec.new()
+                loop {
+                    let is_bare_ident = match p.peek().kind {
+                        TokenKind.Ident => p.peek_at(1).text == "->" || p.peek_at(1).text == ",",
+                        _ => false,
+                    }
+                    if is_bare_ident {
+                        lbls.push(Expr.Ident(p.advance().text))
+                    } else {
+                        lbls.push(p.parse_expr())
+                    }
+                    if !p.eat(",") {
+                        break
+                    }
+                }
+                let _ = p.eat("->")
+                let val_e = p.parse_expr()
+                let _ = p.eat(";")
+                arms.push(SwitchExprArm { is_default: false, labels: lbls, expr: val_e })
+            } else if p.eat("default") {
+                let _ = p.eat("->")
+                let val_e = p.parse_expr()
+                let _ = p.eat(";")
+                arms.push(SwitchExprArm { is_default: true, labels: Vec.new(), expr: val_e })
+            } else {
+                p.pos = p.pos + 1
+            }
+        }
+        let _ = p.eat("}")
+        let sv: Vec<Expr> = Vec.new()
+        sv.push(scrut)
+        return Expr.SwitchExpr(sv, arms)
+    }
     if tok.text == "new" {
         p.pos = p.pos + 1
-        let ty = p.parse_type_ref()
+        // Parse base type name (without consuming trailing [])
+        let base_ty = p.advance().text
+        while p.eat(".") {
+            let part = p.advance().text
+            base_ty = "${base_ty}.${part}"
+        }
+        if p.at("<") {
+            p.skip_balanced("<", ">")
+        }
         if p.at("[") {
+            if p.peek_at(1).text == "]" {
+                // Array initializer: new int[] { ... } or new int[][] { {1, 2}, {3, 4} }
+                let full_ty = base_ty.clone()
+                while p.at("[") && p.peek_at(1).text == "]" {
+                    p.pos = p.pos + 2
+                    full_ty = "${full_ty}[]"
+                }
+                let elems = p.parse_array_init_elems(full_ty)
+                return Expr.ArrayInit(full_ty, elems)
+            }
             let _ = p.eat("[")
             let sz = p.parse_expr()
             let _ = p.eat("]")
             let dims: Vec<Expr> = Vec.new()
             dims.push(sz)
-            return Expr.NewArray(ty, dims)
+            return Expr.NewArray(base_ty, dims)
         }
         let args = p.parse_arg_list()
         if p.at("{") {
-            p.skip_balanced("{", "}")
+            // Anonymous class body: parse methods inside { ... }
+            let _ = p.eat("{")
+            let anon_methods: Vec<MethodDecl> = Vec.new()
+            while !p.is_eof() && !p.at("}") {
+                if p.eat(";") { continue }
+                let mline = p.peek().line
+                let (manns, mmods) = p.parse_annotations_and_mods()
+                let mty = p.parse_type_ref()
+                let mname = p.advance().text
+                if p.at("(") {
+                    let mparams = p.parse_params()
+                    let mbody: Vec<Stmt> = Vec.new()
+                    let has_b = false
+                    if p.at("{") {
+                        mbody = p.parse_block()
+                        has_b = true
+                    } else {
+                        let _ = p.eat(";")
+                    }
+                    anon_methods.push(MethodDecl {
+                        name: mname,
+                        return_ty: mty,
+                        modifiers: mmods,
+                        annotations: manns,
+                        params: mparams,
+                        body: mbody,
+                        has_body: has_b,
+                        line: mline,
+                    })
+                } else {
+                    while !p.is_eof() && !p.at(";") && !p.at("}") { p.pos = p.pos + 1 }
+                    let _ = p.eat(";")
+                }
+            }
+            let _ = p.eat("}")
+            return Expr.AnonClass(base_ty, args, anon_methods)
         }
-        return Expr.NewObj(ty, args)
+        return Expr.NewObj(base_ty, args)
     }
     if tok.text == "(" {
-        // Check single/multi-param lambda: (x) -> ... or () -> ...
+        // Check () -> ...
         if p.peek_at(1).text == ")" && p.peek_at(2).text == "->" {
             p.pos = p.pos + 3
             if p.at("{") {
                 return Expr.Lambda(Vec.new(), p.parse_block(), Expr.NoneExpr, true)
             }
             return Expr.Lambda(Vec.new(), Vec.new(), p.parse_expr(), false)
+        }
+        // Check multi-param lambda: (a, b, ...) -> ...
+        let scan: u64 = 1
+        let is_param_list = true
+        let lparams: Vec<str> = Vec.new()
+        while p.peek_at(scan).text != ")" && p.peek_at(scan).text != "" {
+            let is_id = match p.peek_at(scan).kind {
+                TokenKind.Ident => true,
+                _ => false,
+            }
+            if !is_id {
+                is_param_list = false
+                break
+            }
+            lparams.push(p.peek_at(scan).text.clone())
+            scan = scan + 1
+            if p.peek_at(scan).text == "," {
+                scan = scan + 1
+            } else if p.peek_at(scan).text != ")" {
+                is_param_list = false
+                break
+            }
+        }
+        if is_param_list && lparams.len() > 0 && p.peek_at(scan).text == ")" && p.peek_at(scan + 1).text == "->" {
+            p.pos = p.pos + scan + 2
+            if p.at("{") {
+                return Expr.Lambda(lparams, p.parse_block(), Expr.NoneExpr, true)
+            }
+            return Expr.Lambda(lparams, Vec.new(), p.parse_expr(), false)
         }
         p.pos = p.pos + 1
         let inner = p.parse_expr()

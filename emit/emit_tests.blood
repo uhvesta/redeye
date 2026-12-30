@@ -164,3 +164,51 @@ test "incremental_target_full_lifecycle" {
     assert(r4.stats.body_only_hits == 0)
     assert(r4.classes.len() == 5)
 }
+
+test "distilled_oracle_primitives_control_flow_and_arrays" {
+    let src = "class T {\n  static int c = 0;\n  public static void run() {\n    long a = 1_000_000_000_000L;\n    double d = 3.5;\n    int[] xs = new int[] { 1, 2, 3 };\n    int s = 0;\n    for (int x : xs) {\n      if (x == 2) continue;\n      if (x == 3) break;\n      s += x;\n    }\n    c++;\n    System.out.println((s + 1) + \":\" + a + \":\" + d);\n  }\n}\n"
+    let unit = parse_java(src)
+    let bytes = emit_class(unit, 65)
+    assert(has_cafebabe(bytes))
+    assert(contains_ascii(bytes, "StackMapTable"))
+    assert(contains_ascii(bytes, "java/lang/StringBuilder"))
+}
+
+test "distilled_oracle_enum_record_switch_and_interface" {
+    let src = "enum Day { MON(1), SUN(7); final int n; Day(int n) { this.n = n; } int num() { return n; } }\nrecord Pt(int x, int y) { Pt { if (x < 0) throw new IllegalArgumentException(\"neg\"); } }\ninterface Greeter { String name(); default String hi() { return \"hi \" + name(); } static String wrap(Greeter g) { return g.hi(); } }\nclass Use implements Greeter {\n  public String name() { return \"a\"; }\n  public String hi() { return Greeter.super.hi(); }\n  static int sw(Day d) { return switch (d) { case MON -> 1; case SUN -> 7; }; }\n}\n"
+    let unit = parse_java(src)
+    let classes = emit_all_classes(unit, 65)
+    assert(classes.len() == 4)
+    for i in 0..classes.len() {
+        assert(has_cafebabe(classes[i].1))
+    }
+    assert(contains_ascii(classes[0].1, "valueOf"))
+    assert(contains_ascii(classes[0].1, "values"))
+    assert(contains_ascii(classes[1].1, "toString"))
+    assert(contains_ascii(classes[1].1, "equals"))
+    assert(contains_ascii(classes[1].1, "hashCode"))
+}
+
+test "distilled_oracle_generics_lambdas_and_inner_classes" {
+    let src = "import java.util.function.Function;\nimport java.util.function.IntBinaryOperator;\nclass Box<T> { T v; Box(T v) { this.v = v; } T get() { return v; } }\nclass IntBox extends Box<Integer> { IntBox(Integer v) { super(v); } Integer get() { return super.get() + 1; } }\nclass Outer {\n  private final int s;\n  Outer(int s) { this.s = s; }\n  static class SN { int v() { return 1; } }\n  class In { int r() { return s; } }\n  static <T extends Comparable<T>> T maxOf(T a, T b) { return a.compareTo(b) >= 0 ? a : b; }\n  Runnable mk(int d) { return new Runnable() { public void run() { System.out.println(s + d); } }; }\n  static void lam() { int k = 5; IntBinaryOperator f = (a, b) -> a + b + k; Function<String, Integer> g = String::length; }\n}\n"
+    let unit = parse_java(src)
+    let classes = emit_all_classes(unit, 65)
+    // Box, IntBox, Outer, Outer$SN, Outer$In, Outer$Anon1, Outer$Lam1, Outer$MRef2
+    assert(classes.len() >= 8)
+    for i in 0..classes.len() {
+        assert(has_cafebabe(classes[i].1))
+    }
+}
+
+test "distilled_oracle_multi_unit_static_dispatch" {
+    let u1 = parse_java("public class Helper { public static int dbl(int x) { return x * 2; } }\n")
+    let u2 = parse_java("public class Main { public static void main(String[] args) { System.out.println(Helper.dbl(21)); } }\n")
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(u1)
+    units.push(u2)
+    let classes = emit_all_units(units, 65)
+    assert(classes.len() == 2)
+    assert(has_cafebabe(classes[0].1))
+    assert(has_cafebabe(classes[1].1))
+    assert(contains_ascii(classes[1].1, "Helper"))
+}

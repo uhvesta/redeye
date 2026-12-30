@@ -73,15 +73,134 @@ priv fn expand_argfiles_fs(args: Vec<str>, depth: u32) -> Result<Vec<str>, str> 
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let raw_args = std.os.args()
-    // Skip argv[0] when present
-    let args: Vec<str> = []
-    let i: u64 = 1
-    while i < raw_args.len() {
-        args.push(raw_args[i].clone())
+    let args = std.os.args()
+    run_cli(args)
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let last_slash: i64 = -1
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 47 { // '/'
+            last_slash = i.to_i64()
+        }
         i += 1
     }
-    run_cli(args)
+    if last_slash <= 0 {
+        return ""
+    }
+    path[0..last_slash.to_u64()].clone()
+}
+
+priv fn join_path(dir: str, rel: str) -> str {
+    if dir == "" || dir == "." {
+        return rel.clone()
+    }
+    if dir.ends_with("/") {
+        "${dir}${rel}"
+    } else {
+        "${dir}/${rel}"
+    }
+}
+
+priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = parent_dir_of(path)
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent) ?? {
+            return .Err("could not create directory: $parent")
+        }
+    }
+    std.sys.Fs.write(path, data) ?? {
+        return .Err("could not write file: $path")
+    }
+    .Ok(())
+}
+
+priv fn compile_native(opts: CompileOpts, major: u16) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let units: Vec<redeye.emit.ParsedUnit> = []
+    let header_classes: Vec<(str, Vec<u8>)> = []
+    let need_header = opts.ijar_path is .Some(_)
+
+    let i: u64 = 0
+    while i < opts.sources.len() {
+        let src_path = opts.sources[i].clone()
+        let content = std.sys.Fs.read_text(src_path) ?? {
+            return .Err("could not read source file: $src_path")
+        }
+        let unit = redeye.emit.parse_java(content)
+        if unit.types.len() == 0 {
+            return .Err("no top-level type declarations found in: $src_path")
+        }
+        if need_header {
+            let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
+            if hdr_bytes.len() > 0 && unit.types.len() > 0 {
+                let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
+                header_classes.push(("${internal}.class", hdr_bytes))
+            }
+        }
+        units.push(unit)
+        i += 1
+    }
+    let all_classes = redeye.emit.emit_all_units(units, major)
+
+    // Write .class files to -d <outdir> (or "." if neither -d nor --output is given)
+    let should_write_dir = (opts.output_dir is .Some(_)) || (opts.output_jar is .None)
+    if should_write_dir {
+        let out_dir = match opts.output_dir {
+            .Some(d) => d
+            .None => "."
+        }
+        for pair in all_classes {
+            let full_path = join_path(out_dir, pair.0)
+            write_file_ensuring_parent(full_path, pair.1)?
+        }
+    }
+
+    // Pack --output <jar> if requested
+    if opts.output_jar is .Some(jar_path) {
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        for pair in all_classes {
+            jb.add_entry(pair.0, pair.1)
+        }
+        let jar_bytes = jb.finish()
+        write_file_ensuring_parent(jar_path, jar_bytes)?
+    }
+
+    // Pack --ijar / --output_header <ijar> if requested
+    if opts.ijar_path is .Some(ijar_path) {
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        for pair in header_classes {
+            jb.add_entry(pair.0, pair.1)
+        }
+        let ijar_bytes = jb.finish()
+        write_file_ensuring_parent(ijar_path, ijar_bytes)?
+    }
+
+    // Write --jdeps / --output_deps_proto <jdeps> if requested
+    if opts.jdeps_path is .Some(jdeps_path) {
+        let deps: Vec<redeye.worker.JdepsDep> = []
+        for cp_entry in opts.classpath {
+            deps.push(redeye.worker.JdepsDep {
+                path: cp_entry.clone(),
+                kind: redeye.worker.JDEPS_EXPLICIT,
+            })
+        }
+        let model = redeye.worker.JdepsModel {
+            rule_label: "",
+            deps: deps,
+            success: true,
+        }
+        let jdeps_bytes = redeye.worker.encode_jdeps(model)
+        write_file_ensuring_parent(jdeps_path, jdeps_bytes)?
+    }
+
+    if opts.verbose {
+        std.sys.Stdio.eprintln("[redeye] emitted ${all_classes.len()} class file(s)")
+    }
+    .Ok(())
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -129,22 +248,35 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("redeye: no source files")
         return 2
     }
+    let major = effective_major_version(opts)
     match tier {
         .Hottest => {
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            0
+            match compile_native(opts, major) {
+                .Ok(_) => 0
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("redeye: $msg")
+                    1
+                }
+            }
         }
         .Hot => {
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hot tier: $reason") }
-            0
+            match compile_native(opts, major) {
+                .Ok(_) => 0
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("redeye: $msg")
+                    1
+                }
+            }
         }
         .Hotish => {
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hotish tier: $reason") }
-            0
+            std.sys.Stdio.eprintln("redeye: Hotish tier ($reason) not yet enabled in standalone CLI")
+            1
         }
         .Normal => {
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Normal tier: $reason") }
-            0
+            std.sys.Stdio.eprintln("redeye: Normal tier ($reason) not yet enabled in standalone CLI")
+            1
         }
     }
 }
