@@ -50,6 +50,8 @@ pub struct Gen {
     /// Inner classes whose outer instance is used; once `outer_known`, the others do without the field.
     outer_used: Map<u32, bool>,
     outer_known: bool,
+    /// Descriptor of the method around a local or anonymous class, or 0.
+    around: u32,
     /// Nested classes that can be in the class file, by binary name.
     mentioned: Map<str, langserve.Ref>,
     lines: Vec<u32>,
@@ -85,7 +87,7 @@ pub fn Gen.new() -> Gen {
     Gen {
         w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
-        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], todo: [],
+        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
         lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false,
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
@@ -250,7 +252,10 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         let n = a.c.tree.node(k)
         if n.k != langserve.J_CLASS && n.k != langserve.J_EMPTY { g.no(cx, n, "top-level declaration") }
     }
+    // Before Java 17 it is a flag on all methods in a class or method that has it.
+    if major < 61u16 { for t in cx.toks { if t.kind == langserve.T_IDENT && t.h == langserve.hash_str("strictfp") { g.no(cx, a.c.tree.node(a.c.tree.root), "strictfp before Java 17"); break } } }
     for k in g.all { g.todo.push(k) }
+    g.package_info(mut q, cx, mut a, major, source)
     let i: u64 = 0
     while i < g.todo.len() && g.why.is_empty() {
         let id = g.todo[i]
@@ -276,13 +281,14 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let ks = kids(a, n)
     let mods = written_mods(cx, n.a, a.c.tree.node(ks[0]).a)
     let marks = g.marks(mut q, cx, mut a, n, n.a, langserve.AT_FIELD)
-    g.plain_types(mut q, cx, mut a, n, mods_end(cx, n.a), a.c.tree.node(ks[1]).a.to_u64())
     if g.c.kind == langserve.K_INTERFACE { mods |= 0x0019u16 }
     let clinit = false
     for i in 1..ks.len() {
         let v = a.c.tree.node(ks[i])
         let r = declared(q, cx, v.t)
-        let ty = q.java_sig(r)
+        let at = holder(q, r)
+        let raw = q.java_sig(r).clone()
+        let ty = placed(mut q, cx, at, raw) ?? { g.no(cx, v, "arguments of an outer class"); return false }
         let d = q.jattr_method_desc(r) ?? ""
         if d.is_empty() { g.no(cx, v, "field type not certain"); return false }
         g.note_type(mut q, ty)
@@ -294,6 +300,7 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.plain_code(mut q, cx, mut a, v, v.a, v.b)
         if g.konst(c) is .Some(k) { g.w.fields.ref_attr(mut g.w.cp, "ConstantValue", k) }
         else if v.n > 0u32 && mods & 0x0008u16 != 0u16 { clinit = true }
+        g.field_types(mut q, cx, mut a, n, v, ty, ks.len() > 2, mut marks)
         put_deprecated(mut g.w.fields, mut g.w.cp, marks)
         if is_generic(ty) {
             let s = ""
@@ -436,9 +443,9 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
             break
         } }
-        match sig_method(mut q, r, ctor && g.c.kind == langserve.K_ENUM) { .Some(s) => { sig = s }, .None => { g.no(cx, n, "signature not certain"); return } }
+        match sig_method(mut q, cx, r, ctor && g.c.kind == langserve.K_ENUM) { .Some(s) => { sig = s }, .None => { g.no(cx, n, "signature not certain"); return } }
         if g.c.is_anno && body is .None { value = q.jattr_default(cx, mut a, node_id) ?? { g.no(cx, n, "default value not certain"); return } }
-        g.plain_method(mut q, cx, mut a, n, ps, if value is .None { end.to_u64() } else { n.t.to_u64() + 3 })
+        g.method_types(mut q, cx, mut a, n, r, mut marks)
         if body is .Some(b) { g.plain_code(mut q, cx, mut a, n, a.c.tree.node(b).a, n.b) }
         if !g.why.is_empty() { return }
         for p in ps { if a.c.tree.node(p).f & langserve.JF_VARARGS != 0u8 { flags = flags | 0x0080u16 } }
@@ -546,7 +553,7 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
         g.slots.clear()
         g.exits.clear()
-        if asserts(a, ks) { g.line(cx, if g.spot_of(g.c.r) != 0u8 && g.c.name.byte(g.c.name.len() - 1) <= '9' { cls.a } else { cls.t - 1u32 }); g.assert_init(mut q) }
+        if asserts(a, ks) { g.line(cx, cls.a); g.assert_init(mut q) }
         if g.c.kind == langserve.K_ENUM { g.enum_init(mut q, cx, mut a, cls, ks) }
         g.inits(mut q, cx, mut a, ks, true)
         if g.m.is_alive() { g.m.emit(redeye.classfile.OP_RETURN) }

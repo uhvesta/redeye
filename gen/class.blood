@@ -68,10 +68,21 @@ fn local_mods(cx: langserve.Cx, a: u32) -> u32 {
     let i = a
     while i > 0u32 {
         let h = cx.toks[i.to_u64() - 1].h
-        if h != langserve.hash_str("final") && h != langserve.hash_str("abstract") && h != langserve.hash_str("static") { break }
+        if h != langserve.hash_str("final") && h != langserve.hash_str("abstract") && h != langserve.hash_str("static") && h != langserve.hash_str("strictfp") { break }
         i -= 1u32
     }
     i
+}
+
+/// The flags of local class `r`.
+fn Gen.local_flags(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, r: langserve.Ref) -> u16 {
+    let n = a.c.tree.node(g.decl.lookup(r.sym) ?? 0u32)
+    let f = written_mods(cx, local_mods(cx, n.a), n.t) & 0x0410u16
+    let y = q.w.x.sym(r)
+    if y.kind == langserve.K_INTERFACE { f |= 0x0608u16 }
+    if y.kind == langserve.K_ENUM { f |= if enum_open(q, r) { 0x4008u16 } else { 0x4018u16 } }
+    if y.flags & langserve.S_RECORD != 0u16 { f |= 0x0018u16 }
+    f
 }
 
 fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, major: u16, source: str) needs { langserve.Stop } {
@@ -84,7 +95,6 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if y.flags & langserve.S_SEALED != 0u16 { g.no(cx, n, "sealed class"); return }
     let is_anno = is_anno_type(q, r)
     let marks = if anon { Marks {} } else { g.marks(mut q, cx, mut a, n, if g.spot_of(r) != 0u8 { local_mods(cx, n.a) } else { n.a }, if is_anno { langserve.AT_ANNOTATION_TYPE } else { langserve.AT_TYPE }) }
-    if !anon { g.plain_types(mut q, cx, mut a, n, mods_end(cx, n.a), body_at(cx, n.t)) }
     if !g.why.is_empty() { return }
     g.mentioned.clear()
     let kind = y.kind
@@ -100,15 +110,18 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         bases = [b]
     }
     if !sure { g.no(cx, n, "supertypes not certain"); return }
+    if !anon { g.class_types(mut q, cx, mut a, n, r, bases, mut marks) }
     let sup = if kind == langserve.K_ENUM { "java/lang/Enum" } else { "java/lang/Object" }
     let sup_r = NOWHERE
     let ifs: Vec<str> = []
     let own = q.java_self(r)
     let sig = ""
     let generic = is_generic(own)
-    if !sig_params(mut q, r, mut sig) { g.no(cx, n, "type parameters not certain"); return }
+    if !sig_params(mut q, cx, r, r, mut sig) { g.no(cx, n, "type parameters not certain"); return }
     let tail = ""
-    for b in bases {
+    let site = holder(q, r)
+    for bare in bases {
+        let b = placed(mut q, cx, site, bare) ?? { g.no(cx, n, "arguments of an outer class"); return }
         let e = erased(mut q, b)
         if e == langserve.JT_UNK { g.no(cx, n, "supertype not certain"); return }
         let name = g.cname(mut q, e)
@@ -131,6 +144,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { bodies = true } }
     if (bodies || of_enum) && major < 55u16 { g.no(cx, n, "enum constant with a body before Java 11"); return }
     access |= if is_anno { 0x2600u16 } else if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
+    if enum_abstract(mut q, r) { access |= 0x0400u16 }
     if major >= 61u16 { access &= 0xF7FFu16 }
     let outer = if g.inner(q, r) { q.jt.inst(nest, 0, 0) } else { 0u32 }
     let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
@@ -195,7 +209,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         g.enum_values(cx, n, major)
     }
     if anon { g.anon_ctor(mut q, cx, mut a, id, ks, major) }
-    else if !has_ctor && kind != langserve.K_INTERFACE { g.method(mut q, cx, mut a, n, langserve.NONE, ks, if kind == langserve.K_ENUM { 0x0002u16 } else if nest.sym != langserve.NONE && q.w.x.sym(nest).kind == langserve.K_INTERFACE { 0x0001u16 } else { mods & 0x0007u16 }, major) }
+    else if !has_ctor && kind != langserve.K_INTERFACE { g.method(mut q, cx, mut a, n, langserve.NONE, ks, if kind == langserve.K_ENUM { 0x0002u16 } else if nest.sym != langserve.NONE && g.spot_of(r) == 0u8 && q.w.x.sym(nest).kind == langserve.K_INTERFACE { 0x0001u16 } else { mods & 0x0007u16 }, major) }
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k == langserve.J_METHOD {
@@ -209,8 +223,8 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         }
         if !g.why.is_empty() { return }
     }
-    if kind == langserve.K_ENUM { g.enum_array(mut q, cx, a, n, ks, major) }
     g.bridges(mut q, cx, mut a, n, ks, major)
+    if kind == langserve.K_ENUM { g.enum_array(mut q, cx, a, n, ks, major) }
     if g.why.is_empty() { g.lambda_methods(mut q, cx, mut a, major) }
     if !g.why.is_empty() { return }
     if has_clinit { g.clinit(mut q, cx, mut a, n, ks, major) }
@@ -230,6 +244,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let nk = g.w.cp.sym(if ctor { "<init>" } else { q.w.x.name(mr) })
             let dk = g.w.cp.sym(d)
             m = g.w.cp.k_name_and_type(nk, dk)
+            g.around = dk
         }
         let hk = g.w.cp.k_class(q.jattr_binary(nest))
         g.w.attrs.enclosing_method_attr(mut g.w.cp, hk, m)
@@ -277,17 +292,8 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
     g.w.cp.place(g.cls)
     for k in g.heads { g.w.cp.place(k) }
     let rows: Vec<langserve.Ref> = []
-    for s in 1u16..g.w.cp.count() {
-        let k = g.w.cp.constant_at(s)
-        if k == 0u32 { continue }
-        let tag = g.w.cp.tag_of(k)
-        let member = tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF
-        if member || tag == redeye.classfile.TAG_INVOKE_DYNAMIC {
-            let (owner, _, d) = g.w.cp.member_of(k)
-            if member { g.row_class(mut q, owner, mut rows) }
-            g.row_text(mut q, std.text.from_utf8_lossy(g.w.cp.text_of(d)), mut rows)
-        } else if tag == redeye.classfile.TAG_CLASS { g.row_class(mut q, k, mut rows) }
-    }
+    let made = g.w.cp.count()
+    g.row_pool(mut q, 1u16, made, mut rows)
     for c in g.classes_of(q, cx, a, r) { g.add_row(q, c, mut rows) }
     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
     if major >= 55u16 {
@@ -310,7 +316,15 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
     for b in [g.w.fields.bytes.clone(), g.w.methods.bytes.clone()] { g.row_members(mut q, b.view_of(), mut rows) }
     let from: u64 = 2
     g.row_attrs(mut q, g.w.attrs.bytes.clone().view_of(), mut from, 0xFFFFu16, mut rows)
+    // What is new in the pool now are the bootstrap methods and their arguments.
+    if g.around != 0u32 { g.row_text(mut q, std.text.from_utf8_lossy(g.w.cp.text_of(g.around)), mut rows) }
+    g.around = 0u32
+    g.row_pool(mut q, made, g.w.cp.count(), mut rows)
     if !g.why.is_empty() { return }
+    g.inner_rows(mut q, cx, a, rows)
+}
+
+fn Gen.inner_rows(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, rows: Vec<langserve.Ref>) needs { langserve.Stop } {
     let out: Vec<redeye.classfile.InnerClassRow> = []
     for m in rows {
         let ik = g.w.cp.k_class(g.binary(mut q, m))
@@ -321,10 +335,10 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
         let access = if is_map(m) { 0x1008u16 } else if body {
             // A constant with a body is a final enum class.
             if q.w.x.sym(holder(q, m)).kind == langserve.K_ENUM && a.c.tree.node(g.up[(g.decl.lookup(m.sym) ?? 0u32).to_u64()]).k == langserve.J_ECONST { 0x4010u16 } else { 0u16 }
-        } else { inner_flags(q, m) }
+        } else { (if local { g.local_flags(q, cx, a, m) } else { inner_flags(q, m) }) | if enum_abstract(mut q, m) { 0x0400u16 } else { 0u16 } }
         out.push(redeye.classfile.InnerClassRow { inner: ik, outer: ok, name: nk, access })
     }
-    if g.indy {
+    if g.indy && !g.lookup_listed(q, rows) {
         let ik = g.w.cp.k_class("java/lang/invoke/MethodHandles$$Lookup")
         let ok = g.w.cp.k_class("java/lang/invoke/MethodHandles")
         let nk = g.w.cp.sym("Lookup")

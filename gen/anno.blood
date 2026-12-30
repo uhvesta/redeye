@@ -3,13 +3,18 @@
 namespace redeye.gen
 
 const P_AT: u32 = 64u32
+const P_DOT: u32 = 46u32
 
 /// What the modifiers of a declaration leave in its attributes.
 struct Marks {
     deprecated: bool = false,
     vis: Vec<redeye.classfile.AnnEntry> = [],
     inv: Vec<redeye.classfile.AnnEntry> = [],
+    types: TypeMarks = TypeMarks {},
 }
+
+/// Annotations on types, each after the bytes that say where it is: the target and the path (JVMS 4.7.20).
+struct TypeMarks { vis: Vec<(Vec<u8>, redeye.classfile.AnnEntry)> = [], inv: Vec<(Vec<u8>, redeye.classfile.AnnEntry)> = [] }
 
 fn is_punct(t: langserve.Tok, h: u32) -> bool { t.kind == langserve.T_PUNCT && t.h == h }
 
@@ -29,7 +34,37 @@ fn enum_open(q: langserve.Q, r: langserve.Ref) -> bool {
     let f = q.w.x.files[r.file.to_u64()]
     for i in r.sym.to_u64() + 1..f.file.syms.len() {
         let c = langserve.Ref { file: r.file, sym: i.to_u32() }
-        if langserve.is_type_kind(f.file.syms[i].kind) && q.w.x.name(c).is_empty() && same(holder(q, c), r) { return true }
+        let y = f.file.syms[i]
+        if !langserve.is_type_kind(y.kind) || !q.w.x.name(c).is_empty() || y.parent == langserve.NONE { continue }
+        // A class in the arguments of a constant ends before the constant does.
+        let up = f.file.syms[y.parent.to_u64()]
+        if up.kind == langserve.K_VARIANT && up.parent == r.sym && up.end == y.end { return true }
+    }
+    false
+}
+
+/// Methods every enum has from `Enum` and `Object`, with the number of their parameters.
+const ENUM_HAS: [(str, u64); 8] = [("equals", 1), ("compareTo", 1), ("hashCode", 0), ("toString", 0), ("name", 0), ("ordinal", 0), ("getDeclaringClass", 0), ("getClass", 0)]
+
+/// Whether enum `r` leaves a method to its constants, all of which then have bodies.
+fn enum_abstract(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    if q.w.x.sym(r).kind != langserve.K_ENUM || !enum_open(q, r) { return false }
+    let ups: Vec<langserve.Ref> = [r]
+    bridge_order(mut q, r, mut ups)
+    let all: Vec<langserve.Ref> = []
+    for u in ups {
+        for i in u.sym.to_u64() + 1..q.w.x.files[u.file.to_u64()].file.syms.len() {
+            let m = langserve.Ref { file: u.file, sym: i.to_u32() }
+            let y = q.w.x.sym(m)
+            if y.parent == u.sym && y.kind == langserve.K_METHOD && y.flags & (langserve.S_STATIC | langserve.S_PRIVATE) == 0u16 { all.push(m) }
+        }
+    }
+    for m in all {
+        if !q.java_abstract(m) { continue }
+        let done = false
+        if q.w.x.sym(m).parent != r.sym || m.file != r.file { for x in ENUM_HAS { if x.0 == q.w.x.name(m) && x.1 == q.java_params_of(m).len() { done = true } } }
+        for w in all { if !q.java_abstract(w) && q.w.x.sym(w).h == q.w.x.sym(m).h && q.java_same_override(w, m) { done = true } }
+        if !done { return true }
     }
     false
 }
@@ -65,28 +100,39 @@ fn Gen.marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         match doc_deprecated(cx, ta) { .Some(v) => { m.deprecated = v }, .None => { g.no(cx, n, "documentation not certain"); return m } }
     }
     if !is_marked(cx, ta) { return m }
-    let xs = q.jattr_annos(cx, mut a, ta.to_u64(), mods_end(cx, ta), on) ?? { g.no(cx, n, "annotation not certain"); return m }
+    let xs = g.annos_of(mut q, cx, mut a, ta, on) ?? { g.no(cx, n, "annotation not certain"); return m }
     for x in xs {
         if q.jattr_binary(x.r) == "java/lang/Deprecated" && on != langserve.AT_PARAMETER { m.deprecated = true }
-        if x.keep != langserve.JK_SOURCE && x.type_use { g.no(cx, n, "type annotation"); return m }
     }
-    m.vis = g.entries(mut q, cx, n, xs, langserve.JK_RUNTIME)
-    m.inv = g.entries(mut q, cx, n, xs, langserve.JK_CLASS)
+    m.vis = g.entries(mut q, cx, n, xs, langserve.JK_RUNTIME, false)
+    m.inv = g.entries(mut q, cx, n, xs, langserve.JK_CLASS, false)
     m
 }
 
-/// Whether an annotation is among the modifiers from token `i`.
-fn is_marked(cx: langserve.Cx, i: u32) -> bool {
-    let e = mods_end(cx, i)
-    for k in i.to_u64()..e { if is_anno(cx, k) { return true } }
+/// Whether an annotation is among the modifiers from token `i`, or after type parameters that follow them.
+fn is_marked(cx: langserve.Cx, i: u32) -> bool { has_anno(cx, i.to_u64(), mods_end(cx, i)) || is_anno(cx, past_params(cx, mods_end(cx, i))) }
+
+fn has_anno(cx: langserve.Cx, a: u64, b: u64) -> bool {
+    for k in a..b { if is_anno(cx, k) { return true } }
     false
+}
+
+fn past_params(cx: langserve.Cx, i: u64) -> u64 { if is_punct(cx.toks[i], P_LT) { langserve.past_angles(cx.toks, i) } else { i } }
+
+/// The annotations of a declaration whose modifiers begin at `ta`; a method can have more after its type parameters.
+fn Gen.annos_of(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ta: u32, on: u16) -> Option<Vec<langserve.JAnno>> needs { langserve.Stop } {
+    let e = mods_end(cx, ta)
+    let xs = q.jattr_annos(cx, mut a, ta.to_u64(), e, on)?
+    let k = past_params(cx, e)
+    if k > e && is_anno(cx, k) { for x in q.jattr_annos(cx, mut a, k, mods_end(cx, k.to_u32()), on)? { xs.push(x.clone()) } }
+    .Some(xs)
 }
 
 fn same(x: langserve.Ref, y: langserve.Ref) -> bool { x.file == y.file && x.sym == y.sym }
 
-/// The annotations on a declaration that are kept as `keep` says. Those that are there more than once are one, in their container, where
+/// The annotations that are kept as `keep` says and are on the declaration, or on its type for `typed`. Those that are there more than once are one, in their container, where
 /// the first stands.
-fn Gen.entries(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, xs: Vec<langserve.JAnno>, keep: u8) -> Vec<redeye.classfile.AnnEntry> needs { langserve.Stop } {
+fn Gen.entries(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, xs: Vec<langserve.JAnno>, keep: u8, typed: bool) -> Vec<redeye.classfile.AnnEntry> needs { langserve.Stop } {
     let out: Vec<redeye.classfile.AnnEntry> = []
     for i in 0..xs.len() {
         let x = xs[i]
@@ -95,9 +141,9 @@ fn Gen.entries(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JN
         if !first { continue }
         let more = false
         for j in i + 1..xs.len() { if same(xs[j].r, x.r) { more = true } }
-        if !more { if x.keep == keep && x.decl { out.push(g.entry(mut q, cx, n, x)) }; continue }
+        if !more { if x.keep == keep && (if typed { x.type_use } else { x.decl }) { out.push(g.entry(mut q, cx, n, x)) }; continue }
         if x.box_.file == langserve.NONE || x.keep == langserve.JK_SOURCE && x.box_keep != langserve.JK_SOURCE { g.no(cx, n, "repeated annotation"); return [] }
-        if x.box_keep != keep || !x.box_decl { continue }
+        if x.box_keep != keep || !(if typed { x.box_type_use } else { x.box_decl }) { continue }
         let all: Vec<redeye.classfile.AnnValue> = []
         for j in i..xs.len() { if same(xs[j].r, x.r) { all.push(.Annotation(g.entry(mut q, cx, n, xs[j]))) } }
         out.push(redeye.classfile.AnnEntry { type_desc: "L${q.jattr_binary(x.box_)};", pairs: [redeye.classfile.AnnPair { name: "value", value: .Array(all) }] })
@@ -136,6 +182,19 @@ fn put_deprecated(mut o: redeye.classfile.Blob, mut cp: redeye.classfile.ConstPo
 fn put_marks(mut o: redeye.classfile.Blob, mut cp: redeye.classfile.ConstPool, m: Marks) {
     if m.vis.len() > 0 { o.annotations_attr(mut cp, "RuntimeVisibleAnnotations", m.vis) }
     if m.inv.len() > 0 { o.annotations_attr(mut cp, "RuntimeInvisibleAnnotations", m.inv) }
+    put_types(mut o, mut cp, "RuntimeVisibleTypeAnnotations", m.types.vis)
+    put_types(mut o, mut cp, "RuntimeInvisibleTypeAnnotations", m.types.inv)
+}
+
+fn put_types(mut o: redeye.classfile.Blob, mut cp: redeye.classfile.ConstPool, name: str, xs: Vec<(Vec<u8>, redeye.classfile.AnnEntry)>) {
+    if xs.len() == 0 { return }
+    o.begin_attr(mut cp, name)
+    o.count(xs.len())
+    for x in xs {
+        for b in x.0 { o.u1(b) }
+        o.annotation(mut cp, x.1)
+    }
+    o.end_attr()
 }
 
 /// The annotations of parameters `ps`; of hidden ones the class file says nothing.
@@ -162,6 +221,7 @@ fn Gen.bridge_marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
         let m = a.c.tree.nodes[i]
         if m.k != langserve.J_METHOD || cx.toks[m.t.to_u64()].at != q.w.x.sym(r).at { continue }
         let marks = g.marks(mut q, cx, mut a, m, m.a, langserve.AT_METHOD)
+        g.method_types(mut q, cx, mut a, m, r, mut marks)
         put_marks(mut g.w.methods, mut g.w.cp, marks)
         let ps: Vec<u32> = []
         for k in kids(a, m) { if a.c.tree.node(k).k == langserve.J_PARAM { ps.push(k) } }
@@ -186,24 +246,6 @@ fn unmarked(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop
         return true
     }
     false
-}
-
-/// Refuses annotations that class files keep in tokens `[ta, tb)`, which hold types.
-fn Gen.plain_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u64, tb: u64) needs { langserve.Stop } {
-    if ta >= tb { return }
-    if !(q.jattr_keeps_anno(cx, mut a, ta, tb) is .Some(false)) { g.no(cx, n, "type annotation") }
-}
-
-/// The same for the header of method `n` with parameters `ps`, up to token `end`.
-fn Gen.plain_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ps: Vec<u32>, end: u64) needs { langserve.Stop } {
-    let from = mods_end(cx, n.a)
-    for p in ps {
-        let pn = a.c.tree.node(p)
-        g.plain_types(mut q, cx, mut a, n, from, pn.a.to_u64())
-        from = mods_end(cx, pn.a)
-        if cx.toks[pn.b.to_u64() - 1].h == langserve.hash_str("this") { g.no(cx, n, "receiver parameter") }
-    }
-    g.plain_types(mut q, cx, mut a, n, from, end)
 }
 
 /// In code only annotations on types are kept. Classes in it are looked at on their own.
@@ -247,7 +289,7 @@ fn doc_tag(s: [u8]) -> Option<bool> {
     let i: u64 = 0
     while i < s.len {
         // Such an escape can be a letter of the tag.
-        if s[i] == 92u8 && i + 4 < s.len && s[i + 1] == 117u8 && (s[i + 2] == 117u8 || s[i + 2] == 48u8 && s[i + 3] == 48u8 && s[i + 4] < 56u8) { return .None }
+        if s[i] == 92u8 && i + 4 < s.len && s[i + 1] == 117u8 && (s[i + 2] == 117u8 || s[i + 2] == 48u8 && s[i + 3] == 48u8 && tagged(s[i + 4..s.len])) { return .None }
         if start {
             start = false
             while i < s.len && is_blank(s[i]) { i += 1 }
@@ -271,7 +313,352 @@ fn doc_tag(s: [u8]) -> Option<bool> {
     .Some(false)
 }
 
+/// Whether two hexadecimal digits are a letter of the tag, a blank, or a sign that ends a comment.
+fn tagged(s: [u8]) -> bool {
+    if s.len < 2 { return true }
+    let t = std.text.from_utf8_lossy(s[0..2]).lower()
+    for x in ["40", "64", "65", "70", "72", "63", "61", "74", "2a", "2f", "09", "0a", "0c", "0d", "20"] { if t == x { return true } }
+    false
+}
+
 fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 12u8 }
+
+// ---------------------------------------------------------------------------
+// Annotations on types
+// ---------------------------------------------------------------------------
+
+const TA_CLASS_PARAM: u8 = 0u8
+const TA_METHOD_PARAM: u8 = 1u8
+const TA_SUPER: u8 = 16u8
+const TA_CLASS_BOUND: u8 = 17u8
+const TA_METHOD_BOUND: u8 = 18u8
+const TA_FIELD: u8 = 19u8
+const TA_RETURN: u8 = 20u8
+const TA_FORMAL: u8 = 22u8
+const TA_THROWS: u8 = 23u8
+
+/// A step of a path: its kind, and which type argument.
+const TP_ARRAY: (u8, u8) = (0u8, 0u8)
+const TP_INNER: (u8, u8) = (1u8, 0u8)
+const TP_WILD: (u8, u8) = (2u8, 0u8)
+
+/// Where types are, and what has been found on them.
+struct Place { target: Vec<u8>, found: TypeMarks }
+
+fn Gen.found(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, xs: Vec<langserve.JAnno>, path: Vec<(u8, u8)>, typed: bool, mut p: Place) needs { langserve.Stop } {
+    let at = p.target.clone()
+    at.push(path.len().to_u8())
+    for s in path { at.push(s.0); at.push(s.1) }
+    for e in g.entries(mut q, cx, n, xs, langserve.JK_RUNTIME, typed) { p.found.vis.push((at.clone(), e.clone())) }
+    for e in g.entries(mut q, cx, n, xs, langserve.JK_CLASS, typed) { p.found.inv.push((at.clone(), e.clone())) }
+}
+
+fn Gen.unplaced(mut g: Gen, cx: langserve.Cx, n: langserve.JNode) { g.no(cx, n, "place of a type annotation") }
+
+fn past_annos(cx: langserve.Cx, i: u64) -> u64 { let k = i; loop { if !is_anno(cx, k) { return k }; k = langserve.past_ann(cx.toks, k) } }
+
+/// Those in tokens `[ta, tb)`, on the type that `path` leads to.
+fn Gen.on_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u64, tb: u64, path: Vec<(u8, u8)>, on: u16, mut p: Place) needs { langserve.Stop } {
+    if ta >= tb { return }
+    let xs = q.jattr_annos(cx, mut a, ta, tb, on) ?? { g.no(cx, n, "annotation not certain"); return }
+    g.found(mut q, cx, n, xs, path, false, mut p)
+}
+
+/// How many instances are around one of class `r`; none for a class in code.
+fn Gen.depth(g: Gen, q: langserve.Q, r: langserve.Ref) -> Option<u64> {
+    let d: u64 = 0
+    let at = r
+    loop {
+        if g.spot_of(at) != 0u8 { return .None }
+        if !g.inner(q, at) { return .Some(d) }
+        d += 1
+        at = holder(q, at)
+    }
+}
+
+fn with(path: Vec<(u8, u8)>, step: (u8, u8), times: u64) -> Vec<(u8, u8)> {
+    let out = path.clone()
+    for _ in 0..times { out.push(step) }
+    out
+}
+
+/// The type at token `i`, which is `t` and which `path` leads to; the token after it. Of an array the dimensions come first, then
+/// what it holds; of a class its own annotations, those of the classes named before it, and its arguments.
+fn Gen.walk(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, i: u64, t: langserve.Ty, path: Vec<(u8, u8)>, mut p: Place) -> u64 needs { langserve.Stop } {
+    if !g.why.is_empty() { return i }
+    let first = past_annos(cx, i)
+    if is_punct(cx.toks[first], 63u32) {
+        g.on_type(mut q, cx, mut a, n, i, first, path, langserve.AT_TYPE_USE, mut p)
+        let k = first + 1
+        if cx.toks[k].h != langserve.hash_str("extends") && cx.toks[k].h != langserve.hash_str("super") { return k }
+        let b = t.clone()
+        b.w = 0u8
+        return g.walk(mut q, cx, mut a, n, k + 1, b, with(path, TP_WILD, 1), mut p)
+    }
+    // Each name with where its annotations begin and where its arguments do, or 0.
+    let names: Vec<(u64, u64, u64)> = []
+    let k = i
+    loop {
+        let from = k
+        k = past_annos(cx, k)
+        if cx.toks[k].kind != langserve.T_IDENT { g.unplaced(cx, n); return k }
+        let name = k
+        k += 1
+        let args: u64 = 0
+        if is_punct(cx.toks[k], P_LT) { args = k + 1; k = langserve.past_angles(cx.toks, k) }
+        names.push((from, name, args))
+        if !is_punct(cx.toks[k], 46u32) || is_punct(cx.toks[k + 1], 46u32) { break }
+        k += 1
+    }
+    let core = t.clone()
+    let dims: u64 = 0
+    loop {
+        let from = k
+        let e = past_annos(cx, k)
+        if is_punct(cx.toks[e], 91u32) && is_punct(cx.toks[e + 1], 93u32) { k = e + 2 }
+        else if is_dots(cx, e) { k = e; while is_dots(cx, k) { k += 1 } }
+        else { break }
+        if !core.is_b("array") { g.unplaced(cx, n); return k }
+        g.on_type(mut q, cx, mut a, n, from, e, with(path, TP_ARRAY, dims), langserve.AT_TYPE_USE, mut p)
+        dims += 1
+        let of = core.args[0].clone()
+        core = of
+    }
+    let at = with(path, TP_ARRAY, dims)
+    if !has_anno(cx, i, k) { return k }
+    if core.is_b("array") { g.unplaced(cx, n); return k }
+    if core.k != langserve.TY_INST {
+        if names.len() != 1 || names[0].2 != 0 || core.k == langserve.TY_VAR && core.name != g.text(cx, names[0].1) || core.k != langserve.TY_VAR && core.k != langserve.TY_BUILTIN { g.unplaced(cx, n); return k }
+        g.on_type(mut q, cx, mut a, n, i, names[0].1, at, langserve.AT_TYPE_USE, mut p)
+        return k
+    }
+    g.walk_names(mut q, cx, mut a, n, names, names.len() - 1, core.r, core.args, at, mut p)
+    k
+}
+
+fn is_dots(cx: langserve.Cx, i: u64) -> bool { cx.toks[i].kind == langserve.T_PUNCT && cx.src[cx.toks[i].at.to_u64()] == 46u8 }
+
+fn Gen.text(g: Gen, cx: langserve.Cx, i: u64) -> str { std.text.from_utf8_lossy(cx.src[cx.toks[i].at.to_u64()..cx.toks[i].end.to_u64()]) }
+
+/// Name `j` of those in a type, which is class `r` with arguments `args`: first its own, then those of the classes around it.
+fn Gen.walk_names(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, names: Vec<(u64, u64, u64)>, j: u64, r: langserve.Ref, args: Vec<langserve.Ty>, path: Vec<(u8, u8)>, mut p: Place) needs { langserve.Stop } {
+    let (from, name, open) = names[j]
+    if g.text(cx, name) != q.w.x.name(r) { g.unplaced(cx, n); return }
+    let depth = g.depth(q, r) ?? { g.unplaced(cx, n); return }
+    let at = with(path, TP_INNER, depth)
+    g.on_type(mut q, cx, mut a, n, from, name, at, langserve.AT_TYPE_USE, mut p)
+    let own = if open == 0 { 0 } else { q.java_self(r).args.len() }
+    if own > args.len() { g.unplaced(cx, n); return }
+    if j > 0 {
+        let h = holder(q, r)
+        let rest: Vec<langserve.Ty> = []
+        for i in own..args.len() { rest.push(args[i].clone()) }
+        if h.sym != langserve.NONE { g.walk_names(mut q, cx, mut a, n, names, j - 1, h, rest, path, mut p) }
+        else if has_anno(cx, names[0].0, from) { g.unplaced(cx, n); return }
+    }
+    let k = open
+    for i in 0..own {
+        k = g.walk(mut q, cx, mut a, n, k, args[i], with(at, (3u8, i.to_u8()), 1), mut p)
+        if !g.why.is_empty() { return }
+        if !is_punct(cx.toks[k], if i + 1 < own { 44u32 } else { P_GT }) { g.unplaced(cx, n); return }
+        k += 1
+    }
+}
+
+/// The annotations among the modifiers from token `ta` that are on the type `t` after them, written at token `at`.
+fn Gen.on_modified(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u32, on: u16, t: langserve.Ty, at: u64, mut p: Place) needs { langserve.Stop } {
+    if !is_marked(cx, ta) { return }
+    let xs = g.annos_of(mut q, cx, mut a, ta, on) ?? { g.no(cx, n, "annotation not certain"); return }
+    let any = false
+    for x in xs { if x.type_use && x.keep != langserve.JK_SOURCE { any = true } }
+    if !any { return }
+    let path: Vec<(u8, u8)> = []
+    let core = t.clone()
+    while core.is_b("array") { let of = core.args[0].clone(); core = of; path.push(TP_ARRAY) }
+    if core.k == langserve.TY_INST {
+        // With `Outer.Inner` it is on `Outer`.
+        let r = core.r
+        let k = at
+        let more: Vec<u64> = []
+        if on != langserve.AT_CONSTRUCTOR {
+            loop {
+                k = past_annos(cx, k)
+                more.push(k)
+                k = past_params(cx, k + 1)
+                if !is_punct(cx.toks[k], 46u32) || is_punct(cx.toks[k + 1], 46u32) { break }
+                k += 1
+            }
+            while more.len() > 1 { more.truncate(more.len() - 1); r = holder(q, r); if r.sym == langserve.NONE { g.unplaced(cx, n); return } }
+            if g.text(cx, more[0]) != q.w.x.name(r) { g.unplaced(cx, n); return }
+        }
+        let depth = g.depth(q, r) ?? { g.unplaced(cx, n); return }
+        path = with(path, TP_INNER, depth)
+    } else if core.k != langserve.TY_VAR && core.k != langserve.TY_BUILTIN { g.unplaced(cx, n); return }
+    g.found(mut q, cx, n, xs, path, true, mut p)
+}
+
+/// The annotations on the type of variable `v` of field declaration `n`.
+fn Gen.field_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, v: langserve.JNode, t: langserve.Ty, many: bool, mut m: Marks) needs { langserve.Stop } {
+    let p = Place { target: [TA_FIELD], found: TypeMarks {} }
+    let from = mods_end(cx, n.a)
+    let e = from
+    if has_anno(cx, from, v.a.to_u64()) {
+        // javac gives those of all variables the dimensions of the last.
+        if many { g.unplaced(cx, n); return }
+        e = g.walk(mut q, cx, mut a, n, from, t, [], mut p)
+        if e != v.t.to_u64() { g.unplaced(cx, n) }
+    }
+    g.after_name(cx, n, v.t)
+    g.on_modified(mut q, cx, mut a, n, n.a, langserve.AT_FIELD, t, from, mut p)
+    m.types = p.found
+}
+
+/// Refuses annotations on dimensions after the name at token `i`.
+fn Gen.after_name(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, i: u32) {
+    let k = i.to_u64() + 1
+    loop {
+        if is_anno(cx, k) { g.unplaced(cx, n); return }
+        if !is_punct(cx.toks[k], 91u32) { return }
+        k += 2
+    }
+}
+
+/// Type parameters from the `<` at token `i`, of `r`. `param` and `bound` are the targets.
+fn Gen.param_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, i: u64, r: langserve.Ref, param: u8, bound: u8, mut p: Place) needs { langserve.Stop } {
+    let k = i + 1
+    for j in 0..255u8 {
+        let name = q.jty_var_name(r, j)
+        let e = past_annos(cx, k)
+        if name.is_empty() || g.text(cx, e) != name { g.unplaced(cx, n); return }
+        p.target = [param, j]
+        g.on_type(mut q, cx, mut a, n, k, e, [], langserve.AT_TYPE_PARAMETER, mut p)
+        k = e + 1
+        if cx.toks[k].h == langserve.hash_str("extends") {
+            let bs = q.java_bounds(langserve.Ty { k: langserve.TY_VAR, r, name, ptr: j })
+            // Without a class among the bounds, 0 stands for `Object`.
+            let shift: u8 = if bs.len() > 0 && bs[0].k == langserve.TY_INST && is_iface(q, bs[0].r) { 1u8 } else { 0u8 }
+            for b in 0..bs.len() {
+                p.target = [bound, j, b.to_u8() + shift]
+                k = g.walk(mut q, cx, mut a, n, k + 1, bs[b], [], mut p)
+                if !g.why.is_empty() { return }
+                if b + 1 < bs.len() && !is_punct(cx.toks[k], 38u32) { g.unplaced(cx, n); return }
+            }
+        }
+        if is_punct(cx.toks[k], P_GT) { return }
+        if !is_punct(cx.toks[k], 44u32) { g.unplaced(cx, n); return }
+        k += 1
+    }
+}
+
+/// The annotations on the types in the header of method `n`, which is `r`: what types hold in themselves of the result, the type
+/// parameters and exceptions; then the modifiers of the method and of each parameter; then what the types of parameters hold.
+fn Gen.method_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, mut m: Marks) needs { langserve.Stop } {
+    let ps: Vec<u32> = []
+    for k in kids(a, n) { if a.c.tree.node(k).k == langserve.J_PARAM { ps.push(k) } }
+    for k in ps { if cx.toks[a.c.tree.node(k).b.to_u64() - 1].h == langserve.hash_str("this") { g.no(cx, n, "receiver parameter"); return } }
+    let head = langserve.past_group(cx.toks, n.t.to_u64() + 1)
+    let end = head
+    while !is_punct(cx.toks[end], 123u32) && !is_punct(cx.toks[end], 59u32) && cx.toks[end].h != langserve.hash_str("default") && cx.toks[end].kind != langserve.T_EOF { end = if is_anno(cx, end) { langserve.past_ann(cx.toks, end) } else { end + 1 } }
+    if !has_anno(cx, n.a.to_u64(), end) { return }
+    let ctor = n.f & langserve.JF_CTOR != 0u8
+    let ret = if ctor { q.java_self(g.c.r) } else { q.java_sig(r).clone() }
+    let p = Place { target: [TA_RETURN], found: TypeMarks {} }
+    let mods = mods_end(cx, n.a)
+    let at = past_params(cx, mods)
+    at = mods_end(cx, at.to_u32())
+    if has_anno(cx, at, n.t.to_u64()) { if g.walk(mut q, cx, mut a, n, at, ret, [], mut p) != n.t.to_u64() { g.unplaced(cx, n) } }
+    if has_anno(cx, mods, past_params(cx, mods)) { g.param_types(mut q, cx, mut a, n, mods, r, TA_METHOD_PARAM, TA_METHOD_BOUND, mut p) }
+    if has_anno(cx, head, end) {
+        if cx.toks[head].h != langserve.hash_str("throws") { g.unplaced(cx, n); return }
+        let (ts, sure) = q.java_throws(r)
+        if !sure { g.no(cx, n, "throws clause"); return }
+        let k = head
+        for i in 0..ts.len() {
+            p.target = [TA_THROWS, 0u8, i.to_u8()]
+            k = g.walk(mut q, cx, mut a, n, k + 1, ts[i], [], mut p)
+            if !g.why.is_empty() { return }
+        }
+        if k != end { g.unplaced(cx, n) }
+    }
+    p.target = [TA_RETURN]
+    g.on_modified(mut q, cx, mut a, n, n.a, if ctor { langserve.AT_CONSTRUCTOR } else { langserve.AT_METHOD }, ret, at, mut p)
+    let ts = q.java_params_of(r)
+    if ts.len() != ps.len() { g.unplaced(cx, n); return }
+    for i in 0..ps.len() {
+        let pn = a.c.tree.node(ps[i])
+        p.target = [TA_FORMAL, i.to_u8()]
+        // Those on dimensions are among the modifiers' for javac: the order is not certain with others in the type.
+        g.after_name(cx, n, pn.t)
+        g.on_modified(mut q, cx, mut a, n, pn.a, langserve.AT_PARAMETER, ts[i], mods_end(cx, pn.a), mut p)
+    }
+    for i in 0..ps.len() {
+        let pn = a.c.tree.node(ps[i])
+        let from = mods_end(cx, pn.a)
+        p.target = [TA_FORMAL, i.to_u8()]
+        if has_anno(cx, from, pn.t.to_u64()) { if g.walk(mut q, cx, mut a, n, from, ts[i], [], mut p) != pn.t.to_u64() { g.unplaced(cx, n) } }
+    }
+    m.types = p.found
+}
+
+/// The annotations on the types in the header of class `r`: supertypes, then type parameters.
+fn Gen.class_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, bases: Vec<langserve.Ty>, mut m: Marks) needs { langserve.Stop } {
+    let end = body_at(cx, n.t)
+    let head = n.t.to_u64() + 1
+    if !has_anno(cx, head, end) { return }
+    let p = Place { target: [], found: TypeMarks {} }
+    let k = past_params(cx, head)
+    let index: u8 = 0u8
+    let used: u64 = 0
+    let class_too = !is_iface(q, r)
+    while k < end && (cx.toks[k].h == langserve.hash_str("extends") || cx.toks[k].h == langserve.hash_str("implements")) {
+        let above = class_too && cx.toks[k].h == langserve.hash_str("extends")
+        loop {
+            while used < bases.len() && is_iface(q, bases[used].r) == above { used += 1 }
+            if used == bases.len() { g.unplaced(cx, n); return }
+            p.target = if above { [TA_SUPER, 0xFFu8, 0xFFu8] } else { [TA_SUPER, 0u8, index] }
+            if !above { index += 1u8 }
+            k = g.walk(mut q, cx, mut a, n, k + 1, bases[used], [], mut p)
+            used += 1
+            if !g.why.is_empty() { return }
+            if !is_punct(cx.toks[k], 44u32) { break }
+        }
+    }
+    if has_anno(cx, k, end) { g.unplaced(cx, n); return }
+    if is_punct(cx.toks[head], P_LT) && has_anno(cx, head, past_params(cx, head)) { g.param_types(mut q, cx, mut a, n, head, r, TA_CLASS_PARAM, TA_CLASS_BOUND, mut p) }
+    m.types = p.found
+}
+
+/// The class file for the annotations of a package.
+fn Gen.package_info(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) needs { langserve.Stop } {
+    if source != "package-info.java" || !is_anno(cx, 0) { return }
+    let n = a.c.tree.node(a.c.tree.root)
+    let k = mods_end(cx, 0u32)
+    if cx.toks[k].h != langserve.hash_str("package") { g.no(cx, n, "package declaration"); return }
+    // The engine does not find a package name after annotations.
+    if g.out.len() > 0 || g.todo.len() > 0 { g.no(cx, n, "classes in an annotated package-info.java"); return }
+    let name = ""
+    k += 1
+    while !is_punct(cx.toks[k], 59u32) { name.push(if is_punct(cx.toks[k], 46u32) { "/" } else { g.text(cx, k) }); k += 1 }
+    name.push("/package-info")
+    let marks = g.marks(mut q, cx, mut a, n, 0u32, langserve.AT_PACKAGE)
+    if !g.why.is_empty() { return }
+    g.mentioned.clear()
+    g.indy = false
+    g.cls = g.w.begin(major, 0x1600u16, name, "java/lang/Object")
+    let src = g.w.cp.sym(source)
+    g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
+    put_marks(mut g.w.attrs, mut g.w.cp, marks)
+    g.w.seal()
+    let rows: Vec<langserve.Ref> = []
+    let from: u64 = 2
+    g.row_attrs(mut q, g.w.attrs.bytes.clone().view_of(), mut from, 0xFFFFu16, mut rows)
+    if !g.why.is_empty() { return }
+    g.inner_rows(mut q, cx, a, rows)
+    match g.w.finish() {
+        .Ok(bytes) => g.out.push(ClassOut { name, bytes }),
+        .Err(e) => g.no(cx, n, "class file limits"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Nested classes in the tables of a class, for `InnerClasses`
@@ -284,6 +671,7 @@ fn u4_at(b: [u8], i: u64) -> u64 { u2_at(b, i).to_u64() << 16u64 | u2_at(b, i + 
 fn Gen.nested_ref(mut g: Gen, mut q: langserve.Q, name: str) -> langserve.Ref needs { langserve.Stop } {
     if !name.contains("$$") { return NOWHERE }
     if g.mentioned.lookup(name) is .Some(r) { return r }
+    if name == LOOKUP && g.indy { return NOWHERE }
     let dotted = name.replace("/", ".")
     for d in [dotted.replace("$$", "."), dotted] {
         let r = q.java_class(d, g.file_id)
@@ -299,6 +687,30 @@ fn Gen.row_named(mut g: Gen, mut q: langserve.Q, name: str, mut rows: Vec<langse
 }
 
 fn Gen.slot_text(g: Gen, slot: u16) -> str { std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.constant_at(slot))) }
+
+/// The classes in the constants of slots `[from, to)`.
+fn Gen.row_pool(mut g: Gen, mut q: langserve.Q, from: u16, to: u16, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    for s in from..to {
+        let k = g.w.cp.constant_at(s)
+        if k == 0u32 { continue }
+        let tag = g.w.cp.tag_of(k)
+        let member = tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF
+        if member || tag == redeye.classfile.TAG_INVOKE_DYNAMIC {
+            let (owner, _, d) = g.w.cp.member_of(k)
+            if member { g.row_class(mut q, owner, mut rows) }
+            g.row_text(mut q, std.text.from_utf8_lossy(g.w.cp.text_of(d)), mut rows)
+        } else if tag == redeye.classfile.TAG_CLASS { g.row_class(mut q, k, mut rows) }
+        else if tag == redeye.classfile.TAG_METHOD_TYPE { g.row_text(mut q, std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.name_of(k))), mut rows) }
+    }
+}
+
+/// Whether the class that bootstrap methods take, which comes last when only they name it, is among `rows`.
+fn Gen.lookup_listed(g: Gen, q: langserve.Q, rows: Vec<langserve.Ref>) -> bool {
+    if g.mentioned.lookup(LOOKUP) is .Some(r) { for x in rows { if same(x, r) { return true } } }
+    false
+}
+
+const LOOKUP: str = "java/lang/invoke/MethodHandles$$Lookup"
 
 /// Class constant `k`, or the class an array of that constant holds.
 fn Gen.row_class(mut g: Gen, mut q: langserve.Q, k: u32, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
@@ -366,6 +778,16 @@ fn Gen.row_attrs(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, n: u16, mu
         else if name == "EnclosingMethod" || name == "NestHost" { g.row_class(mut q, g.w.cp.constant_at(u2_at(b, x)), mut rows) }
         else if name == "AnnotationDefault" { g.row_value(mut q, b, mut x, mut rows) }
         else if name == "RuntimeVisibleAnnotations" || name == "RuntimeInvisibleAnnotations" { g.row_annos(mut q, b, mut x, mut rows) }
+        else if name == "RuntimeVisibleTypeAnnotations" || name == "RuntimeInvisibleTypeAnnotations" {
+            let c = u2_at(b, x)
+            x += 2
+            for _ in 0..c {
+                let t = b[x]
+                x += if t < 2u8 || t == 22u8 { 2 } else if t > 18u8 && t < 22u8 { 1 } else { 3 }
+                x += 1 + 2 * b[x].to_u64()
+                g.row_anno(mut q, b, mut x, mut rows)
+            }
+        }
         else if name == "RuntimeVisibleParameterAnnotations" || name == "RuntimeInvisibleParameterAnnotations" { let c = b[x]; x += 1; for _ in 0..c { g.row_annos(mut q, b, mut x, mut rows) } }
         else if name == "Code" {
             x += 8 + u4_at(b, x + 4)
