@@ -1,0 +1,84 @@
+/// The classes of constant fields. A constant is written where it is used, and the class it comes from is left in the
+/// constant pool. javac enters some of these before anything else.
+namespace redeye.gen
+
+/// Enters the class of the constant field `id` names; `false` when it names none.
+fn Gen.home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+    let r = q.jattr_name(cx, mut a, id)
+    if r.k != langserve.JN_FIELD { return }
+    if a.c.tree.node(id).k == langserve.J_NAME && g.has_member(mut q, r.site) {
+        if q.w.x.sym(r.r).flags & langserve.S_STATIC == 0u16 { return }
+        let up = erased(mut q, langserve.Ty { k: langserve.TY_INST, r: langserve.Ref { file: r.r.file, sym: q.w.x.sym(r.r).parent } })
+        let k = g.w.cp.k_class(g.cname(mut q, up))
+        let _ = g.w.cp.place(k)
+        return
+    }
+    let k = g.owner(mut q, r.site, r.r)
+    let _ = g.w.cp.place(k)
+}
+
+/// Whether members of `site` are members of this class.
+fn Gen.has_member(mut g: Gen, mut q: langserve.Q, site: langserve.Ty) -> bool needs { langserve.Stop } {
+    let (s, me) = (erased(mut q, site), q.jt.inst(g.c.r, 0, 0))
+    q.java_goes_j(s, me) == 1u8
+}
+
+/// Enters the classes of the constants in constant `id`, in the order written.
+fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+    let ids: Vec<u32> = []
+    selects(a, id, true, mut ids)
+    for i in ids { g.home(mut q, cx, mut a, i) }
+}
+
+/// The outermost `x.y` of `id`, in the order written; simple names too with `names`.
+fn selects(a: langserve.JAttr, id: u32, names: bool, mut out: Vec<u32>) {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_FIELD || names && n.k == langserve.J_NAME { out.push(id); return }
+    if n.k == langserve.J_CAST { selects(a, a.c.tree.kid(n, n.n.to_u64() - 1), names, mut out); return }
+    for i in 0..n.n.to_u64() { selects(a, a.c.tree.kid(n, i), names, mut out) }
+}
+
+/// Enters what comes first: the qualified constants of static constant fields, then what `early` finds, last first.
+fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) needs { langserve.Stop } {
+    for k in ks {
+        let c = a.c.tree.node(k)
+        if c.k != langserve.J_FIELDS { continue }
+        let vs = kids(a, c)
+        let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
+        if g.c.kind != langserve.K_INTERFACE && mods & 0x0018u16 != 0x0018u16 { continue }
+        for i in 1..vs.len() {
+            let v = a.c.tree.node(vs[i])
+            if v.n > 0u32 && !(q.jattr_field_const(declared(q, cx, v.t)) is .None) { g.constant_home(mut q, cx, mut a, a.c.tree.kid(v, 0)) }
+        }
+    }
+    let ids: Vec<u32> = []
+    for k in ks { g.early(mut q, cx, mut a, k, mut ids) }
+    let i = ids.len()
+    while i > 0 { i -= 1; g.home(mut q, cx, mut a, ids[i]) }
+}
+
+/// Constants written as a simple name that is no member of this class, and the qualified ones in a condition that is
+/// itself constant, after the branch it chooses.
+fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    match n.k {
+        langserve.J_CLASS | langserve.J_BODY | langserve.J_TYPE => {}
+        langserve.J_NAME => {
+            if q.jattr_const(cx, mut a, id) is .None { return }
+            let r = q.jattr_name(cx, mut a, id)
+            if r.k != langserve.JN_FIELD { return }
+            if !g.has_member(mut q, r.site) { out.push(id) }
+        }
+        langserve.J_IF | langserve.J_COND => {
+            let c = a.c.tree.kid(n, 0)
+            g.early(mut q, cx, mut a, c, mut out)
+            let v = q.jattr_const(cx, mut a, c)
+            for i in 1..n.n.to_u64() {
+                if v is .Bool(b) { if b != (i == 1) { continue } }
+                g.early(mut q, cx, mut a, a.c.tree.kid(n, i), mut out)
+            }
+            if v is .Bool(_) { selects(a, c, false, mut out) }
+        }
+        _ => { for k in kids(a, n) { g.early(mut q, cx, mut a, k, mut out) } }
+    }
+}

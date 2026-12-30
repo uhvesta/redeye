@@ -231,11 +231,12 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let first = g.m.next_local()
     let t = g.type_of(mut q, cx, mut a, ks[0])
     if !g.why.is_empty() { return none }
-    if is_open(cx, a, n) { g.no(cx, n, "pattern"); return none }
+    let open = is_open(cx, a, n)
+    if open && (g.w.major_version() < 65u16 || !is_ref(t)) { g.no(cx, n, "pattern"); return none }
     let u = unboxed(mut q, t)
-    let text = is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
-    let of = enum_of(q, t)
-    if !is_intlike(u) && !text && of is .None { g.no(cx, n, "switch on an object"); return none }
+    let text = !open && is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
+    let of = enum_of(q, if open { langserve.JT_NULL } else { t })
+    if !open && !is_intlike(u) && !text && of is .None { g.no(cx, n, "switch on an object"); return none }
     let top = top_of(q, g.c.r)
     let mine = false
     let numbers: Vec<str> = []
@@ -245,14 +246,25 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
             for y in q.w.x.files[r.file.to_u64()].file.syms { if y.parent == r.sym && y.kind == langserve.K_VARIANT { numbers.push(q.w.x.files[r.file.to_u64()].file.str_of(y.name).clone()) } }
         } else { numbers = [""]; for m in g.maps { if m.top == top.sym && m.e == t { for k in m.keys { numbers.push(k.clone()) } } } }
     }
-    // The constants of each case, as ints; strings are numbered in the order written.
+    // The constants of each case, as ints; strings are numbered in the order written, `default` with them.
+    let number: i32 = 0i32
     let rows: Vec<Vec<i32>> = []
     let keys: Vec<i32> = []
-    let words: Vec<(str, i32)> = []
+    let words: Vec<(str, i32, i32)> = []
     let has_default = false
+    let ask = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: t, last_all: 0 }
+    let args: Vec<u32> = []
+    let nulls = false
+    if open {
+        rows = g.open_rows(mut q, cx, mut a, ks, t, mut ask, mut args)
+        if !g.why.is_empty() { return none }
+        if ask.last_all != 0 { has_default = true }
+        for row in rows { for k in row { keys.push(k); if k < 0i32 { nulls = true } } }
+    }
     for i in 1..ks.len() {
         let c = a.c.tree.node(ks[i])
         if c.f & langserve.JF_DEFAULT != 0u8 { has_default = true }
+        if open { continue }
         let row: Vec<i32> = []
         for j in 0..c.x.to_u64() {
             let e = a.c.tree.kid(c, j)
@@ -264,18 +276,20 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
             let v = q.jattr_const(cx, mut a, e)
             match v {
                 .Int(x) => row.push(x), .Char(x) => row.push(x.to_i32()), .Byte(x) => row.push(x.to_i32()), .Short(x) => row.push(x.to_i32()),
-                .Str(s) => { row.push(words.len().to_i32()); let h = java_hash(s); words.push((s.clone(), h)) }
+                .Str(s) => { row.push(number); let h = java_hash(s); words.push((s.clone(), h, number)); number += 1i32 }
                 _ => {}
             }
         }
         if row.len() != c.x.to_u64() { g.no(cx, c, "case label") }
         if !g.why.is_empty() { return none }
+        if c.f & langserve.JF_DEFAULT != 0u8 { number += 1i32 }
         for k in row { keys.push(k) }
         rows.push(row)
     }
-    if what == X_SWITCH || text { g.line(cx, n.a) }
+    if what == X_SWITCH || text || open { g.line(cx, n.a) }
     let at: u32 = 0u32
     if text && ks.len() > 1 { at = g.string_index(mut q, cx, mut a, n, words) }
+    if open { g.open_subject(mut q, cx, mut a, n, t, nulls, mut ask) }
     let kept: Vec<u32> = []
     let result = langserve.NONE
     // A handler starts with an empty stack.
@@ -285,7 +299,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let s = g.m.new_local(g.vtype(mut q, want))
         if what == X_YIELD { result = s }
     }
-    if at != 0u32 { g.m.load(at) } else {
+    if open { g.open_ask(mut q, args, mut ask) } else if at != 0u32 { g.m.load(at) } else {
         if of is .Some(_) && !mine { g.push_map(mut q, top, t) }
         g.expr(mut q, cx, mut a, ks[0], t)
         if of is .Some(_) {
@@ -296,27 +310,38 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     if ks.len() == 1 { g.m.emit(redeye.classfile.OP_POP); g.m.end_scopes(first); return none }
     let id = g.m.switch_begin(keys.view_of())
-    // Hidden variables outlive the jumps to the end of a statement, those of the cases do not.
+    // Hidden variables are still seen where the jumps to the end of a statement land, those of the cases are not.
     let inner = if what == X_SWITCH { g.m.next_local() } else { first }
     g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first: inner, what, last: langserve.NONE, lock: langserve.NONE, gaps: [], want, result, kept })
     let me = g.exits.len() - 1
-    if what != X_SWITCH && !has_default { g.m.switch_default(id); g.no_match() }
+    if (open || what != X_SWITCH) && !has_default { g.m.switch_default(id); g.no_match() }
     for i in 1..ks.len() {
         let c = a.c.tree.node(ks[i])
         for k in rows[i - 1] { g.m.switch_case(id, k) }
-        if c.f & langserve.JF_DEFAULT != 0u8 { g.m.switch_default(id) }
+        if c.f & langserve.JF_DEFAULT != 0u8 || open && i == ask.last_all { g.m.switch_default(id) }
+        let was = g.hoisted
+        if open { g.case_head(mut q, cx, mut a, ks[i], if rows[i - 1].len() > 0 { rows[i - 1][0] + 1i32 } else { 0i32 }, mut ask); g.hoisted = true }
         g.case_body(mut q, cx, mut a, c, what, me)
+        g.hoisted = was
     }
+    if open && what == X_SWITCH && g.m.is_alive() {
+        let j = g.m.branch(redeye.classfile.OP_GOTO)
+        let had = g.exits[me].brk
+        let all = g.m.merge_chains(had, j)
+        g.exits[me].brk = all
+    }
+    // javac takes the way back for another way here.
+    if ask.restarts { let _ = g.m.pc() }
     // The hidden variables still hold their values where the last value arrives.
     let early = what == X_YIELD
     if early { g.m.land_here(g.exits[me].brk) }
-    g.m.end_scopes(inner)
     if what == X_SWITCH { g.leave(); g.m.switch_end(id); g.m.end_scopes(first); return none }
+    g.m.end_scopes(first)
     if !early && g.m.is_alive() && g.why.is_empty() { g.no(cx, n, "switch expression that runs out") }
     let (yes, no) = (g.exits[me].brk, g.exits[me].cont)
     g.exits.truncate(me)
     g.m.switch_end(id)
-    g.line(cx, if text || of is .Some(_) { n.a } else { n.b - 1u32 })
+    g.line(cx, if text || open || of is .Some(_) { n.a } else { n.b - 1u32 })
     if what == X_TEST { return Cond { op: redeye.classfile.OP_GOTO, t: yes, f: no } }
     if !early { g.m.land_here(yes) }
     g.m.exclude_locals(yes, first)
@@ -402,7 +427,7 @@ fn Gen.go_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
 }
 
 /// Leaves the number of the word that equals the subject of `n`, or -1, in the slot it returns.
-fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, words: Vec<(str, i32)>) -> u32 needs { langserve.Stop } {
+fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, words: Vec<(str, i32, i32)>) -> u32 needs { langserve.Stop } {
     let sv = g.w.cp.v_class("java/lang/String")
     let id = a.c.tree.kid(n, 0)
     let s = g.m.new_local(sv)
@@ -434,7 +459,7 @@ fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
             g.m.ldc(mut g.w.cp, k)
             g.virtual_("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
             let no = g.m.branch(redeye.classfile.OP_IFEQ)
-            g.m.push_int(mut g.w.cp, i.to_i32())
+            g.m.push_int(mut g.w.cp, words[i].2)
             g.m.store(at)
             if more > 0 { let j = g.m.branch(redeye.classfile.OP_GOTO); out = g.m.merge_chains(out, j); g.m.land_here(no) } else { out = g.m.merge_chains(out, no) }
         }

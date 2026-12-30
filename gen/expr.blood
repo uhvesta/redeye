@@ -140,16 +140,6 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     g.coerce(mut q, cx, n, t, want)
 }
 
-/// javac names the class of a constant field in the pool, though nothing refers to it.
-fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
-    let n = a.c.tree.node(id)
-    if n.k != langserve.J_NAME && n.k != langserve.J_FIELD { return }
-    let r = q.jattr_name(cx, mut a, id)
-    if r.k != langserve.JN_FIELD { return }
-    let k = g.owner(mut q, r.site, r.r)
-    let _ = g.w.cp.place(k)
-}
-
 /// Runs `id` for what it does and drops its value.
 fn Gen.effect(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
@@ -164,6 +154,8 @@ fn Gen.effect(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
 /// Pushes a non-constant value and returns its type.
 fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
     if !g.why.is_empty() { return langserve.JT_VOID }
+    let first = g.m.next_local()
+    if g.hoist(mut q, cx, mut a, id) { g.hoisted = true; let t = g.value(mut q, cx, mut a, id); g.hoisted = false; g.m.end_scopes(first); return t }
     let n = a.c.tree.node(id)
     if n.k != langserve.J_CALL && n.k != langserve.J_NAME && n.k != langserve.J_FIELD && n.k != langserve.J_PAREN { g.loose = false }
     let ks = kids(a, n)
@@ -252,7 +244,13 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             t
         }
         langserve.J_INSTOF => {
-            if a.c.tree.node(ks[1]).k != langserve.J_TYPE { return g.truth(mut q, cx, mut a, id) }
+            if a.c.tree.node(ks[1]).k != langserve.J_TYPE {
+                // Here what was kept of the operand lasts until the value is there.
+                let c = g.match_type(mut q, cx, mut a, n, ks)
+                let r = g.truth_of(c)
+                g.m.end_scopes(first)
+                return r
+            }
             let _ = g.cond(mut q, cx, mut a, id)
             langserve.JT_BOOL
         }
@@ -308,6 +306,10 @@ fn Gen.arith(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, op: u32, t: u32) 
 /// A condition as a value.
 fn Gen.truth(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
     let c = g.cond(mut q, cx, mut a, id)
+    g.truth_of(c)
+}
+
+fn Gen.truth_of(mut g: Gen, c: Cond) -> u32 {
     let no = g.jump_false(c)
     let out: u32 = 0u32
     if !c.never() {
@@ -327,6 +329,9 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let n = a.c.tree.node(id)
     let none = Cond { op: redeye.classfile.OP_IFNE, t: 0u32, f: 0u32 }
     if !g.why.is_empty() { return none }
+    let first = g.m.next_local()
+    // An outermost condition with patterns is a value of its own, also below `!`.
+    if g.opens(a, id) { let _ = g.value(mut q, cx, mut a, id); return none }
     if q.jattr_const(cx, mut a, id) is .Bool(v) { return Cond { op: if v { redeye.classfile.OP_GOTO } else { redeye.classfile.DONT_GOTO }, t: 0u32, f: 0u32 } }
     let ks = kids(a, n)
     if n.k == langserve.J_PAREN { return g.cond(mut q, cx, mut a, ks[0]) }
@@ -356,9 +361,21 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if rel < 9u8 { return g.compare(mut q, cx, mut a, n, rel) }
     }
     if n.k == langserve.J_SWITCH { return g.switch_on(mut q, cx, mut a, n, X_TEST, langserve.JT_BOOL) }
+    if n.k == langserve.J_COND && g.type_of(mut q, cx, mut a, id) == langserve.JT_BOOL && q.jattr_const(cx, mut a, ks[0]) is .None {
+        let c = g.cond(mut q, cx, mut a, ks[0])
+        let no = g.jump_false(c)
+        g.m.land_here(c.t)
+        let x = g.cond(mut q, cx, mut a, ks[1])
+        let x_no = g.jump_false(x)
+        g.m.land_here(x.t)
+        let x_yes = if x.never() { 0u32 } else { g.m.branch(redeye.classfile.OP_GOTO) }
+        g.m.land_here(no)
+        let y = g.cond(mut q, cx, mut a, ks[2])
+        return Cond { op: y.op, t: g.m.merge_chains(x_yes, y.t), f: g.m.merge_chains(x_no, y.f) }
+    }
     if n.k == langserve.J_INSTOF {
         let p = a.c.tree.node(ks[1])
-        if p.k != langserve.J_TYPE { g.no(cx, n, "pattern"); return none }
+        if p.k != langserve.J_TYPE { let c = g.match_type(mut q, cx, mut a, n, ks); g.m.end_scopes(first); return c }
         let _ = g.value(mut q, cx, mut a, ks[0])
         let t = g.type_of(mut q, cx, mut a, ks[1])
         let k = g.w.cp.k_class(g.cname(mut q, t))
@@ -433,6 +450,16 @@ fn Gen.load(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     let loose = g.loose
     g.loose = false
+    let known = q.jattr_field_const(r.r)
+    if !is_static && !(known is .None) && n.k == langserve.J_FIELD {
+        // The value is known, but the object must be there.
+        g.receiver(mut q, cx, mut a, n, r.site, false)
+        g.static_("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;")
+        g.m.emit(redeye.classfile.OP_POP)
+        let t = g.type_of(mut q, cx, mut a, id)
+        if !g.push(known, t) { g.no(cx, n, "constant of another type") }
+        return t
+    }
     g.receiver(mut q, cx, mut a, n, r.site, is_static)
     let o = g.owner(mut q, r.site, r.r)
     let f = g.member(mut q, r.r, o)

@@ -61,6 +61,17 @@ fn Gen.climb(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNod
     }
 }
 
+/// Where the modifiers of the local class at `a` begin: the tree leaves out what stands before an annotation.
+fn local_mods(cx: langserve.Cx, a: u32) -> u32 {
+    let i = a
+    while i > 0u32 {
+        let h = cx.toks[i.to_u64() - 1].h
+        if h != langserve.hash_str("final") && h != langserve.hash_str("abstract") && h != langserve.hash_str("static") { break }
+        i -= 1u32
+    }
+    i
+}
+
 /// Only annotations that leave no trace may stand in `[a, b)`.
 fn Gen.plain_mods(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, a: u32, b: u32) {
     for i in a.to_u64()..b.to_u64() {
@@ -119,7 +130,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     }
     if kind == langserve.K_ENUM { generic = true; sig.push("Ljava/lang/Enum<L$me;>;") } else if sup_r.sym == langserve.NONE { sig.push("Ljava/lang/Object;") }
     sig.push(tail)
-    let mods = if anon { 0u16 } else { written_mods(cx, n.a, n.t) }
+    let mods = if anon { 0u16 } else { written_mods(cx, if g.spot_of(r) != 0u8 { local_mods(cx, n.a) } else { n.a }, n.t) }
     let nest = holder(q, r)
     let access = mods & 0x0C11u16
     if nest.sym != langserve.NONE && g.spot_of(r) == 0u8 && (mods & 0x0004u16 != 0u16 || q.w.x.sym(nest).kind == langserve.K_INTERFACE) { access |= 0x0001u16 }
@@ -130,7 +141,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     access |= if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
     if major >= 61u16 { access &= 0xF7FFu16 }
     let outer = if g.inner(q, r) { q.jt.inst(nest, 0, 0) } else { 0u32 }
-    let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym))
+    let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
     g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, mods, outer, keeps }
     g.this_ref = r
     g.indy = false
@@ -144,6 +155,8 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     std.mem.swap(mut g.own_types, mut g.head_types)
     g.in_lambda = false
     g.find_lambdas(mut q, cx, mut a, ks)
+    if !g.why.is_empty() { return }
+    g.homes(mut q, cx, mut a, ks)
     if !g.why.is_empty() { return }
     let has_ctor = false
     let has_clinit = kind == langserve.K_ENUM
@@ -272,7 +285,7 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
         let k = g.w.cp.constant_at(s)
         if k == 0u32 { continue }
         let tag = g.w.cp.tag_of(k)
-        if tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF {
+        if tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF || tag == redeye.classfile.TAG_INVOKE_DYNAMIC {
             let d = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.member_of(k).2))
             if d.contains("$$") { for t in d.split(";") { let at = std.text.find(t, "L") ?? t.len(); if at < t.len() {
                 let m = names.lookup(t[at + 1..t.len()].clone()) ?? g.mentioned.lookup(t[at + 1..t.len()].clone()) ?? NOWHERE
@@ -408,7 +421,7 @@ fn Gen.enum_array(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve
 }
 
 /// Makes the constants of an enum, at the start of `<clinit>`.
-fn Gen.enum_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) needs { langserve.Stop } {
+fn Gen.enum_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>) needs { langserve.Stop } {
     let me = g.c.name.clone()
     let dk = g.w.cp.sym("L$me;")
     let i: i32 = 0i32
@@ -440,11 +453,20 @@ fn Gen.enum_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.m.field(mut g.w.cp, redeye.classfile.OP_PUTSTATIC, f)
         i += 1i32
     }
+    g.line(cx, n.a)
     g.static_(me, "$$values", "()[L$me;")
     let vn = g.w.cp.sym("$$VALUES")
     let vd = g.w.cp.sym("[L$me;")
     let vf = g.w.cp.k_field(g.cls, vn, vd)
     g.m.field(mut g.w.cp, redeye.classfile.OP_PUTSTATIC, vf)
+}
+
+/// Whether instances of `r` can be written out.
+fn serial(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    let ups: Vec<langserve.Ref> = []
+    bridge_order(mut q, r, mut ups)
+    for u in ups { if q.jattr_binary(u) == "java/io/Serializable" { return true } }
+    false
 }
 
 fn is_iface(q: langserve.Q, r: langserve.Ref) -> bool { let k = q.w.x.sym(r).kind; k == langserve.K_INTERFACE }
@@ -565,8 +587,7 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
     }
     let me = g.c.name.clone()
     if node == langserve.NONE {
-        let ot = q.jt.inst(langserve.Ref { file: r.file, sym: y.parent }, 0, 0)
-        let k = g.method_const(g.cname(mut q, ot), name, d)
+        let k = g.method_const(g.c.sup.clone(), name, d)
         g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, k)
     } else if g.c.kind == langserve.K_INTERFACE { g.interface_call(me, name, d) } else { g.virtual_(me, name, d) }
     let rt = erased(mut q, q.java_sig(r))
@@ -578,6 +599,7 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
     let fails: Vec<u32> = []
     for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
+    if ps.len() > 0 && node == langserve.NONE { g.no(cx, n, "inherited parameter flags"); return }
     if ps.len() > 0 {
         let fs: Vec<u16> = []
         for j in 0..ps.len() { fs.push(if node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }

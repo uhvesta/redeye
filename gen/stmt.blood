@@ -10,7 +10,10 @@ fn Gen.declare(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: u32, ty: u32
 
 fn Gen.block(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
     let first = g.m.next_local()
+    let was = g.hoisted
+    g.hoisted = false
     for s in kids(a, n) { g.stmt(mut q, cx, mut a, s) }
+    g.hoisted = was
     // What follows the end of a block with variables is on its last line.
     if g.m.is_alive() && g.m.next_local() > first { g.line(cx, n.b - 1u32) }
     g.m.end_scopes(first)
@@ -25,6 +28,7 @@ fn Gen.body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
 
 fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     if !g.why.is_empty() { return }
+    if g.hoisted_stmt(mut q, cx, mut a, id) { return }
     let n = a.c.tree.node(id)
     let label = g.label
     g.label = 0u32
@@ -161,6 +165,12 @@ fn Gen.jump_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.no(cx, n, "jump without a target")
 }
 
+/// The token whose line the test of a loop is on: the `(` before it, or in a `for` that of the expression.
+fn loop_spot(cx: langserve.Cx, a: langserve.JAttr, e: u32) -> u32 {
+    let at = a.c.tree.node(e).a
+    if cx.toks[at.to_u64() - 1].h == 40u32 { at - 1u32 } else { spot(a, e) }
+}
+
 /// Every loop. `test_first` is false for `do`.
 fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: Option<u32>, ups: Vec<u32>, body: u32, test_first: bool, label: u32) needs { langserve.Stop } {
     let first = g.m.next_local()
@@ -169,7 +179,7 @@ fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let top = g.exits.len() - 1
     if test_first {
         let r = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
-        if c is .Some(e) { g.line(cx, a.c.tree.node(e).a); r = g.cond(mut q, cx, mut a, e) }
+        if c is .Some(e) { g.line(cx, loop_spot(cx, a, e)); r = g.cond(mut q, cx, mut a, e) }
         let no = g.jump_false(r)
         g.m.land_here(r.t)
         g.body(mut q, cx, mut a, body)
@@ -188,7 +198,7 @@ fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         g.m.land_here(g.exits[top].cont)
         if g.m.is_alive() {
             if c is .Some(e) {
-                g.line(cx, a.c.tree.node(e).a)
+                g.line(cx, loop_spot(cx, a, e))
                 let r = g.cond(mut q, cx, mut a, e)
                 let yes = g.jump_true(r)
                 g.m.jump_back(yes, head)
