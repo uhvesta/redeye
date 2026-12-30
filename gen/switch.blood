@@ -223,8 +223,9 @@ fn java_hash(s: str) -> i32 {
 }
 
 /// A `switch`: a statement (`X_SWITCH`), one that pushes a `want` (`X_YIELD`), or a condition (`X_TEST`), which it returns.
-fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, what: u8, want: u32) -> Cond needs { langserve.Stop } {
+fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, node: u32, what: u8, want: u32) -> Cond needs { langserve.Stop } {
     let none = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
+    let n = a.c.tree.node(node)
     let ks = kids(a, n)
     let first = g.m.next_local()
     let t = g.type_of(mut q, cx, mut a, ks[0])
@@ -312,6 +313,11 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let inner = if what == X_SWITCH { g.m.next_local() } else { first }
     g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first: inner, what, last: langserve.NONE, lock: langserve.NONE, gaps: [], want, result, kept })
     let me = g.exits.len() - 1
+    if what == X_YIELD {
+        let y = q.jattr_ty(cx, mut a, node)
+        while y.k == langserve.TY_BUILTIN && y.name == "array" && y.args.len() == 1 { y = y.args[0].clone() }
+        g.exits[me].casts = y.k == langserve.TY_VAR
+    }
     if (open || what != X_SWITCH) && !has_default { g.m.switch_default(id); g.no_match() }
     for i in 1..ks.len() {
         let c = a.c.tree.node(ks[i])
@@ -384,6 +390,10 @@ fn Gen.no_match(mut g: Gen) {
 }
 
 /// Gives `value` to the innermost `switch` expression; `n` is the statement that does.
+fn Gen.is_null(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
+    g.type_of(mut q, cx, mut a, id) == langserve.JT_NULL
+}
+
 fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, value: u32) needs { langserve.Stop } {
     let ran: Vec<u64> = []
     let i = g.exits.len()
@@ -403,7 +413,10 @@ fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let want = g.exits[i].want
     g.expr(mut q, cx, mut a, value, want)
     if !g.why.is_empty() { return }
-    if is_ref(want) { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
+    if is_ref(want) {
+        if g.exits[i].casts && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
+        else { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
+    }
     let j = g.go_out(mut q, cx, mut a, n, ran, i)
     let had = g.exits[i].brk
     let all = g.m.merge_chains(had, j)
