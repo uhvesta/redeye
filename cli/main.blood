@@ -46,6 +46,19 @@ priv fn say(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(s)
 }
 
+priv fn trace_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("REDEYE_TRACE") is .Some(v) {
+        return std.text.trim(v) == "1"
+    }
+    false
+}
+
+priv fn emit_tier_trace(tier: CompileTier) needs { std.sys.Env, std.sys.Stdio } {
+    if trace_enabled() {
+        std.sys.Stdio.eprintln("[redeye] tier=${tier_name(tier)}")
+    }
+}
+
 priv fn expand_argfiles_fs(args: Vec<str>, depth: u32) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     if depth > 16 {
         return .Err("argfile expansion exceeded maximum nesting depth (16)")
@@ -104,6 +117,19 @@ priv fn join_path(dir: str, rel: str) -> str {
     }
 }
 
+priv fn join_with_sep(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        out.push(items[i])
+        i += 1
+    }
+    out
+}
+
 priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
     let parent = parent_dir_of(path)
     if parent != "" {
@@ -117,32 +143,171 @@ priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> 
     .Ok(())
 }
 
-priv fn compile_native(opts: CompileOpts, major: u16) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
-    let units: Vec<redeye.emit.ParsedUnit> = []
+priv fn write_jdeps_output(opts: CompileOpts) -> Result<(), str> needs { std.sys.Fs } {
+    if opts.jdeps_path is .Some(jdeps_path) {
+        let deps: Vec<redeye.worker.JdepsDep> = []
+        for cp_entry in opts.classpath {
+            deps.push(redeye.worker.JdepsDep {
+                path: cp_entry.clone(),
+                kind: redeye.worker.JDEPS_EXPLICIT,
+            })
+        }
+        let model = redeye.worker.JdepsModel {
+            rule_label: "",
+            deps: deps,
+            success: true,
+        }
+        let jdeps_bytes = redeye.worker.encode_jdeps(model)
+        write_file_ensuring_parent(jdeps_path, jdeps_bytes)?
+    }
+    .Ok(())
+}
+
+/// Checks whether a Java import is supported by redeye's pure native emitter.
+priv fn is_native_supported_import(imp: str) -> bool {
+    if imp.ends_with(".*") {
+        return false
+    }
+    if imp == "java.util.Objects" {
+        return true
+    }
+    if imp.starts_with("java.util.function.") {
+        return true
+    }
+    if imp.starts_with("java.lang.") && !imp.starts_with("java.lang.annotation.") && !imp.starts_with("java.lang.reflect.") && !imp.starts_with("java.lang.invoke.") {
+        return true
+    }
+    false
+}
+
+/// Checks whether a single Java source file uses constructs that require the warm helper JVM.
+priv fn source_needs_helper_jvm(src: str, unit: redeye.emit.ParsedUnit) -> Option<str> {
+    if unit.types.len() == 0 {
+        return .Some("no top-level type declarations parsed natively")
+    }
+    for imp in unit.imports {
+        if !is_native_supported_import(imp) {
+            return .Some("external import '${imp}' requires warm helper JVM")
+        }
+    }
+    // Unsupported syntax or standard library references outside the native core set
+    if src.contains("@interface ") || src.contains("@Retention") || src.contains("@Target")
+        || src.contains("@Documented") || src.contains("@Inherited")
+    {
+        return .Some("annotation type or meta-annotation requires warm helper JVM")
+    }
+    if src.contains("java.nio.") || src.contains("java.util.stream.")
+        || src.contains("java.util.concurrent.") || src.contains("java.io.")
+        || src.contains("java.net.") || src.contains("java.time.")
+        || src.contains("java.lang.reflect.") || src.contains("java.lang.annotation.")
+        || src.contains("javax.") || src.contains("java.util.List")
+        || src.contains("java.util.Map") || src.contains("java.util.Set")
+        || src.contains("java.util.Arrays") || src.contains("java.util.Collections")
+    {
+        return .Some("standard library type reference requires warm helper JVM")
+    }
+    if src.contains("synchronized") || src.contains("sealed ") || src.contains("permits ")
+        || src.contains("non-sealed ") || src.contains("yield ")
+    {
+        return .Some("advanced Java language construct requires warm helper JVM")
+    }
+    .None
+}
+
+/// Checks whether the full compilation options + parsed units can be handled on the pure native path.
+priv fn check_native_eligibility(
+    opts: CompileOpts,
+    sources_text: Vec<str>,
+    units: Vec<redeye.emit.ParsedUnit>,
+) -> Option<str> {
+    if opts.classpath.len() > 0 {
+        return .Some("external classpath requires warm helper JVM")
+    }
+    if opts.module_path.len() > 0 {
+        return .Some("module-path requires warm helper JVM")
+    }
+    if opts.proc_mode is .Only {
+        return .Some("-proc:only requires warm helper JVM")
+    }
+    if opts.source_out_dir is .Some(_) {
+        return .Some("-s generated sources dir requires warm helper JVM")
+    }
+    if opts.extra_flags.len() > 0 || opts.werror || opts.xlint.len() > 0 || opts.parameters {
+        return .Some("advanced javac flags require warm helper JVM")
+    }
+    let i: u64 = 0
+    while i < units.len() && i < sources_text.len() {
+        if source_needs_helper_jvm(sources_text[i], units[i]) is .Some(reason) {
+            return .Some(reason)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Builds minimal HIR JClass skeletons from parsed units so `ir/native_plugins.blood`
+/// checks (e.g. EqualsHashCode, MissingOverride) run natively in `Hot` tier.
+priv fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDiag> {
+    let all_diags: Vec<redeye.ir.IrDiag> = []
+    for unit in units {
+        for td in unit.types {
+            let cls = redeye.ir.make_class(redeye.ir.ClassKind.Class, redeye.ir.MOD_PUBLIC, td.name.clone())
+            for m in td.methods {
+                let params: Vec<redeye.ir.JParam> = []
+                for p in m.params {
+                    params.push(redeye.ir.jparam(p.name.clone(), redeye.ir.jref("java/lang/Object")))
+                }
+                let ret_ty = if m.return_ty == "boolean" {
+                    redeye.ir.JType.Bool
+                } else if m.return_ty == "int" {
+                    redeye.ir.JType.Int
+                } else if m.return_ty == "void" {
+                    redeye.ir.JType.Void
+                } else if m.return_ty == "String" || m.return_ty == "java.lang.String" {
+                    redeye.ir.jref("java/lang/String")
+                } else {
+                    redeye.ir.jref("java/lang/Object")
+                }
+                cls.methods.push(redeye.ir.make_method(
+                    m.name.clone(),
+                    redeye.ir.MOD_PUBLIC,
+                    params,
+                    ret_ty,
+                    .None,
+                ))
+            }
+            let transformed = redeye.ir.apply_lombok(cls)
+            let diags = redeye.ir.run_native_checks(transformed)
+            for d in diags {
+                all_diags.push(d.clone())
+            }
+        }
+    }
+    all_diags
+}
+
+priv fn compile_native_units(
+    opts: CompileOpts,
+    units: Vec<redeye.emit.ParsedUnit>,
+    major: u16,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
     let header_classes: Vec<(str, Vec<u8>)> = []
     let need_header = opts.ijar_path is .Some(_)
 
-    let i: u64 = 0
-    while i < opts.sources.len() {
-        let src_path = opts.sources[i].clone()
-        let content = std.sys.Fs.read_text(src_path) ?? {
-            return .Err("could not read source file: $src_path")
-        }
-        let unit = redeye.emit.parse_java(content)
-        if unit.types.len() == 0 {
-            return .Err("no top-level type declarations found in: $src_path")
-        }
-        if need_header {
+    if need_header {
+        for unit in units {
             let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
             if hdr_bytes.len() > 0 && unit.types.len() > 0 {
                 let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
                 header_classes.push(("${internal}.class", hdr_bytes))
             }
         }
-        units.push(unit)
-        i += 1
     }
+
     let all_classes = redeye.emit.emit_all_units(units, major)
+    if all_classes.len() == 0 {
+        return .Err("native emitter produced 0 class files")
+    }
 
     // Write .class files to -d <outdir> (or "." if neither -d nor --output is given)
     let should_write_dir = (opts.output_dir is .Some(_)) || (opts.output_jar is .None)
@@ -179,23 +344,7 @@ priv fn compile_native(opts: CompileOpts, major: u16) -> Result<(), str> needs {
         write_file_ensuring_parent(ijar_path, ijar_bytes)?
     }
 
-    // Write --jdeps / --output_deps_proto <jdeps> if requested
-    if opts.jdeps_path is .Some(jdeps_path) {
-        let deps: Vec<redeye.worker.JdepsDep> = []
-        for cp_entry in opts.classpath {
-            deps.push(redeye.worker.JdepsDep {
-                path: cp_entry.clone(),
-                kind: redeye.worker.JDEPS_EXPLICIT,
-            })
-        }
-        let model = redeye.worker.JdepsModel {
-            rule_label: "",
-            deps: deps,
-            success: true,
-        }
-        let jdeps_bytes = redeye.worker.encode_jdeps(model)
-        write_file_ensuring_parent(jdeps_path, jdeps_bytes)?
-    }
+    write_jdeps_output(opts)?
 
     if opts.verbose {
         std.sys.Stdio.eprintln("[redeye] emitted ${all_classes.len()} class file(s)")
@@ -203,7 +352,202 @@ priv fn compile_native(opts: CompileOpts, major: u16) -> Result<(), str> needs {
     .Ok(())
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn collect_class_files(
+    dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, Vec<u8>)>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        let full = join_path(dir, e.name)
+        let rel = if rel_prefix == "" { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        match e.kind {
+            .Dir => collect_class_files(full, rel, mut out)
+            .File => {
+                if e.name.ends_with(".class") {
+                    try {
+                        let data = std.sys.Fs.read(full)?
+                        out.push((rel, data))
+                    } catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str> {
+    let jargs: Vec<str> = []
+    if work_out_dir != "" {
+        jargs.push("-d")
+        jargs.push(work_out_dir.clone())
+    }
+    if opts.source_out_dir is .Some(sdir) {
+        jargs.push("-s")
+        jargs.push(sdir.clone())
+    }
+    if opts.classpath.len() > 0 {
+        jargs.push("-cp")
+        jargs.push(join_with_sep(opts.classpath, ":"))
+    }
+    if opts.module_path.len() > 0 {
+        jargs.push("--module-path")
+        jargs.push(join_with_sep(opts.module_path, ":"))
+    }
+    if opts.release is .Some(r) {
+        jargs.push("--release")
+        jargs.push("${r}")
+    } else {
+        if opts.source_ver is .Some(s) {
+            jargs.push("-source")
+            jargs.push("${s}")
+        }
+        if opts.target_ver is .Some(t) {
+            jargs.push("-target")
+            jargs.push("${t}")
+        }
+    }
+    match opts.proc_mode {
+        .None => jargs.push("-proc:none")
+        .Only => jargs.push("-proc:only")
+        .Full => {}
+    }
+    if opts.processors.len() > 0 {
+        jargs.push("-processor")
+        jargs.push(join_with_sep(opts.processors, ","))
+    }
+    if opts.processor_path.len() > 0 {
+        jargs.push("-processorpath")
+        jargs.push(join_with_sep(opts.processor_path, ":"))
+    }
+    if opts.xlint.len() > 0 {
+        jargs.push("-Xlint:${join_with_sep(opts.xlint, ",")}")
+    }
+    for plug in opts.xplugins {
+        jargs.push("-Xplugin:${plug}")
+    }
+    match opts.debug_info {
+        .Default => {}
+        .All => jargs.push("-g")
+        .None => jargs.push("-g:none")
+        .Custom(c) => jargs.push("-g:${c}")
+    }
+    if opts.nowarn { jargs.push("-nowarn") }
+    if opts.werror { jargs.push("-Werror") }
+    if opts.parameters { jargs.push("-parameters") }
+    for ef in opts.extra_flags {
+        jargs.push(ef.clone())
+    }
+    for src in opts.sources {
+        jargs.push(src.clone())
+    }
+    jargs
+}
+
+priv fn compile_via_helper(
+    opts: CompileOpts,
+    major: u16,
+    units: Vec<redeye.emit.ParsedUnit>,
+    effective_tier: CompileTier,
+) -> u8 needs { std.sys.Host } {
+    emit_tier_trace(effective_tier)
+    let java_home = match redeye.ap.detect_java_home() {
+        .Some(jh) => jh
+        .None => {
+            std.sys.Stdio.eprintln("redeye: could not locate JAVA_HOME for warm helper JVM")
+            return 2
+        }
+    }
+
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    let using_staging = (opts.output_dir is .None) && (opts.output_jar is .Some(_))
+    let work_out_dir = match opts.output_dir {
+        .Some(d) => d.clone()
+        .None => {
+            if using_staging {
+                let pid = std.sys.Process.pid()
+                "/tmp/redeye-helper-out-${pid}"
+            } else {
+                "."
+            }
+        }
+    }
+    if work_out_dir != "." {
+        let _ = try std.sys.Fs.make_dir_all(work_out_dir)
+    }
+
+    let jargs = build_javac_args_for_helper(opts, work_out_dir)
+    let (rc, diag) = redeye.ap.compile_via_helper_jvm(java_home, jargs, cwd)
+    if diag.len() > 0 {
+        let _ = try std.sys.Stdio.write_err_bytes(diag)
+    }
+    if rc != 0 {
+        if using_staging {
+            let _ = try std.sys.Fs.remove_tree(work_out_dir)
+        }
+        return if rc > 0 && rc < 256 { rc.to_u8() } else { 1 }
+    }
+
+    // Pack --output <jar> if requested
+    if opts.output_jar is .Some(jar_path) {
+        let class_entries: Vec<(str, Vec<u8>)> = []
+        collect_class_files(work_out_dir, "", mut class_entries)
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        for pair in class_entries {
+            jb.add_entry(pair.0, pair.1)
+        }
+        let jar_bytes = jb.finish()
+        if write_file_ensuring_parent(jar_path, jar_bytes) is .Err(msg) {
+            std.sys.Stdio.eprintln("redeye: $msg")
+            if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+            return 1
+        }
+    }
+
+    // Pack --ijar / --output_header <ijar> if requested
+    if opts.ijar_path is .Some(ijar_path) {
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        let emitted_any = false
+        for unit in units {
+            let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
+            if hdr_bytes.len() > 0 && unit.types.len() > 0 {
+                let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
+                jb.add_entry("${internal}.class", hdr_bytes)
+                emitted_any = true
+            }
+        }
+        if !emitted_any {
+            let class_entries: Vec<(str, Vec<u8>)> = []
+            collect_class_files(work_out_dir, "", mut class_entries)
+            for pair in class_entries {
+                jb.add_entry(pair.0, pair.1)
+            }
+        }
+        let ijar_bytes = jb.finish()
+        if write_file_ensuring_parent(ijar_path, ijar_bytes) is .Err(msg) {
+            std.sys.Stdio.eprintln("redeye: $msg")
+            if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+            return 1
+        }
+    }
+
+    if write_jdeps_output(opts) is .Err(msg) {
+        std.sys.Stdio.eprintln("redeye: $msg")
+        if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+        return 1
+    }
+
+    if using_staging {
+        let _ = try std.sys.Fs.remove_tree(work_out_dir)
+    }
+    0
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if args.len() == 0 {
         say(USAGE)
         return 0
@@ -248,35 +592,93 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("redeye: no source files")
         return 2
     }
+
     let major = effective_major_version(opts)
-    match tier {
+
+    // Read and parse source files once for native eligibility, Hot-tier checks, or ijar generation.
+    let sources_text: Vec<str> = []
+    let units: Vec<redeye.emit.ParsedUnit> = []
+    let has_lombok_src = false
+    for src_path in opts.sources {
+        let content = std.sys.Fs.read_text(src_path) ?? {
+            std.sys.Stdio.eprintln("redeye: could not read source file: $src_path")
+            return 1
+        }
+        if redeye.ir.has_lombok_annotation_in_source(content) {
+            has_lombok_src = true
+        }
+        let unit = redeye.emit.parse_java(content)
+        sources_text.push(content)
+        units.push(unit)
+    }
+
+    // Upgrade Hottest -> Hot if Lombok annotations are detected in source without unknown APs.
+    let routed_tier: CompileTier = match tier {
+        .Hottest => if has_lombok_src { CompileTier.Hot } else { CompileTier.Hottest }
+        _ => tier
+    }
+
+    match routed_tier {
         .Hottest => {
+            if check_native_eligibility(opts, sources_text, units) is .Some(fallback_reason) {
+                if opts.verbose {
+                    std.sys.Stdio.eprintln("[redeye] Hottest -> Normal fallback: $fallback_reason")
+                }
+                return compile_via_helper(opts, major, units, .Normal)
+            }
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            match compile_native(opts, major) {
-                .Ok(_) => 0
+            match compile_native_units(opts, units, major) {
+                .Ok(_) => {
+                    emit_tier_trace(.Hottest)
+                    0
+                }
                 .Err(msg) => {
-                    std.sys.Stdio.eprintln("redeye: $msg")
-                    1
+                    if opts.verbose {
+                        std.sys.Stdio.eprintln("[redeye] native emit failed ($msg); falling back to warm helper JVM")
+                    }
+                    compile_via_helper(opts, major, units, .Normal)
                 }
             }
         }
         .Hot => {
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hot tier: $reason") }
-            match compile_native(opts, major) {
-                .Ok(_) => 0
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("redeye: $msg")
-                    1
+            let diags = run_hot_tier_checks(units)
+            let has_error = false
+            for d in diags {
+                let formatted = redeye.ir.format_ir_diag(d)
+                std.sys.Stdio.eprintln("redeye: $formatted")
+                if d.severity is redeye.ir.IrDiagSeverity.Error {
+                    has_error = true
                 }
             }
+            if has_error {
+                emit_tier_trace(.Hot)
+                return 1
+            }
+            // If sources are natively eligible and don't require external Lombok classpath codegen, emit natively;
+            // otherwise fall back seamlessly to the warm helper JVM.
+            if !has_lombok_src && (check_native_eligibility(opts, sources_text, units) is .None) {
+                match compile_native_units(opts, units, major) {
+                    .Ok(_) => {
+                        emit_tier_trace(.Hot)
+                        return 0
+                    }
+                    .Err(msg) => {
+                        if opts.verbose {
+                            std.sys.Stdio.eprintln("[redeye] Hot native emit failed ($msg); falling back to warm helper JVM")
+                        }
+                    }
+                }
+            }
+            compile_via_helper(opts, major, units, .Hot)
         }
         .Hotish => {
-            std.sys.Stdio.eprintln("redeye: Hotish tier ($reason) not yet enabled in standalone CLI")
-            1
+            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hotish tier: $reason") }
+            compile_via_helper(opts, major, units, .Hotish)
         }
         .Normal => {
-            std.sys.Stdio.eprintln("redeye: Normal tier ($reason) not yet enabled in standalone CLI")
-            1
+            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Normal tier: $reason") }
+            compile_via_helper(opts, major, units, .Normal)
         }
     }
 }

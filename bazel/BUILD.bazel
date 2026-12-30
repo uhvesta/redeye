@@ -1,0 +1,78 @@
+load(":redeye_rules.bzl", "redeye_java_library", "redeye_java_test")
+
+# Wrapper that locates the built redeye binary via REDEYE_BIN or repo-relative ../build/redeye
+genrule(
+    name = "redeye_compiler",
+    outs = ["redeye_bin.sh"],
+    executable = True,
+    cmd = """cat << 'EOF' > $@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${REDEYE_BIN:-}" ] && [ -x "${REDEYE_BIN}" ]; then
+    exec "${REDEYE_BIN}" "$@"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+for cand in \
+    "${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
+    "${SCRIPT_DIR}/../build/redeye" \
+    "./build/redeye"; do
+    if [ -x "$cand" ]; then
+        exec "$cand" "$@"
+    fi
+done
+echo "redeye binary not found; set REDEYE_BIN or build ./build/redeye" >&2
+exit 1
+EOF
+chmod +x $@
+""",
+)
+
+genrule(
+    name = "gen_math_java",
+    outs = ["src/demo/MathUtil.java"],
+    cmd = """cat << 'EOF' > $@
+package demo;
+public class MathUtil {
+    public static int add(int a, int b) {
+        return a + b;
+    }
+}
+EOF
+""",
+)
+
+genrule(
+    name = "gen_app_java",
+    outs = ["src/demo/App.java"],
+    cmd = """cat << 'EOF' > $@
+package demo;
+public class App {
+    public static void main(String[] args) {
+        System.out.println(MathUtil.add(19, 23));
+    }
+}
+EOF
+""",
+)
+
+redeye_java_library(
+    name = "math_lib",
+    srcs = [":gen_math_java"],
+    compiler = ":redeye_compiler",
+    release = "21",
+)
+
+redeye_java_library(
+    name = "app_lib",
+    srcs = [":gen_app_java"],
+    deps = [":math_lib"],
+    compiler = ":redeye_compiler",
+    release = "21",
+)
+
+redeye_java_test(
+    name = "app_test",
+    deps = [":app_lib"],
+    main_class = "demo.App",
+    expected_output = "42",
+)

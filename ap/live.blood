@@ -1,0 +1,467 @@
+namespace redeye.ap
+
+// ============================================================================
+// Live Warm Helper JVM Bridge (`Hotish` AP + `Normal` / Fallback in-process javac)
+// ============================================================================
+//
+// Pure framing / path / port-parsing helpers live at the top (so unit tests stay
+// 100% Pure & cached). Host-effectful daemon lifecycle & TCP client live below.
+
+fn live_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+fn live_push_str(mut buf: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    live_push_u32_be(mut buf, bytes.len().to_u32())
+    for b in bytes {
+        buf.push(b)
+    }
+}
+
+fn live_read_u32_be(bytes: [u8], pos: u64) -> Result<u32, str> {
+    if pos + 4 > bytes.len() {
+        return .Err("truncated u32")
+    }
+    let b0 = bytes[pos].to_u32() << 24
+    let b1 = bytes[pos + 1].to_u32() << 16
+    let b2 = bytes[pos + 2].to_u32() << 8
+    let b3 = bytes[pos + 3].to_u32()
+    .Ok(b0 | b1 | b2 | b3)
+}
+
+fn live_read_str(bytes: [u8], pos: u64) -> Result<(str, u64), str> {
+    let len = live_read_u32_be(bytes, pos)?.to_u64()
+    let start = pos + 4
+    let end = start + len
+    if end > bytes.len() {
+        return .Err("truncated string")
+    }
+    let out: Vec<u8> = Vec.new()
+    let i = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1
+    }
+    .Ok((std.text.from_utf8_lossy(out), end))
+}
+
+/// Encodes a live in-process javac / AP request payload:
+/// `[cwd: len+utf8][argc: u32 BE]([arg: len+utf8])*`
+pub fn encode_javac_request(cwd: str, args: Vec<str>) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    live_push_str(mut buf, cwd)
+    live_push_u32_be(mut buf, args.len().to_u32())
+    for a in args {
+        live_push_str(mut buf, a)
+    }
+    buf
+}
+
+/// Decodes a live in-process javac / AP request payload.
+pub fn decode_javac_request(bytes: [u8]) -> Result<(str, Vec<str>), str> {
+    let (cwd, pos) = live_read_str(bytes, 0)?
+    let argc = live_read_u32_be(bytes, pos)?.to_u64()
+    let cur = pos + 4
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < argc {
+        let (a, next_pos) = live_read_str(bytes, cur)?
+        args.push(a)
+        cur = next_pos
+        i += 1
+    }
+    .Ok((cwd, args))
+}
+
+/// Encodes a live in-process javac / AP response payload:
+/// `[exit_code: i32 BE][diag: len+utf8]`
+pub fn encode_javac_response(exit_code: i32, diagnostics: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    live_push_u32_be(mut buf, exit_code.to_u32())
+    live_push_str(mut buf, diagnostics)
+    buf
+}
+
+/// Decodes a live in-process javac / AP response payload.
+pub fn decode_javac_response(bytes: [u8]) -> Result<(i32, str), str> {
+    let rc_u32 = live_read_u32_be(bytes, 0)?
+    let (diag, _) = live_read_str(bytes, 4)?
+    .Ok((rc_u32.to_i32(), diag))
+}
+
+/// Resolves `${XDG_CACHE_HOME:-~/.cache}` purely from optional env values.
+pub fn resolve_cache_root(xdg_cache_home: Option<str>, home_dir: Option<str>) -> str {
+    if xdg_cache_home is .Some(x) {
+        let t = std.text.trim(x)
+        if t.len() > 0 {
+            return t
+        }
+    }
+    if home_dir is .Some(h) {
+        let t = std.text.trim(h)
+        if t.len() > 0 {
+            if t.ends_with("/") {
+                return "${t}.cache"
+            }
+            return "${t}/.cache"
+        }
+    }
+    "/tmp/.cache"
+}
+
+/// Computes `${cache_root}/redeye/helper/<pool_key>`.
+pub fn helper_cache_dir(cache_root: str, pool_key: str) -> str {
+    if cache_root.ends_with("/") {
+        "${cache_root}redeye/helper/${pool_key}"
+    } else {
+        "${cache_root}/redeye/helper/${pool_key}"
+    }
+}
+
+/// Computes the port file path for a warm helper JVM daemon in `cache_dir`.
+pub fn helper_port_file(cache_dir: str) -> str {
+    if cache_dir.ends_with("/") {
+        "${cache_dir}helper.port"
+    } else {
+        "${cache_dir}/helper.port"
+    }
+}
+
+/// Computes a stable hex content hash of `RedeyeHelper.java` source to detect updates.
+pub fn helper_source_hash(src: str) -> str {
+    let bs = std.bytes.of_str(src)
+    let h = wyhash(bs.view_of(), 0x524544455945484C)
+    "src-${u64_to_hex(h)}"
+}
+
+/// Parses a localhost TCP port number (1..=65535) from a daemon port file.
+pub fn parse_port_file(content: str) -> Option<u16> {
+    let s = std.text.trim(content)
+    if s.len() == 0 || s.len() > 5 {
+        return .None
+    }
+    let bs = std.bytes.of_str(s)
+    let val: u32 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+        val = val * 10 + (b - 48).to_u32()
+        i += 1
+    }
+    if val == 0 || val > 65535 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+// ============================================================================
+// Host-Effectful Warm Helper JVM Lifecycle & In-Process javac Client
+// ============================================================================
+
+priv fn path_join(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+priv fn has_javac_in(java_home: str) -> bool needs { std.sys.Fs } {
+    if java_home.len() == 0 {
+        return false
+    }
+    let javac_path = path_join(java_home, "bin/javac")
+    std.sys.Fs.exists(javac_path) ?? false
+}
+
+priv fn find_local_jdk_home(home_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let base = path_join(home_dir, ".local-jdks")
+    let versions: Vec<str> = ["jdk24", "jdk23", "jdk22", "jdk21", "jdk20", "jdk19", "jdk18", "jdk17"]
+    for ver in versions {
+        let vdir = path_join(base, ver)
+        let entries = std.sys.Fs.list(vdir) ?? continue
+        for e in entries {
+            let sub = path_join(vdir, e.name)
+            let mac_home = path_join(sub, "Contents/Home")
+            if has_javac_in(mac_home) {
+                return .Some(mac_home)
+            }
+            if has_javac_in(sub) {
+                return .Some(sub)
+            }
+        }
+    }
+    .None
+}
+
+/// Detects a usable `JAVA_HOME` containing `bin/javac` and `bin/java`.
+/// Precedence: `JAVA_HOME` env -> `~/.local-jdks/jdk*` -> `/usr/libexec/java_home` -> `/usr`.
+pub fn detect_java_home() -> Option<str> needs { std.sys.Host } {
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        let trimmed = std.text.trim(jh)
+        if has_javac_in(trimmed) {
+            return .Some(trimmed)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home_dir) {
+        if find_local_jdk_home(home_dir) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    // macOS /usr/libexec/java_home
+    if std.sys.Fs.exists("/usr/libexec/java_home") ?? false {
+        let cmd = std.sys.command("/usr/libexec/java_home")
+        let found_mac: Option<str> = .None
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            let cand = std.text.trim(out.stdout)
+            if has_javac_in(cand) {
+                found_mac = .Some(cand)
+            }
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        if found_mac is .Some(jh) {
+            return .Some(jh)
+        }
+    }
+    if has_javac_in("/usr") {
+        return .Some("/usr")
+    }
+    .None
+}
+
+/// Materializes `RedeyeHelper.java` into `${XDG_CACHE_HOME:-~/.cache}/redeye/helper/<pool_key>/`
+/// and compiles it ONCE with `<JAVA_HOME>/bin/javac` if `RedeyeHelper.class` is missing or outdated.
+pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs { std.sys.Host } {
+    let release_path = path_join(java_home, "release")
+    let release_text = std.sys.Fs.read_text(release_path) ?? ""
+    let pool_key = jdk_pool_key(java_home, release_text)
+
+    let cache_root = resolve_cache_root(
+        std.sys.Env.var("XDG_CACHE_HOME"),
+        std.sys.Env.var("HOME"),
+    )
+    let cache_dir = helper_cache_dir(cache_root, pool_key)
+    let java_file = path_join(cache_dir, "RedeyeHelper.java")
+    let class_file = path_join(cache_dir, "RedeyeHelper.class")
+    let hash_file = path_join(cache_dir, "RedeyeHelper.sha")
+
+    let src = redeye_helper_java_source()
+    let expected_hash = helper_source_hash(src)
+    let existing_hash = std.text.trim(std.sys.Fs.read_text(hash_file) ?? "")
+    let class_exists = std.sys.Fs.exists(class_file) ?? false
+
+    if class_exists && existing_hash == expected_hash {
+        return .Ok((cache_dir, pool_key))
+    }
+
+    std.sys.Fs.make_dir_all(cache_dir) ?? {
+        return .Err("could not create helper cache dir: ${cache_dir}")
+    }
+    std.sys.Fs.write(java_file, std.bytes.of_str(src)) ?? {
+        return .Err("could not write RedeyeHelper.java to ${java_file}")
+    }
+
+    let javac_bin = path_join(java_home, "bin/javac")
+    let cmd = std.sys.command(javac_bin)
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, cache_dir)
+    std.sys.arg(mut cmd, java_file)
+    let output = std.sys.Process.run_status(cmd) ?? {
+        return .Err("failed to execute ${javac_bin} to compile RedeyeHelper.java")
+    }
+    match output.status {
+        .Code { code } => {
+            if code != 0 {
+                return .Err("failed to compile RedeyeHelper.java (rc=${code}): ${output.stderr}")
+            }
+        }
+        _ => {
+            return .Err("javac terminated abnormally while compiling RedeyeHelper.java")
+        }
+    }
+    // Remove any stale port file when helper bytecode is updated so a fresh daemon is spawned.
+    let _ = try std.sys.Fs.remove(helper_port_file(cache_dir))
+    std.sys.Fs.write(hash_file, std.bytes.of_str(expected_hash)) ?? {
+        return .Err("could not write helper hash marker: ${hash_file}")
+    }
+    .Ok((cache_dir, pool_key))
+}
+
+priv fn exchange_frame_on_fd(move fd: std.os.Fd, req_bytes: Vec<u8>) -> Result<ShmFrame, str> needs { std.sys.Net } {
+    let send_err: Option<str> = .None
+    try {
+        std.sys.Net.send(fd, req_bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            send_err = .Some("failed to send frame to warm helper JVM")
+        }
+    }
+    if send_err is .Some(msg) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(msg)
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    let read_err: Option<str> = .None
+    let done = false
+    while !done {
+        try {
+            let n = std.sys.Net.recv(fd, mut resp_buf)?
+            if n == 0 {
+                done = true
+            } else if resp_buf.len() >= 16 {
+                let raw = resp_buf.view_of()
+                let plen = match live_read_u32_be(raw, 12) {
+                    .Ok(v) => v.to_u64()
+                    .Err(_) => 0
+                }
+                if resp_buf.len() >= 16 + plen + 4 {
+                    done = true
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                read_err = .Some("failed to read response from warm helper JVM")
+                done = true
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    if read_err is .Some(msg) {
+        return .Err(msg)
+    }
+    decode_frame(resp_buf.view_of())
+}
+
+priv fn send_frame_tcp(port: u16, opcode: u16, seq: u32, payload: [u8]) -> Result<ShmFrame, str> needs { std.sys.Host } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .None) ?? {
+        return .Err("could not connect to warm helper JVM on port ${port}")
+    }
+    let frame_bytes = encode_frame(opcode, seq, payload)
+    exchange_frame_on_fd(move fd, frame_bytes)
+}
+
+priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str) -> Result<u16, str> needs { std.sys.Host } {
+    let _ = try std.sys.Fs.remove(port_file)
+
+    let java_bin = path_join(java_home, "bin/java")
+    let cmd = std.sys.command(java_bin)
+    for flag in helper_jvm_flags() {
+        std.sys.arg(mut cmd, flag)
+    }
+    std.sys.arg(mut cmd, "-cp")
+    std.sys.arg(mut cmd, cache_dir)
+    std.sys.arg(mut cmd, "RedeyeHelper")
+    std.sys.arg(mut cmd, "--serve")
+    std.sys.arg(mut cmd, port_file)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) ?? {
+        return .Err("failed to spawn warm helper JVM daemon")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+            std.sys.IoChild.abort(move ch)
+            return .Err("failed to detach warm helper JVM daemon")
+        }
+    }
+
+    // Wait up to 3 seconds (60 x 50ms) for the daemon to bind and publish its port file.
+    let attempt: u32 = 0
+    while attempt < 60 {
+        let text = std.sys.Fs.read_text(port_file) ?? ""
+        if parse_port_file(text) is .Some(port) {
+            if send_frame_tcp(port, OP_PING, 1, []) is .Ok(_) {
+                return .Ok(port)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        attempt += 1
+    }
+    .Err("timed out waiting for warm helper JVM daemon to start")
+}
+
+priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+    let java_bin = path_join(java_home, "bin/java")
+    let cmd = std.sys.command(java_bin)
+    for flag in helper_jvm_flags() {
+        std.sys.arg(mut cmd, flag)
+    }
+    std.sys.arg(mut cmd, "-cp")
+    std.sys.arg(mut cmd, cache_dir)
+    std.sys.arg(mut cmd, "RedeyeHelper")
+    std.sys.arg(mut cmd, "--one-shot")
+    std.sys.arg(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let output = std.sys.Process.run_status(cmd) ?? {
+        return (2, "redeye: failed to launch RedeyeHelper --one-shot")
+    }
+    let rc: i32 = match output.status {
+        .Code { code } => code.to_i32()
+        _ => 2
+    }
+    let diag = if output.stderr.len() > 0 {
+        output.stderr
+    } else {
+        output.stdout
+    }
+    (rc, diag)
+}
+
+/// Compiles Java sources via the warm `<JAVA_HOME>/release`-keyed `RedeyeHelper` JVM
+/// invoking `ToolProvider.getSystemJavaCompiler().run(...)` in-process (supports both
+/// standard `javax.annotation.processing` and full `javac` fallback).
+///
+/// Reuses an already-running warm helper JVM daemon when available (~50-100ms), spawns one
+/// on demand (with 15s idle GC and 180s idle exit), and falls back to `--one-shot` if needed.
+pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+    let (cache_dir, _) = match ensure_helper_compiled(java_home) {
+        .Ok(pair) => pair
+        .Err(msg) => return (2, msg)
+    }
+    let port_file = helper_port_file(cache_dir)
+    let payload = encode_javac_request(cwd, args)
+
+    // 1. Try existing warm helper JVM daemon first.
+    let existing_port_text = std.sys.Fs.read_text(port_file) ?? ""
+    if parse_port_file(existing_port_text) is .Some(port) {
+        if send_frame_tcp(port, OP_RUN_JAVAC_FALLBACK, 2, payload.view_of()) is .Ok(resp_frame) {
+            if decode_javac_response(resp_frame.payload.view_of()) is .Ok(res) {
+                return res
+            }
+        }
+    }
+
+    // 2. Start a fresh warm helper JVM daemon and send the compile request.
+    if start_warm_helper_daemon(java_home, cache_dir, port_file) is .Ok(port) {
+        if send_frame_tcp(port, OP_RUN_JAVAC_FALLBACK, 3, payload.view_of()) is .Ok(resp_frame) {
+            if decode_javac_response(resp_frame.payload.view_of()) is .Ok(res) {
+                return res
+            }
+        }
+    }
+
+    // 3. Fallback to one-shot in-process RedeyeHelper invocation.
+    run_helper_one_shot(java_home, cache_dir, args, cwd)
+}
