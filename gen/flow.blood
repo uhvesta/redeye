@@ -10,6 +10,9 @@ fn Gen.run_last(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if e.lock != langserve.NONE {
         g.m.load(e.lock)
         g.m.emit(redeye.classfile.OP_MONITOREXIT)
+    } else if e.res != langserve.NONE {
+        g.line(cx, e.close_at)
+        g.close(mut q, e.res, e.res_t, e.sure)
     } else if e.last != langserve.NONE {
         g.block(mut q, cx, mut a, a.c.tree.node(e.last))
     }
@@ -44,15 +47,15 @@ fn Gen.throwable(mut g: Gen) -> u32 { g.w.cp.v_class("java/lang/Throwable") }
 fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
     let ks = kids(a, n)
     let (res, catches) = ((n.x >> 16).to_u64(), (n.x & 0xFFFFu32).to_u64())
-    if res > 0 { g.no(cx, n, "try with resources"); return }
+    if res > 0 && catches == 0 && n.f & langserve.JF_BODY == 0u8 { g.with_resource(mut q, cx, mut a, n, 0, res); return }
     let last = if n.f & langserve.JF_BODY != 0u8 && a.c.tree.node(ks[ks.len() - 1]).n > 0u32 { ks[ks.len() - 1] } else { langserve.NONE }
     let first = g.m.next_local()
     let start = g.m.pc()
     let state = g.m.save_state()
     g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_LAST, last, lock: langserve.NONE, gaps: [] })
     let me = g.exits.len() - 1
-    let body = a.c.tree.node(ks[0])
-    g.block(mut q, cx, mut a, body)
+    let body = a.c.tree.node(ks[res])
+    if res > 0 { g.with_resource(mut q, cx, mut a, n, 0, res) } else { g.block(mut q, cx, mut a, body) }
     let end = g.m.pc()
     let out = g.after_part(mut q, cx, mut a, me, body, last, n.b)
     let body_gaps = g.exits[me].gaps.clone()
@@ -62,7 +65,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         return
     }
     for i in 1..catches + 1 {
-        let c = a.c.tree.node(ks[i])
+        let c = a.c.tree.node(ks[res + i])
         let cs = kids(a, c)
         let block = a.c.tree.node(cs[cs.len() - 1])
         let kinds: Vec<u32> = []
@@ -120,6 +123,97 @@ fn Gen.after_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let j = g.m.branch(redeye.classfile.OP_GOTO)
     if last != langserve.NONE { g.end_gap(me) }
     j
+}
+
+/// Calls `close` on the resource in `slot`.
+fn Gen.close(mut g: Gen, mut q: langserve.Q, slot: u32, t: u32, sure: bool) needs { langserve.Stop } {
+    let none: u32 = 0u32
+    if !sure { g.m.load(slot); none = g.m.branch(redeye.classfile.OP_IFNULL) }
+    g.m.load(slot)
+    let tn = q.jt.nodes[t.to_u64()]
+    let iface = tn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: tn.file, sym: tn.sym }).kind == langserve.K_INTERFACE
+    let o = g.w.cp.k_class(g.cname(mut q, t))
+    let (nk, dk) = (g.w.cp.sym("close"), g.w.cp.sym("()V"))
+    let k = if iface { g.w.cp.k_interface_method(o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
+    g.m.invoke(mut g.w.cp, if iface { redeye.classfile.OP_INVOKEINTERFACE } else { redeye.classfile.OP_INVOKEVIRTUAL }, k)
+    g.m.land_here(none)
+}
+
+/// The body of a `try` with resource `i` and those after it (JLS 14.20.3.1).
+fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, i: u64, res: u64) needs { langserve.Stop } {
+    let ks = kids(a, n)
+    let body = a.c.tree.node(ks[res])
+    if i == res { g.block(mut q, cx, mut a, body); return }
+    let first = g.m.next_local()
+    let r = a.c.tree.node(ks[i])
+    let slot: u32 = 0u32
+    let t = langserve.JT_UNK
+    let sure = false
+    if r.k == langserve.J_LOCAL {
+        let v = a.c.tree.node(a.c.tree.kid(r, 1))
+        let l = local_at(cx, v.t)
+        if l == langserve.NONE || v.n == 0u32 { g.no(cx, r, "resource"); return }
+        t = erased(mut q, q.local_ty(cx, l))
+        if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, r, "variable type not certain"); return }
+        let e = a.c.tree.kid(v, 0)
+        sure = a.c.tree.node(e).k == langserve.J_NEW
+        slot = g.declare(mut q, cx, v.t, t)
+        g.line(cx, v.a)
+        g.expr(mut q, cx, mut a, e, t)
+    } else {
+        t = g.type_of(mut q, cx, mut a, ks[i])
+        if !g.why.is_empty() { return }
+        g.line(cx, r.a)
+        g.expr(mut q, cx, mut a, ks[i], t)
+        slot = g.m.new_local(g.vtype(mut q, t))
+    }
+    if !g.why.is_empty() { return }
+    g.m.store(slot)
+    let start = g.m.pc()
+    let state = g.m.save_state()
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_LAST, last: langserve.NONE, lock: langserve.NONE, gaps: [], res: slot, res_t: t, sure, close_at: body.b - 1u32 })
+    let me = g.exits.len() - 1
+    g.with_resource(mut q, cx, mut a, n, i + 1, res)
+    if !g.why.is_empty() { return }
+    let out: u32 = 0u32
+    let end = g.m.pc()
+    if g.m.is_alive() {
+        g.run_last(mut q, cx, mut a, me)
+        if start != end { out = g.m.branch(redeye.classfile.OP_GOTO) }
+        g.end_gap(me)
+    }
+    let gaps = g.exits[me].gaps.clone()
+    g.exits.truncate(me)
+    if start == end { g.m.end_scopes(first); return }
+    let v = g.throwable()
+    let kind = g.w.cp.k_class("java/lang/Throwable")
+    g.line(cx, n.a)
+    let h = g.m.entry_handler(state, v)
+    g.guard(start, end, gaps, h, kind)
+    let s = g.m.new_local(v)
+    g.m.store(s)
+    let none: u32 = 0u32
+    if !sure { g.m.load(slot); none = g.m.branch(redeye.classfile.OP_IFNULL) }
+    let from = g.m.pc()
+    let held = g.m.save_state()
+    g.close(mut q, slot, t, true)
+    let to = g.m.pc()
+    let past = g.m.branch(redeye.classfile.OP_GOTO)
+    let h2 = g.m.entry_handler(held, v)
+    g.m.add_catch(mut g.w.cp, from, to, h2, kind)
+    let second = g.m.new_local(v)
+    g.m.store(second)
+    g.m.load(s)
+    g.m.load(second)
+    let (o, nk, dk) = (g.w.cp.k_class("java/lang/Throwable"), g.w.cp.sym("addSuppressed"), g.w.cp.sym("(Ljava/lang/Throwable;)V"))
+    let k = g.w.cp.k_method(o, nk, dk)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, k)
+    let all = g.m.merge_chains(none, past)
+    g.m.land_here(all)
+    g.m.load(s)
+    g.m.emit(redeye.classfile.OP_ATHROW)
+    g.m.end_scopes(first)
+    g.m.land_here(out)
 }
 
 fn Gen.sync_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {

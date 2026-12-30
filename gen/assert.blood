@@ -1,0 +1,68 @@
+/// `assert` (JLS 14.10): the class keeps in a hidden field whether assertions are off.
+namespace redeye.gen
+
+const OFF: str = "$$assertionsDisabled"
+
+/// Whether the members `ks` of a class have an `assert` of their own.
+fn asserts(a: langserve.JAttr, ks: Vec<u32>) -> bool {
+    for k in ks { if a.c.tree.node(k).k != langserve.J_CLASS && has_assert(a, k) { return true } }
+    false
+}
+
+fn has_assert(a: langserve.JAttr, id: u32) -> bool {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_ASSERT { return true }
+    if n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
+    for i in 0..n.n.to_u64() { if has_assert(a, a.c.tree.kid(n, i)) { return true } }
+    false
+}
+
+fn Gen.off_field(mut g: Gen) -> u32 {
+    let nk = g.w.cp.sym(OFF)
+    let dk = g.w.cp.sym("Z")
+    g.w.cp.k_field(g.cls, nk, dk)
+}
+
+/// Sets the field, first of all in `<clinit>`. The outermost class decides.
+fn Gen.assert_init(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
+    let top = q.jt.inst(top_of(q, g.c.r), 0, 0)
+    let k = g.w.cp.k_class(g.cname(mut q, top))
+    g.m.ldc(mut g.w.cp, k)
+    let m = g.method_const("java/lang/Class", "desiredAssertionStatus", "()Z")
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, m)
+    let on = g.m.branch(redeye.classfile.OP_IFNE)
+    let _ = g.truth_of(Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: on })
+    let f = g.off_field()
+    g.m.field(mut g.w.cp, redeye.classfile.OP_PUTSTATIC, f)
+}
+
+fn Gen.assert_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    if g.c.kind == langserve.K_INTERFACE { g.no(cx, n, "assert in an interface"); return }
+    let ks = kids(a, n)
+    if settled(mut q, cx, mut a, ks[0]) is .Some(v) { if v { return } }
+    g.line(cx, n.a)
+    let f = g.off_field()
+    g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
+    let off = g.m.branch(redeye.classfile.OP_IFNE)
+    let c = g.cond(mut q, cx, mut a, ks[0])
+    let yes = g.jump_true(c)
+    g.m.land_here(c.f)
+    let k = g.w.cp.k_class("java/lang/AssertionError")
+    g.m.new_object(mut g.w.cp, k)
+    g.m.emit(redeye.classfile.OP_DUP)
+    let d = "()V"
+    if ks.len() > 1 {
+        let t = g.type_of(mut q, cx, mut a, ks[1])
+        if !g.why.is_empty() { return }
+        if is_ref(t) { d = "(Ljava/lang/Object;)V"; g.expr(mut q, cx, mut a, ks[1], t) } else {
+            let w = if t == langserve.JT_BYTE || t == langserve.JT_SHORT { langserve.JT_INT } else { t }
+            d = "(${desc(mut q, w)})V"
+            g.expr(mut q, cx, mut a, ks[1], w)
+        }
+    }
+    let m = g.method_const("java/lang/AssertionError", "<init>", d)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, m)
+    g.m.emit(redeye.classfile.OP_ATHROW)
+    let end = g.m.merge_chains(off, yes)
+    g.m.land_here(end)
+}
