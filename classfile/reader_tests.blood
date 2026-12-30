@@ -1,0 +1,394 @@
+namespace redeye.classfile
+
+/// Helper to build a minimal valid ZIP archive containing DEFLATE (method 8) entries.
+priv fn build_deflated_zip(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd_entries: Vec<(Vec<u8>, u32, u32, u32, u32)> = []
+
+    for e in entries {
+        let local_off = out.len().to_u32()
+        let name_bytes = std.bytes.of_str(e.0)
+        let crc = crc32(e.1)
+        let uncomp_size = e.1.len().to_u32()
+        let comp_data = std.compress.deflate.deflate(e.1)
+        let comp_size = comp_data.len().to_u32()
+
+        // Local file header (30 bytes + name + compressed data)
+        put_u4_le(mut out, ZIP_LOCAL_HEADER_SIG)
+        put_u2_le(mut out, 20u16)
+        put_u2_le(mut out, 0x0800u16)
+        put_u2_le(mut out, ZIP_METHOD_DEFLATE)
+        put_u2_le(mut out, DOS_TIME_ZERO)
+        put_u2_le(mut out, DOS_DATE_1980)
+        put_u4_le(mut out, crc)
+        put_u4_le(mut out, comp_size)
+        put_u4_le(mut out, uncomp_size)
+        put_u2_le(mut out, name_bytes.len().to_u16())
+        put_u2_le(mut out, 0u16)
+        put_bytes(mut out, name_bytes.clone())
+        put_bytes(mut out, comp_data)
+
+        cd_entries.push((name_bytes, crc, comp_size, uncomp_size, local_off))
+    }
+
+    let cd_offset = out.len().to_u32()
+    for rec in cd_entries {
+        put_u4_le(mut out, ZIP_CENTRAL_DIR_SIG)
+        put_u2_le(mut out, 20u16)
+        put_u2_le(mut out, 20u16)
+        put_u2_le(mut out, 0x0800u16)
+        put_u2_le(mut out, ZIP_METHOD_DEFLATE)
+        put_u2_le(mut out, DOS_TIME_ZERO)
+        put_u2_le(mut out, DOS_DATE_1980)
+        put_u4_le(mut out, rec.1)
+        put_u4_le(mut out, rec.2)
+        put_u4_le(mut out, rec.3)
+        put_u2_le(mut out, rec.0.len().to_u16())
+        put_u2_le(mut out, 0u16)
+        put_u2_le(mut out, 0u16)
+        put_u2_le(mut out, 0u16)
+        put_u2_le(mut out, 0u16)
+        put_u4_le(mut out, 0u32)
+        put_u4_le(mut out, rec.4)
+        put_bytes(mut out, rec.0)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+
+    // EOCD (22 bytes)
+    put_u4_le(mut out, ZIP_EOCD_SIG)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, cd_entries.len().to_u16())
+    put_u2_le(mut out, cd_entries.len().to_u16())
+    put_u4_le(mut out, cd_size)
+    put_u4_le(mut out, cd_offset)
+    put_u2_le(mut out, 0u16)
+    out
+}
+
+test "read_class round-trips emit_class with all 15 CP tags, fields, methods, and attributes" {
+    let m = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_SUPER | ACC_FINAL,
+        "com/example/Widget",
+        "java/lang/Object",
+    )
+    m.interfaces.push("java/io/Serializable")
+    m.interfaces.push("java/lang/Comparable")
+
+    // Populate all 15 constant pool tag kinds including 2-slot Long & Double.
+    let i_cp = m.cp.integer(42)
+    let _f_cp = m.cp.float_bits(0x3F800000u32)
+    let l_cp = m.cp.long(9_000_000_000i64)
+    let _d_cp = m.cp.double_bits(0x400921FB54442D18u64)
+    let s_cp = m.cp.string_info("widget-v1")
+    let _fr_cp = m.cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+    let mr_cp = m.cp.methodref("java/io/PrintStream", "println", "(Ljava/lang/String;)V")
+    let _imr_cp = m.cp.interface_methodref("java/util/List", "size", "()I")
+    let _mh_cp = m.cp.method_handle(REF_INVOKESTATIC, mr_cp)
+    let _mt_cp = m.cp.method_type("(I)V")
+    let _dyn_cp = m.cp.dynamic(0u16, "c", "I")
+    let _indy_cp = m.cp.invoke_dynamic(0u16, "apply", "()Ljava/lang/Runnable;")
+
+    let io_exc_cp = m.cp.class_info("java/io/IOException")
+    let depr_desc_cp = m.cp.utf8("Ljava/lang/Deprecated;")
+    let since_key_cp = m.cp.utf8("since")
+    let since_val_cp = m.cp.utf8("1.2")
+    let nested_desc_cp = m.cp.utf8("Lcom/example/Tag;")
+    let enum_type_cp = m.cp.utf8("Lcom/example/Mode;")
+    let enum_const_cp = m.cp.utf8("FAST")
+    let arr_key_cp = m.cp.utf8("items")
+
+    // Fields: int ConstantValue, long ConstantValue, string ConstantValue + Signature
+    m.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "MAGIC",
+        descriptor: "I",
+        attributes: [.ConstantValue(i_cp)],
+    })
+    m.fields.push(FieldModel {
+        access_flags: ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+        name: "BIG_ID",
+        descriptor: "J",
+        attributes: [.ConstantValue(l_cp)],
+    })
+    m.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "TAG",
+        descriptor: "Ljava/lang/String;",
+        attributes: [
+            .ConstantValue(s_cp),
+            .Signature("Ljava/lang/String;"),
+        ],
+    })
+
+    // Method with Code, Signature, Exceptions, and RuntimeVisibleAnnotations
+    let cb = CodeBuilder.new(2u16)
+    cb.insn(OP_RETURN, 0)
+    let code_data = cb.finish(.None)
+
+    let ann = Annotation {
+        type_desc_cp: depr_desc_cp,
+        pairs: [
+            (since_key_cp, .Const('s', since_val_cp)),
+            (arr_key_cp, .Array([
+                .EnumConst(enum_type_cp, enum_const_cp),
+                .ClassInfo(since_val_cp),
+                .Nested(Annotation {
+                    type_desc_cp: nested_desc_cp,
+                    pairs: [],
+                }),
+            ])),
+        ],
+    }
+
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "process",
+        descriptor: "(Ljava/util/List;I)V",
+        code: .Some(code_data),
+        attributes: [
+            .Signature("(Ljava/util/List<Ljava/lang/String;>;I)V"),
+            .Exceptions([io_exc_cp]),
+            .RuntimeVisibleAnnotations([ann]),
+        ],
+    })
+    m.attributes.push(.SourceFile("Widget.java"))
+    m.attributes.push(.Signature("Ljava/lang/Object;Ljava/io/Serializable;Ljava/lang/Comparable<Lcom/example/Widget;>;"))
+
+    let raw = emit_class(mut m)
+    let .Some(ci) = read_class(raw) else {
+        assert false
+        return
+    }
+
+    assert ci.minor_version == 0u16
+    assert ci.major_version == JAVA_21
+    assert ci.access_flags == (ACC_PUBLIC | ACC_SUPER | ACC_FINAL)
+    assert ci.this_class == "com/example/Widget"
+    assert ci.super_class == "java/lang/Object"
+    assert ci.interfaces.len() == 2
+    assert ci.interfaces[0] == "java/io/Serializable"
+    assert ci.interfaces[1] == "java/lang/Comparable"
+    assert ci.source_file is .Some(sf) && sf == "Widget.java"
+    assert ci.signature is .Some(csig) && csig.contains("Comparable")
+
+    // Verify fields
+    assert ci.fields.len() == 3
+    assert ci.fields[0].name == "MAGIC"
+    assert ci.fields[0].descriptor == "I"
+    assert ci.fields[0].access_flags == (ACC_PUBLIC | ACC_STATIC | ACC_FINAL)
+    assert ci.fields[0].constant_value is .Some(.Int(42))
+
+    assert ci.fields[1].name == "BIG_ID"
+    assert ci.fields[1].descriptor == "J"
+    assert ci.fields[1].constant_value is .Some(.Long(9_000_000_000i64))
+
+    assert ci.fields[2].name == "TAG"
+    assert ci.fields[2].descriptor == "Ljava/lang/String;"
+    assert ci.fields[2].constant_value is .Some(.String(tv)) && tv == "widget-v1"
+    assert ci.fields[2].signature is .Some(fsig) && fsig == "Ljava/lang/String;"
+
+    // Verify method
+    assert ci.methods.len() == 1
+    assert ci.methods[0].name == "process"
+    assert ci.methods[0].descriptor == "(Ljava/util/List;I)V"
+    assert ci.methods[0].access_flags == ACC_PUBLIC
+    assert ci.methods[0].signature is .Some(msig) && msig == "(Ljava/util/List<Ljava/lang/String;>;I)V"
+    assert ci.methods[0].exceptions.len() == 1
+    assert ci.methods[0].exceptions[0] == "java/io/IOException"
+    assert ci.methods[0].annotations.len() == 1
+    assert ci.methods[0].annotations[0].descriptor == "Ljava/lang/Deprecated;"
+    assert ci.methods[0].annotations[0].element_names.len() == 2
+    assert ci.methods[0].annotations[0].element_names[0] == "since"
+    assert ci.methods[0].annotations[0].element_names[1] == "items"
+}
+
+test "read_class handles java/lang/Object (no superclass) and rejects malformed bytes" {
+    // Empty, bad magic, truncated
+    assert read_class([]) is .None
+    assert read_class([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0u8, 0u8, 0u8, 52u8]) is .None
+    assert read_class([0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8]) is .None
+
+    let obj = ClassModel.new(JAVA_17, ACC_PUBLIC | ACC_SUPER, "java/lang/Object", "")
+    let raw = emit_class(mut obj)
+    let .Some(ci) = read_class(raw) else {
+        assert false
+        return
+    }
+    assert ci.this_class == "java/lang/Object"
+    assert ci.super_class == ""
+    assert ci.major_version == JAVA_17
+}
+
+test "descriptor_arg_count counts primitives, objects, arrays, longs, and doubles accurately" {
+    assert descriptor_arg_count("()V") == 0u32
+    assert descriptor_arg_count("(I)V") == 1u32
+    assert descriptor_arg_count("(IJDLjava/lang/String;[I[[Ljava/lang/Object;Z)V") == 7u32
+    assert descriptor_arg_count("(BCDFIJSZ)Ljava/lang/String;") == 8u32
+}
+
+test "JarBuilder round-trip into ClasspathIndex resolves classes, inherited methods, and fields" {
+    // Interface: com/example/Named
+    let iface = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, "com/example/Named", "java/lang/Object")
+    let tag_cp = iface.cp.string_info("NAMED")
+    iface.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "KIND",
+        descriptor: "Ljava/lang/String;",
+        attributes: [.ConstantValue(tag_cp)],
+    })
+    iface.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "getName",
+        descriptor: "()Ljava/lang/String;",
+        code: .None,
+        attributes: [],
+    })
+
+    // Superclass: com/example/Base
+    let base = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "com/example/Base", "java/lang/Object")
+    base.fields.push(FieldModel {
+        access_flags: ACC_PROTECTED,
+        name: "baseId",
+        descriptor: "J",
+        attributes: [],
+    })
+    base.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "compute",
+        descriptor: "(II)I",
+        code: .None,
+        attributes: [],
+    })
+    base.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "describe",
+        descriptor: "()Ljava/lang/String;",
+        code: .None,
+        attributes: [],
+    })
+
+    // Subclass: com/example/Child extends Base implements Named
+    let child = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "com/example/Child", "com/example/Base")
+    child.interfaces.push("com/example/Named")
+    child.fields.push(FieldModel {
+        access_flags: ACC_PRIVATE,
+        name: "label",
+        descriptor: "Ljava/lang/String;",
+        attributes: [],
+    })
+    // Override describe() from Base
+    child.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_FINAL,
+        name: "describe",
+        descriptor: "()Ljava/lang/String;",
+        code: .None,
+        attributes: [],
+    })
+    // Overload compute with 1 arg (Base has 2-arg compute)
+    child.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "compute",
+        descriptor: "(I)I",
+        code: .None,
+        attributes: [],
+    })
+
+    let jb = JarBuilder.new()
+    jb.set_manifest("com.example.Child", [])
+    jb.add_entry("com/example/Named.class", emit_class(mut iface))
+    jb.add_entry("com/example/Base.class", emit_class(mut base))
+    jb.add_entry("com/example/Child.class", emit_class(mut child))
+    let jar_bytes = jb.finish()
+
+    // Verify list_jar_entries
+    let metas = list_jar_entries(jar_bytes)
+    assert metas.len() == 4
+
+    // Verify read_jar_classes
+    let classes = read_jar_classes(jar_bytes)
+    assert classes.len() == 3
+
+    // Build ClasspathIndex
+    let idx = ClasspathIndex.new()
+    index_jar_bytes(mut idx, jar_bytes)
+
+    assert lookup_class(idx, "com/example/Named") is .Some(_)
+    assert lookup_class(idx, "com/example/Base") is .Some(_)
+    assert lookup_class(idx, "com/example/Child") is .Some(_)
+    assert lookup_class(idx, "com/example/Missing") is .None
+
+    // Direct method lookup (1 arg)
+    let m1 = lookup_method(idx, "com/example/Child", "compute", 1u32)
+    assert m1.len() == 1
+    assert m1[0].descriptor == "(I)I"
+
+    // Inherited method lookup from Base (2 args)
+    let m2 = lookup_method(idx, "com/example/Child", "compute", 2u32)
+    assert m2.len() == 1
+    assert m2[0].descriptor == "(II)I"
+
+    // Interface method lookup from Named (0 args)
+    let m3 = lookup_method(idx, "com/example/Child", "getName", 0u32)
+    assert m3.len() == 1
+    assert m3[0].descriptor == "()Ljava/lang/String;"
+
+    // Overridden method deduplication: Child's ACC_FINAL override wins over Base's
+    let m4 = lookup_method(idx, "com/example/Child", "describe", 0u32)
+    assert m4.len() == 1
+    assert (m4[0].access_flags & ACC_FINAL) != 0u16
+
+    // Field lookups: direct, inherited from Base, inherited from interface Named, missing
+    assert lookup_field(idx, "com/example/Child", "label") is .Some(f_lbl) && f_lbl.descriptor == "Ljava/lang/String;"
+    assert lookup_field(idx, "com/example/Child", "baseId") is .Some(f_base) && f_base.descriptor == "J"
+    assert lookup_field(idx, "com/example/Child", "KIND") is .Some(f_kind) && f_kind.constant_value is .Some(.String(kv)) && kv == "NAMED"
+    assert lookup_field(idx, "com/example/Child", "noSuchField") is .None
+}
+
+test "ZIP DEFLATE (method 8) decompression inflates compressed JAR entries and .class files" {
+    let m = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "com/example/Compressed", "java/lang/Object")
+    for i in 0..8 {
+        m.methods.push(MethodModel {
+            access_flags: ACC_PUBLIC | ACC_STATIC,
+            name: "helper_$i",
+            descriptor: "(Ljava/lang/String;I)Ljava/lang/String;",
+            code: .None,
+            attributes: [],
+        })
+    }
+    let cls_bytes = emit_class(mut m)
+    let text_bytes = std.bytes.of_str("DEFLATE round-trip payload repeated: redeye redeye redeye redeye redeye!")
+
+    let jar = build_deflated_zip([
+        ("META-INF/README.txt", text_bytes.clone()),
+        ("com/example/Compressed.class", cls_bytes.clone()),
+    ])
+
+    let metas = list_jar_entries(jar)
+    assert metas.len() == 2
+    assert metas[0].compression_method == ZIP_METHOD_DEFLATE
+    assert metas[1].compression_method == ZIP_METHOD_DEFLATE
+    // Confirm actual compression occurred
+    assert metas[1].compressed_size < metas[1].uncompressed_size
+
+    // Inflate text entry and verify exact byte-for-byte match
+    let .Some(inflated_txt) = read_jar_entry_bytes(jar, metas[0]) else {
+        assert false
+        return
+    }
+    assert std.text.from_utf8_lossy(inflated_txt) == "DEFLATE round-trip payload repeated: redeye redeye redeye redeye redeye!"
+
+    // Parse deflated .class directly through read_jar_classes and ClasspathIndex
+    let idx = ClasspathIndex.new()
+    idx.index_jar_bytes(jar)
+    let .Some(ci) = idx.lookup_class("com/example/Compressed") else {
+        assert false
+        return
+    }
+    assert ci.this_class == "com/example/Compressed"
+    assert ci.methods.len() == 8
+    let found = idx.lookup_method("com/example/Compressed", "helper_5", 2u32)
+    assert found.len() == 1
+    assert found[0].descriptor == "(Ljava/lang/String;I)Ljava/lang/String;"
+}

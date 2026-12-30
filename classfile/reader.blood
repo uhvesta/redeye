@@ -1,0 +1,931 @@
+namespace redeye.classfile
+
+/// Constant pool tags added in Java 9 (JVMS §4.4.11, §4.4.12).
+pub const TAG_MODULE: u8 = 19u8
+pub const TAG_PACKAGE: u8 = 20u8
+
+/// ZIP compression method constants.
+pub const ZIP_METHOD_STORE: u16 = 0u16
+pub const ZIP_METHOD_DEFLATE: u16 = 8u16
+
+/// Decoded JVM constant value (from a field's `ConstantValue` attribute, JVMS §4.7.2).
+pub enum ConstantVal {
+    Int(i32),
+    Float(u32),
+    Long(i64),
+    Double(u64),
+    String(str),
+}
+
+/// Decoded runtime-visible annotation metadata (JVMS §4.7.16).
+pub struct AnnotationInfo {
+    /// Type descriptor, e.g. `"Ljava/lang/Deprecated;"`.
+    pub descriptor: str,
+    /// Element names present on the annotation.
+    pub element_names: Vec<str>,
+}
+
+/// Decoded JVM field metadata (JVMS §4.5).
+pub struct FieldInfo {
+    pub access_flags: u16,
+    pub name: str,
+    pub descriptor: str,
+    pub signature: Option<str>,
+    pub constant_value: Option<ConstantVal>,
+    pub annotations: Vec<AnnotationInfo>,
+}
+
+/// Decoded JVM method metadata (JVMS §4.6).
+pub struct MethodInfo {
+    pub access_flags: u16,
+    pub name: str,
+    pub descriptor: str,
+    pub signature: Option<str>,
+    pub exceptions: Vec<str>,
+    pub annotations: Vec<AnnotationInfo>,
+}
+
+/// Decoded JVM classfile metadata (JVMS §4.1).
+pub struct ClassInfo {
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub access_flags: u16,
+    pub this_class: str,
+    pub super_class: str,
+    pub interfaces: Vec<str>,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub signature: Option<str>,
+    pub source_file: Option<str>,
+    pub annotations: Vec<AnnotationInfo>,
+    pub cp: Vec<CpEntry>,
+}
+
+/// Metadata for a single entry in a ZIP / `.jar` archive Central Directory.
+pub struct JarEntryMeta {
+    pub name: str,
+    pub compression_method: u16,
+    pub crc32: u32,
+    pub compressed_size: u32,
+    pub uncompressed_size: u32,
+    pub local_header_offset: u32,
+}
+
+/// In-memory classpath index mapping internal class names (e.g. `"java/util/ArrayList"`)
+/// to decoded `ClassInfo` records.
+pub struct ClasspathIndex {
+    pub classes: Map<str, ClassInfo>,
+}
+
+// ============================================================================
+// Bounds-checked binary cursor
+// ============================================================================
+
+priv struct Cursor {
+    pos: u64,
+}
+
+priv fn read_u1_opt(bytes: [u8], mut cur: Cursor) -> Option<u8> {
+    if cur.pos >= bytes.len() {
+        return .None
+    }
+    let v = bytes[cur.pos]
+    cur.pos += 1
+    .Some(v)
+}
+
+priv fn read_u2_be_opt(bytes: [u8], mut cur: Cursor) -> Option<u16> {
+    if cur.pos + 2 > bytes.len() {
+        return .None
+    }
+    let v = (bytes[cur.pos].to_u16() << 8u16) | bytes[cur.pos + 1].to_u16()
+    cur.pos += 2
+    .Some(v)
+}
+
+priv fn read_u4_be_opt(bytes: [u8], mut cur: Cursor) -> Option<u32> {
+    if cur.pos + 4 > bytes.len() {
+        return .None
+    }
+    let v = (bytes[cur.pos].to_u32() << 24u32)
+        | (bytes[cur.pos + 1].to_u32() << 16u32)
+        | (bytes[cur.pos + 2].to_u32() << 8u32)
+        | bytes[cur.pos + 3].to_u32()
+    cur.pos += 4
+    .Some(v)
+}
+
+priv fn read_u8_be_opt(bytes: [u8], mut cur: Cursor) -> Option<u64> {
+    let .Some(hi) = read_u4_be_opt(bytes, mut cur) else { return .None }
+    let .Some(lo) = read_u4_be_opt(bytes, mut cur) else { return .None }
+    .Some((hi.to_u64() << 32u64) | lo.to_u64())
+}
+
+priv fn zip_u2_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8u16)
+}
+
+priv fn zip_u4_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8u32)
+        | (bytes[off + 2].to_u32() << 16u32)
+        | (bytes[off + 3].to_u32() << 24u32)
+}
+
+// ============================================================================
+// Modified UTF-8 decoding (JVMS §4.4.7)
+// ============================================================================
+
+priv fn decode_mutf8(raw: [u8]) -> str {
+    let needs_fix = false
+    for b in raw {
+        if b == 0xC0u8 || b == 0xEDu8 {
+            needs_fix = true
+            break
+        }
+    }
+    if !needs_fix {
+        return std.text.from_utf8_lossy(raw)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b0 = raw[i]
+        // Modified UTF-8 encodes U+0000 as 0xC0 0x80.
+        if b0 == 0xC0u8 && i + 1 < raw.len() && raw[i + 1] == 0x80u8 {
+            out.push(0u8)
+            i += 2
+        } else if b0 == 0xEDu8 && i + 5 < raw.len()
+            && raw[i + 1] >= 0xA0u8 && raw[i + 1] <= 0xAFu8
+            && raw[i + 3] == 0xEDu8
+            && raw[i + 4] >= 0xB0u8 && raw[i + 4] <= 0xBFu8 {
+            // 6-byte CESU-8 surrogate pair -> 4-byte UTF-8.
+            let hi = ((raw[i + 1].to_u32() & 0x0Fu32) << 6u32) | (raw[i + 2].to_u32() & 0x3Fu32)
+            let lo = ((raw[i + 4].to_u32() & 0x0Fu32) << 6u32) | (raw[i + 5].to_u32() & 0x3Fu32)
+            let cp = 0x10000u32 + (hi << 10u32) + lo
+            out.push((0xF0u32 | ((cp >> 18u32) & 0x07u32)).to_u8())
+            out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            i += 6
+        } else {
+            out.push(b0)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ============================================================================
+// Constant pool resolution helpers
+// ============================================================================
+
+priv fn cp_utf8(cp: Vec<CpEntry>, idx: u16) -> Option<str> {
+    let i = idx.to_u64()
+    if i == 0 || i >= cp.len() {
+        return .None
+    }
+    match cp[i] {
+        .Utf8(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn cp_class_name(cp: Vec<CpEntry>, idx: u16) -> Option<str> {
+    let i = idx.to_u64()
+    if i == 0 || i >= cp.len() {
+        return .None
+    }
+    match cp[i] {
+        .Class(name_idx) => cp_utf8(cp, name_idx)
+        _ => .None
+    }
+}
+
+priv fn cp_constant_val(cp: Vec<CpEntry>, idx: u16) -> Option<ConstantVal> {
+    let i = idx.to_u64()
+    if i == 0 || i >= cp.len() {
+        return .None
+    }
+    match cp[i] {
+        .Integer(v) => .Some(.Int(v))
+        .Float(bits) => .Some(.Float(bits))
+        .Long(v) => .Some(.Long(v))
+        .Double(bits) => .Some(.Double(bits))
+        .String(u_idx) => {
+            match cp_utf8(cp, u_idx) {
+                .Some(s) => .Some(.String(s))
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Annotation attribute parser (JVMS §4.7.16)
+// ============================================================================
+
+priv fn skip_element_value(bytes: [u8], mut cur: Cursor, limit: u64, depth: u32) -> bool {
+    if depth > 64u32 || cur.pos >= limit {
+        return false
+    }
+    let .Some(tag) = read_u1_opt(bytes, mut cur) else { return false }
+    if tag == 'B' || tag == 'C' || tag == 'D' || tag == 'F'
+        || tag == 'I' || tag == 'J' || tag == 'S' || tag == 'Z'
+        || tag == 's' || tag == 'c' {
+        if cur.pos + 2 > limit {
+            return false
+        }
+        cur.pos += 2
+        true
+    } else if tag == 'e' {
+        if cur.pos + 4 > limit {
+            return false
+        }
+        cur.pos += 4
+        true
+    } else if tag == '@' {
+        // Nested annotation: type_index (u2), num_pairs (u2), pairs...
+        if cur.pos + 4 > limit {
+            return false
+        }
+        cur.pos += 2
+        let .Some(num_pairs) = read_u2_be_opt(bytes, mut cur) else { return false }
+        for _ in 0..num_pairs.to_u64() {
+            if cur.pos + 2 > limit {
+                return false
+            }
+            cur.pos += 2 // element_name_index
+            if !skip_element_value(bytes, mut cur, limit, depth + 1u32) {
+                return false
+            }
+        }
+        true
+    } else if tag == '[' {
+        if cur.pos + 2 > limit {
+            return false
+        }
+        let .Some(num_vals) = read_u2_be_opt(bytes, mut cur) else { return false }
+        for _ in 0..num_vals.to_u64() {
+            if !skip_element_value(bytes, mut cur, limit, depth + 1u32) {
+                return false
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_annotations_attr(bytes: [u8], cp: Vec<CpEntry>, start: u64, limit: u64) -> Vec<AnnotationInfo> {
+    let out: Vec<AnnotationInfo> = []
+    let cur = Cursor { pos: start }
+    if cur.pos + 2 > limit {
+        return out
+    }
+    let .Some(num_anns) = read_u2_be_opt(bytes, mut cur) else { return out }
+    for _ in 0..num_anns.to_u64() {
+        if cur.pos + 4 > limit {
+            break
+        }
+        let .Some(type_idx) = read_u2_be_opt(bytes, mut cur) else { break }
+        let .Some(num_pairs) = read_u2_be_opt(bytes, mut cur) else { break }
+        let desc = cp_utf8(cp, type_idx) ?? ""
+        let elem_names: Vec<str> = []
+        let ok = true
+        for _ in 0..num_pairs.to_u64() {
+            if cur.pos + 2 > limit {
+                ok = false
+                break
+            }
+            let .Some(name_idx) = read_u2_be_opt(bytes, mut cur) else {
+                ok = false
+                break
+            }
+            if cp_utf8(cp, name_idx) is .Some(ename) {
+                elem_names.push(ename)
+            }
+            if !skip_element_value(bytes, mut cur, limit, 0u32) {
+                ok = false
+                break
+            }
+        }
+        if desc != "" {
+            out.push(AnnotationInfo {
+                descriptor: desc,
+                element_names: elem_names,
+            })
+        }
+        if !ok {
+            break
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Binary `.class` file parser (JVMS §4)
+// ============================================================================
+
+/// Parses a JVM `.class` binary into a `ClassInfo`. Pure and bounds-checked.
+/// Returns `.None` if the input is truncated, has an invalid magic number,
+/// or contains malformed constant pool / structural headers.
+pub fn read_class(bytes: [u8]) -> Option<ClassInfo> {
+    let cur = Cursor { pos: 0 }
+
+    // 1. Magic, minor_version, major_version
+    let .Some(magic) = read_u4_be_opt(bytes, mut cur) else { return .None }
+    if magic != CLASS_MAGIC {
+        return .None
+    }
+    let .Some(minor_version) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let .Some(major_version) = read_u2_be_opt(bytes, mut cur) else { return .None }
+
+    // 2. Constant pool (1-indexed; Long & Double occupy 2 slots)
+    let .Some(cp_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    if cp_count == 0u16 {
+        return .None
+    }
+    let cp_len = cp_count.to_u64()
+    let cp: Vec<CpEntry> = Vec.with_capacity(cp_len)
+    cp.push(.Placeholder) // index 0
+
+    let idx: u64 = 1
+    while idx < cp_len {
+        let .Some(tag) = read_u1_opt(bytes, mut cur) else { return .None }
+        if tag == TAG_UTF8 {
+            let .Some(str_len) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let n = str_len.to_u64()
+            if cur.pos + n > bytes.len() {
+                return .None
+            }
+            let s = decode_mutf8(bytes[cur.pos .. cur.pos + n])
+            cur.pos += n
+            cp.push(.Utf8(s))
+            idx += 1
+        } else if tag == TAG_INTEGER {
+            let .Some(v) = read_u4_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Integer(v.to_i32()))
+            idx += 1
+        } else if tag == TAG_FLOAT {
+            let .Some(bits) = read_u4_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Float(bits))
+            idx += 1
+        } else if tag == TAG_LONG {
+            let .Some(v) = read_u8_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Long(v.to_i64()))
+            if idx + 1 >= cp_len {
+                return .None
+            }
+            cp.push(.Placeholder)
+            idx += 2
+        } else if tag == TAG_DOUBLE {
+            let .Some(bits) = read_u8_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Double(bits))
+            if idx + 1 >= cp_len {
+                return .None
+            }
+            cp.push(.Placeholder)
+            idx += 2
+        } else if tag == TAG_CLASS {
+            let .Some(name_idx) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Class(name_idx))
+            idx += 1
+        } else if tag == TAG_STRING {
+            let .Some(str_idx) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.String(str_idx))
+            idx += 1
+        } else if tag == TAG_FIELDREF {
+            let .Some(c) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(nat) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Fieldref(c, nat))
+            idx += 1
+        } else if tag == TAG_METHODREF {
+            let .Some(c) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(nat) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Methodref(c, nat))
+            idx += 1
+        } else if tag == TAG_INTERFACE_METHODREF {
+            let .Some(c) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(nat) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.InterfaceMethodref(c, nat))
+            idx += 1
+        } else if tag == TAG_NAME_AND_TYPE {
+            let .Some(n) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(d) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.NameAndType(n, d))
+            idx += 1
+        } else if tag == TAG_METHOD_HANDLE {
+            let .Some(kind) = read_u1_opt(bytes, mut cur) else { return .None }
+            let .Some(ref_idx) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.MethodHandle(kind, ref_idx))
+            idx += 1
+        } else if tag == TAG_METHOD_TYPE {
+            let .Some(desc_idx) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.MethodType(desc_idx))
+            idx += 1
+        } else if tag == TAG_DYNAMIC {
+            let .Some(bsm) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(nat) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Dynamic(bsm, nat))
+            idx += 1
+        } else if tag == TAG_INVOKE_DYNAMIC {
+            let .Some(bsm) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(nat) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.InvokeDynamic(bsm, nat))
+            idx += 1
+        } else if tag == TAG_MODULE || tag == TAG_PACKAGE {
+            // Java 9+ Module / Package CP entries (u2 name_index)
+            let .Some(_) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            cp.push(.Placeholder)
+            idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    // 3. access_flags, this_class, super_class, interfaces
+    let .Some(access_flags) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let .Some(this_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let .Some(super_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+
+    let .Some(this_class) = cp_class_name(cp, this_cp) else { return .None }
+    let super_class = if super_cp == 0u16 {
+        ""
+    } else {
+        let .Some(sc) = cp_class_name(cp, super_cp) else { return .None }
+        sc
+    }
+
+    let .Some(iface_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let interfaces: Vec<str> = Vec.with_capacity(iface_count.to_u64())
+    for _ in 0..iface_count.to_u64() {
+        let .Some(icp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(iname) = cp_class_name(cp, icp) else { return .None }
+        interfaces.push(iname)
+    }
+
+    // 4. Fields
+    let .Some(field_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let fields: Vec<FieldInfo> = Vec.with_capacity(field_count.to_u64())
+    for _ in 0..field_count.to_u64() {
+        let .Some(f_flags) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(f_name_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(f_desc_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(f_attr_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+
+        let .Some(f_name) = cp_utf8(cp, f_name_cp) else { return .None }
+        let .Some(f_desc) = cp_utf8(cp, f_desc_cp) else { return .None }
+
+        let f_sig: Option<str> = .None
+        let f_const: Option<ConstantVal> = .None
+        let f_anns: Vec<AnnotationInfo> = []
+
+        for _ in 0..f_attr_count.to_u64() {
+            let .Some(attr_name_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(attr_len_u32) = read_u4_be_opt(bytes, mut cur) else { return .None }
+            let attr_len = attr_len_u32.to_u64()
+            let attr_start = cur.pos
+            let attr_end = attr_start + attr_len
+            if attr_end > bytes.len() {
+                return .None
+            }
+            let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
+            if attr_name == "Signature" && attr_len == 2 {
+                let ac = Cursor { pos: attr_start }
+                if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
+                    f_sig = cp_utf8(cp, sig_cp)
+                }
+            } else if attr_name == "ConstantValue" && attr_len == 2 {
+                let ac = Cursor { pos: attr_start }
+                if read_u2_be_opt(bytes, mut ac) is .Some(val_cp) {
+                    f_const = cp_constant_val(cp, val_cp)
+                }
+            } else if attr_name == "RuntimeVisibleAnnotations" {
+                let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
+                for a in parsed {
+                    f_anns.push(a.clone())
+                }
+            }
+            cur.pos = attr_end
+        }
+
+        fields.push(FieldInfo {
+            access_flags: f_flags,
+            name: f_name,
+            descriptor: f_desc,
+            signature: f_sig,
+            constant_value: f_const,
+            annotations: f_anns,
+        })
+    }
+
+    // 5. Methods
+    let .Some(method_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let methods: Vec<MethodInfo> = Vec.with_capacity(method_count.to_u64())
+    for _ in 0..method_count.to_u64() {
+        let .Some(m_flags) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(m_name_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(m_desc_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(m_attr_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+
+        let .Some(m_name) = cp_utf8(cp, m_name_cp) else { return .None }
+        let .Some(m_desc) = cp_utf8(cp, m_desc_cp) else { return .None }
+
+        let m_sig: Option<str> = .None
+        let m_excs: Vec<str> = []
+        let m_anns: Vec<AnnotationInfo> = []
+
+        for _ in 0..m_attr_count.to_u64() {
+            let .Some(attr_name_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+            let .Some(attr_len_u32) = read_u4_be_opt(bytes, mut cur) else { return .None }
+            let attr_len = attr_len_u32.to_u64()
+            let attr_start = cur.pos
+            let attr_end = attr_start + attr_len
+            if attr_end > bytes.len() {
+                return .None
+            }
+            let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
+            if attr_name == "Signature" && attr_len == 2 {
+                let ac = Cursor { pos: attr_start }
+                if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
+                    m_sig = cp_utf8(cp, sig_cp)
+                }
+            } else if attr_name == "Exceptions" && attr_len >= 2 {
+                let ac = Cursor { pos: attr_start }
+                if read_u2_be_opt(bytes, mut ac) is .Some(exc_count) {
+                    for _ in 0..exc_count.to_u64() {
+                        if ac.pos + 2 > attr_end {
+                            break
+                        }
+                        if read_u2_be_opt(bytes, mut ac) is .Some(ecp) {
+                            if cp_class_name(cp, ecp) is .Some(ename) {
+                                m_excs.push(ename)
+                            }
+                        }
+                    }
+                }
+            } else if attr_name == "RuntimeVisibleAnnotations" {
+                let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
+                for a in parsed {
+                    m_anns.push(a.clone())
+                }
+            }
+            cur.pos = attr_end
+        }
+
+        methods.push(MethodInfo {
+            access_flags: m_flags,
+            name: m_name,
+            descriptor: m_desc,
+            signature: m_sig,
+            exceptions: m_excs,
+            annotations: m_anns,
+        })
+    }
+
+    // 6. Class attributes
+    let .Some(class_attr_count) = read_u2_be_opt(bytes, mut cur) else { return .None }
+    let c_sig: Option<str> = .None
+    let c_src: Option<str> = .None
+    let c_anns: Vec<AnnotationInfo> = []
+
+    for _ in 0..class_attr_count.to_u64() {
+        let .Some(attr_name_cp) = read_u2_be_opt(bytes, mut cur) else { return .None }
+        let .Some(attr_len_u32) = read_u4_be_opt(bytes, mut cur) else { return .None }
+        let attr_len = attr_len_u32.to_u64()
+        let attr_start = cur.pos
+        let attr_end = attr_start + attr_len
+        if attr_end > bytes.len() {
+            return .None
+        }
+        let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
+        if attr_name == "Signature" && attr_len == 2 {
+            let ac = Cursor { pos: attr_start }
+            if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
+                c_sig = cp_utf8(cp, sig_cp)
+            }
+        } else if attr_name == "SourceFile" && attr_len == 2 {
+            let ac = Cursor { pos: attr_start }
+            if read_u2_be_opt(bytes, mut ac) is .Some(src_cp) {
+                c_src = cp_utf8(cp, src_cp)
+            }
+        } else if attr_name == "RuntimeVisibleAnnotations" {
+            let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
+            for a in parsed {
+                c_anns.push(a.clone())
+            }
+        }
+        cur.pos = attr_end
+    }
+
+    .Some(ClassInfo {
+        minor_version: minor_version,
+        major_version: major_version,
+        access_flags: access_flags,
+        this_class: this_class,
+        super_class: super_class,
+        interfaces: interfaces,
+        fields: fields,
+        methods: methods,
+        signature: c_sig,
+        source_file: c_src,
+        annotations: c_anns,
+        cp: cp,
+    })
+}
+
+// ============================================================================
+// ZIP / `.jar` archive reader (STORE method 0 + RFC 1951 DEFLATE method 8)
+// ============================================================================
+
+priv fn find_eocd(jar_bytes: [u8]) -> Option<u64> {
+    let n = jar_bytes.len()
+    if n < 22 {
+        return .None
+    }
+    let min_pos: u64 = if n > 22 + 65535 { n - 22 - 65535 } else { 0 }
+    let pos = n - 22
+    loop {
+        if zip_u4_le(jar_bytes, pos) == ZIP_EOCD_SIG {
+            let comment_len = zip_u2_le(jar_bytes, pos + 20).to_u64()
+            if pos + 22 + comment_len == n {
+                return .Some(pos)
+            }
+        }
+        if pos == min_pos {
+            return .None
+        }
+        pos -= 1
+    }
+}
+
+/// Lists all entries in a ZIP / `.jar` archive by reading its EOCD and Central Directory.
+/// Pure and bounds-checked; returns an empty vector on malformed archives.
+pub fn list_jar_entries(jar_bytes: [u8]) -> Vec<JarEntryMeta> {
+    let out: Vec<JarEntryMeta> = []
+    let .Some(eocd_off) = find_eocd(jar_bytes) else { return out }
+
+    let total_entries = zip_u2_le(jar_bytes, eocd_off + 10).to_u64()
+    let cd_offset = zip_u4_le(jar_bytes, eocd_off + 16).to_u64()
+    if cd_offset > jar_bytes.len() {
+        return out
+    }
+
+    let pos = cd_offset
+    for _ in 0..total_entries {
+        if pos + 46 > jar_bytes.len() {
+            break
+        }
+        if zip_u4_le(jar_bytes, pos) != ZIP_CENTRAL_DIR_SIG {
+            break
+        }
+        let method = zip_u2_le(jar_bytes, pos + 10)
+        let crc = zip_u4_le(jar_bytes, pos + 16)
+        let comp_size = zip_u4_le(jar_bytes, pos + 20)
+        let uncomp_size = zip_u4_le(jar_bytes, pos + 24)
+        let name_len = zip_u2_le(jar_bytes, pos + 28).to_u64()
+        let extra_len = zip_u2_le(jar_bytes, pos + 30).to_u64()
+        let comment_len = zip_u2_le(jar_bytes, pos + 32).to_u64()
+        let local_off = zip_u4_le(jar_bytes, pos + 42)
+
+        let next_pos = pos + 46 + name_len + extra_len + comment_len
+        if next_pos > jar_bytes.len() {
+            break
+        }
+
+        let name = std.text.from_utf8_lossy(jar_bytes[pos + 46 .. pos + 46 + name_len])
+        out.push(JarEntryMeta {
+            name: name,
+            compression_method: method,
+            crc32: crc,
+            compressed_size: comp_size,
+            uncompressed_size: uncomp_size,
+            local_header_offset: local_off,
+        })
+        pos = next_pos
+    }
+    out
+}
+
+/// Extracts and decompresses a single entry from a ZIP / `.jar` archive.
+/// Supports both STORE (method 0) and RFC 1951 DEFLATE (method 8). Pure.
+pub fn read_jar_entry_bytes(jar_bytes: [u8], entry: JarEntryMeta) -> Option<Vec<u8>> {
+    let off = entry.local_header_offset.to_u64()
+    if off + 30 > jar_bytes.len() {
+        return .None
+    }
+    if zip_u4_le(jar_bytes, off) != ZIP_LOCAL_HEADER_SIG {
+        return .None
+    }
+    let local_name_len = zip_u2_le(jar_bytes, off + 26).to_u64()
+    let local_extra_len = zip_u2_le(jar_bytes, off + 28).to_u64()
+    let data_start = off + 30 + local_name_len + local_extra_len
+    let data_end = data_start + entry.compressed_size.to_u64()
+    if data_end > jar_bytes.len() {
+        return .None
+    }
+
+    if entry.compression_method == ZIP_METHOD_STORE {
+        let out: Vec<u8> = Vec.with_capacity(data_end - data_start)
+        for i in data_start..data_end {
+            out.push(jar_bytes[i])
+        }
+        .Some(out)
+    } else if entry.compression_method == ZIP_METHOD_DEFLATE {
+        let max_out = if entry.uncompressed_size > 0u32 {
+            entry.uncompressed_size.to_u64()
+        } else {
+            std.compress.deflate.DEFAULT_MAX_OUT
+        }
+        let inflated = try {
+            std.compress.deflate.inflate_raw(jar_bytes[data_start..data_end], max_out)?
+        } catch {
+            _ => return .None
+        }
+        .Some(inflated)
+    } else {
+        .None
+    }
+}
+
+/// Reads and parses all `.class` entries from a ZIP / `.jar` archive. Pure.
+pub fn read_jar_classes(jar_bytes: [u8]) -> Vec<ClassInfo> {
+    let entries = list_jar_entries(jar_bytes)
+    let out: Vec<ClassInfo> = []
+    for entry in entries {
+        if entry.name.ends_with(".class") {
+            if read_jar_entry_bytes(jar_bytes, entry) is .Some(cls_bytes) {
+                if read_class(cls_bytes) is .Some(ci) {
+                    out.push(ci)
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// JVM descriptor helper & ClasspathIndex
+// ============================================================================
+
+/// Counts the number of Java parameters in a JVM method descriptor (JVMS §4.3.3).
+/// Example: `"(IJLjava/lang/String;[D)V"` -> `4`.
+pub fn descriptor_arg_count(desc: str) -> u32 {
+    let raw = std.bytes.of_str(desc)
+    if raw.len() < 2 || raw[0] != '(' {
+        return 0u32
+    }
+    let count: u32 = 0u32
+    let i: u64 = 1
+    while i < raw.len() && raw[i] != ')' {
+        // Skip array dimensions '['
+        while i < raw.len() && raw[i] == '[' {
+            i += 1
+        }
+        if i >= raw.len() {
+            break
+        }
+        let c = raw[i]
+        if c == 'L' {
+            i += 1
+            while i < raw.len() && raw[i] != ';' {
+                i += 1
+            }
+            if i < raw.len() {
+                i += 1 // consume ';'
+            }
+            count += 1u32
+        } else if c == 'B' || c == 'C' || c == 'D' || c == 'F'
+            || c == 'I' || c == 'J' || c == 'S' || c == 'Z' {
+            i += 1
+            count += 1u32
+        } else {
+            break
+        }
+    }
+    count
+}
+
+pub fn ClasspathIndex.new() -> ClasspathIndex {
+    ClasspathIndex { classes: Map.new() }
+}
+
+/// Parses a single `.class` binary and inserts it into the classpath index.
+pub fn ClasspathIndex.index_class_bytes(mut idx: ClasspathIndex, bytes: [u8]) {
+    if read_class(bytes) is .Some(ci) {
+        let key = ci.this_class.clone()
+        idx.classes.insert(key, ci)
+    }
+}
+
+/// Parses all `.class` files in a `.jar` archive and inserts them into the classpath index.
+pub fn ClasspathIndex.index_jar_bytes(mut idx: ClasspathIndex, jar_bytes: [u8]) {
+    let classes = read_jar_classes(jar_bytes)
+    for ci in classes {
+        let key = ci.this_class.clone()
+        idx.classes.insert(key, ci.clone())
+    }
+}
+
+/// Looks up a class by its JVM internal name (e.g. `"java/util/ArrayList"`).
+pub fn ClasspathIndex.lookup_class(idx: ClasspathIndex, internal_name: str) -> Option<ClassInfo> {
+    idx.classes.get_cloned(internal_name)
+}
+
+/// Looks up all methods on `owner` (walking superclasses and interfaces) matching
+/// `name` and `arg_count`. Subclass overrides take precedence over superclass methods
+/// with the same descriptor.
+pub fn ClasspathIndex.lookup_method(idx: ClasspathIndex, owner: str, name: str, arg_count: u32) -> Vec<MethodInfo> {
+    let out: Vec<MethodInfo> = []
+    let visited: Set<str> = Set.new()
+    let seen_descs: Set<str> = Set.new()
+    let queue: Vec<str> = [owner.clone()]
+    let head: u64 = 0
+
+    while head < queue.len() {
+        let cur_name = queue[head].clone()
+        head += 1
+        if cur_name == "" || visited.contains(cur_name) {
+            continue
+        }
+        visited.insert(cur_name.clone())
+
+        if idx.classes.get_view(cur_name) is .Some(cls) {
+            for m in cls.methods {
+                if m.name == name && descriptor_arg_count(m.descriptor) == arg_count {
+                    if !seen_descs.contains(m.descriptor) {
+                        seen_descs.insert(m.descriptor.clone())
+                        out.push(m.clone())
+                    }
+                }
+            }
+            if cls.super_class != "" && !visited.contains(cls.super_class) {
+                queue.push(cls.super_class.clone())
+            }
+            for iface in cls.interfaces {
+                if iface != "" && !visited.contains(iface) {
+                    queue.push(iface.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Looks up a field by `name` on `owner`, walking interfaces and superclasses (JVMS §5.4.3.2).
+pub fn ClasspathIndex.lookup_field(idx: ClasspathIndex, owner: str, name: str) -> Option<FieldInfo> {
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = [owner.clone()]
+    let head: u64 = 0
+
+    while head < queue.len() {
+        let cur_name = queue[head].clone()
+        head += 1
+        if cur_name == "" || visited.contains(cur_name) {
+            continue
+        }
+        visited.insert(cur_name.clone())
+
+        if idx.classes.get_view(cur_name) is .Some(cls) {
+            for f in cls.fields {
+                if f.name == name {
+                    return .Some(f.clone())
+                }
+            }
+            // JVMS §5.4.3.2: check direct superinterfaces, then direct superclass.
+            for iface in cls.interfaces {
+                if iface != "" && !visited.contains(iface) {
+                    queue.push(iface.clone())
+                }
+            }
+            if cls.super_class != "" && !visited.contains(cls.super_class) {
+                queue.push(cls.super_class.clone())
+            }
+        }
+    }
+    .None
+}
+
+// Free-function aliases matching the documented API surface.
+pub fn index_class_bytes(mut idx: ClasspathIndex, bytes: [u8]) {
+    idx.index_class_bytes(bytes)
+}
+
+pub fn index_jar_bytes(mut idx: ClasspathIndex, jar_bytes: [u8]) {
+    idx.index_jar_bytes(jar_bytes)
+}
+
+pub fn lookup_class(idx: ClasspathIndex, internal_name: str) -> Option<ClassInfo> {
+    idx.lookup_class(internal_name)
+}
+
+pub fn lookup_method(idx: ClasspathIndex, owner: str, name: str, arg_count: u32) -> Vec<MethodInfo> {
+    idx.lookup_method(owner, name, arg_count)
+}
+
+pub fn lookup_field(idx: ClasspathIndex, owner: str, name: str) -> Option<FieldInfo> {
+    idx.lookup_field(owner, name)
+}
