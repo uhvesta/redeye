@@ -1,4 +1,4 @@
-/// Statements with handlers, tables and hidden variables: `try`, `synchronized`, `switch`, for-each.
+/// Statements with handlers, tables and hidden variables: `try`, `synchronized`, for-each.
 namespace redeye.gen
 
 /// Runs the last-block of exit `i` for a jump that leaves it. What is inside it is out of sight meanwhile.
@@ -45,7 +45,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let ks = kids(a, n)
     let (res, catches) = ((n.x >> 16).to_u64(), (n.x & 0xFFFFu32).to_u64())
     if res > 0 { g.no(cx, n, "try with resources"); return }
-    let last = if n.f & langserve.JF_BODY != 0u8 { ks[ks.len() - 1] } else { langserve.NONE }
+    let last = if n.f & langserve.JF_BODY != 0u8 && a.c.tree.node(ks[ks.len() - 1]).n > 0u32 { ks[ks.len() - 1] } else { langserve.NONE }
     let first = g.m.next_local()
     let start = g.m.pc()
     let state = g.m.save_state()
@@ -92,9 +92,11 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let h = g.m.entry_handler(state, v)
         // One row for the block and one for each `catch`, each without its gaps.
         g.guard(start, end, all, h, 0u32)
-        g.guard(if all.len() > 1 && body_gaps.len() > 0 && body_gaps[body_gaps.len() - 1] > end { body_gaps[body_gaps.len() - 1] } else { end }, stop, all, h, 0u32)
         let s = g.m.new_local(v)
         g.m.store(s)
+        // A store of two bytes is guarded too.
+        if s > 3u32 { stop = g.m.pc() }
+        g.guard(if all.len() > 1 && body_gaps.len() > 0 && body_gaps[body_gaps.len() - 1] > end { body_gaps[body_gaps.len() - 1] } else { end }, stop, all, h, 0u32)
         g.block(mut q, cx, mut a, ln)
         if g.m.is_alive() {
             g.line(cx, ln.b - 1u32)
@@ -104,6 +106,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     } else { g.exits.truncate(me) }
     g.m.end_scopes(first)
     g.m.land_here(out)
+    if last != langserve.NONE && out != 0u32 { let _ = g.m.entry_point() }
 }
 
 /// Leaves the block or a `catch` of a `try` at its end: the last block, then a jump past the handlers.
@@ -160,117 +163,7 @@ fn Gen.sync_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     g.m.emit(redeye.classfile.OP_ATHROW)
     g.m.end_scopes(first)
     g.m.land_here(out)
-}
-
-/// `String.hashCode` of a constant.
-@overflow(wrap)
-fn java_hash(s: str) -> i32 {
-    let h: i32 = 0i32
-    for c in s.chars() {
-        let v = c
-        if v > 0xFFFFu32 {
-            let w = v - 0x10000u32
-            h = h * 31i32 + (0xD800u32 + (w >> 10)).to_i32()
-            h = h * 31i32 + (0xDC00u32 + (w & 0x3FFu32)).to_i32()
-        } else { h = h * 31i32 + v.to_i32() }
-    }
-    h
-}
-
-/// A `switch` statement on an integer or a string.
-fn Gen.switch_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
-    let ks = kids(a, n)
-    let first = g.m.next_local()
-    let t = g.type_of(mut q, cx, mut a, ks[0])
-    if !g.why.is_empty() { return }
-    let u = unboxed(mut q, t)
-    let text = is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
-    if !is_intlike(u) && !text { g.no(cx, n, "switch on an object"); return }
-    // The constants of each case, as ints; strings are numbered in the order written.
-    let rows: Vec<Vec<i32>> = []
-    let keys: Vec<i32> = []
-    let words: Vec<(str, i32)> = []
-    for i in 1..ks.len() {
-        let c = a.c.tree.node(ks[i])
-        if c.f & langserve.JF_GUARD != 0u8 { g.no(cx, c, "guarded case"); return }
-        let row: Vec<i32> = []
-        for j in 0..c.x.to_u64() {
-            let e = a.c.tree.kid(c, j)
-            let ek = a.c.tree.node(e).k
-            if ek == langserve.J_PAT || ek == langserve.J_RECPAT { g.no(cx, c, "pattern"); return }
-            let v = q.jattr_const(cx, mut a, e)
-            match v {
-                .Int(x) => row.push(x), .Char(x) => row.push(x.to_i32()), .Byte(x) => row.push(x.to_i32()), .Short(x) => row.push(x.to_i32()),
-                .Str(s) => { row.push(words.len().to_i32()); let h = java_hash(s); words.push((s.clone(), h)) }
-                _ => { g.no(cx, c, "case label"); return }
-            }
-        }
-        for k in row { keys.push(k) }
-        rows.push(row)
-    }
-    g.line(cx, n.a)
-    if text { g.string_index(mut q, cx, mut a, ks[0], words) } else { g.expr(mut q, cx, mut a, ks[0], langserve.JT_INT) }
-    let id = g.m.switch_begin(keys.view_of())
-    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_SWITCH, last: langserve.NONE, lock: langserve.NONE, gaps: [] })
-    let top = g.exits.len() - 1
-    let has_default = false
-    for i in 1..ks.len() {
-        let c = a.c.tree.node(ks[i])
-        for k in rows[i - 1] { g.m.switch_case(id, k) }
-        if c.f & langserve.JF_DEFAULT != 0u8 { has_default = true; g.m.switch_default(id) }
-        let arrow = c.f & langserve.JF_ARROW != 0u8
-        let inner = g.m.next_local()
-        for j in c.x.to_u64()..c.n.to_u64() { g.stmt(mut q, cx, mut a, a.c.tree.kid(c, j)) }
-        if arrow {
-            g.m.end_scopes(inner)
-            if g.m.is_alive() { let j = g.m.branch(redeye.classfile.OP_GOTO); let b = g.exits[top].brk; let all = g.m.merge_chains(b, j); g.exits[top].brk = all }
-        }
-    }
-    g.m.end_scopes(first)
-    g.leave()
-    g.m.switch_end(id)
-}
-
-/// Pushes the number of the word that equals string `id`, or -1.
-fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, words: Vec<(str, i32)>) needs { langserve.Stop } {
-    let sv = g.w.cp.v_class("java/lang/String")
-    let s = g.m.new_local(sv)
-    let t = g.type_of(mut q, cx, mut a, id)
-    g.expr(mut q, cx, mut a, id, t)
-    g.m.store(s)
-    let at = g.m.new_local(redeye.classfile.V_INT)
-    g.m.push_int(mut g.w.cp, -1i32)
-    g.m.store(at)
-    g.m.load(s)
-    g.virtual_("java/lang/String", "hashCode", "()I")
-    let hashes: Vec<i32> = []
-    for w in words { let seen = false; for h in hashes { if h == w.1 { seen = true } }; if !seen { hashes.push(w.1) } }
-    let sw = g.m.switch_begin(hashes.view_of())
-    let out: u32 = 0u32
-    for h in hashes {
-        g.m.switch_case(sw, h)
-        let i = words.len()
-        let more: u64 = 0
-        for w in words { if w.1 == h { more += 1 } }
-        while i > 0 {
-            i -= 1
-            if words[i].1 != h { continue }
-            more -= 1
-            g.m.load(s)
-            let k = g.w.cp.k_string(std.bytes.of_str(words[i].0))
-            g.m.ldc(mut g.w.cp, k)
-            g.virtual_("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
-            let no = g.m.branch(redeye.classfile.OP_IFEQ)
-            g.m.push_int(mut g.w.cp, i.to_i32())
-            g.m.store(at)
-            if more > 0 { let j = g.m.branch(redeye.classfile.OP_GOTO); out = g.m.merge_chains(out, j); g.m.land_here(no) } else { out = g.m.merge_chains(out, no) }
-        }
-        let j = g.m.branch(redeye.classfile.OP_GOTO)
-        out = g.m.merge_chains(out, j)
-    }
-    g.m.land_here(out)
-    g.m.switch_end(sw)
-    g.m.load(at)
+    if out != 0u32 { let _ = g.m.entry_point() }
 }
 
 fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, label: u32) needs { langserve.Stop } {
@@ -338,14 +231,17 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     let v = g.declare(mut q, cx, p.t, vt)
     g.m.store(v)
     g.body(mut q, cx, mut a, ks[2])
+    let b = a.c.tree.node(ks[2])
+    if g.m.is_alive() && !is_array && b.k == langserve.J_BLOCK { g.line(cx, b.b - 1u32) }
+    g.m.end_scopes(v)
     g.m.exclude_locals(g.exits[top].cont, v)
     g.m.land_here(g.exits[top].cont)
     if g.m.is_alive() {
-        let b = a.c.tree.node(ks[2])
         if is_array { g.line(cx, n.a); g.m.iinc(mut g.w.cp, at, 1i32) } else if b.k == langserve.J_BLOCK { g.line(cx, b.b - 1u32) }
     }
     let back = g.m.branch(redeye.classfile.OP_GOTO)
     g.m.jump_back(back, head)
+    let _ = g.m.pc()
     g.m.land_here(no)
     g.leave()
     g.m.end_scopes(first)

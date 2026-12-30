@@ -1,0 +1,447 @@
+/// `switch` of every kind.
+namespace redeye.gen
+
+/// The array of a synthetic class that numbers the constants of an enum from elsewhere, for the `switch`es of one
+/// top-level class.
+struct EnumMap { top: u32, e: u32, line: u32, keys: Vec<str> }
+
+/// The class with the arrays has no symbol: it is the top-level class with this added to the file.
+const MAP_FILE: u32 = 0x40000000u32
+
+fn is_map(r: langserve.Ref) -> bool { r.file != langserve.NONE && r.file >= MAP_FILE }
+fn map_ref(top: langserve.Ref) -> langserve.Ref { langserve.Ref { file: top.file + MAP_FILE, sym: top.sym } }
+
+fn Gen.has_map(g: Gen, r: langserve.Ref) -> bool {
+    if r.file != g.file_id { return false }
+    for m in g.maps { if m.top == r.sym { return true } }
+    false
+}
+
+/// The binary name of a class, that of the arrays included: it takes the first number that is free.
+fn Gen.binary(g: Gen, mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } {
+    if !is_map(r) { return q.jattr_binary(r) }
+    let top = q.jattr_binary(holder(q, r))
+    let i: u32 = 1u32
+    loop {
+        let name = "$top$$$i"
+        let taken = false
+        for s in g.decl.keys() { if q.jattr_binary(langserve.Ref { file: g.file_id, sym: s }) == name { taken = true } }
+        if !taken { return name }
+        i += 1u32
+    }
+}
+
+fn top_of(q: langserve.Q, r: langserve.Ref) -> langserve.Ref {
+    let at = r
+    loop { let h = holder(q, at); if h.sym == langserve.NONE { return at }; at = h }
+}
+
+fn has_kind(a: langserve.JAttr, id: u32, k1: u8, k2: u8, classes: bool) -> bool {
+    let n = a.c.tree.node(id)
+    if n.k == k1 || n.k == k2 { return true }
+    if !classes && (n.k == langserve.J_LAMBDA || n.k == langserve.J_CLASS || n.k == langserve.J_BODY) { return false }
+    for i in 0..n.n.to_u64() { if has_kind(a, a.c.tree.kid(n, i), k1, k2, classes) { return true } }
+    false
+}
+
+fn kids_have(a: langserve.JAttr, n: langserve.JNode, k1: u8, k2: u8) -> bool {
+    for i in 0..n.n.to_u64() { if has_kind(a, a.c.tree.kid(n, i), k1, k2, false) { return true } }
+    false
+}
+
+/// The enum that erased type `t` is.
+fn enum_of(q: langserve.Q, t: u32) -> Option<langserve.Ref> {
+    let x = q.jt.nodes[t.to_u64()]
+    if x.k != langserve.JK_INST { return .None }
+    let r = langserve.Ref { file: x.file, sym: x.sym }
+    if q.w.x.sym(r).kind == langserve.K_ENUM { .Some(r) } else { .None }
+}
+
+/// Whether a `switch` tests more than constants.
+fn is_open(cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode) -> bool {
+    for i in 1..n.n.to_u64() {
+        let c = a.c.tree.node(a.c.tree.kid(n, i))
+        if c.f & langserve.JF_GUARD != 0u8 { return true }
+        for j in 0..c.x.to_u64() {
+            let l = a.c.tree.node(a.c.tree.kid(c, j))
+            if l.k == langserve.J_PAT || l.k == langserve.J_RECPAT || l.k == langserve.J_LIT && cx.toks[l.a.to_u64()].h == langserve.hash_str("null") { return true }
+        }
+    }
+    false
+}
+
+/// Finds the arrays that the file needs. Keys count from 1 in the order in which javac meets them: what is in a
+/// `switch` before the `switch`, and nothing that a constant condition leaves out.
+fn Gen.find_maps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, top0: u32) needs { langserve.Stop } {
+    if !g.why.is_empty() { return }
+    let n = a.c.tree.node(id)
+    let top = top0
+    if n.k == langserve.J_CLASS && top == langserve.NONE { top = declared(q, cx, n.t).sym }
+    let ks = kids(a, n)
+    let skip = langserve.NONE
+    let and = n.k == langserve.J_BIN && n.x == langserve.pk("&&")
+    if n.k == langserve.J_IF || n.k == langserve.J_COND || and || n.k == langserve.J_BIN && n.x == langserve.pk("||") {
+        if q.jattr_const(cx, mut a, ks[0]) is .Bool(v) {
+            if n.k == langserve.J_BIN { if v != and { skip = ks[1] } } else if v { if ks.len() > 2 { skip = ks[2] } } else { skip = ks[1] }
+        }
+    }
+    for k in ks {
+        if k != skip { g.find_maps(mut q, cx, mut a, k, top); continue }
+        if has_kind(a, k, langserve.J_CLASS, langserve.J_BODY, true) && has_kind(a, k, langserve.J_SWITCH, langserve.J_SWITCH, true) { g.no(cx, n, "switch in a class that is never made") }
+    }
+    if n.k != langserve.J_SWITCH || is_open(cx, a, n) { return }
+    let t = g.type_of(mut q, cx, mut a, ks[0])
+    let r = enum_of(q, t) ?? return
+    if r.file == g.file_id && top_of(q, r).sym == top { return }
+    let at = g.maps.len()
+    for i in 0..g.maps.len() { if g.maps[i].top == top && g.maps[i].e == t { at = i } }
+    if at == g.maps.len() { g.maps.push(EnumMap { top, e: t, line: line_at(g.lines, cx.toks[n.a.to_u64()].at), keys: [] }) }
+    for i in 1..ks.len() {
+        let c = a.c.tree.node(ks[i])
+        for j in 0..c.x.to_u64() {
+            let k = g.label_name(mut q, cx, mut a, a.c.tree.kid(c, j))
+            let seen = false
+            for o in g.maps[at].keys { if o == k { seen = true } }
+            if !seen { g.maps[at].keys.push(k) }
+        }
+    }
+}
+
+/// The enum constant a label names.
+fn Gen.label_name(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> str needs { langserve.Stop } {
+    let l = q.jattr_name(cx, mut a, id)
+    let ok = if a.c.tree.node(id).k == langserve.J_FIELD { l.k == langserve.JN_FIELD && q.w.x.sym(l.r).kind == langserve.K_VARIANT } else { l.k == langserve.JN_ENUM_LABEL }
+    if !ok { g.no(cx, a.c.tree.node(id), "case label"); return "" }
+    q.w.x.name(l.r).clone()
+}
+
+/// Pushes the array for enum `t`.
+fn Gen.push_map(mut g: Gen, mut q: langserve.Q, top: langserve.Ref, t: u32) needs { langserve.Stop } {
+    let o = g.w.cp.k_class(g.binary(mut q, map_ref(top)))
+    let nk = g.w.cp.sym(map_field(mut q, t))
+    let dk = g.w.cp.sym("[I")
+    let f = g.w.cp.k_field(o, nk, dk)
+    g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
+}
+
+fn map_field(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } { "$$SwitchMap$$${std.text.replace(class_name(mut q, t), "/", "$$")}" }
+
+fn Gen.map_classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, major: u16, source: str) needs { langserve.Stop } {
+    for k in kids(a, a.c.tree.node(a.c.tree.root)) {
+        let n = a.c.tree.node(k)
+        if n.k != langserve.J_CLASS || !g.why.is_empty() { continue }
+        let r = declared(q, cx, n.t)
+        if g.has_map(r) { g.map_class(mut q, cx, a, n, r, major, source) }
+    }
+}
+
+/// The class with the arrays of top-level class `top`. A constant that the enum has lost since is passed over.
+fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, top: langserve.Ref, major: u16, source: str) needs { langserve.Stop } {
+    let me = g.binary(mut q, map_ref(top))
+    let object = "java/lang/Object"
+    g.mentioned.clear()
+    g.own_types.clear()
+    g.head_types.clear()
+    g.heads.clear()
+    g.indy = false
+    g.cls = g.w.begin(major, 0x1020u16, me, object)
+    g.heads.push(g.w.cp.k_class(object))
+    let maps: Vec<EnumMap> = []
+    let dk = g.w.cp.sym("[I")
+    for m in g.maps {
+        if m.top != top.sym { continue }
+        maps.push(m.clone())
+    }
+    for m in maps {
+        let nk = g.w.cp.sym(map_field(mut q, m.e))
+        g.w.begin_field(0x1018u16, nk, dk)
+        g.w.end_field()
+    }
+    let gone = g.w.cp.k_class("java/lang/NoSuchFieldError")
+    let gv = g.w.cp.v_class("java/lang/NoSuchFieldError")
+    let tries: u8 = 0u8
+    g.made(0x0008u16, "<clinit>", "()V", major, 0u32)
+    let i = maps.len()
+    while i > 0 {
+        i -= 1
+        let m = maps[i].clone()
+        g.m.line(m.line)
+        let e = g.cname(mut q, m.e)
+        let ek = g.w.cp.k_class(e)
+        let ed = g.w.cp.sym("L$e;")
+        g.static_(e, "values", "()[L$e;")
+        g.m.emit(redeye.classfile.OP_ARRAYLENGTH)
+        g.array_op(mut q, langserve.JT_INT)
+        let fk = g.w.cp.sym(map_field(mut q, m.e))
+        let f = g.w.cp.k_field(g.cls, fk, dk)
+        g.m.field(mut g.w.cp, redeye.classfile.OP_PUTSTATIC, f)
+        for j in 0..m.keys.len() {
+            let start = g.m.pc()
+            let state = g.m.save_state()
+            g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
+            let ck = g.w.cp.sym(m.keys[j])
+            let c = g.w.cp.k_field(ek, ck, ed)
+            g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, c)
+            g.virtual_(e, "ordinal", "()I")
+            g.m.push_int(mut g.w.cp, j.to_i32() + 1i32)
+            g.m.emit(redeye.classfile.OP_IASTORE)
+            let end = g.m.pc()
+            let out = g.m.branch(redeye.classfile.OP_GOTO)
+            let h = g.m.entry_handler(state, gv)
+            g.m.add_catch(mut g.w.cp, start, end, h, gone)
+            let s = g.m.new_local(gv)
+            g.m.store(s)
+            g.m.end_scopes(s)
+            g.m.land_here(out)
+        }
+    }
+    g.m.emit(redeye.classfile.OP_RETURN)
+    if !g.seal(cx, n, mut tries) { g.no(cx, n, "too many constants"); return }
+    g.w.end_method()
+    let src = g.w.cp.sym(source)
+    g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
+    let hk = g.w.cp.k_class(q.jattr_binary(top))
+    g.w.attrs.enclosing_method_attr(mut g.w.cp, hk, 0u32)
+    g.nesting(mut q, cx, a, map_ref(top), major, [])
+    match g.w.finish() {
+        .Ok(bytes) => g.out.push(ClassOut { name: me, bytes }),
+        .Err(e) => g.no(cx, n, "class file limits"),
+    }
+}
+
+/// `String.hashCode` of a constant.
+@overflow(wrap)
+fn java_hash(s: str) -> i32 {
+    let h: i32 = 0i32
+    for c in s.chars() {
+        let v = c
+        if v > 0xFFFFu32 {
+            let w = v - 0x10000u32
+            h = h * 31i32 + (0xD800u32 + (w >> 10)).to_i32()
+            h = h * 31i32 + (0xDC00u32 + (w & 0x3FFu32)).to_i32()
+        } else { h = h * 31i32 + v.to_i32() }
+    }
+    h
+}
+
+/// A `switch`: a statement (`X_SWITCH`), one that pushes a `want` (`X_YIELD`), or a condition (`X_TEST`), which it returns.
+fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, what: u8, want: u32) -> Cond needs { langserve.Stop } {
+    let none = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
+    let ks = kids(a, n)
+    let first = g.m.next_local()
+    let t = g.type_of(mut q, cx, mut a, ks[0])
+    if !g.why.is_empty() { return none }
+    if is_open(cx, a, n) { g.no(cx, n, "pattern"); return none }
+    let u = unboxed(mut q, t)
+    let text = is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
+    let of = enum_of(q, t)
+    if !is_intlike(u) && !text && of is .None { g.no(cx, n, "switch on an object"); return none }
+    let top = top_of(q, g.c.r)
+    let mine = false
+    let numbers: Vec<str> = []
+    if of is .Some(r) {
+        mine = r.file == g.file_id && top_of(q, r).sym == top.sym
+        if mine {
+            for y in q.w.x.files[r.file.to_u64()].file.syms { if y.parent == r.sym && y.kind == langserve.K_VARIANT { numbers.push(q.w.x.files[r.file.to_u64()].file.str_of(y.name).clone()) } }
+        } else { numbers = [""]; for m in g.maps { if m.top == top.sym && m.e == t { for k in m.keys { numbers.push(k.clone()) } } } }
+    }
+    // The constants of each case, as ints; strings are numbered in the order written.
+    let rows: Vec<Vec<i32>> = []
+    let keys: Vec<i32> = []
+    let words: Vec<(str, i32)> = []
+    let has_default = false
+    for i in 1..ks.len() {
+        let c = a.c.tree.node(ks[i])
+        if c.f & langserve.JF_DEFAULT != 0u8 { has_default = true }
+        let row: Vec<i32> = []
+        for j in 0..c.x.to_u64() {
+            let e = a.c.tree.kid(c, j)
+            if of is .Some(_) {
+                let name = g.label_name(mut q, cx, mut a, e)
+                for o in 0..numbers.len() { if numbers[o] == name { row.push(o.to_i32()) } }
+                continue
+            }
+            let v = q.jattr_const(cx, mut a, e)
+            match v {
+                .Int(x) => row.push(x), .Char(x) => row.push(x.to_i32()), .Byte(x) => row.push(x.to_i32()), .Short(x) => row.push(x.to_i32()),
+                .Str(s) => { row.push(words.len().to_i32()); let h = java_hash(s); words.push((s.clone(), h)) }
+                _ => {}
+            }
+        }
+        if row.len() != c.x.to_u64() { g.no(cx, c, "case label") }
+        if !g.why.is_empty() { return none }
+        for k in row { keys.push(k) }
+        rows.push(row)
+    }
+    if what == X_SWITCH || text { g.line(cx, n.a) }
+    let at: u32 = 0u32
+    if text && ks.len() > 1 { at = g.string_index(mut q, cx, mut a, n, words) }
+    let kept: Vec<u32> = []
+    let result = langserve.NONE
+    // A handler starts with an empty stack.
+    if what != X_SWITCH && kids_have(a, n, langserve.J_TRY, langserve.J_SYNC) {
+        while g.m.stack_depth() > 0u32 { let v = g.m.top(); let s = g.m.new_local(v); g.m.store(s); kept.push(s) }
+        // A condition has the slot too, though nothing is ever in it.
+        let s = g.m.new_local(g.vtype(mut q, want))
+        if what == X_YIELD { result = s }
+    }
+    if at != 0u32 { g.m.load(at) } else {
+        if of is .Some(_) && !mine { g.push_map(mut q, top, t) }
+        g.expr(mut q, cx, mut a, ks[0], t)
+        if of is .Some(_) {
+            g.line(cx, n.a)
+            g.virtual_(g.cname(mut q, t), "ordinal", "()I")
+            if !mine { g.m.emit(redeye.classfile.OP_IALOAD) }
+        } else if text { g.not_null() } else if u != t { g.line(cx, n.a + 1u32); g.unwrap(mut q, u) }
+    }
+    if ks.len() == 1 { g.m.emit(redeye.classfile.OP_POP); g.m.end_scopes(first); return none }
+    let id = g.m.switch_begin(keys.view_of())
+    // Hidden variables outlive the jumps to the end of a statement, those of the cases do not.
+    let inner = if what == X_SWITCH { g.m.next_local() } else { first }
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first: inner, what, last: langserve.NONE, lock: langserve.NONE, gaps: [], want, result, kept })
+    let me = g.exits.len() - 1
+    if what != X_SWITCH && !has_default { g.m.switch_default(id); g.no_match() }
+    for i in 1..ks.len() {
+        let c = a.c.tree.node(ks[i])
+        for k in rows[i - 1] { g.m.switch_case(id, k) }
+        if c.f & langserve.JF_DEFAULT != 0u8 { g.m.switch_default(id) }
+        g.case_body(mut q, cx, mut a, c, what, me)
+    }
+    // The hidden variables still hold their values where the last value arrives.
+    let early = what == X_YIELD
+    if early { g.m.land_here(g.exits[me].brk) }
+    g.m.end_scopes(inner)
+    if what == X_SWITCH { g.leave(); g.m.switch_end(id); g.m.end_scopes(first); return none }
+    if !early && g.m.is_alive() && g.why.is_empty() { g.no(cx, n, "switch expression that runs out") }
+    let (yes, no) = (g.exits[me].brk, g.exits[me].cont)
+    g.exits.truncate(me)
+    g.m.switch_end(id)
+    g.line(cx, if text || of is .Some(_) { n.a } else { n.b - 1u32 })
+    if what == X_TEST { return Cond { op: redeye.classfile.OP_GOTO, t: yes, f: no } }
+    if !early { g.m.land_here(yes) }
+    g.m.exclude_locals(yes, first)
+    none
+}
+
+/// The statements of a case; what an arrow leads to ends the `switch`.
+fn Gen.case_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode, what: u8, me: u64) needs { langserve.Stop } {
+    let inner = g.m.next_local()
+    let arrow = c.f & langserve.JF_ARROW != 0u8
+    for j in c.x.to_u64() + (if c.f & langserve.JF_GUARD != 0u8 { 1 } else { 0 })..c.n.to_u64() {
+        let s = a.c.tree.kid(c, j)
+        let sn = a.c.tree.node(s)
+        if arrow && what != X_SWITCH && (sn.k == langserve.J_EXPR || sn.k == langserve.J_SWITCH) {
+            g.line(cx, sn.a)
+            g.yield_(mut q, cx, mut a, sn, if sn.k == langserve.J_EXPR { a.c.tree.kid(sn, 0) } else { s })
+            continue
+        }
+        g.stmt(mut q, cx, mut a, s)
+        if arrow && sn.k == langserve.J_EXPR { g.line(cx, sn.a) }
+    }
+    if !arrow { return }
+    g.m.end_scopes(inner)
+    if what != X_SWITCH { return }
+    let j = g.m.branch(redeye.classfile.OP_GOTO)
+    let b = g.exits[me].brk
+    let all = g.m.merge_chains(b, j)
+    g.exits[me].brk = all
+}
+
+/// Throws when an enum has a constant that no case names.
+fn Gen.no_match(mut g: Gen) {
+    let new = g.w.major_version() >= 65u16
+    let name = if new { "java/lang/MatchException" } else { "java/lang/IncompatibleClassChangeError" }
+    let k = g.w.cp.k_class(name)
+    g.m.new_object(mut g.w.cp, k)
+    g.m.emit(redeye.classfile.OP_DUP)
+    if new { g.m.emit(redeye.classfile.OP_ACONST_NULL); g.m.emit(redeye.classfile.OP_ACONST_NULL) }
+    let c = g.method_const(name, "<init>", if new { "(Ljava/lang/String;Ljava/lang/Throwable;)V" } else { "()V" })
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, c)
+    g.m.emit(redeye.classfile.OP_ATHROW)
+}
+
+/// Gives `value` to the innermost `switch` expression; `n` is the statement that does.
+fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, value: u32) needs { langserve.Stop } {
+    let ran: Vec<u64> = []
+    let i = g.exits.len()
+    loop {
+        if i == 0 { g.no(cx, n, "yield without a switch"); return }
+        i -= 1
+        let w = g.exits[i].what
+        if w == X_LAST { ran.push(i) } else if w == X_YIELD || w == X_TEST { break }
+    }
+    if g.exits[i].what == X_TEST {
+        let c = g.cond(mut q, cx, mut a, value)
+        let no = g.jump_false(c)
+        if !c.never() { g.m.land_here(c.t); let j = g.go_out(mut q, cx, mut a, n, ran, i); let had = g.exits[i].brk; let all = g.m.merge_chains(had, j); g.exits[i].brk = all }
+        if no != 0u32 { g.m.land_here(no); let j = g.go_out(mut q, cx, mut a, n, ran, i); let had = g.exits[i].cont; let all = g.m.merge_chains(had, j); g.exits[i].cont = all }
+        return
+    }
+    let want = g.exits[i].want
+    g.expr(mut q, cx, mut a, value, want)
+    if !g.why.is_empty() { return }
+    if is_ref(want) { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
+    let j = g.go_out(mut q, cx, mut a, n, ran, i)
+    let had = g.exits[i].brk
+    let all = g.m.merge_chains(had, j)
+    g.exits[i].brk = all
+}
+
+/// Jumps to the end of `switch` expression `i` through the `ran` around, with the stack below it put back.
+fn Gen.go_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ran: Vec<u64>, i: u64) -> u32 needs { langserve.Stop } {
+    let (result, kept) = (g.exits[i].result, g.exits[i].kept.clone())
+    if result != langserve.NONE { g.m.store(result) }
+    for r in ran { g.run_last(mut q, cx, mut a, r) }
+    if ran.len() > 0 { g.line(cx, n.a) }
+    let k = kept.len()
+    while k > 0 { k -= 1; g.m.load(kept[k]) }
+    if result != langserve.NONE { g.m.load(result) }
+    let j = g.m.branch(redeye.classfile.OP_GOTO)
+    for r in ran { g.end_gap(r) }
+    j
+}
+
+/// Leaves the number of the word that equals the subject of `n`, or -1, in the slot it returns.
+fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, words: Vec<(str, i32)>) -> u32 needs { langserve.Stop } {
+    let sv = g.w.cp.v_class("java/lang/String")
+    let id = a.c.tree.kid(n, 0)
+    let s = g.m.new_local(sv)
+    let t = g.type_of(mut q, cx, mut a, id)
+    g.expr(mut q, cx, mut a, id, t)
+    g.m.store(s)
+    g.line(cx, n.a)
+    let at = g.m.new_local(redeye.classfile.V_INT)
+    g.m.push_int(mut g.w.cp, -1i32)
+    g.m.store(at)
+    g.m.load(s)
+    g.virtual_("java/lang/String", "hashCode", "()I")
+    if words.len() == 0 { g.m.emit(redeye.classfile.OP_POP); return at }
+    let hashes: Vec<i32> = []
+    for w in words { let seen = false; for h in hashes { if h == w.1 { seen = true } }; if !seen { hashes.push(w.1) } }
+    let sw = g.m.switch_begin(hashes.view_of())
+    let out: u32 = 0u32
+    for h in hashes {
+        g.m.switch_case(sw, h)
+        let i = words.len()
+        let more: u64 = 0
+        for w in words { if w.1 == h { more += 1 } }
+        while i > 0 {
+            i -= 1
+            if words[i].1 != h { continue }
+            more -= 1
+            g.m.load(s)
+            let k = g.w.cp.k_string(std.bytes.of_str(words[i].0))
+            g.m.ldc(mut g.w.cp, k)
+            g.virtual_("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+            let no = g.m.branch(redeye.classfile.OP_IFEQ)
+            g.m.push_int(mut g.w.cp, i.to_i32())
+            g.m.store(at)
+            if more > 0 { let j = g.m.branch(redeye.classfile.OP_GOTO); out = g.m.merge_chains(out, j); g.m.land_here(no) } else { out = g.m.merge_chains(out, no) }
+        }
+        let j = g.m.branch(redeye.classfile.OP_GOTO)
+        out = g.m.merge_chains(out, j)
+    }
+    g.m.land_here(out)
+    g.m.switch_end(sw)
+    at
+}

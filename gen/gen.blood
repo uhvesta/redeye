@@ -5,7 +5,11 @@ namespace redeye.gen
 pub struct ClassOut { pub name: str, pub bytes: Vec<u8> }
 
 /// A place `break` or `continue` leaves to. `label` is a name hash, 0 for none.
-struct Exit { label: u32, brk: u32, cont: u32, first: u32, what: u8, last: u32, lock: u32, gaps: Vec<u32> }
+struct Exit {
+    label: u32, brk: u32, cont: u32, first: u32, what: u8, last: u32, lock: u32, gaps: Vec<u32>,
+    /// Of an `X_YIELD`: the type it gives, the slot for it when something runs on the way out, and those of what was on the stack.
+    want: u32 = 0, result: u32 = langserve.NONE, kept: Vec<u32> = [],
+}
 
 /// Only a label.
 const X_PLAIN: u8 = 0u8
@@ -14,6 +18,9 @@ const X_SWITCH: u8 = 2u8
 /// Not a target: `last` (a block) or `lock` (a slot) must run on the way out. `gaps` are the pcs between which its
 /// handlers do not apply, in pairs.
 const X_LAST: u8 = 3u8
+/// The end of a `switch` expression; of an `X_TEST` one, `brk` and `cont` are the jumps for true and false.
+const X_YIELD: u8 = 4u8
+const X_TEST: u8 = 5u8
 
 /// State of one file. Types are erased `JPool` ids.
 pub struct Gen {
@@ -57,6 +64,7 @@ pub struct Gen {
     lams: Vec<Lam>,
     lam_at: Map<u32, u32>,
     lam_out: Vec<u32>,
+    maps: Vec<EnumMap>,
     in_init: bool,
     in_static: bool,
     in_lambda: bool,
@@ -71,7 +79,7 @@ pub fn Gen.new() -> Gen {
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], own_types: [], head_types: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), lam_out: [],
+        lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), lam_out: [], maps: [],
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
 }
@@ -209,6 +217,7 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.outer_used.clear()
     g.file_id = cx.file
     g.survey(mut q, cx, a)
+    g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE)
     if !g.why.is_empty() { return false }
     if !g.classes(mut q, cx, mut a, major, source) { return false }
     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
@@ -238,6 +247,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         i += 1
         g.class(mut q, cx, mut a, id, major, source)
     }
+    g.map_classes(mut q, cx, a, major, source)
     g.why.is_empty()
 }
 
@@ -305,7 +315,7 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     g.in_init = !is_static
     for k in ks {
         let c = a.c.tree.node(k)
-        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) } }
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if is_static { g.line(cx, c.b - 1u32) } }
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
@@ -371,7 +381,7 @@ fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
 /// Like `outer_this`, but not `this` itself, which does not exist yet.
 fn Gen.outer_above(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, target: u32) -> bool needs { langserve.Stop } {
     if g.c.outer == 0u32 { g.no(cx, n, "outer instance of the superclass"); return false }
-    g.climb(mut q, cx, n, target, true)
+    g.climb(mut q, cx, n, target, true, false)
 }
 
 /// One method; without `node` the default constructor.
@@ -447,7 +457,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
-                if how == 0u8 { g.line(cx, cls.a); if node is .Some(n) { g.line(cx, n.a) }; g.keep(mut q, cx, mut a); g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false) }
+                if how == 0u8 { g.line(cx, cls.a); if node is .Some(n) { g.line(cx, bn.a) }; g.keep(mut q, cx, mut a); g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false) }
                 if how == 1u8 { g.line(cx, bn.a); g.keep(mut q, cx, mut a) }
                 let ss = kids(a, bn)
                 for i in 0..ss.len() {
