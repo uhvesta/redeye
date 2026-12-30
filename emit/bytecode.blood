@@ -1,0 +1,1418 @@
+namespace redeye.emit
+
+// ============================================================================
+// Binary Buffer Helpers (Big-Endian JVM Classfile Format)
+// ============================================================================
+
+fn put_u1(mut buf: Vec<u8>, v: u8) {
+    buf.push(v)
+}
+
+fn put_u2(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push((v & 255).to_u8())
+}
+
+fn put_u4(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push((v & 255).to_u8())
+}
+
+fn put_bytes(mut buf: Vec<u8>, src: Vec<u8>) {
+    for i in 0..src.len() {
+        buf.push(src[i])
+    }
+}
+
+fn patch_u2(mut buf: Vec<u8>, pos: u64, v: u16) {
+    buf[pos] = ((v >> 8) & 255).to_u8()
+    buf[pos + 1] = (v & 255).to_u8()
+}
+
+// ============================================================================
+// Deduplicated JVM Constant Pool
+// ============================================================================
+
+struct CpEntry {
+    tag: u8,
+    s_val: str,
+    i_val: i32,
+    idx1: u16,
+    idx2: u16,
+}
+
+struct ConstPool {
+    entries: Vec<CpEntry>,
+    next_idx: u16,
+}
+
+fn ConstPool.new() -> ConstPool {
+    ConstPool { entries: Vec.new(), next_idx: 1 }
+}
+
+fn ConstPool.add_utf8(mut cp: ConstPool, s: str) -> u16 {
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 1 && cp.entries[i].s_val == s {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 1, s_val: s.clone(), i_val: 0, idx1: 0, idx2: 0 })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_int(mut cp: ConstPool, v: i32) -> u16 {
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 3 && cp.entries[i].i_val == v {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 3, s_val: "", i_val: v, idx1: 0, idx2: 0 })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_class(mut cp: ConstPool, internal_name: str) -> u16 {
+    let name_idx = cp.add_utf8(internal_name)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 7 && cp.entries[i].idx1 == name_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 7, s_val: "", i_val: 0, idx1: name_idx, idx2: 0 })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_string(mut cp: ConstPool, s: str) -> u16 {
+    let utf8_idx = cp.add_utf8(s)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 8 && cp.entries[i].idx1 == utf8_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 8, s_val: "", i_val: 0, idx1: utf8_idx, idx2: 0 })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_name_and_type(mut cp: ConstPool, name: str, desc: str) -> u16 {
+    let n_idx = cp.add_utf8(name)
+    let d_idx = cp.add_utf8(desc)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 12 && cp.entries[i].idx1 == n_idx && cp.entries[i].idx2 == d_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 12, s_val: "", i_val: 0, idx1: n_idx, idx2: d_idx })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_ref(mut cp: ConstPool, tag: u8, owner: str, name: str, desc: str) -> u16 {
+    let c_idx = cp.add_class(owner)
+    let nt_idx = cp.add_name_and_type(name, desc)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == tag && cp.entries[i].idx1 == c_idx && cp.entries[i].idx2 == nt_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: tag, s_val: "", i_val: 0, idx1: c_idx, idx2: nt_idx })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_fieldref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    cp.add_ref(9, owner, name, desc)
+}
+
+fn ConstPool.add_methodref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    cp.add_ref(10, owner, name, desc)
+}
+
+fn ConstPool.add_interface_methodref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
+    cp.add_ref(11, owner, name, desc)
+}
+
+fn ConstPool.serialize(cp: ConstPool, mut out: Vec<u8>) {
+    put_u2(mut out, cp.next_idx)
+    for i in 0..cp.entries.len() {
+        let e = cp.entries[i]
+        put_u1(mut out, e.tag)
+        if e.tag == 1 {
+            put_u2(mut out, e.s_val.len().to_u16())
+            for j in 0..e.s_val.len() {
+                put_u1(mut out, e.s_val.byte(j))
+            }
+        } else if e.tag == 3 {
+            put_u4(mut out, e.i_val.to_u32())
+        } else if e.tag == 7 || e.tag == 8 {
+            put_u2(mut out, e.idx1)
+        } else if e.tag == 9 || e.tag == 10 || e.tag == 11 || e.tag == 12 {
+            put_u2(mut out, e.idx1)
+            put_u2(mut out, e.idx2)
+        }
+    }
+}
+
+// ============================================================================
+// Type & Descriptor Resolution
+// ============================================================================
+
+fn replace_dots_with_slashes(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 46 {
+            let part = s[start..i].clone()
+            out = "${out}${part}/"
+            start = i + 1
+        }
+    }
+    let tail = s[start..s.len()].clone()
+    "${out}${tail}"
+}
+
+pub fn resolve_internal_name(ty: str, pkg: str, imports: Vec<str>) -> str {
+    if ty == "Object" || ty == "java.lang.Object" { return "java/lang/Object" }
+    if ty == "String" || ty == "java.lang.String" { return "java/lang/String" }
+    if ty == "System" || ty == "java.lang.System" { return "java/lang/System" }
+    if ty == "Exception" || ty == "java.lang.Exception" { return "java/lang/Exception" }
+    if ty == "RuntimeException" || ty == "java.lang.RuntimeException" { return "java/lang/RuntimeException" }
+    if ty == "Throwable" || ty == "java.lang.Throwable" { return "java/lang/Throwable" }
+    if ty == "Integer" || ty == "java.lang.Integer" { return "java/lang/Integer" }
+    if ty == "Long" || ty == "java.lang.Long" { return "java/lang/Long" }
+    if ty == "Enum" || ty == "java.lang.Enum" { return "java/lang/Enum" }
+    if ty == "Record" || ty == "java.lang.Record" { return "java/lang/Record" }
+    if ty == "StringBuilder" || ty == "java.lang.StringBuilder" { return "java/lang/StringBuilder" }
+    // Already qualified?
+    let has_dot = false
+    for i in 0..ty.len() {
+        if ty.byte(i) == 46 {
+            has_dot = true
+            break
+        }
+    }
+    if has_dot {
+        return replace_dots_with_slashes(ty)
+    }
+    // Check explicit imports
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        let suffix = ".${ty}"
+        if imp.len() >= suffix.len() && imp[imp.len() - suffix.len()..imp.len()] == suffix {
+            return replace_dots_with_slashes(imp)
+        }
+    }
+    if pkg != "" {
+        let p = replace_dots_with_slashes(pkg)
+        return "${p}/${ty}"
+    }
+    ty.clone()
+}
+
+pub fn type_to_desc(ty: str, pkg: str, imports: Vec<str>) -> str {
+    if ty.len() >= 2 && ty[ty.len() - 2..ty.len()] == "[]" {
+        let elem = type_to_desc(ty[0..ty.len() - 2].clone(), pkg, imports)
+        return "[${elem}"
+    }
+    if ty == "void" { return "V" }
+    if ty == "boolean" { return "Z" }
+    if ty == "byte" { return "B" }
+    if ty == "char" { return "C" }
+    if ty == "short" { return "S" }
+    if ty == "int" { return "I" }
+    if ty == "long" { return "J" }
+    if ty == "float" { return "F" }
+    if ty == "double" { return "D" }
+    let internal = resolve_internal_name(ty, pkg, imports)
+    "L${internal};"
+}
+
+fn method_desc(params: Vec<ParamDecl>, ret_ty: str, pkg: str, imports: Vec<str>) -> str {
+    let out = "("
+    for i in 0..params.len() {
+        let d = type_to_desc(params[i].ty, pkg, imports)
+        out = "${out}${d}"
+    }
+    let r = type_to_desc(ret_ty, pkg, imports)
+    "${out})${r}"
+}
+
+fn is_wide_desc(d: str) -> bool {
+    d == "J" || d == "D"
+}
+
+fn is_ref_desc(d: str) -> bool {
+    d.len() > 0 && (d.byte(0) == 76 || d.byte(0) == 91)
+}
+
+fn parse_int_literal(s: str) -> i32 {
+    let clean = s.clone()
+    if clean.len() > 0 {
+        let last = clean.byte(clean.len() - 1)
+        if last == 76 || last == 108 {
+            clean = clean[0..clean.len() - 1].clone()
+        }
+    }
+    let acc: i64 = 0
+    if clean.len() > 2 && clean.byte(0) == 48 && (clean.byte(1) == 120 || clean.byte(1) == 88) {
+        for i in 2..clean.len() {
+            let b = clean.byte(i)
+            if b == 95 { continue }
+            let d: i64 = if b >= 48 && b <= 57 {
+                (b - 48).to_i64()
+            } else if b >= 65 && b <= 70 {
+                (b - 55).to_i64()
+            } else if b >= 97 && b <= 102 {
+                (b - 87).to_i64()
+            } else {
+                0
+            }
+            acc = acc * 16 + d
+        }
+        return acc.to_i32()
+    }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b >= 48 && b <= 57 {
+            acc = acc * 10 + (b - 48).to_i64()
+        }
+    }
+    acc.to_i32()
+}
+
+fn unquote_string(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 34 && s.byte(s.len() - 1) == 34 {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+// ============================================================================
+// JVM Method Code Emitter
+// ============================================================================
+
+struct LocalSlot {
+    name: str,
+    slot: u16,
+    desc: str,
+}
+
+struct LineEntry {
+    pc: u16,
+    line: u32,
+}
+
+struct ExEntry {
+    start_pc: u16,
+    end_pc: u16,
+    handler_pc: u16,
+    catch_type: u16,
+}
+
+struct CodeEmitter {
+    code: Vec<u8>,
+    max_stack: u16,
+    cur_stack: i32,
+    max_locals: u16,
+    locals: Vec<LocalSlot>,
+    lines: Vec<LineEntry>,
+    exceptions: Vec<ExEntry>,
+    frame_pcs: Vec<u16>,
+    this_internal: str,
+    super_internal: str,
+    pkg: str,
+    imports: Vec<str>,
+    fields: Vec<FieldDecl>,
+    methods: Vec<MethodDecl>,
+    ret_desc: str,
+}
+
+fn CodeEmitter.new(
+    this_internal: str,
+    super_internal: str,
+    pkg: str,
+    imports: Vec<str>,
+    fields: Vec<FieldDecl>,
+    methods: Vec<MethodDecl>,
+    ret_desc: str,
+    is_static: bool,
+    params: Vec<ParamDecl>,
+) -> CodeEmitter {
+    let locals: Vec<LocalSlot> = Vec.new()
+    let next_slot: u16 = 0
+    if !is_static {
+        locals.push(LocalSlot { name: "this", slot: 0, desc: "L${this_internal};" })
+        next_slot = 1
+    }
+    for i in 0..params.len() {
+        let d = type_to_desc(params[i].ty, pkg, imports)
+        locals.push(LocalSlot { name: params[i].name.clone(), slot: next_slot, desc: d.clone() })
+        next_slot = next_slot + (if is_wide_desc(d) { 2 } else { 1 })
+    }
+    CodeEmitter {
+        code: Vec.new(),
+        max_stack: 4,
+        cur_stack: 0,
+        max_locals: next_slot,
+        locals: locals,
+        lines: Vec.new(),
+        exceptions: Vec.new(),
+        frame_pcs: Vec.new(),
+        this_internal: this_internal.clone(),
+        super_internal: super_internal.clone(),
+        pkg: pkg.clone(),
+        imports: imports.clone(),
+        fields: fields.clone(),
+        methods: methods.clone(),
+        ret_desc: ret_desc.clone(),
+    }
+}
+
+fn CodeEmitter.pc(ce: CodeEmitter) -> u16 {
+    ce.code.len().to_u16()
+}
+
+fn CodeEmitter.bump_stack(mut ce: CodeEmitter, delta: i32) {
+    ce.cur_stack = ce.cur_stack + delta
+    if ce.cur_stack < 0 {
+        ce.cur_stack = 0
+    }
+    if ce.cur_stack.to_u16() > ce.max_stack {
+        ce.max_stack = ce.cur_stack.to_u16()
+    }
+}
+
+fn CodeEmitter.record_line(mut ce: CodeEmitter, line: u32) {
+    if line == 0 { return }
+    let pc = ce.pc()
+    if ce.lines.len() > 0 && ce.lines[ce.lines.len() - 1].line == line {
+        return
+    }
+    ce.lines.push(LineEntry { pc: pc, line: line })
+}
+
+fn CodeEmitter.record_frame_target(mut ce: CodeEmitter, pc: u16) {
+    for i in 0..ce.frame_pcs.len() {
+        if ce.frame_pcs[i] == pc {
+            return
+        }
+    }
+    ce.frame_pcs.push(pc)
+}
+
+fn CodeEmitter.op(mut ce: CodeEmitter, opcode: u8, stack_delta: i32) {
+    ce.code.push(opcode)
+    ce.bump_stack(stack_delta)
+}
+
+fn CodeEmitter.op_u1(mut ce: CodeEmitter, opcode: u8, arg: u8, stack_delta: i32) {
+    ce.code.push(opcode)
+    ce.code.push(arg)
+    ce.bump_stack(stack_delta)
+}
+
+fn CodeEmitter.op_u2(mut ce: CodeEmitter, opcode: u8, arg: u16, stack_delta: i32) {
+    ce.code.push(opcode)
+    put_u2(mut ce.code, arg)
+    ce.bump_stack(stack_delta)
+}
+
+fn CodeEmitter.emit_branch_placeholder(mut ce: CodeEmitter, opcode: u8, stack_delta: i32) -> u64 {
+    let op_pc = ce.code.len()
+    ce.code.push(opcode)
+    put_u2(mut ce.code, 0)
+    ce.bump_stack(stack_delta)
+    op_pc
+}
+
+fn CodeEmitter.patch_branch(mut ce: CodeEmitter, op_pc: u64, target_pc: u16) {
+    let offset = (target_pc.to_i32() - op_pc.to_i32()).to_u16()
+    patch_u2(mut ce.code, op_pc + 1, offset)
+    ce.record_frame_target(target_pc)
+}
+
+fn CodeEmitter.alloc_local(mut ce: CodeEmitter, name: str, desc: str) -> u16 {
+    let slot = ce.max_locals
+    ce.locals.push(LocalSlot { name: name.clone(), slot: slot, desc: desc.clone() })
+    ce.max_locals = ce.max_locals + (if is_wide_desc(desc) { 2 } else { 1 })
+    slot
+}
+
+fn CodeEmitter.find_local(ce: CodeEmitter, name: str) -> (bool, u16, str) {
+    for i in 0..ce.locals.len() {
+        let idx = ce.locals.len() - 1 - i
+        if ce.locals[idx].name == name {
+            return (true, ce.locals[idx].slot, ce.locals[idx].desc.clone())
+        }
+    }
+    (false, 0, "")
+}
+
+fn CodeEmitter.find_field(ce: CodeEmitter, name: str) -> (bool, str, bool) {
+    for i in 0..ce.fields.len() {
+        if ce.fields[i].name == name {
+            let d = type_to_desc(ce.fields[i].ty, ce.pkg, ce.imports)
+            let is_st = (ce.fields[i].modifiers & ACC_STATIC) != 0
+            return (true, d, is_st)
+        }
+    }
+    (false, "", false)
+}
+
+fn CodeEmitter.find_method(ce: CodeEmitter, name: str) -> (bool, str, str, bool) {
+    for i in 0..ce.methods.len() {
+        if ce.methods[i].name == name {
+            let d = method_desc(ce.methods[i].params, ce.methods[i].return_ty, ce.pkg, ce.imports)
+            let rd = type_to_desc(ce.methods[i].return_ty, ce.pkg, ce.imports)
+            let is_st = (ce.methods[i].modifiers & ACC_STATIC) != 0
+            return (true, d, rd, is_st)
+        }
+    }
+    (false, "()V", "V", false)
+}
+
+fn CodeEmitter.emit_load(mut ce: CodeEmitter, slot: u16, desc: str) {
+    if is_ref_desc(desc) {
+        if slot <= 3 { ce.op((42 + slot).to_u8(), 1) } else { ce.op_u1(25, slot.to_u8(), 1) }
+    } else if desc == "J" {
+        if slot <= 3 { ce.op((30 + slot).to_u8(), 2) } else { ce.op_u1(22, slot.to_u8(), 2) }
+    } else if desc == "F" {
+        if slot <= 3 { ce.op((34 + slot).to_u8(), 1) } else { ce.op_u1(23, slot.to_u8(), 1) }
+    } else if desc == "D" {
+        if slot <= 3 { ce.op((38 + slot).to_u8(), 2) } else { ce.op_u1(24, slot.to_u8(), 2) }
+    } else {
+        if slot <= 3 { ce.op((26 + slot).to_u8(), 1) } else { ce.op_u1(21, slot.to_u8(), 1) }
+    }
+}
+
+fn CodeEmitter.emit_store(mut ce: CodeEmitter, slot: u16, desc: str) {
+    if is_ref_desc(desc) {
+        if slot <= 3 { ce.op((75 + slot).to_u8(), -1) } else { ce.op_u1(58, slot.to_u8(), -1) }
+    } else if desc == "J" {
+        if slot <= 3 { ce.op((63 + slot).to_u8(), -2) } else { ce.op_u1(55, slot.to_u8(), -2) }
+    } else if desc == "F" {
+        if slot <= 3 { ce.op((67 + slot).to_u8(), -1) } else { ce.op_u1(56, slot.to_u8(), -1) }
+    } else if desc == "D" {
+        if slot <= 3 { ce.op((71 + slot).to_u8(), -2) } else { ce.op_u1(57, slot.to_u8(), -2) }
+    } else {
+        if slot <= 3 { ce.op((59 + slot).to_u8(), -1) } else { ce.op_u1(54, slot.to_u8(), -1) }
+    }
+}
+
+fn CodeEmitter.emit_int_const(mut ce: CodeEmitter, mut cp: ConstPool, v: i32) {
+    if v >= -1 && v <= 5 {
+        ce.op((3 + v).to_u8(), 1)
+    } else if v >= -128 && v <= 127 {
+        ce.op_u1(16, v.to_u8(), 1)
+    } else if v >= -32768 && v <= 32767 {
+        ce.op_u2(17, v.to_u16(), 1)
+    } else {
+        let idx = cp.add_int(v)
+        if idx <= 255 {
+            ce.op_u1(18, idx.to_u8(), 1)
+        } else {
+            ce.op_u2(19, idx, 1)
+        }
+    }
+}
+
+fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str {
+    match e {
+        Expr.IntLit(s) => {
+            let v = parse_int_literal(s)
+            ce.emit_int_const(mut cp, v)
+            "I"
+        },
+        Expr.FloatLit(_) => {
+            ce.op(14, 2) // dconst_0
+            "D"
+        },
+        Expr.CharLit(s) => {
+            let ch: i32 = if s.len() >= 2 { s.byte(1).to_i32() } else { 0 }
+            ce.emit_int_const(mut cp, ch)
+            "C"
+        },
+        Expr.StringLit(s) => {
+            let raw = unquote_string(s)
+            let idx = cp.add_string(raw)
+            if idx <= 255 {
+                ce.op_u1(18, idx.to_u8(), 1)
+            } else {
+                ce.op_u2(19, idx, 1)
+            }
+            "Ljava/lang/String;"
+        },
+        Expr.BoolLit(b) => {
+            ce.op(if b { 4 } else { 3 }, 1)
+            "Z"
+        },
+        Expr.NullLit => {
+            ce.op(1, 1) // aconst_null
+            "Ljava/lang/Object;"
+        },
+        Expr.ThisExpr => {
+            ce.op(42, 1) // aload_0
+            "L${ce.this_internal};"
+        },
+        Expr.SuperExpr => {
+            ce.op(42, 1)
+            "L${ce.super_internal};"
+        },
+        Expr.Ident(name) => {
+            let (found_l, slot, ldesc) = ce.find_local(name)
+            if found_l {
+                ce.emit_load(slot, ldesc)
+                return ldesc
+            }
+            let (found_f, fdesc, is_st) = ce.find_field(name)
+            if found_f {
+                let fref = cp.add_fieldref(ce.this_internal, name, fdesc)
+                if is_st {
+                    ce.op_u2(178, fref, 1) // getstatic
+                } else {
+                    ce.op(42, 1) // aload_0
+                    ce.op_u2(180, fref, 0) // getfield
+                }
+                return fdesc
+            }
+            // Fallback: push 0
+            ce.op(3, 1)
+            "I"
+        },
+        Expr.FieldAccess(recv, member) => {
+            if recv.len() == 1 {
+                match recv[0] {
+                    Expr.Ident(rn) => {
+                        if rn == "System" && member == "out" {
+                            let fref = cp.add_fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+                            ce.op_u2(178, fref, 1)
+                            return "Ljava/io/PrintStream;"
+                        }
+                    },
+                    Expr.ThisExpr => {
+                        let (found_f, fdesc, _) = ce.find_field(member)
+                        let desc = if found_f { fdesc } else { "I" }
+                        let fref = cp.add_fieldref(ce.this_internal, member, desc)
+                        ce.op(42, 1)
+                        ce.op_u2(180, fref, 0)
+                        return desc
+                    },
+                    _ => {},
+                }
+                let rdesc = ce.emit_expr(mut cp, recv[0])
+                if member == "length" && rdesc.len() > 0 && rdesc.byte(0) == 91 {
+                    ce.op(190, 0) // arraylength
+                    return "I"
+                }
+                let owner = if rdesc.len() > 2 && rdesc.byte(0) == 76 {
+                    rdesc[1..rdesc.len() - 1].clone()
+                } else {
+                    ce.this_internal.clone()
+                }
+                let fref = cp.add_fieldref(owner, member, "I")
+                ce.op_u2(180, fref, 0)
+                return "I"
+            }
+            ce.op(3, 1)
+            "I"
+        },
+        Expr.Unary(op, parts) => {
+            if parts.len() == 1 {
+                let d = ce.emit_expr(mut cp, parts[0])
+                if op == "-" {
+                    ce.op(116, 0) // ineg
+                } else if op == "!" {
+                    ce.op(4, 1) // iconst_1
+                    ce.op(130, -1) // ixor
+                } else if op == "~" {
+                    ce.op(2, 1) // iconst_m1
+                    ce.op(130, -1) // ixor
+                }
+                return d
+            }
+            "I"
+        },
+        Expr.PostUnary(op, parts) => {
+            if parts.len() == 1 {
+                match parts[0] {
+                    Expr.Ident(name) => {
+                        let (found, slot, desc) = ce.find_local(name)
+                        if found {
+                            ce.emit_load(slot, desc)
+                            let delta: u8 = if op == "++" { 1 } else { 255 }
+                            ce.code.push(132) // iinc
+                            ce.code.push(slot.to_u8())
+                            ce.code.push(delta)
+                            return desc
+                        }
+                    },
+                    _ => {},
+                }
+                return ce.emit_expr(mut cp, parts[0])
+            }
+            "I"
+        },
+        Expr.Binary(op, parts) => {
+            if parts.len() == 2 {
+                // Short-circuit && and ||
+                if op == "&&" {
+                    let _ = ce.emit_expr(mut cp, parts[0])
+                    let j_false = ce.emit_branch_placeholder(153, -1) // ifeq
+                    let _ = ce.emit_expr(mut cp, parts[1])
+                    let j_end = ce.emit_branch_placeholder(167, 0) // goto
+                    ce.patch_branch(j_false, ce.pc())
+                    ce.op(3, 1) // iconst_0
+                    ce.patch_branch(j_end, ce.pc())
+                    return "Z"
+                }
+                if op == "||" {
+                    let _ = ce.emit_expr(mut cp, parts[0])
+                    let j_true = ce.emit_branch_placeholder(154, -1) // ifne
+                    let _ = ce.emit_expr(mut cp, parts[1])
+                    let j_end = ce.emit_branch_placeholder(167, 0) // goto
+                    ce.patch_branch(j_true, ce.pc())
+                    ce.op(4, 1) // iconst_1
+                    ce.patch_branch(j_end, ce.pc())
+                    return "Z"
+                }
+                let ld = ce.emit_expr(mut cp, parts[0])
+                // String concatenation via StringBuilder
+                if op == "+" && ld == "Ljava/lang/String;" {
+                    let sb_cls = cp.add_class("java/lang/StringBuilder")
+                    let sb_init = cp.add_methodref("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+                    let sb_app_s = cp.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+                    let sb_app_i = cp.add_methodref("java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;")
+                    let sb_str = cp.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+                    // Wrap lhs into StringBuilder
+                    let tmp_slot = ce.alloc_local("__sb_lhs", "Ljava/lang/String;")
+                    ce.emit_store(tmp_slot, "Ljava/lang/String;")
+                    ce.op_u2(187, sb_cls, 1) // new StringBuilder
+                    ce.op(89, 1) // dup
+                    ce.emit_load(tmp_slot, "Ljava/lang/String;")
+                    ce.op_u2(183, sb_init, -2) // invokespecial <init>(String)V
+                    let rd = ce.emit_expr(mut cp, parts[1])
+                    if rd == "Ljava/lang/String;" {
+                        ce.op_u2(182, sb_app_s, -1)
+                    } else {
+                        ce.op_u2(182, sb_app_i, -1)
+                    }
+                    ce.op_u2(182, sb_str, 0)
+                    return "Ljava/lang/String;"
+                }
+                let _ = ce.emit_expr(mut cp, parts[1])
+                if op == "+" { ce.op(96, -1); return "I" }
+                if op == "-" { ce.op(100, -1); return "I" }
+                if op == "*" { ce.op(104, -1); return "I" }
+                if op == "/" { ce.op(108, -1); return "I" }
+                if op == "%" { ce.op(112, -1); return "I" }
+                if op == "&" { ce.op(126, -1); return "I" }
+                if op == "|" { ce.op(128, -1); return "I" }
+                if op == "^" { ce.op(130, -1); return "I" }
+                if op == "<<" { ce.op(120, -1); return "I" }
+                if op == ">>" { ce.op(122, -1); return "I" }
+                if op == ">>>" { ce.op(124, -1); return "I" }
+                // Comparisons -> produce 1 or 0
+                let cmp_op: u8 = if op == "==" { 159 }
+                    else if op == "!=" { 160 }
+                    else if op == "<" { 161 }
+                    else if op == ">=" { 162 }
+                    else if op == ">" { 163 }
+                    else { 164 }
+                let j_true = ce.emit_branch_placeholder(cmp_op, -2)
+                ce.op(3, 1) // iconst_0
+                let j_end = ce.emit_branch_placeholder(167, 0)
+                ce.patch_branch(j_true, ce.pc())
+                ce.op(4, 1) // iconst_1
+                ce.patch_branch(j_end, ce.pc())
+                return "Z"
+            }
+            "I"
+        },
+        Expr.Ternary(parts) => {
+            if parts.len() == 3 {
+                let _ = ce.emit_expr(mut cp, parts[0])
+                let j_else = ce.emit_branch_placeholder(153, -1) // ifeq
+                let td = ce.emit_expr(mut cp, parts[1])
+                let j_end = ce.emit_branch_placeholder(167, 0)
+                ce.patch_branch(j_else, ce.pc())
+                let _ = ce.emit_expr(mut cp, parts[2])
+                ce.patch_branch(j_end, ce.pc())
+                return td
+            }
+            "I"
+        },
+        Expr.Assign(op, parts) => {
+            if parts.len() == 2 {
+                match parts[0] {
+                    Expr.Ident(name) => {
+                        let (found_l, slot, ldesc) = ce.find_local(name)
+                        if found_l {
+                            if op != "=" {
+                                ce.emit_load(slot, ldesc)
+                            }
+                            let _ = ce.emit_expr(mut cp, parts[1])
+                            if op == "+=" { ce.op(96, -1) }
+                            else if op == "-=" { ce.op(100, -1) }
+                            else if op == "*=" { ce.op(104, -1) }
+                            else if op == "/=" { ce.op(108, -1) }
+                            ce.op(89, 1) // dup
+                            ce.emit_store(slot, ldesc)
+                            return ldesc
+                        }
+                        let (found_f, fdesc, is_st) = ce.find_field(name)
+                        if found_f {
+                            let fref = cp.add_fieldref(ce.this_internal, name, fdesc)
+                            if is_st {
+                                let _ = ce.emit_expr(mut cp, parts[1])
+                                ce.op(89, 1)
+                                ce.op_u2(179, fref, -1) // putstatic
+                            } else {
+                                ce.op(42, 1) // aload_0
+                                let _ = ce.emit_expr(mut cp, parts[1])
+                                ce.op(90, 1) // dup_x1
+                                ce.op_u2(181, fref, -2) // putfield
+                            }
+                            return fdesc
+                        }
+                    },
+                    Expr.FieldAccess(recv, member) => {
+                        if recv.len() == 1 {
+                            let _ = ce.emit_expr(mut cp, recv[0])
+                            let (found_f, fdesc, _) = ce.find_field(member)
+                            let desc = if found_f { fdesc } else { "I" }
+                            let fref = cp.add_fieldref(ce.this_internal, member, desc)
+                            let _ = ce.emit_expr(mut cp, parts[1])
+                            ce.op(90, 1) // dup_x1
+                            ce.op_u2(181, fref, -2)
+                            return desc
+                        }
+                    },
+                    _ => {},
+                }
+                return ce.emit_expr(mut cp, parts[1])
+            }
+            "I"
+        },
+        Expr.NewObj(ty, args) => {
+            let internal = resolve_internal_name(ty, ce.pkg, ce.imports)
+            let cls_idx = cp.add_class(internal)
+            ce.op_u2(187, cls_idx, 1) // new
+            ce.op(89, 1) // dup
+            let arg_descs = "("
+            for i in 0..args.len() {
+                let ad = ce.emit_expr(mut cp, args[i])
+                arg_descs = "${arg_descs}${ad}"
+            }
+            let init_desc = "${arg_descs})V"
+            let mref = cp.add_methodref(internal, "<init>", init_desc)
+            ce.op_u2(183, mref, -(args.len().to_i32() + 1))
+            "L${internal};"
+        },
+        Expr.NewArray(ty, dims) => {
+            if dims.len() == 1 {
+                let _ = ce.emit_expr(mut cp, dims[0])
+            } else {
+                ce.op(3, 1)
+            }
+            if ty == "int" {
+                ce.op_u1(188, 10, 0) // newarray T_INT
+                return "[I"
+            }
+            let internal = resolve_internal_name(ty, ce.pkg, ce.imports)
+            let cls_idx = cp.add_class(internal)
+            ce.op_u2(189, cls_idx, 0) // anewarray
+            "[L${internal};"
+        },
+        Expr.ArrayAccess(parts) => {
+            if parts.len() == 2 {
+                let ad = ce.emit_expr(mut cp, parts[0])
+                let _ = ce.emit_expr(mut cp, parts[1])
+                if ad == "[I" {
+                    ce.op(46, -1) // iaload
+                    return "I"
+                }
+                ce.op(50, -1) // aaload
+                return "Ljava/lang/Object;"
+            }
+            "I"
+        },
+        Expr.Call(recv, name, args) => {
+            if name == "super" {
+                ce.op(42, 1)
+                let arg_descs = "("
+                for i in 0..args.len() {
+                    let ad = ce.emit_expr(mut cp, args[i])
+                    arg_descs = "${arg_descs}${ad}"
+                }
+                let mref = cp.add_methodref(ce.super_internal, "<init>", "${arg_descs})V")
+                ce.op_u2(183, mref, -(args.len().to_i32() + 1))
+                return "V"
+            }
+            if recv.len() == 0 {
+                let (found, mdesc, rdesc, is_st) = ce.find_method(name)
+                if found {
+                    if !is_st {
+                        ce.op(42, 1) // aload_0
+                    }
+                    for i in 0..args.len() {
+                        let _ = ce.emit_expr(mut cp, args[i])
+                    }
+                    let mref = cp.add_methodref(ce.this_internal, name, mdesc)
+                    let ret_delta: i32 = if rdesc == "V" { 0 } else { 1 }
+                    if is_st {
+                        ce.op_u2(184, mref, ret_delta - args.len().to_i32())
+                    } else {
+                        ce.op_u2(182, mref, ret_delta - args.len().to_i32() - 1)
+                    }
+                    return rdesc
+                }
+            } else {
+                let rdesc = ce.emit_expr(mut cp, recv[0])
+                let arg_descs = "("
+                for i in 0..args.len() {
+                    let ad = ce.emit_expr(mut cp, args[i])
+                    arg_descs = "${arg_descs}${ad}"
+                }
+                if rdesc == "Ljava/io/PrintStream;" && (name == "println" || name == "print") {
+                    let mref = cp.add_methodref("java/io/PrintStream", name, "${arg_descs})V")
+                    ce.op_u2(182, mref, -(args.len().to_i32() + 1))
+                    return "V"
+                }
+                let owner = if rdesc.len() > 2 && rdesc.byte(0) == 76 {
+                    rdesc[1..rdesc.len() - 1].clone()
+                } else {
+                    ce.this_internal.clone()
+                }
+                let mref = cp.add_methodref(owner, name, "${arg_descs})I")
+                ce.op_u2(182, mref, -args.len().to_i32())
+                return "I"
+            }
+            "V"
+        },
+        Expr.Cast(ty, parts) => {
+            if parts.len() == 1 {
+                let d = ce.emit_expr(mut cp, parts[0])
+                if ty == "long" && d == "I" { ce.op(133, 1); return "J" }
+                if ty == "int" && d == "J" { ce.op(136, -1); return "I" }
+                if ty == "double" && d == "I" { ce.op(135, 1); return "D" }
+                return type_to_desc(ty, ce.pkg, ce.imports)
+            }
+            "I"
+        },
+        _ => {
+            ce.op(3, 1)
+            "I"
+        },
+    }
+}
+
+fn CodeEmitter.emit_stmts(mut ce: CodeEmitter, mut cp: ConstPool, stmts: Vec<Stmt>) {
+    for i in 0..stmts.len() {
+        ce.emit_stmt(mut cp, stmts[i])
+    }
+}
+
+fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
+    match stmt {
+        Stmt.Empty => {},
+        Stmt.Block(b) => ce.emit_stmts(mut cp, b),
+        Stmt.LocalVar(name, ty, has_init, init_e, line) => {
+            ce.record_line(line)
+            let desc = if ty == "var" { "I" } else { type_to_desc(ty, ce.pkg, ce.imports) }
+            let slot = ce.alloc_local(name, desc)
+            if has_init {
+                let _ = ce.emit_expr(mut cp, init_e)
+                ce.emit_store(slot, desc)
+            }
+        },
+        Stmt.ExprStmt(e, line) => {
+            ce.record_line(line)
+            let d = ce.emit_expr(mut cp, e)
+            if d != "V" {
+                ce.op(if is_wide_desc(d) { 88 } else { 87 }, if is_wide_desc(d) { -2 } else { -1 })
+            }
+        },
+        Stmt.If(cond, then_b, else_b, line) => {
+            ce.record_line(line)
+            let _ = ce.emit_expr(mut cp, cond)
+            let j_else = ce.emit_branch_placeholder(153, -1) // ifeq
+            ce.emit_stmts(mut cp, then_b)
+            if else_b.len() > 0 {
+                let j_end = ce.emit_branch_placeholder(167, 0) // goto
+                ce.patch_branch(j_else, ce.pc())
+                ce.emit_stmts(mut cp, else_b)
+                ce.patch_branch(j_end, ce.pc())
+            } else {
+                ce.patch_branch(j_else, ce.pc())
+            }
+        },
+        Stmt.While(cond, body, line) => {
+            ce.record_line(line)
+            let loop_pc = ce.pc()
+            ce.record_frame_target(loop_pc)
+            let _ = ce.emit_expr(mut cp, cond)
+            let j_exit = ce.emit_branch_placeholder(153, -1)
+            ce.emit_stmts(mut cp, body)
+            let j_back = ce.emit_branch_placeholder(167, 0)
+            ce.patch_branch(j_back, loop_pc)
+            ce.patch_branch(j_exit, ce.pc())
+        },
+        Stmt.DoWhile(body, cond, line) => {
+            ce.record_line(line)
+            let loop_pc = ce.pc()
+            ce.record_frame_target(loop_pc)
+            ce.emit_stmts(mut cp, body)
+            let _ = ce.emit_expr(mut cp, cond)
+            let j_back = ce.emit_branch_placeholder(154, -1) // ifne
+            ce.patch_branch(j_back, loop_pc)
+        },
+        Stmt.For(init_s, has_cond, cond_e, has_upd, upd_e, body, line) => {
+            ce.record_line(line)
+            ce.emit_stmts(mut cp, init_s)
+            let loop_pc = ce.pc()
+            ce.record_frame_target(loop_pc)
+            let j_exit: u64 = 0
+            if has_cond {
+                let _ = ce.emit_expr(mut cp, cond_e)
+                j_exit = ce.emit_branch_placeholder(153, -1)
+            }
+            ce.emit_stmts(mut cp, body)
+            if has_upd {
+                let ud = ce.emit_expr(mut cp, upd_e)
+                if ud != "V" {
+                    ce.op(87, -1)
+                }
+            }
+            let j_back = ce.emit_branch_placeholder(167, 0)
+            ce.patch_branch(j_back, loop_pc)
+            if has_cond {
+                ce.patch_branch(j_exit, ce.pc())
+            }
+        },
+        Stmt.Return(has_e, e, line) => {
+            ce.record_line(line)
+            if !has_e || ce.ret_desc == "V" {
+                ce.op(177, 0) // return
+            } else {
+                let _ = ce.emit_expr(mut cp, e)
+                if is_ref_desc(ce.ret_desc) {
+                    ce.op(176, -1) // areturn
+                } else if ce.ret_desc == "J" {
+                    ce.op(173, -2) // lreturn
+                } else if ce.ret_desc == "F" {
+                    ce.op(174, -1) // freturn
+                } else if ce.ret_desc == "D" {
+                    ce.op(175, -2) // dreturn
+                } else {
+                    ce.op(172, -1) // ireturn
+                }
+            }
+        },
+        Stmt.Throw(e, line) => {
+            ce.record_line(line)
+            let _ = ce.emit_expr(mut cp, e)
+            ce.op(191, -1) // athrow
+        },
+        Stmt.Try(try_body, catches, finally_body, line) => {
+            ce.record_line(line)
+            let start_pc = ce.pc()
+            ce.emit_stmts(mut cp, try_body)
+            let end_pc = ce.pc()
+            let j_done = ce.emit_branch_placeholder(167, 0)
+            for ci in 0..catches.len() {
+                let handler_pc = ce.pc()
+                ce.record_frame_target(handler_pc)
+                let ex_internal = resolve_internal_name(catches[ci].ex_type, ce.pkg, ce.imports)
+                let catch_cls = cp.add_class(ex_internal)
+                ce.exceptions.push(ExEntry {
+                    start_pc: start_pc,
+                    end_pc: end_pc,
+                    handler_pc: handler_pc,
+                    catch_type: catch_cls,
+                })
+                let slot = ce.alloc_local(catches[ci].var_name, "L${ex_internal};")
+                ce.bump_stack(1)
+                ce.emit_store(slot, "L${ex_internal};")
+                ce.emit_stmts(mut cp, catches[ci].body)
+                let j_after = ce.emit_branch_placeholder(167, 0)
+                ce.patch_branch(j_after, ce.pc())
+            }
+            ce.patch_branch(j_done, ce.pc())
+            if finally_body.len() > 0 {
+                ce.emit_stmts(mut cp, finally_body)
+            }
+        },
+        Stmt.Synchronized(_, b, line) => {
+            ce.record_line(line)
+            ce.emit_stmts(mut cp, b)
+        },
+        _ => {},
+    }
+}
+
+fn CodeEmitter.build_code_attribute(ce: CodeEmitter, mut cp: ConstPool) -> Vec<u8> {
+    let code_attr_name = cp.add_utf8("Code")
+    let lnt_attr_name = if ce.lines.len() > 0 { cp.add_utf8("LineNumberTable") } else { 0 }
+    let smt_attr_name = if ce.frame_pcs.len() > 0 { cp.add_utf8("StackMapTable") } else { 0 }
+
+    let body: Vec<u8> = Vec.new()
+    put_u2(mut body, ce.max_stack)
+    put_u2(mut body, ce.max_locals)
+    put_u4(mut body, ce.code.len().to_u32())
+    put_bytes(mut body, ce.code)
+
+    // Exception table
+    put_u2(mut body, ce.exceptions.len().to_u16())
+    for i in 0..ce.exceptions.len() {
+        let ex = ce.exceptions[i]
+        put_u2(mut body, ex.start_pc)
+        put_u2(mut body, ex.end_pc)
+        put_u2(mut body, ex.handler_pc)
+        put_u2(mut body, ex.catch_type)
+    }
+
+    // Sub-attributes: LineNumberTable + StackMapTable
+    let sub_count: u16 = (if ce.lines.len() > 0 { 1 } else { 0 }) + (if ce.frame_pcs.len() > 0 { 1 } else { 0 })
+    put_u2(mut body, sub_count)
+
+    if ce.lines.len() > 0 {
+        put_u2(mut body, lnt_attr_name)
+        put_u4(mut body, (2 + ce.lines.len() * 4).to_u32())
+        put_u2(mut body, ce.lines.len().to_u16())
+        for i in 0..ce.lines.len() {
+            put_u2(mut body, ce.lines[i].pc)
+            put_u2(mut body, ce.lines[i].line.to_u16())
+        }
+    }
+
+    if ce.frame_pcs.len() > 0 {
+        // Sort frame_pcs ascending (simple insertion sort)
+        let pcs = ce.frame_pcs.clone()
+        for i in 1..pcs.len() {
+            let key = pcs[i]
+            let j = i
+            while j > 0 && pcs[j - 1] > key {
+                pcs[j] = pcs[j - 1]
+                j = j - 1
+            }
+            pcs[j] = key
+        }
+        let smt: Vec<u8> = Vec.new()
+        put_u2(mut smt, pcs.len().to_u16())
+        let prev_pc: i32 = -1
+        for i in 0..pcs.len() {
+            let pc = pcs[i].to_i32()
+            let delta = if prev_pc < 0 { pc } else { pc - prev_pc - 1 }
+            if delta >= 0 && delta <= 63 {
+                put_u1(mut smt, delta.to_u8()) // same_frame
+            } else {
+                put_u1(mut smt, 251) // same_frame_extended
+                put_u2(mut smt, (if delta < 0 { 0 } else { delta }).to_u16())
+            }
+            prev_pc = pc
+        }
+        put_u2(mut body, smt_attr_name)
+        put_u4(mut body, smt.len().to_u32())
+        put_bytes(mut body, smt)
+    }
+
+    let attr: Vec<u8> = Vec.new()
+    put_u2(mut attr, code_attr_name)
+    put_u4(mut attr, body.len().to_u32())
+    put_bytes(mut attr, body)
+    attr
+}
+
+// ============================================================================
+// Classfile Emitter (Full & Header-Only ABI)
+// ============================================================================
+
+struct EmittedMethod {
+    access_flags: u16,
+    name_idx: u16,
+    desc_idx: u16,
+    attrs: Vec<Vec<u8>>,
+}
+
+struct EmittedField {
+    access_flags: u16,
+    name_idx: u16,
+    desc_idx: u16,
+}
+
+fn emit_type_class(td: TypeDecl, unit: ParsedUnit, major_version: u16, header_only: bool) -> Vec<u8> {
+    let cp = ConstPool.new()
+    let this_internal = resolve_internal_name(td.name, unit.package_name, unit.imports)
+    let super_internal = resolve_internal_name(td.super_name, unit.package_name, unit.imports)
+
+    let this_cls = cp.add_class(this_internal)
+    let super_cls = cp.add_class(super_internal)
+
+    let iface_idxs: Vec<u16> = Vec.new()
+    for i in 0..td.interfaces.len() {
+        let iname = resolve_internal_name(td.interfaces[i], unit.package_name, unit.imports)
+        iface_idxs.push(cp.add_class(iname))
+    }
+
+    // Collect fields (plus record components & enum constants)
+    let fields_out: Vec<EmittedField> = Vec.new()
+    for i in 0..td.record_components.len() {
+        let rc = td.record_components[i]
+        let f_name = cp.add_utf8(rc.name)
+        let f_desc = cp.add_utf8(type_to_desc(rc.ty, unit.package_name, unit.imports))
+        fields_out.push(EmittedField { access_flags: ACC_PRIVATE | ACC_FINAL, name_idx: f_name, desc_idx: f_desc })
+    }
+    for i in 0..td.enum_constants.len() {
+        let f_name = cp.add_utf8(td.enum_constants[i])
+        let f_desc = cp.add_utf8("L${this_internal};")
+        fields_out.push(EmittedField {
+            access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM,
+            name_idx: f_name,
+            desc_idx: f_desc,
+        })
+    }
+    let has_static_init = false
+    for i in 0..td.fields.len() {
+        let f = td.fields[i]
+        let f_name = cp.add_utf8(f.name)
+        let f_desc = cp.add_utf8(type_to_desc(f.ty, unit.package_name, unit.imports))
+        fields_out.push(EmittedField { access_flags: f.modifiers, name_idx: f_name, desc_idx: f_desc })
+        if (f.modifiers & ACC_STATIC) != 0 && f.has_init {
+            has_static_init = true
+        }
+    }
+
+    // Methods
+    let methods_out: Vec<EmittedMethod> = Vec.new()
+    let is_interface = (td.modifiers & ACC_INTERFACE) != 0
+
+    // Default constructor if class/record has no explicit constructor
+    if !is_interface && td.constructors.len() == 0 {
+        let ctor_name = cp.add_utf8("<init>")
+        let ctor_desc_s = if td.record_components.len() > 0 {
+            method_desc(td.record_components, "void", unit.package_name, unit.imports)
+        } else {
+            "()V"
+        }
+        let ctor_desc = cp.add_utf8(ctor_desc_s)
+        let attrs: Vec<Vec<u8>> = Vec.new()
+        if !header_only {
+            let ce = CodeEmitter.new(
+                this_internal, super_internal, unit.package_name, unit.imports,
+                td.fields, td.methods, "V", false, td.record_components,
+            )
+            ce.op(42, 1) // aload_0
+            let super_init = cp.add_methodref(super_internal, "<init>", "()V")
+            ce.op_u2(183, super_init, -1) // invokespecial super.<init>()V
+            // Initialize record component fields
+            for ri in 0..td.record_components.len() {
+                let rc = td.record_components[ri]
+                let rdesc = type_to_desc(rc.ty, unit.package_name, unit.imports)
+                let (found, slot, _) = ce.find_local(rc.name)
+                if found {
+                    ce.op(42, 1)
+                    ce.emit_load(slot, rdesc)
+                    let fref = cp.add_fieldref(this_internal, rc.name, rdesc)
+                    ce.op_u2(181, fref, -2)
+                }
+            }
+            ce.op(177, 0) // return
+            attrs.push(ce.build_code_attribute(mut cp))
+        }
+        methods_out.push(EmittedMethod {
+            access_flags: ACC_PUBLIC,
+            name_idx: ctor_name,
+            desc_idx: ctor_desc,
+            attrs: attrs,
+        })
+    }
+
+    // Record accessor methods
+    for ri in 0..td.record_components.len() {
+        let rc = td.record_components[ri]
+        let rdesc = type_to_desc(rc.ty, unit.package_name, unit.imports)
+        let m_name = cp.add_utf8(rc.name)
+        let m_desc = cp.add_utf8("()${rdesc}")
+        let attrs: Vec<Vec<u8>> = Vec.new()
+        if !header_only {
+            let ce = CodeEmitter.new(
+                this_internal, super_internal, unit.package_name, unit.imports,
+                td.fields, td.methods, rdesc, false, Vec.new(),
+            )
+            ce.op(42, 1)
+            let fref = cp.add_fieldref(this_internal, rc.name, rdesc)
+            ce.op_u2(180, fref, 0)
+            if is_ref_desc(rdesc) { ce.op(176, -1) }
+            else if rdesc == "J" { ce.op(173, -2) }
+            else if rdesc == "D" { ce.op(175, -2) }
+            else { ce.op(172, -1) }
+            attrs.push(ce.build_code_attribute(mut cp))
+        }
+        methods_out.push(EmittedMethod {
+            access_flags: ACC_PUBLIC,
+            name_idx: m_name,
+            desc_idx: m_desc,
+            attrs: attrs,
+        })
+    }
+
+    // Explicit constructors
+    for ci in 0..td.constructors.len() {
+        let c = td.constructors[ci]
+        let m_name = cp.add_utf8("<init>")
+        let m_desc = cp.add_utf8(method_desc(c.params, "void", unit.package_name, unit.imports))
+        let attrs: Vec<Vec<u8>> = Vec.new()
+        if !header_only && c.has_body {
+            let ce = CodeEmitter.new(
+                this_internal, super_internal, unit.package_name, unit.imports,
+                td.fields, td.methods, "V", false, c.params,
+            )
+            ce.op(42, 1)
+            let super_init = cp.add_methodref(super_internal, "<init>", "()V")
+            ce.op_u2(183, super_init, -1)
+            ce.emit_stmts(mut cp, c.body)
+            ce.op(177, 0)
+            attrs.push(ce.build_code_attribute(mut cp))
+        }
+        methods_out.push(EmittedMethod {
+            access_flags: c.modifiers,
+            name_idx: m_name,
+            desc_idx: m_desc,
+            attrs: attrs,
+        })
+    }
+
+    // Static initializer <clinit>
+    if !header_only && has_static_init {
+        let m_name = cp.add_utf8("<clinit>")
+        let m_desc = cp.add_utf8("()V")
+        let ce = CodeEmitter.new(
+            this_internal, super_internal, unit.package_name, unit.imports,
+            td.fields, td.methods, "V", true, Vec.new(),
+        )
+        for fi in 0..td.fields.len() {
+            let f = td.fields[fi]
+            if (f.modifiers & ACC_STATIC) != 0 && f.has_init {
+                let fdesc = type_to_desc(f.ty, unit.package_name, unit.imports)
+                let _ = ce.emit_expr(mut cp, f.init)
+                let fref = cp.add_fieldref(this_internal, f.name, fdesc)
+                ce.op_u2(179, fref, -1)
+            }
+        }
+        ce.op(177, 0)
+        let attrs: Vec<Vec<u8>> = Vec.new()
+        attrs.push(ce.build_code_attribute(mut cp))
+        methods_out.push(EmittedMethod {
+            access_flags: ACC_STATIC,
+            name_idx: m_name,
+            desc_idx: m_desc,
+            attrs: attrs,
+        })
+    }
+
+    // Regular methods
+    for mi in 0..td.methods.len() {
+        let m = td.methods[mi]
+        let m_name = cp.add_utf8(m.name)
+        let m_desc_s = method_desc(m.params, m.return_ty, unit.package_name, unit.imports)
+        let m_desc = cp.add_utf8(m_desc_s)
+        let rdesc = type_to_desc(m.return_ty, unit.package_name, unit.imports)
+        let attrs: Vec<Vec<u8>> = Vec.new()
+        if !header_only && m.has_body {
+            let is_st = (m.modifiers & ACC_STATIC) != 0
+            let ce = CodeEmitter.new(
+                this_internal, super_internal, unit.package_name, unit.imports,
+                td.fields, td.methods, rdesc, is_st, m.params,
+            )
+            ce.emit_stmts(mut cp, m.body)
+            if rdesc == "V" {
+                if ce.code.len() == 0 || ce.code[ce.code.len() - 1] != 177 {
+                    ce.op(177, 0)
+                }
+            }
+            attrs.push(ce.build_code_attribute(mut cp))
+        }
+        methods_out.push(EmittedMethod {
+            access_flags: m.modifiers,
+            name_idx: m_name,
+            desc_idx: m_desc,
+            attrs: attrs,
+        })
+    }
+
+    // Serialize complete .class binary
+    let out: Vec<u8> = Vec.new()
+    put_u4(mut out, 0xCAFEBABE)
+    put_u2(mut out, 0) // minor version
+    put_u2(mut out, major_version)
+    cp.serialize(mut out)
+
+    let cls_flags = td.modifiers | (if is_interface { 0 } else { ACC_SUPER })
+    put_u2(mut out, cls_flags)
+    put_u2(mut out, this_cls)
+    put_u2(mut out, super_cls)
+
+    put_u2(mut out, iface_idxs.len().to_u16())
+    for i in 0..iface_idxs.len() {
+        put_u2(mut out, iface_idxs[i])
+    }
+
+    put_u2(mut out, fields_out.len().to_u16())
+    for i in 0..fields_out.len() {
+        let f = fields_out[i]
+        put_u2(mut out, f.access_flags)
+        put_u2(mut out, f.name_idx)
+        put_u2(mut out, f.desc_idx)
+        put_u2(mut out, 0) // field attributes_count
+    }
+
+    put_u2(mut out, methods_out.len().to_u16())
+    for i in 0..methods_out.len() {
+        let m = methods_out[i]
+        put_u2(mut out, m.access_flags)
+        put_u2(mut out, m.name_idx)
+        put_u2(mut out, m.desc_idx)
+        put_u2(mut out, m.attrs.len().to_u16())
+        for ai in 0..m.attrs.len() {
+            put_bytes(mut out, m.attrs[ai])
+        }
+    }
+
+    put_u2(mut out, 0) // class attributes_count
+    out
+}
+
+pub fn emit_class(unit: ParsedUnit, major_version: u16) -> Vec<u8> {
+    if unit.types.len() == 0 {
+        return Vec.new()
+    }
+    emit_type_class(unit.types[0], unit, major_version, false)
+}
+
+pub fn emit_all_classes(unit: ParsedUnit, major_version: u16) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = Vec.new()
+    for i in 0..unit.types.len() {
+        let td = unit.types[i]
+        let internal = resolve_internal_name(td.name, unit.package_name, unit.imports)
+        let bytes = emit_type_class(td, unit, major_version, false)
+        out.push(("${internal}.class", bytes))
+    }
+    out
+}
+
+pub fn emit_header_only_class(unit: ParsedUnit, major_version: u16) -> Vec<u8> {
+    if unit.types.len() == 0 {
+        return Vec.new()
+    }
+    emit_type_class(unit.types[0], unit, major_version, true)
+}
