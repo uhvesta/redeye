@@ -8,6 +8,7 @@ struct Cls {
     sup: str,
     sup_r: langserve.Ref,
     kind: u8,
+    is_anno: bool,
     mods: u16,
     /// Erased type of the instance around it, 0 without one, and the field that keeps it.
     outer: u32,
@@ -18,6 +19,7 @@ struct Cls {
 fn inner_flags(q: langserve.Q, r: langserve.Ref) -> u16 {
     let y = q.w.x.sym(r)
     let f: u16 = 0u16
+    if q.w.class_facts.lookup(r.file) is .Some(t) { if t.get(r.sym) is .Some(x) { if x.flags & langserve.JF_NESTED.to_u32() != 0u32 { return x.flags.to_u16() } } }
     let h = holder(q, r)
     let in_iface = h.sym != langserve.NONE && q.w.x.sym(h).kind == langserve.K_INTERFACE
     if y.flags & langserve.S_PUBLIC != 0u16 || in_iface { f |= 0x0001u16 }
@@ -26,8 +28,8 @@ fn inner_flags(q: langserve.Q, r: langserve.Ref) -> u16 {
     if y.flags & (langserve.S_STATIC | langserve.S_RECORD) != 0u16 || in_iface || y.kind != langserve.K_CLASS { f |= 0x0008u16 }
     if y.flags & (langserve.S_FINAL | langserve.S_RECORD) != 0u16 { f |= 0x0010u16 }
     if y.flags & langserve.S_ABSTRACT != 0u16 && y.kind == langserve.K_CLASS { f |= 0x0400u16 }
-    if y.kind == langserve.K_INTERFACE { f |= 0x0600u16 }
-    if y.kind == langserve.K_ENUM { f |= 0x4010u16 }
+    if y.kind == langserve.K_INTERFACE { f |= if is_anno_type(q, r) { 0x2600u16 } else { 0x0600u16 } }
+    if y.kind == langserve.K_ENUM { f |= if enum_open(q, r) { 0x4000u16 } else { 0x4010u16 } }
     f
 }
 
@@ -72,15 +74,6 @@ fn local_mods(cx: langserve.Cx, a: u32) -> u32 {
     i
 }
 
-/// Only annotations that leave no trace may stand in `[a, b)`.
-fn Gen.plain_mods(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, a: u32, b: u32) {
-    for i in a.to_u64()..b.to_u64() {
-        if cx.toks[i].h != 64u32 || cx.toks[i].kind != langserve.T_PUNCT { continue }
-        let h = cx.toks[i + 1].h
-        if h != langserve.hash_str("Override") && h != langserve.hash_str("SuppressWarnings") && h != langserve.hash_str("interface") { g.no(cx, n, "annotations") }
-    }
-}
-
 fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, major: u16, source: str) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     let anon = n.k == langserve.J_BODY
@@ -89,12 +82,11 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let y = q.w.x.sym(r)
     if y.flags & langserve.S_RECORD != 0u16 || !anon && n.x == langserve.hash_str("record") { g.no(cx, n, "record"); return }
     if y.flags & langserve.S_SEALED != 0u16 { g.no(cx, n, "sealed class"); return }
-    if !anon && n.t >= 2u32 && cx.toks[n.t.to_u64() - 2].h == 64u32 { g.no(cx, n, "annotation type"); return }
-    if !anon { g.plain_mods(cx, n, n.a, n.t) }
+    let is_anno = is_anno_type(q, r)
+    let marks = if anon { Marks {} } else { g.marks(mut q, cx, mut a, n, if g.spot_of(r) != 0u8 { local_mods(cx, n.a) } else { n.a }, if is_anno { langserve.AT_ANNOTATION_TYPE } else { langserve.AT_TYPE }) }
+    if !anon { g.plain_types(mut q, cx, mut a, n, mods_end(cx, n.a), body_at(cx, n.t)) }
     if !g.why.is_empty() { return }
     g.mentioned.clear()
-    g.own_types.clear()
-    g.head_types.clear()
     let kind = y.kind
     let me = q.jattr_binary(r)
     if me.is_empty() { g.no(cx, n, "class name not certain"); return }
@@ -138,11 +130,11 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let bodies = false
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { bodies = true } }
     if (bodies || of_enum) && major < 55u16 { g.no(cx, n, "enum constant with a body before Java 11"); return }
-    access |= if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
+    access |= if is_anno { 0x2600u16 } else if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
     if major >= 61u16 { access &= 0xF7FFu16 }
     let outer = if g.inner(q, r) { q.jt.inst(nest, 0, 0) } else { 0u32 }
     let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
-    g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, mods, outer, keeps }
+    g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, is_anno, mods, outer, keeps }
     g.this_ref = r
     g.indy = false
     g.cls = g.w.begin(major, access, me, sup)
@@ -152,7 +144,6 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     for i in ifs { let k = g.w.cp.k_class(i); g.w.interface(k); g.heads.push(k) }
     g.note_params(mut q, r)
     for b in bases { g.note_type(mut q, b) }
-    std.mem.swap(mut g.own_types, mut g.head_types)
     g.in_lambda = false
     g.find_lambdas(mut q, cx, mut a, ks)
     if !g.why.is_empty() { return }
@@ -165,14 +156,17 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         let c = a.c.tree.node(k)
         if c.k == langserve.J_FIELDS { if g.fields(mut q, cx, mut a, c) { has_clinit = true } }
         else if c.k == langserve.J_ECONST {
-            g.plain_mods(cx, c, c.a, c.t)
+            let m = g.marks(mut q, cx, mut a, c, c.a, langserve.AT_ENUM_CONSTANT)
+            g.plain_code(mut q, cx, mut a, c, c.t, c.b)
             let nk = g.w.cp.sym(q.w.x.name(declared(q, cx, c.t)))
             let dk = g.w.cp.sym("L$me;")
             g.w.begin_field(0x4019u16, nk, dk)
+            put_deprecated(mut g.w.fields, mut g.w.cp, m)
+            put_marks(mut g.w.fields, mut g.w.cp, m)
             g.w.end_field()
         }
         else if c.k == langserve.J_METHOD { if c.f & langserve.JF_CTOR != 0u8 { has_ctor = true } }
-        else if c.k == langserve.J_INIT { if c.f & langserve.JF_STATIC != 0u8 { has_clinit = true } }
+        else if c.k == langserve.J_INIT { g.plain_code(mut q, cx, mut a, c, c.a, c.b); if c.f & langserve.JF_STATIC != 0u8 { has_clinit = true } }
         else if c.k == langserve.J_CLASS || c.k == langserve.J_EMPTY {}
         else { g.no(cx, c, "member kind ${c.k}") }
         if !g.why.is_empty() { return }
@@ -198,23 +192,22 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         g.enum_values(cx, n, major)
     }
     if anon { g.anon_ctor(mut q, cx, mut a, id, ks, major) }
-    else if !has_ctor && kind != langserve.K_INTERFACE { g.method(mut q, cx, mut a, n, .None, ks, if kind == langserve.K_ENUM { 0x0002u16 } else { mods & 0x0007u16 }, major) }
+    else if !has_ctor && kind != langserve.K_INTERFACE { g.method(mut q, cx, mut a, n, langserve.NONE, ks, if kind == langserve.K_ENUM { 0x0002u16 } else if nest.sym != langserve.NONE && q.w.x.sym(nest).kind == langserve.K_INTERFACE { 0x0001u16 } else { mods & 0x0007u16 }, major) }
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k == langserve.J_METHOD {
-            g.plain_mods(cx, c, c.a, c.t)
             let f = written_mods(cx, c.a, c.t)
             if kind == langserve.K_INTERFACE {
                 if f & 0x0002u16 == 0u16 { f |= 0x0001u16 }
                 if c.f & langserve.JF_BODY == 0u8 { f |= 0x0400u16 }
             }
             if kind == langserve.K_ENUM && c.f & langserve.JF_CTOR != 0u8 { f |= 0x0002u16 }
-            g.method(mut q, cx, mut a, n, .Some(c), ks, f, major)
+            g.method(mut q, cx, mut a, n, k, ks, f, major)
         }
         if !g.why.is_empty() { return }
     }
     if kind == langserve.K_ENUM { g.enum_array(mut q, cx, a, n, ks, major) }
-    g.bridges(mut q, cx, a, n, ks, major)
+    g.bridges(mut q, cx, mut a, n, ks, major)
     if g.why.is_empty() { g.lambda_methods(mut q, cx, mut a, major) }
     if !g.why.is_empty() { return }
     if has_clinit { g.clinit(mut q, cx, mut a, n, ks, major) }
@@ -222,6 +215,8 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if generic { let s = g.w.cp.sym(sig); g.w.attrs.ref_attr(mut g.w.cp, "Signature", s) }
     let src = g.w.cp.sym(source)
     g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
+    put_deprecated(mut g.w.attrs, mut g.w.cp, marks)
+    put_marks(mut g.w.attrs, mut g.w.cp, marks)
     if g.spot_of(r) != 0u8 {
         let m: u32 = 0u32
         if g.method_around(a, id) is .Some(mn) {
@@ -272,40 +267,27 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
     let members: Vec<langserve.Ref> = []
     let is_host = host.sym == r.sym && host.file == r.file
     if is_host { g.nested_in(q, cx, a, r, mut members) }
-    let names: Map<str, langserve.Ref> = Map.new()
     let all: Vec<langserve.Ref> = []
     g.nested_in(q, cx, a, host, mut all)
-    for m in all { names.insert(g.binary(mut q, m), m) }
+    for m in all { g.mentioned.insert(g.binary(mut q, m), m) }
     // What the code and header mention so far decides the order.
     g.w.cp.place(g.cls)
     for k in g.heads { g.w.cp.place(k) }
-    g.w.fields.resolve(mut g.w.cp)
-    g.w.methods.resolve(mut g.w.cp)
     let rows: Vec<langserve.Ref> = []
     for s in 1u16..g.w.cp.count() {
         let k = g.w.cp.constant_at(s)
         if k == 0u32 { continue }
         let tag = g.w.cp.tag_of(k)
-        if tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF || tag == redeye.classfile.TAG_INVOKE_DYNAMIC {
-            let d = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.member_of(k).2))
-            if d.contains("$$") { for t in d.split(";") { let at = std.text.find(t, "L") ?? t.len(); if at < t.len() {
-                let m = names.lookup(t[at + 1..t.len()].clone()) ?? g.mentioned.lookup(t[at + 1..t.len()].clone()) ?? NOWHERE
-                if m.sym != langserve.NONE { g.add_row(q, m, mut rows) }
-            } } }
-            continue
-        }
-        if tag != redeye.classfile.TAG_CLASS { continue }
-        let t = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.name_of(k)))
-        if !t.contains("$$") { continue }
-        let m = names.lookup(t) ?? g.mentioned.lookup(t) ?? NOWHERE
-        if m.sym != langserve.NONE { g.add_row(q, m, mut rows) }
+        let member = tag == redeye.classfile.TAG_METHODREF || tag == redeye.classfile.TAG_INTERFACE_METHODREF || tag == redeye.classfile.TAG_FIELDREF
+        if member || tag == redeye.classfile.TAG_INVOKE_DYNAMIC {
+            let (owner, _, d) = g.w.cp.member_of(k)
+            if member { g.row_class(mut q, owner, mut rows) }
+            g.row_text(mut q, std.text.from_utf8_lossy(g.w.cp.text_of(d)), mut rows)
+        } else if tag == redeye.classfile.TAG_CLASS { g.row_class(mut q, k, mut rows) }
     }
-    for c in g.own_types { g.add_row(q, c, mut rows) }
     for c in g.classes_of(q, cx, a, r) { g.add_row(q, c, mut rows) }
     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
-    for c in g.head_types { g.add_row(q, c, mut rows) }
     if major >= 55u16 {
-        for m in members { g.add_row(q, m, mut rows) }
         if !is_host { let k = g.w.cp.k_class(q.jattr_binary(host)); g.w.attrs.ref_attr(mut g.w.cp, "NestHost", k) }
         else if members.len() > 0 {
             let ns: Vec<u32> = []
@@ -322,6 +304,10 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
         g.w.attrs.refs_attr(mut g.w.cp, "PermittedSubclasses", ps.view_of())
     }
     g.w.seal()
+    for b in [g.w.fields.bytes.clone(), g.w.methods.bytes.clone()] { g.row_members(mut q, b.view_of(), mut rows) }
+    let from: u64 = 2
+    g.row_attrs(mut q, g.w.attrs.bytes.clone().view_of(), mut from, 0xFFFFu16, mut rows)
+    if !g.why.is_empty() { return }
     let out: Vec<redeye.classfile.InnerClassRow> = []
     for m in rows {
         let ik = g.w.cp.k_class(g.binary(mut q, m))
@@ -507,7 +493,7 @@ fn add_once(r: langserve.Ref, mut out: Vec<langserve.Ref>) {
 
 /// Methods with an overridden method's erasure that call the one written here, and public methods of a class that others
 /// cannot name, which a public class passes on.
-fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
+fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
     let ups: Vec<langserve.Ref> = []
     bridge_order(mut q, g.c.r, mut ups)
     let had: Vec<str> = []
@@ -554,7 +540,7 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
                 let key = "$name$sd"
                 if had.contains(key) { continue }
                 had.push(key)
-                g.bridge(mut q, cx, a, n, r, s, o.1, major, line)
+                g.bridge(mut q, cx, mut a, n, r, s, o.1, major, line)
                 if !g.why.is_empty() { return }
             }
             if hit { continue }
@@ -562,7 +548,7 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
             for w in seen { if q.w.x.sym(w).h == z.h && q.java_same_override(w, s) { again = true } }
             if again { continue }
             seen.push(s)
-            if passes && z.flags & langserve.S_PUBLIC != 0u16 && z.flags & (langserve.S_FINAL | langserve.S_ABSTRACT) == 0u16 { g.bridge(mut q, cx, a, n, s, s, langserve.NONE, major, line) }
+            if passes && z.flags & langserve.S_PUBLIC != 0u16 && z.flags & (langserve.S_FINAL | langserve.S_ABSTRACT) == 0u16 { g.bridge(mut q, cx, mut a, n, s, s, langserve.NONE, major, line) }
         }
     }
     if g.c.kind == langserve.K_INTERFACE || me.flags & langserve.S_ABSTRACT != 0u16 { return }
@@ -583,7 +569,7 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JA
 }
 
 /// One bridge with the erasure of `s` that calls `r`: written here in node `at`, or inherited when that is `NONE`.
-fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, s: langserve.Ref, node: u32, major: u16, line: u32) needs { langserve.Stop } {
+fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, s: langserve.Ref, node: u32, major: u16, line: u32) needs { langserve.Stop } {
     let y = q.w.x.sym(r)
     let name = q.w.x.name(r).clone()
     let (d, sd) = (q.jattr_method_desc(r) ?? "", q.jattr_method_desc(s) ?? "")
@@ -619,5 +605,6 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
         for j in 0..ps.len() { fs.push(if node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
         g.param_flags(fs)
     }
+    g.bridge_marks(mut q, cx, mut a, n, r)
     g.w.end_method()
 }

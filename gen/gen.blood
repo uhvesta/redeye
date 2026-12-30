@@ -41,15 +41,12 @@ pub struct Gen {
     indy: bool,
     /// The superclass and interfaces, as constants.
     heads: Vec<u32>,
-    /// Nested classes in the types of its members, and of its header.
-    own_types: Vec<langserve.Ref>,
-    head_types: Vec<langserve.Ref>,
     /// Classes still to write, as nodes.
     todo: Vec<u32>,
     /// Inner classes whose outer instance is used; once `outer_known`, the others do without the field.
     outer_used: Map<u32, bool>,
     outer_known: bool,
-    /// Nested classes of other files, by binary name.
+    /// Nested classes that can be in the class file, by binary name.
     mentioned: Map<str, langserve.Ref>,
     lines: Vec<u32>,
     file_id: u32,
@@ -84,7 +81,7 @@ pub fn Gen.new() -> Gen {
     Gen {
         w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
-        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], own_types: [], head_types: [], todo: [],
+        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
         lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false,
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
@@ -181,9 +178,9 @@ fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { lan
     if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
 }
 
-/// Lists the nested classes written in a type of the class's own.
+/// Notes the nested classes written in a type of the class's own.
 fn Gen.note_type(mut g: Gen, mut q: langserve.Q, t: langserve.Ty) needs { langserve.Stop } {
-    if t.k == langserve.TY_INST { if holder(q, t.r).sym != langserve.NONE { g.own_types.push(t.r) } }
+    if t.k == langserve.TY_INST { if holder(q, t.r).sym != langserve.NONE { g.mentioned.insert(q.jattr_binary(t.r), t.r) } }
     for x in t.args { g.note_type(mut q, x) }
 }
 
@@ -274,7 +271,8 @@ fn declared(q: langserve.Q, cx: langserve.Cx, t: u32) -> langserve.Ref {
 fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) -> bool needs { langserve.Stop } {
     let ks = kids(a, n)
     let mods = written_mods(cx, n.a, a.c.tree.node(ks[0]).a)
-    g.plain_mods(cx, n, n.a, a.c.tree.node(ks[0]).a)
+    let marks = g.marks(mut q, cx, mut a, n, n.a, langserve.AT_FIELD)
+    g.plain_types(mut q, cx, mut a, n, mods_end(cx, n.a), a.c.tree.node(ks[1]).a.to_u64())
     if g.c.kind == langserve.K_INTERFACE { mods |= 0x0019u16 }
     let clinit = false
     for i in 1..ks.len() {
@@ -289,14 +287,17 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.w.begin_field(mods & 0x00DFu16, name, dk)
         let c = if mods & 0x0010u16 != 0u16 && v.n > 0u32 { q.jattr_field_const(r) } else { langserve.JConst.None }
         if c is .Unknown { g.no(cx, v, "constant not certain"); return false }
+        g.plain_code(mut q, cx, mut a, v, v.a, v.b)
         if g.konst(c) is .Some(k) { g.w.fields.ref_attr(mut g.w.cp, "ConstantValue", k) }
         else if v.n > 0u32 && mods & 0x0008u16 != 0u16 { clinit = true }
+        put_deprecated(mut g.w.fields, mut g.w.cp, marks)
         if is_generic(ty) {
             let s = ""
             if !sig_of(mut q, ty, mut s) { g.no(cx, v, "field type not certain"); return false }
             let sk = g.w.cp.sym(s)
             g.w.fields.ref_attr(mut g.w.cp, "Signature", sk)
         }
+        put_marks(mut g.w.fields, mut g.w.cp, marks)
         g.w.end_field()
     }
     clinit
@@ -397,8 +398,9 @@ fn Gen.outer_above(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserv
     g.climb(mut q, cx, n, target, true, false)
 }
 
-/// One method; without `node` the default constructor.
-fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cls: langserve.JNode, node: Option<langserve.JNode>, ks: Vec<u32>, mods: u16, major: u16) needs { langserve.Stop } {
+/// One method; the default constructor when `node_id` is `NONE`.
+fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cls: langserve.JNode, node_id: u32, ks: Vec<u32>, mods: u16, major: u16) needs { langserve.Stop } {
+    let node: Option<langserve.JNode> = if node_id == langserve.NONE { .None } else { .Some(a.c.tree.node(node_id)) }
     let ctor = true
     let d = "()V"
     let name = "<init>"
@@ -406,12 +408,14 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let body: Option<u32> = .None
     let ps: Vec<u32> = []
     let fails: Vec<u32> = []
+    let marks = Marks {}
+    let value: Option<langserve.JAnnoValue> = .None
     let sig = if g.c.kind == langserve.K_ENUM { "()V" } else { "" }
     g.ret = langserve.JT_VOID
     if node is .Some(n) {
         if n.f & langserve.JF_COMPACT != 0u8 { g.no(cx, n, "compact constructor"); return }
-        for i in n.a.to_u64()..n.t.to_u64() { if cx.toks[i].h == 64u32 { g.plain_mods(cx, n, n.a, n.t); if !g.why.is_empty() { return } } }
         ctor = n.f & langserve.JF_CTOR != 0u8
+        marks = g.marks(mut q, cx, mut a, n, n.a, if ctor { langserve.AT_CONSTRUCTOR } else { langserve.AT_METHOD })
         let r = declared(q, cx, n.t)
         d = q.jattr_method_desc(r) ?? ""
         if d.is_empty() { g.no(cx, n, "method type not certain"); return }
@@ -429,7 +433,10 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             break
         } }
         match sig_method(mut q, r, ctor && g.c.kind == langserve.K_ENUM) { .Some(s) => { sig = s }, .None => { g.no(cx, n, "signature not certain"); return } }
-        for i in n.t.to_u64()..end.to_u64() { if cx.toks[i].h == 64u32 { g.no(cx, n, "annotated parameter"); return } }
+        if g.c.is_anno && body is .None { value = q.jattr_default(cx, mut a, node_id) ?? { g.no(cx, n, "default value not certain"); return } }
+        g.plain_method(mut q, cx, mut a, n, ps, if value is .None { end.to_u64() } else { n.t.to_u64() + 3 })
+        if body is .Some(b) { g.plain_code(mut q, cx, mut a, n, a.c.tree.node(b).a, n.b) }
+        if !g.why.is_empty() { return }
         for p in ps { if a.c.tree.node(p).f & langserve.JF_VARARGS != 0u8 { flags = flags | 0x0080u16 } }
     }
     if major >= 61u16 { flags &= 0xF7FFu16 }
@@ -447,7 +454,16 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let nk = g.w.cp.sym(name)
     let dk = g.w.cp.sym(d)
     g.w.begin_method(flags, nk, dk)
-    if node is .Some(n) { if body is .None { if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }; g.method_sig(sig); g.w.end_method(); return } }
+    if node is .Some(n) { if body is .None {
+        if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
+        if value is .Some(v) { let w = g.anno_value(mut q, cx, n, v); g.w.methods.annotation_default_attr(mut g.w.cp, w) }
+        put_deprecated(mut g.w.methods, mut g.w.cp, marks)
+        g.method_sig(sig)
+        put_marks(mut g.w.methods, mut g.w.cp, marks)
+        g.param_marks(mut q, cx, mut a, ps)
+        g.w.end_method()
+        return
+    } }
     let shape = redeye.classfile.MethodShape { is_static: flags & 0x0008u16 != 0u16, is_init: ctor, owner: g.cls, desc: dk, major }
     let tries: u8 = 0u8
     loop {
@@ -492,7 +508,10 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
     if hidden.len() > 0 { for p in ps { hidden.push(if a.c.tree.node(p).f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 }) }; for l in caps { hidden.push(0x1010u16) }; g.param_flags(hidden) }
+    put_deprecated(mut g.w.methods, mut g.w.cp, marks)
     g.method_sig(sig)
+    put_marks(mut g.w.methods, mut g.w.cp, marks)
+    g.param_marks(mut q, cx, mut a, ps)
     g.w.end_method()
 }
 

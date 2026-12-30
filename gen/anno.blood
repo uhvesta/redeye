@@ -1,0 +1,425 @@
+/// Annotations and what goes with them: `Deprecated`, the values of annotation elements, and the nested classes that the
+/// tables of a class mention.
+namespace redeye.gen
+
+const P_AT: u32 = 64u32
+
+/// What the modifiers of a declaration leave in its attributes.
+struct Marks {
+    deprecated: bool = false,
+    vis: Vec<redeye.classfile.AnnEntry> = [],
+    inv: Vec<redeye.classfile.AnnEntry> = [],
+}
+
+fn is_punct(t: langserve.Tok, h: u32) -> bool { t.kind == langserve.T_PUNCT && t.h == h }
+
+/// Whether token `i` begins an annotation, not an annotation type.
+fn is_anno(cx: langserve.Cx, i: u64) -> bool {
+    i + 1 < cx.toks.len() && is_punct(cx.toks[i], P_AT) && cx.toks[i + 1].kind == langserve.T_IDENT && cx.toks[i + 1].h != langserve.hash_str("interface")
+}
+
+/// Whether `r` is an annotation type.
+fn is_anno_type(q: langserve.Q, r: langserve.Ref) -> bool {
+    let y = q.w.x.sym(r)
+    y.kind == langserve.K_INTERFACE && q.w.x.files[r.file.to_u64()].file.str_of(y.ty) == "java.lang.annotation.Annotation"
+}
+
+/// Whether a constant of enum `r` has a body, a class of its own.
+fn enum_open(q: langserve.Q, r: langserve.Ref) -> bool {
+    let f = q.w.x.files[r.file.to_u64()]
+    for i in r.sym.to_u64() + 1..f.file.syms.len() {
+        let c = langserve.Ref { file: r.file, sym: i.to_u32() }
+        if langserve.is_type_kind(f.file.syms[i].kind) && q.w.x.name(c).is_empty() && same(holder(q, c), r) { return true }
+    }
+    false
+}
+
+/// The first token at or after `i` that is no modifier.
+fn mods_end(cx: langserve.Cx, i: u32) -> u64 {
+    let k = i.to_u64()
+    loop {
+        if is_anno(cx, k) { k = langserve.past_ann(cx.toks, k); continue }
+        if cx.toks[k].kind != langserve.T_IDENT { return k }
+        let h = cx.toks[k].h
+        let hit = h == langserve.hash_str("default") || h == langserve.hash_str("sealed") && cx.toks[k + 1].kind == langserve.T_IDENT
+        for m in MODS { if h == langserve.hash_str(m.0) { hit = true } }
+        if h == langserve.hash_str("non") && is_punct(cx.toks[k + 1], 45u32) { k += 2; hit = true }
+        if !hit { return k }
+        k += 1
+    }
+}
+
+/// The `{` after token `i` of a class header.
+fn body_at(cx: langserve.Cx, i: u32) -> u64 {
+    let k = i.to_u64()
+    loop {
+        if is_punct(cx.toks[k], 123u32) || cx.toks[k].kind == langserve.T_EOF { return k }
+        k = if is_anno(cx, k) { langserve.past_ann(cx.toks, k) } else { k + 1 }
+    }
+}
+
+/// The annotations and the documentation of declaration `n`, whose modifiers begin at token `ta`. `on` is one of `AT_*`.
+fn Gen.marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u32, on: u16) -> Marks needs { langserve.Stop } {
+    let m = Marks {}
+    if on != langserve.AT_PARAMETER {
+        match doc_deprecated(cx, ta) { .Some(v) => { m.deprecated = v }, .None => { g.no(cx, n, "documentation not certain"); return m } }
+    }
+    if !is_marked(cx, ta) { return m }
+    let xs = q.jattr_annos(cx, mut a, ta.to_u64(), mods_end(cx, ta), on) ?? { g.no(cx, n, "annotation not certain"); return m }
+    for x in xs {
+        if q.jattr_binary(x.r) == "java/lang/Deprecated" && on != langserve.AT_PARAMETER { m.deprecated = true }
+        if x.keep != langserve.JK_SOURCE && x.type_use { g.no(cx, n, "type annotation"); return m }
+    }
+    m.vis = g.entries(mut q, cx, n, xs, langserve.JK_RUNTIME)
+    m.inv = g.entries(mut q, cx, n, xs, langserve.JK_CLASS)
+    m
+}
+
+/// Whether an annotation is among the modifiers from token `i`.
+fn is_marked(cx: langserve.Cx, i: u32) -> bool {
+    let e = mods_end(cx, i)
+    for k in i.to_u64()..e { if is_anno(cx, k) { return true } }
+    false
+}
+
+fn same(x: langserve.Ref, y: langserve.Ref) -> bool { x.file == y.file && x.sym == y.sym }
+
+/// The annotations on a declaration that are kept as `keep` says. Those that are there more than once are one, in their container, where
+/// the first stands.
+fn Gen.entries(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, xs: Vec<langserve.JAnno>, keep: u8) -> Vec<redeye.classfile.AnnEntry> needs { langserve.Stop } {
+    let out: Vec<redeye.classfile.AnnEntry> = []
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let first = true
+        for j in 0..i { if same(xs[j].r, x.r) { first = false } }
+        if !first { continue }
+        let more = false
+        for j in i + 1..xs.len() { if same(xs[j].r, x.r) { more = true } }
+        if !more { if x.keep == keep && x.decl { out.push(g.entry(mut q, cx, n, x)) }; continue }
+        if x.box_.file == langserve.NONE || x.keep == langserve.JK_SOURCE && x.box_keep != langserve.JK_SOURCE { g.no(cx, n, "repeated annotation"); return [] }
+        if x.box_keep != keep || !x.box_decl { continue }
+        let all: Vec<redeye.classfile.AnnValue> = []
+        for j in i..xs.len() { if same(xs[j].r, x.r) { all.push(.Annotation(g.entry(mut q, cx, n, xs[j]))) } }
+        out.push(redeye.classfile.AnnEntry { type_desc: "L${q.jattr_binary(x.box_)};", pairs: [redeye.classfile.AnnPair { name: "value", value: .Array(all) }] })
+    }
+    out
+}
+
+fn Gen.entry(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, x: langserve.JAnno) -> redeye.classfile.AnnEntry needs { langserve.Stop } {
+    let name = q.jattr_binary(x.r)
+    if name.is_empty() { g.no(cx, n, "annotation not certain") }
+    let pairs: Vec<redeye.classfile.AnnPair> = []
+    for p in x.args { pairs.push(redeye.classfile.AnnPair { name: p.1.clone(), value: g.anno_value(mut q, cx, n, p.2) }) }
+    redeye.classfile.AnnEntry { type_desc: "L$name;", pairs }
+}
+
+fn Gen.anno_value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, v: langserve.JAnnoValue) -> redeye.classfile.AnnValue needs { langserve.Stop } {
+    match v {
+        .Const(_, c) => match c {
+            .Int(x) => .Int(x), .Long(x) => .Long(x), .Float(x) => .Float(x), .Double(x) => .Double(x), .Bool(x) => .Bool(x),
+            .Char(x) => .Char(x), .Byte(x) => .Byte(x), .Short(x) => .Short(x), .Str(x) => .Str(x.clone()),
+            _ => { g.no(cx, n, "annotation value not certain"); .Int(0i32) }
+        },
+        .Enum(d, c) => .Enum(d.clone(), c.clone()),
+        .Class(d) => .Class(d.clone()),
+        .Anno(x) => .Annotation(g.entry(mut q, cx, n, x)),
+        .Array(xs) => {
+            let vs: Vec<redeye.classfile.AnnValue> = []
+            for x in xs { vs.push(g.anno_value(mut q, cx, n, x)) }
+            .Array(vs)
+        }
+    }
+}
+
+fn put_deprecated(mut o: redeye.classfile.Blob, mut cp: redeye.classfile.ConstPool, m: Marks) { if m.deprecated { o.empty_attr(mut cp, "Deprecated") } }
+
+fn put_marks(mut o: redeye.classfile.Blob, mut cp: redeye.classfile.ConstPool, m: Marks) {
+    if m.vis.len() > 0 { o.annotations_attr(mut cp, "RuntimeVisibleAnnotations", m.vis) }
+    if m.inv.len() > 0 { o.annotations_attr(mut cp, "RuntimeInvisibleAnnotations", m.inv) }
+}
+
+/// The annotations of parameters `ps`; of hidden ones the class file says nothing.
+fn Gen.param_marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ps: Vec<u32>) needs { langserve.Stop } {
+    let vis: Vec<Vec<redeye.classfile.AnnEntry>> = []
+    let inv: Vec<Vec<redeye.classfile.AnnEntry>> = []
+    let (some_vis, some_inv) = (false, false)
+    for p in ps {
+        let pn = a.c.tree.node(p)
+        let m = g.marks(mut q, cx, mut a, pn, pn.a, langserve.AT_PARAMETER)
+        if m.vis.len() > 0 { some_vis = true }
+        if m.inv.len() > 0 { some_inv = true }
+        vis.push(m.vis.clone())
+        inv.push(m.inv.clone())
+    }
+    if some_vis { g.w.methods.parameter_annotations_attr(mut g.w.cp, "RuntimeVisibleParameterAnnotations", vis) }
+    if some_inv { g.w.methods.parameter_annotations_attr(mut g.w.cp, "RuntimeInvisibleParameterAnnotations", inv) }
+}
+
+/// The annotations of method `r` on its bridge.
+fn Gen.bridge_marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref) needs { langserve.Stop } {
+    if r.file != cx.file { if !unmarked(mut q, r) { g.no(cx, n, "bridge to a method of another file") }; return }
+    for i in 0..a.c.tree.nodes.len() {
+        let m = a.c.tree.nodes[i]
+        if m.k != langserve.J_METHOD || cx.toks[m.t.to_u64()].at != q.w.x.sym(r).at { continue }
+        let marks = g.marks(mut q, cx, mut a, m, m.a, langserve.AT_METHOD)
+        put_marks(mut g.w.methods, mut g.w.cp, marks)
+        let ps: Vec<u32> = []
+        for k in kids(a, m) { if a.c.tree.node(k).k == langserve.J_PARAM { ps.push(k) } }
+        g.param_marks(mut q, cx, mut a, ps)
+        return
+    }
+    g.no(cx, n, "bridged method not found")
+}
+
+/// Whether the declaration of method `r` in another file certainly has no annotations that class files keep.
+fn unmarked(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    if q.w.x.files[r.file.to_u64()].external { return false }
+    let s = q.text(r.file) ?? return false
+    let b = langserve.JAttr.open(r.file, s)
+    let cx = b.d.cx()
+    for m in b.c.tree.nodes {
+        if m.k != langserve.J_METHOD || cx.toks[m.t.to_u64()].at != q.w.x.sym(r).at { continue }
+        for i in m.a.to_u64()..m.b.to_u64() {
+            if is_punct(cx.toks[i], 123u32) { return true }
+            if is_anno(cx, i) && cx.toks[i + 1].h != langserve.hash_str("Override") && cx.toks[i + 1].h != langserve.hash_str("SuppressWarnings") { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Refuses annotations that class files keep in tokens `[ta, tb)`, which hold types.
+fn Gen.plain_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u64, tb: u64) needs { langserve.Stop } {
+    if ta >= tb { return }
+    if !(q.jattr_keeps_anno(cx, mut a, ta, tb) is .Some(false)) { g.no(cx, n, "type annotation") }
+}
+
+/// The same for the header of method `n` with parameters `ps`, up to token `end`.
+fn Gen.plain_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ps: Vec<u32>, end: u64) needs { langserve.Stop } {
+    let from = mods_end(cx, n.a)
+    for p in ps {
+        let pn = a.c.tree.node(p)
+        g.plain_types(mut q, cx, mut a, n, from, pn.a.to_u64())
+        from = mods_end(cx, pn.a)
+        if cx.toks[pn.b.to_u64() - 1].h == langserve.hash_str("this") { g.no(cx, n, "receiver parameter") }
+    }
+    g.plain_types(mut q, cx, mut a, n, from, end)
+}
+
+/// In code only annotations on types are kept. Classes in it are looked at on their own.
+fn Gen.plain_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ta: u32, tb: u32) needs { langserve.Stop } {
+    let i = ta.to_u64()
+    while i < tb.to_u64() {
+        if !is_anno(cx, i) { i += 1; continue }
+        let past = i
+        for c in g.all { let x = a.c.tree.node(c); if x.a >= ta && x.b <= tb && x.a.to_u64() <= i && x.b.to_u64() > past { past = x.b.to_u64() } }
+        if past > i { i = past; continue }
+        let e = mods_end(cx, i.to_u32())
+        let xs = q.jattr_annos(cx, mut a, i, e, langserve.AT_LOCAL_VARIABLE) ?? { g.no(cx, n, "annotation not certain"); return }
+        let ps = q.jattr_annos(cx, mut a, i, e, langserve.AT_PARAMETER) ?? { g.no(cx, n, "annotation not certain"); return }
+        for j in 0..xs.len() { if xs[j].keep != langserve.JK_SOURCE && (xs[j].type_use || !xs[j].decl && !ps[j].decl) { g.no(cx, n, "type annotation in code"); return } }
+        i = e
+    }
+}
+
+/// Whether the documentation before token `t` has the tag `@deprecated`; none when that is not certain.
+fn doc_deprecated(cx: langserve.Cx, t: u32) -> Option<bool> {
+    let i = if t == 0u32 { 0 } else { cx.toks[t.to_u64() - 1].end.to_u64() }
+    let end = cx.toks[t.to_u64()].at.to_u64()
+    let s = cx.src
+    let hit = false
+    while i + 1 < end {
+        if s[i] != 47u8 { i += 1; continue }
+        if s[i + 1] == 47u8 { while i < end && s[i] != 10u8 && s[i] != 13u8 { i += 1 }; continue }
+        if s[i + 1] != 42u8 { return .None }
+        let z = i + 2
+        while z + 1 < end && !(s[z] == 42u8 && s[z + 1] == 47u8) { z += 1 }
+        if z > i + 2 && s[i + 2] == 42u8 { match doc_tag(s[i + 3..z]) { .Some(v) => { if v { hit = true } }, .None => { return .None } } }
+        i = z + 2
+    }
+    .Some(hit)
+}
+
+/// The same for the text of one comment, without its ends.
+fn doc_tag(s: [u8]) -> Option<bool> {
+    let tag = std.bytes.of_str("@deprecated")
+    let start = true
+    let i: u64 = 0
+    while i < s.len {
+        // Such an escape can be a letter of the tag.
+        if s[i] == 92u8 && i + 4 < s.len && s[i + 1] == 117u8 && (s[i + 2] == 117u8 || s[i + 2] == 48u8 && s[i + 3] == 48u8 && s[i + 4] < 56u8) { return .None }
+        if start {
+            start = false
+            while i < s.len && is_blank(s[i]) { i += 1 }
+            while i < s.len && s[i] == 42u8 { i += 1 }
+            while i < s.len && is_blank(s[i]) { i += 1 }
+            if i + tag.len() <= s.len {
+                let same = true
+                for k in 0..tag.len() { if s[i + k] != tag[k] { same = false } }
+                if same {
+                    let e = i + tag.len()
+                    while e < s.len && s[e] == 42u8 { e += 1 }
+                    if e == s.len || e == i + tag.len() && (is_blank(s[e]) || s[e] == 10u8 || s[e] == 13u8) { return .Some(true) }
+                    if e > i + tag.len() { return .None }
+                }
+            }
+            continue
+        }
+        if s[i] == 10u8 || s[i] == 13u8 { start = true }
+        i += 1
+    }
+    .Some(false)
+}
+
+fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 12u8 }
+
+// ---------------------------------------------------------------------------
+// Nested classes in the tables of a class, for `InnerClasses`
+// ---------------------------------------------------------------------------
+
+fn u2_at(b: [u8], i: u64) -> u16 { b[i].to_u16() << 8u16 | b[i + 1].to_u16() }
+fn u4_at(b: [u8], i: u64) -> u64 { u2_at(b, i).to_u64() << 16u64 | u2_at(b, i + 2).to_u64() }
+
+/// The class with binary name `name`; `NOWHERE` when it is not nested.
+fn Gen.nested_ref(mut g: Gen, mut q: langserve.Q, name: str) -> langserve.Ref needs { langserve.Stop } {
+    if !name.contains("$$") { return NOWHERE }
+    if g.mentioned.lookup(name) is .Some(r) { return r }
+    let dotted = name.replace("/", ".")
+    for d in [dotted.replace("$$", "."), dotted] {
+        let r = q.java_class(d, g.file_id)
+        if r.sym != langserve.NONE && q.jattr_binary(r) == name { g.mentioned.insert(name.clone(), r); return r }
+    }
+    if g.why.is_empty() { g.why = "nested class not certain" }
+    NOWHERE
+}
+
+fn Gen.row_named(mut g: Gen, mut q: langserve.Q, name: str, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let r = g.nested_ref(mut q, name)
+    if r.sym != langserve.NONE { g.add_row(q, r, mut rows) }
+}
+
+fn Gen.slot_text(g: Gen, slot: u16) -> str { std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.constant_at(slot))) }
+
+/// Class constant `k`, or the class an array of that constant holds.
+fn Gen.row_class(mut g: Gen, mut q: langserve.Q, k: u32, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    if k == 0u32 { return }
+    let s = std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.name_of(k)))
+    if !s.contains("$$") { return }
+    if s.byte(0) == 91u8 { let i: u64 = 0; g.row_type(mut q, s, mut i, mut rows) } else { g.row_named(mut q, s, mut rows) }
+}
+
+/// The classes in a descriptor or signature.
+fn Gen.row_text(mut g: Gen, mut q: langserve.Q, s: str, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    if !s.contains("$$") && !s.contains(">.") { return }
+    let i: u64 = 0
+    if s.byte(0) == 60u8 {
+        i = 1
+        while s.byte(i) != 62u8 {
+            while s.byte(i) != 58u8 { i += 1 }
+            while s.byte(i) == 58u8 { i += 1; if s.byte(i) != 58u8 { g.row_type(mut q, s, mut i, mut rows) } }
+        }
+        i += 1
+    }
+    while i < s.len() { g.row_type(mut q, s, mut i, mut rows) }
+}
+
+fn Gen.row_type(mut g: Gen, mut q: langserve.Q, s: str, mut i: u64, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    while s.byte(i) == 91u8 { i += 1 }
+    let c = s.byte(i)
+    i += 1
+    if c == 84u8 { while s.byte(i) != 59u8 { i += 1 }; i += 1 }
+    if c != 76u8 { return }
+    let name = ""
+    let from = i
+    loop {
+        let d = s.byte(i)
+        if d != 59u8 && d != 60u8 && d != 46u8 { i += 1; continue }
+        if i > from { name.push(s[from..i]); g.row_named(mut q, name, mut rows) }
+        i += 1
+        if d == 59u8 { return }
+        if d == 60u8 { while s.byte(i) != 62u8 { g.row_type(mut q, s, mut i, mut rows) }; i += 1 } else { name.push("$$") }
+        from = i
+    }
+}
+
+fn Gen.row_slot(mut g: Gen, mut q: langserve.Q, slot: u16, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } { g.row_text(mut q, g.slot_text(slot), mut rows) }
+
+/// The classes in fields or methods, in the order written. Every constant must have its place.
+fn Gen.row_members(mut g: Gen, mut q: langserve.Q, b: [u8], mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let i: u64 = 0
+    while i < b.len {
+        g.row_slot(mut q, u2_at(b, i + 4), mut rows)
+        i += 8
+        g.row_attrs(mut q, b, mut i, u2_at(b, i - 2), mut rows)
+    }
+}
+
+/// The same for `n` attributes, or as many as there are, at `i`.
+fn Gen.row_attrs(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, n: u16, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    for _ in 0..n {
+        if i >= b.len { return }
+        let name = g.slot_text(u2_at(b, i))
+        let x = i + 6
+        i = x + u4_at(b, i + 2)
+        if name == "Signature" { g.row_slot(mut q, u2_at(b, x), mut rows) }
+        else if name == "Exceptions" || name == "NestMembers" || name == "PermittedSubclasses" { for k in 0..u2_at(b, x).to_u64() { g.row_class(mut q, g.w.cp.constant_at(u2_at(b, x + 2 + 2 * k)), mut rows) } }
+        else if name == "EnclosingMethod" || name == "NestHost" { g.row_class(mut q, g.w.cp.constant_at(u2_at(b, x)), mut rows) }
+        else if name == "AnnotationDefault" { g.row_value(mut q, b, mut x, mut rows) }
+        else if name == "RuntimeVisibleAnnotations" || name == "RuntimeInvisibleAnnotations" { g.row_annos(mut q, b, mut x, mut rows) }
+        else if name == "RuntimeVisibleParameterAnnotations" || name == "RuntimeInvisibleParameterAnnotations" { let c = b[x]; x += 1; for _ in 0..c { g.row_annos(mut q, b, mut x, mut rows) } }
+        else if name == "Code" {
+            x += 8 + u4_at(b, x + 4)
+            for k in 0..u2_at(b, x).to_u64() { g.row_class(mut q, g.w.cp.constant_at(u2_at(b, x + 8 + 8 * k)), mut rows) }
+            x += 4 + 8 * u2_at(b, x).to_u64()
+            g.row_attrs(mut q, b, mut x, u2_at(b, x - 2), mut rows)
+        }
+        else if name == "StackMapTable" { g.row_frames(mut q, b, x, mut rows) }
+    }
+}
+
+fn Gen.row_annos(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let n = u2_at(b, i)
+    i += 2
+    for _ in 0..n { g.row_anno(mut q, b, mut i, mut rows) }
+}
+
+fn Gen.row_anno(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    g.row_slot(mut q, u2_at(b, i), mut rows)
+    let n = u2_at(b, i + 2)
+    i += 4
+    for _ in 0..n { i += 2; g.row_value(mut q, b, mut i, mut rows) }
+}
+
+fn Gen.row_value(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let tag = b[i]
+    i += 1
+    if tag == 64u8 { g.row_anno(mut q, b, mut i, mut rows); return }
+    let v = u2_at(b, i)
+    i += 2
+    if tag == 91u8 { for _ in 0..v { g.row_value(mut q, b, mut i, mut rows) }; return }
+    if tag == 99u8 || tag == 101u8 { g.row_slot(mut q, v, mut rows) }
+    if tag == 101u8 { i += 2 }
+}
+
+fn Gen.row_frames(mut g: Gen, mut q: langserve.Q, b: [u8], at: u64, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let i = at + 2
+    for _ in 0..u2_at(b, at) {
+        let f = b[i]
+        i += 1
+        if f < 64u8 { continue }
+        if f < 128u8 { g.row_vtypes(mut q, b, mut i, 1u16, mut rows); continue }
+        i += 2
+        if f == 247u8 { g.row_vtypes(mut q, b, mut i, 1u16, mut rows) }
+        else if f == 255u8 { for _ in 0..2 { let n = u2_at(b, i); i += 2; g.row_vtypes(mut q, b, mut i, n, mut rows) } }
+        else if f > 251u8 { g.row_vtypes(mut q, b, mut i, f.to_u16() - 251u16, mut rows) }
+    }
+}
+
+fn Gen.row_vtypes(mut g: Gen, mut q: langserve.Q, b: [u8], mut i: u64, n: u16, mut rows: Vec<langserve.Ref>) needs { langserve.Stop } {
+    for _ in 0..n {
+        let t = b[i]
+        i += 1
+        if t == 7u8 { g.row_class(mut q, g.w.cp.constant_at(u2_at(b, i)), mut rows) }
+        if t >= 7u8 { i += 2 }
+    }
+}
