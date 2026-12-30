@@ -516,12 +516,70 @@ fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDi
     all_diags
 }
 
+priv enum NativeCompileOutcome {
+    Ok,
+    JlsError,
+    Fallback(str),
+}
+
+priv fn collect_frontend_jar_paths(classpath: Vec<str>) -> Vec<str> needs { std.sys.Host } {
+    let paths: Vec<str> = []
+    if redeye.ap.detect_java_home() is .Some(jh) {
+        let root = if jh.ends_with("/") { jh[0..jh.len() - 1].clone() } else { jh.clone() }
+        let jmod_names: Vec<str> = [
+            "java.base.jmod",
+            "java.logging.jmod",
+            "java.xml.jmod",
+            "java.sql.jmod",
+        ]
+        for name in jmod_names {
+            let p = "${root}/jmods/${name}"
+            if std.sys.Fs.exists(p) ?? false {
+                paths.push(p)
+            }
+        }
+    }
+    for entry in classpath {
+        if entry == "" {
+            continue
+        }
+        if (entry.ends_with(".jar") || entry.ends_with(".zip") || entry.ends_with(".jmod"))
+            && (std.sys.Fs.exists(entry) ?? false)
+        {
+            paths.push(entry.clone())
+        }
+    }
+    paths
+}
+
 priv fn compile_native_units(
     opts: CompileOpts,
+    sources_text: Vec<str>,
     rich_units: Vec<redeye.emit.RichParsedUnit>,
     major: u16,
+    release: u32,
     cp_idx: redeye.classfile.ClasspathIndex,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+) -> NativeCompileOutcome needs { std.sys.Host } {
+    // Run real JLS semantic checking via `java_frontend` before emitting bytecode.
+    let frontend_units: Vec<(str, str)> = Vec.with_capacity(sources_text.len())
+    let ui: u64 = 0
+    while ui < opts.sources.len() && ui < sources_text.len() {
+        frontend_units.push((opts.sources[ui].clone(), sources_text[ui].clone()))
+        ui += 1
+    }
+    let jar_paths = collect_frontend_jar_paths(opts.classpath)
+    let jls_diags = redeye.ir.check_java_sources_with_jars(frontend_units, jar_paths, release)
+    let has_jls_err = false
+    for d in jls_diags {
+        if d.severity == java_frontend.SEV_ERROR {
+            std.sys.Stdio.eprintln(redeye.ir.format_javac_diag(d))
+            has_jls_err = true
+        }
+    }
+    if has_jls_err {
+        return NativeCompileOutcome.JlsError
+    }
+
     let header_classes: Vec<(str, Vec<u8>)> = []
     let need_header = opts.ijar_path is .Some(_)
 
@@ -538,7 +596,7 @@ priv fn compile_native_units(
 
     let all_classes = redeye.emit.emit_all_rich_units_with_cp(rich_units, major, cp_idx)
     if all_classes.len() == 0 {
-        return .Err("native emitter produced 0 class files")
+        return NativeCompileOutcome.Fallback("native emitter produced 0 class files")
     }
 
     // Write .class files to -d <outdir> (or "." if neither -d nor --output is given)
@@ -550,7 +608,9 @@ priv fn compile_native_units(
         }
         for pair in all_classes {
             let full_path = join_path(out_dir, pair.0)
-            write_file_ensuring_parent(full_path, pair.1)?
+            if write_file_ensuring_parent(full_path, pair.1) is .Err(msg) {
+                return NativeCompileOutcome.Fallback(msg)
+            }
         }
     }
 
@@ -562,7 +622,9 @@ priv fn compile_native_units(
             jb.add_entry(pair.0, pair.1)
         }
         let jar_bytes = jb.finish()
-        write_file_ensuring_parent(jar_path, jar_bytes)?
+        if write_file_ensuring_parent(jar_path, jar_bytes) is .Err(msg) {
+            return NativeCompileOutcome.Fallback(msg)
+        }
     }
 
     // Pack --ijar / --output_header <ijar> if requested
@@ -573,15 +635,19 @@ priv fn compile_native_units(
             jb.add_entry(pair.0, pair.1)
         }
         let ijar_bytes = jb.finish()
-        write_file_ensuring_parent(ijar_path, ijar_bytes)?
+        if write_file_ensuring_parent(ijar_path, ijar_bytes) is .Err(msg) {
+            return NativeCompileOutcome.Fallback(msg)
+        }
     }
 
-    write_jdeps_output(opts)?
+    if write_jdeps_output(opts) is .Err(msg) {
+        return NativeCompileOutcome.Fallback(msg)
+    }
 
     if opts.verbose {
         std.sys.Stdio.eprintln("[redeye] emitted ${all_classes.len()} class file(s)")
     }
-    .Ok(())
+    NativeCompileOutcome.Ok
 }
 
 fn collect_class_files(
@@ -857,12 +923,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
                 return compile_via_helper(opts, major, units, .Normal)
             }
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            match compile_native_units(opts, rich_units, major, cp_idx) {
-                .Ok(_) => {
+            match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
+                .Ok => {
                     emit_tier_trace(.Hottest)
                     0
                 }
-                .Err(msg) => {
+                .JlsError => {
+                    emit_tier_trace(.Hottest)
+                    1
+                }
+                .Fallback(msg) => {
                     if opts.verbose {
                         std.sys.Stdio.eprintln("[redeye] native emit failed ($msg); falling back to warm helper JVM")
                     }
@@ -889,12 +959,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
             // otherwise fall back seamlessly to the warm helper JVM.
             let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
             if !has_lombok_src && (check_native_eligibility(opts, sources_text, units, cp_idx) is .None) {
-                match compile_native_units(opts, rich_units, major, cp_idx) {
-                    .Ok(_) => {
+                match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
+                    .Ok => {
                         emit_tier_trace(.Hot)
                         return 0
                     }
-                    .Err(msg) => {
+                    .JlsError => {
+                        emit_tier_trace(.Hot)
+                        return 1
+                    }
+                    .Fallback(msg) => {
                         if opts.verbose {
                             std.sys.Stdio.eprintln("[redeye] Hot native emit failed ($msg); falling back to warm helper JVM")
                         }
