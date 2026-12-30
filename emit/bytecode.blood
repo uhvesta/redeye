@@ -3718,14 +3718,54 @@ struct EmittedField {
     desc_idx: u16,
 }
 
-fn body_starts_with_super_or_this(body: Vec<Stmt>) -> bool {
+fn body_starts_with_this(body: Vec<Stmt>) -> bool {
     if body.len() == 0 { return false }
     match body[0] {
         Stmt.ExprStmt(e, _) => match e {
-            Expr.Call(recv, name, _) => recv.len() == 0 && (name == "super" || name == "this"),
+            Expr.Call(recv, name, _) => recv.len() == 0 && name == "this",
             _ => false,
         },
         _ => false,
+    }
+}
+
+fn body_starts_with_super(body: Vec<Stmt>) -> bool {
+    if body.len() == 0 { return false }
+    match body[0] {
+        Stmt.ExprStmt(e, _) => match e {
+            Expr.Call(recv, name, _) => recv.len() == 0 && name == "super",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn body_starts_with_super_or_this(body: Vec<Stmt>) -> bool {
+    body_starts_with_super(body) || body_starts_with_this(body)
+}
+
+fn emit_instance_field_inits(
+    mut ce: CodeEmitter,
+    mut cp: ConstPool,
+    fields: Vec<FieldDecl>,
+    this_internal: str,
+    pkg: str,
+    imports: Vec<str>,
+    all_types: Vec<TypeEntry>,
+) {
+    for fi in 0..fields.len() {
+        let f = fields[fi]
+        if (f.modifiers & ACC_STATIC) == 0 && f.has_init {
+            let fdesc = type_to_desc_in(f.ty, pkg, imports, all_types)
+            ce.op(42, 1) // aload_0
+            let prev_target = ce.target_ty.clone()
+            ce.target_ty = f.ty.clone()
+            let init_d = ce.emit_expr(mut cp, f.init)
+            ce.target_ty = prev_target
+            let _ = ce.maybe_box(mut cp, init_d, fdesc)
+            let fref = cp.add_fieldref(this_internal, f.name, fdesc)
+            ce.op_u2(181, fref, if is_wide_desc(fdesc) { -3 } else { -2 }) // putfield
+        }
     }
 }
 
@@ -3949,8 +3989,12 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                     }
                 }
             }
+            emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
             ce.op(177, 0) // return
             attrs.push(ce.build_code_attribute(mut cp))
+            for ei in 0..ce.extra_types.len() {
+                collected_extras.push(ce.extra_types[ei].clone())
+            }
         }
         methods_out.push(EmittedMethod {
             access_flags: if is_enum { ACC_PRIVATE } else { ACC_PUBLIC },
@@ -4150,18 +4194,41 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                 ce.op(28, 1) // iload_2
                 let super_init = cp.add_methodref("java/lang/Enum", "<init>", "(Ljava/lang/String;I)V")
                 ce.op_u2(183, super_init, -3)
-            } else if !body_starts_with_super_or_this(c.body) {
+                if enclosing_internal != "" {
+                    ce.op(42, 1) // aload_0
+                    ce.op(43, 1) // aload_1 (__this0)
+                    let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
+                    ce.op_u2(181, tfref, -2) // putfield __this0
+                }
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                ce.emit_stmts(mut cp, c.body)
+            } else if body_starts_with_this(c.body) {
+                ce.emit_stmts(mut cp, c.body)
+            } else if body_starts_with_super(c.body) {
+                ce.emit_stmt(mut cp, c.body[0])
+                if enclosing_internal != "" {
+                    ce.op(42, 1) // aload_0
+                    ce.op(43, 1) // aload_1 (__this0)
+                    let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
+                    ce.op_u2(181, tfref, -2) // putfield __this0
+                }
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                for bi in 1..c.body.len() {
+                    ce.emit_stmt(mut cp, c.body[bi])
+                }
+            } else {
                 ce.op(42, 1)
                 let super_init = cp.add_methodref(super_internal, "<init>", "()V")
                 ce.op_u2(183, super_init, -1)
+                if enclosing_internal != "" {
+                    ce.op(42, 1) // aload_0
+                    ce.op(43, 1) // aload_1 (__this0)
+                    let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
+                    ce.op_u2(181, tfref, -2) // putfield __this0
+                }
+                emit_instance_field_inits(mut ce, mut cp, td.fields, this_internal, unit.package_name, unit.imports, all_types)
+                ce.emit_stmts(mut cp, c.body)
             }
-            if enclosing_internal != "" {
-                ce.op(42, 1) // aload_0
-                ce.op(43, 1) // aload_1 (__this0)
-                let tfref = cp.add_fieldref(this_internal, "__this0", "L${enclosing_internal};")
-                ce.op_u2(181, tfref, -2) // putfield __this0
-            }
-            ce.emit_stmts(mut cp, c.body)
             if is_record {
                 // Compact record constructor assigns all component fields at end
                 for ri in 0..td.record_components.len() {

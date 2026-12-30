@@ -54,6 +54,7 @@ DEFAULT_TARGETS: list[OssTarget] = [
     OssTarget(name="jackson-annotations", rel_src_dir="jackson-annotations/src/main/java", release="17"),
     OssTarget(name="FastCSV", rel_src_dir="FastCSV/lib/src/main/java", release="17"),
     OssTarget(name="commons-codec", rel_src_dir="commons-codec/src/main/java", release="17"),
+    OssTarget(name="guava-failureaccess", rel_src_dir="guava/futures/failureaccess/src", release="17"),
 ]
 
 
