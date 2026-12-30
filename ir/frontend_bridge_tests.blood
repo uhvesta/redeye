@@ -1,0 +1,176 @@
+/// Pure cached native tests for `ir/frontend_bridge.blood` (`java_frontend` integration).
+namespace redeye.ir
+
+test "frontend_bridge: valid Java 21 program passes with zero errors" {
+    let units: Vec<(str, str)> = [
+        (
+            "demo/Shape.java",
+            r#"package demo;
+
+public sealed interface Shape permits Circle, Rect {
+    double area();
+}
+"#,
+        ),
+        (
+            "demo/Circle.java",
+            r#"package demo;
+
+public record Circle(double radius) implements Shape {
+    @Override
+    public double area() {
+        return 3.14159 * radius * radius;
+    }
+}
+"#,
+        ),
+        (
+            "demo/Rect.java",
+            r#"package demo;
+
+public record Rect(double w, double h) implements Shape {
+    @Override
+    public double area() {
+        return w * h;
+    }
+}
+"#,
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+
+public class Main {
+    public static double describe(Shape s) {
+        return switch (s) {
+            case Circle c -> c.area();
+            case Rect r -> r.area();
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(describe(new Circle(2.0)));
+    }
+}
+"#,
+        ),
+    ]
+
+    let diags = check_java_sources(units, 21u32)
+    assert diags.len() == 0
+    assert !has_java_errors(diags)
+}
+
+test "frontend_bridge: type mismatch reports structured SEV_ERROR and javac format" {
+    let units: Vec<(str, str)> = [
+        (
+            "TypeMismatch.java",
+            r#"public class TypeMismatch {
+    public static void main(String[] args) {
+        int x = "hello";
+    }
+}
+"#,
+        ),
+    ]
+
+    let diags = check_java_sources(units, 21u32)
+    assert diags.len() >= 1
+    assert has_java_errors(diags)
+    let found = false
+    for d in diags {
+        if d.severity == java_frontend.SEV_ERROR && d.path == "TypeMismatch.java" && d.line == 3u32 {
+            let formatted = format_javac_diag(d)
+            assert formatted.starts_with("TypeMismatch.java:3: error: ")
+            found = true
+        }
+    }
+    assert found
+}
+
+test "frontend_bridge: blank final and unassigned local variable report SEV_ERROR" {
+    let units: Vec<(str, str)> = [
+        (
+            "FlowErr.java",
+            r#"public class FlowErr {
+    static int bad(boolean flag) {
+        final int x;
+        if (flag) {
+            x = 1;
+        }
+        return x;
+    }
+}
+"#,
+        ),
+    ]
+
+    let diags = check_java_sources(units, 21u32)
+    assert diags.len() >= 1
+    assert has_java_errors(diags)
+    let has_err = false
+    for d in diags {
+        if d.severity == java_frontend.SEV_ERROR && d.path == "FlowErr.java" {
+            has_err = true
+        }
+    }
+    assert has_err
+}
+
+test "frontend_bridge: unreported checked exception reports SEV_ERROR" {
+    let units: Vec<(str, str)> = [
+        (
+            "ThrowsErr.java",
+            r#"import java.io.IOException;
+
+public class ThrowsErr {
+    static void boom() {
+        throw new IOException("fail");
+    }
+}
+"#,
+        ),
+    ]
+
+    let diags = check_java_sources(units, 21u32)
+    assert diags.len() >= 1
+    assert has_java_errors(diags)
+    let has_err = false
+    for d in diags {
+        if d.severity == java_frontend.SEV_ERROR && d.path == "ThrowsErr.java" {
+            has_err = true
+        }
+    }
+    assert has_err
+}
+
+test "frontend_bridge: missing sealed switch case reports SEV_ERROR" {
+    let units: Vec<(str, str)> = [
+        (
+            "SealedErr.java",
+            r#"public class SealedErr {
+    sealed interface Expr permits Lit, Add {}
+    record Lit(int v) implements Expr {}
+    record Add(Expr a, Expr b) implements Expr {}
+
+    static int eval(Expr e) {
+        return switch (e) {
+            case Lit l -> l.v();
+        };
+    }
+}
+"#,
+        ),
+    ]
+
+    let diags = check_java_sources(units, 21u32)
+    assert diags.len() >= 1
+    assert has_java_errors(diags)
+    let has_err = false
+    for d in diags {
+        if d.severity == java_frontend.SEV_ERROR && d.path == "SealedErr.java" {
+            has_err = true
+        }
+    }
+    assert has_err
+}
