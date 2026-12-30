@@ -71,10 +71,20 @@ pub struct JarEntryMeta {
     pub local_header_offset: u32,
 }
 
+/// Lazy ZIP / `.jar` / `.jmod` / `ct.sym` archive index.
+/// Parses only the ZIP Central Directory upfront, inflating and decoding
+/// `.class` / `.sig` entries on demand when looked up.
+pub struct LazyJarIndex {
+    pub bytes: Vec<u8>,
+    pub zip_offset: u64,
+    pub entries: Map<str, JarEntryMeta>,
+}
+
 /// In-memory classpath index mapping internal class names (e.g. `"java/util/ArrayList"`)
-/// to decoded `ClassInfo` records.
+/// to decoded `ClassInfo` records, with optional lazy ZIP sources for on-demand loading.
 pub struct ClasspathIndex {
     pub classes: Map<str, ClassInfo>,
+    pub lazy_sources: Vec<LazyJarIndex>,
 }
 
 // ============================================================================
@@ -809,8 +819,37 @@ pub fn descriptor_arg_count(desc: str) -> u32 {
     count
 }
 
+pub fn LazyJarIndex.len(lazy: LazyJarIndex) -> u64 {
+    lazy.entries.len()
+}
+
+/// Inflates and parses a single class on demand from a `LazyJarIndex`. Pure.
+pub fn LazyJarIndex.lookup_class(lazy: LazyJarIndex, internal_name: str) -> Option<ClassInfo> {
+    let .Some(meta) = lazy.entries.get_cloned(internal_name) else { return .None }
+    if lazy.zip_offset > lazy.bytes.len() {
+        return .None
+    }
+    let zip = lazy.bytes[lazy.zip_offset..lazy.bytes.len()]
+    let .Some(cls_bytes) = read_jar_entry_bytes(zip, meta) else { return .None }
+    read_class(cls_bytes)
+}
+
 pub fn ClasspathIndex.new() -> ClasspathIndex {
-    ClasspathIndex { classes: Map.new() }
+    ClasspathIndex { classes: Map.new(), lazy_sources: [] }
+}
+
+/// Registers a lazy ZIP source (`.jar`, `.jmod`, or `ct.sym`) for on-demand class resolution.
+pub fn ClasspathIndex.add_lazy_source(mut idx: ClasspathIndex, move src: LazyJarIndex) {
+    idx.lazy_sources.push(move src)
+}
+
+priv fn lookup_lazy_class(idx: ClasspathIndex, internal_name: str) -> Option<ClassInfo> {
+    for src in idx.lazy_sources {
+        if src.lookup_class(internal_name) is .Some(ci) {
+            return .Some(ci)
+        }
+    }
+    .None
 }
 
 /// Parses a single `.class` binary and inserts it into the classpath index.
@@ -831,8 +870,39 @@ pub fn ClasspathIndex.index_jar_bytes(mut idx: ClasspathIndex, jar_bytes: [u8]) 
 }
 
 /// Looks up a class by its JVM internal name (e.g. `"java/util/ArrayList"`).
+/// Checks eagerly indexed classes first, then resolves on demand from lazy ZIP sources.
 pub fn ClasspathIndex.lookup_class(idx: ClasspathIndex, internal_name: str) -> Option<ClassInfo> {
-    idx.classes.get_cloned(internal_name)
+    if idx.classes.get_cloned(internal_name) is .Some(ci) {
+        return .Some(ci)
+    }
+    lookup_lazy_class(idx, internal_name)
+}
+
+priv fn collect_matching_methods(
+    cls: ClassInfo,
+    name: str,
+    arg_count: u32,
+    mut seen_descs: Set<str>,
+    mut out: Vec<MethodInfo>,
+    visited: Set<str>,
+    mut queue: Vec<str>,
+) {
+    for m in cls.methods {
+        if m.name == name && descriptor_arg_count(m.descriptor) == arg_count {
+            if !seen_descs.contains(m.descriptor) {
+                seen_descs.insert(m.descriptor.clone())
+                out.push(m.clone())
+            }
+        }
+    }
+    if cls.super_class != "" && !visited.contains(cls.super_class) {
+        queue.push(cls.super_class.clone())
+    }
+    for iface in cls.interfaces {
+        if iface != "" && !visited.contains(iface) {
+            queue.push(iface.clone())
+        }
+    }
 }
 
 /// Looks up all methods on `owner` (walking superclasses and interfaces) matching
@@ -854,25 +924,35 @@ pub fn ClasspathIndex.lookup_method(idx: ClasspathIndex, owner: str, name: str, 
         visited.insert(cur_name.clone())
 
         if idx.classes.get_view(cur_name) is .Some(cls) {
-            for m in cls.methods {
-                if m.name == name && descriptor_arg_count(m.descriptor) == arg_count {
-                    if !seen_descs.contains(m.descriptor) {
-                        seen_descs.insert(m.descriptor.clone())
-                        out.push(m.clone())
-                    }
-                }
-            }
-            if cls.super_class != "" && !visited.contains(cls.super_class) {
-                queue.push(cls.super_class.clone())
-            }
-            for iface in cls.interfaces {
-                if iface != "" && !visited.contains(iface) {
-                    queue.push(iface.clone())
-                }
-            }
+            collect_matching_methods(cls, name, arg_count, mut seen_descs, mut out, visited, mut queue)
+        } else if lookup_lazy_class(idx, cur_name) is .Some(cls) {
+            collect_matching_methods(cls, name, arg_count, mut seen_descs, mut out, visited, mut queue)
         }
     }
     out
+}
+
+priv fn find_field_or_enqueue(
+    cls: ClassInfo,
+    name: str,
+    visited: Set<str>,
+    mut queue: Vec<str>,
+) -> Option<FieldInfo> {
+    for f in cls.fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    // JVMS §5.4.3.2: check direct superinterfaces, then direct superclass.
+    for iface in cls.interfaces {
+        if iface != "" && !visited.contains(iface) {
+            queue.push(iface.clone())
+        }
+    }
+    if cls.super_class != "" && !visited.contains(cls.super_class) {
+        queue.push(cls.super_class.clone())
+    }
+    .None
 }
 
 /// Looks up a field by `name` on `owner`, walking interfaces and superclasses (JVMS §5.4.3.2).
@@ -890,19 +970,12 @@ pub fn ClasspathIndex.lookup_field(idx: ClasspathIndex, owner: str, name: str) -
         visited.insert(cur_name.clone())
 
         if idx.classes.get_view(cur_name) is .Some(cls) {
-            for f in cls.fields {
-                if f.name == name {
-                    return .Some(f.clone())
-                }
+            if find_field_or_enqueue(cls, name, visited, mut queue) is .Some(f) {
+                return .Some(f)
             }
-            // JVMS §5.4.3.2: check direct superinterfaces, then direct superclass.
-            for iface in cls.interfaces {
-                if iface != "" && !visited.contains(iface) {
-                    queue.push(iface.clone())
-                }
-            }
-            if cls.super_class != "" && !visited.contains(cls.super_class) {
-                queue.push(cls.super_class.clone())
+        } else if lookup_lazy_class(idx, cur_name) is .Some(cls) {
+            if find_field_or_enqueue(cls, name, visited, mut queue) is .Some(f) {
+                return .Some(f)
             }
         }
     }

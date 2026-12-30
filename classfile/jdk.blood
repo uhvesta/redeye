@@ -1,0 +1,364 @@
+namespace redeye.classfile
+
+/// `.jmod` 4-byte magic prefix: `'J', 'M', 0x01, 0x00` (JEP 261).
+pub const JMOD_MAGIC_0: u8 = 'J'
+pub const JMOD_MAGIC_1: u8 = 'M'
+pub const JMOD_VERSION_MAJOR: u8 = 0x01u8
+pub const JMOD_VERSION_MINOR: u8 = 0x00u8
+
+// ============================================================================
+// Pure `.jmod` binary parser
+// ============================================================================
+
+/// Returns true if `bytes` starts with the 4-byte `.jmod` magic header (`JM..`). Pure.
+priv fn has_jmod_header(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == JMOD_MAGIC_0 && bytes[1] == JMOD_MAGIC_1
+}
+
+/// Strips the 4-byte `JM\x01\x00` header from a `.jmod` archive if present,
+/// returning the underlying ZIP byte slice with 0-based ZIP offsets. Pure.
+pub fn jmod_zip_slice(bytes: [u8]) -> [u8] {
+    if has_jmod_header(bytes) {
+        bytes[4..bytes.len()]
+    } else {
+        bytes
+    }
+}
+
+/// Eagerly parses all `classes/**/*.class` entries in a `.jmod` archive into `idx`.
+/// Returns the number of classes indexed. Pure.
+pub fn index_jmod_bytes(mut idx: ClasspathIndex, jmod_bytes: [u8]) -> u32 {
+    let zip = jmod_zip_slice(jmod_bytes)
+    let entries = list_jar_entries(zip)
+    let count: u32 = 0u32
+    for entry in entries {
+        if entry.name.starts_with("classes/") && entry.name.ends_with(".class") {
+            if read_jar_entry_bytes(zip, entry) is .Some(cls_bytes) {
+                if read_class(cls_bytes) is .Some(ci) {
+                    let key = ci.this_class.clone()
+                    idx.classes.insert(key, ci)
+                    count += 1u32
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn ClasspathIndex.index_jmod_bytes(mut idx: ClasspathIndex, jmod_bytes: [u8]) -> u32 {
+    index_jmod_bytes(mut idx, jmod_bytes)
+}
+
+// ============================================================================
+// Pure `ct.sym` binary parser
+// ============================================================================
+
+/// Maps a Java feature release number to its `ct.sym` release code byte:
+/// `7`->`'7'`, `8`->`'8'`, `9`->`'9'`, `10`->`'A'`, `11`->`'B'`, `17`->`'H'`,
+/// `21`->`'L'`, `24`->`'O'`, `25`->`'P'`. Returns `0` for out-of-range releases. Pure.
+pub fn ct_sym_release_code(release: u32) -> u8 {
+    let ch_zero: u8 = '0'
+    let ch_a: u8 = 'A'
+    if release >= 1u32 && release <= 9u32 {
+        (ch_zero.to_u32() + release).to_u8()
+    } else if release >= 10u32 && release <= 35u32 {
+        (ch_a.to_u32() + (release - 10u32)).to_u8()
+    } else {
+        0u8
+    }
+}
+
+/// Checks if a `ct.sym` entry name (e.g. `"8BL/java/io/Closeable.sig"` or
+/// `"BCDEFG/java.base/java/io/Closeable.sig"`) has a first path segment containing `code`. Pure.
+priv fn ct_sym_matches_release(entry_name: str, code: u8) -> bool {
+    if code == 0u8 {
+        return false
+    }
+    let raw = std.bytes.of_str(entry_name)
+    for b in raw {
+        if b == '/' {
+            return false
+        }
+        if b == code {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the JVM internal class name from a `ct.sym` `.sig` entry path.
+/// Supports both `<release_codes>/<internal_name>.sig` (e.g. `"8BL/java/io/Closeable.sig"`)
+/// and `<release_codes>/<module>/<internal_name>.sig` (e.g. `"BCDEFG/java.base/java/util/ArrayList.sig"`).
+/// Pure.
+priv fn ct_sym_internal_name(entry_name: str) -> Option<str> {
+    if !entry_name.ends_with(".sig") {
+        return .None
+    }
+    let raw = std.bytes.of_str(entry_name)
+    if raw.len() <= 4 {
+        return .None
+    }
+    let end = raw.len() - 4 // strip ".sig"
+
+    // Find first '/' separating <release_codes> from the rest.
+    let first_slash: u64 = 0
+    let found_first = false
+    for i in 0..end {
+        if raw[i] == '/' {
+            first_slash = i
+            found_first = true
+            break
+        }
+    }
+    if !found_first || first_slash + 1 >= end {
+        return .None
+    }
+
+    let start = first_slash + 1
+
+    // Real JDK 9+ ct.sym paths include a JPMS module segment containing '.'
+    // (e.g. "java.base/java/util/ArrayList"), whereas JVM internal package
+    // segments never contain '.'. Strip the module segment if present.
+    let second_slash: u64 = 0
+    let found_second = false
+    let seg_has_dot = false
+    for i in start..end {
+        if raw[i] == '/' {
+            second_slash = i
+            found_second = true
+            break
+        }
+        if raw[i] == '.' {
+            seg_has_dot = true
+        }
+    }
+    let name_start = if found_second && seg_has_dot && second_slash + 1 < end {
+        second_slash + 1
+    } else {
+        start
+    }
+
+    .Some(std.text.from_utf8_lossy(raw[name_start..end]))
+}
+
+/// Selects matching `.sig` entries from a `ct.sym` Central Directory for `release`.
+/// If no `.sig` entry matches the release code char, falls back to all `.sig` entries. Pure.
+priv fn select_ct_sym_entries(entries: Vec<JarEntryMeta>, release: u32) -> Vec<JarEntryMeta> {
+    let code = ct_sym_release_code(release)
+    let matched: Vec<JarEntryMeta> = []
+    let all_sigs: Vec<JarEntryMeta> = []
+    for entry in entries {
+        if entry.name.ends_with(".sig") {
+            if ct_sym_matches_release(entry.name, code) {
+                matched.push(entry.clone())
+            }
+            all_sigs.push(entry.clone())
+        }
+    }
+    if matched.len() > 0 {
+        matched
+    } else {
+        all_sigs
+    }
+}
+
+/// Eagerly parses matching `.sig` entries from a `ct.sym` ZIP archive into `idx`.
+/// Matches `release` code char (`8`='8', `11`='B', `17`='H', `21`='L', `24`='O', `25`='P'),
+/// or if none match, indexes any `.sig` entry. Returns the number of classes indexed. Pure.
+pub fn index_ct_sym_bytes(mut idx: ClasspathIndex, ct_sym_bytes: [u8], release: u32 = 21u32) -> u32 {
+    let entries = list_jar_entries(ct_sym_bytes)
+    let selected = select_ct_sym_entries(entries, release)
+    let count: u32 = 0u32
+    for entry in selected {
+        if read_jar_entry_bytes(ct_sym_bytes, entry) is .Some(cls_bytes) {
+            if read_class(cls_bytes) is .Some(ci) {
+                let key = ci.this_class.clone()
+                idx.classes.insert(key, ci)
+                count += 1u32
+            }
+        }
+    }
+    count
+}
+
+pub fn ClasspathIndex.index_ct_sym_bytes(mut idx: ClasspathIndex, ct_sym_bytes: [u8], release: u32 = 21u32) -> u32 {
+    index_ct_sym_bytes(mut idx, ct_sym_bytes, release)
+}
+
+// ============================================================================
+// Fast lazy ZIP / `.jmod` / `ct.sym` Central Directory indexers (Pure)
+// ============================================================================
+
+/// Builds a `LazyJarIndex` from a standard `.jar` / `rt.jar` byte buffer.
+/// Parses only the ZIP Central Directory without inflating any `.class` files. Pure.
+pub fn LazyJarIndex.from_jar_bytes(move jar_bytes: Vec<u8>) -> LazyJarIndex {
+    let entries_list = list_jar_entries(jar_bytes)
+    let map: Map<str, JarEntryMeta> = Map.new()
+    for entry in entries_list {
+        if entry.name.ends_with(".class") {
+            let raw = std.bytes.of_str(entry.name)
+            if raw.len() > 6 {
+                let internal = std.text.from_utf8_lossy(raw[0..raw.len() - 6])
+                map.insert(internal, entry.clone())
+            }
+        }
+    }
+    LazyJarIndex {
+        bytes: move jar_bytes,
+        zip_offset: 0,
+        entries: map,
+    }
+}
+
+/// Builds a `LazyJarIndex` from a `.jmod` byte buffer (zero-copy over the 4-byte `JM` header).
+/// Parses only the ZIP Central Directory without inflating any `.class` files. Pure.
+pub fn LazyJarIndex.from_jmod_bytes(move jmod_bytes: Vec<u8>) -> LazyJarIndex {
+    let offset: u64 = if has_jmod_header(jmod_bytes) { 4 } else { 0 }
+    let zip = jmod_bytes[offset..jmod_bytes.len()]
+    let entries_list = list_jar_entries(zip)
+    let map: Map<str, JarEntryMeta> = Map.new()
+    for entry in entries_list {
+        if entry.name.starts_with("classes/") && entry.name.ends_with(".class") {
+            let raw = std.bytes.of_str(entry.name)
+            // "classes/" is 8 bytes, ".class" is 6 bytes.
+            if raw.len() > 14 {
+                let internal = std.text.from_utf8_lossy(raw[8..raw.len() - 6])
+                map.insert(internal, entry.clone())
+            }
+        }
+    }
+    LazyJarIndex {
+        bytes: move jmod_bytes,
+        zip_offset: offset,
+        entries: map,
+    }
+}
+
+/// Builds a `LazyJarIndex` from a `ct.sym` byte buffer for `release`.
+/// Parses only the ZIP Central Directory without inflating any `.sig` files. Pure.
+pub fn LazyJarIndex.from_ct_sym_bytes(move ct_sym_bytes: Vec<u8>, release: u32 = 21u32) -> LazyJarIndex {
+    let entries_list = list_jar_entries(ct_sym_bytes)
+    let selected = select_ct_sym_entries(entries_list, release)
+    let map: Map<str, JarEntryMeta> = Map.new()
+    for entry in selected {
+        if ct_sym_internal_name(entry.name) is .Some(internal) {
+            map.insert(internal, entry.clone())
+        }
+    }
+    LazyJarIndex {
+        bytes: move ct_sym_bytes,
+        zip_offset: 0,
+        entries: map,
+    }
+}
+
+/// Lazily indexes a `.jar` / `rt.jar` into `idx` (Central Directory only; inflates on demand).
+/// Returns the number of `.class` entries registered. Pure.
+pub fn ClasspathIndex.index_jar_lazy(mut idx: ClasspathIndex, move jar_bytes: Vec<u8>) -> u32 {
+    let lazy = LazyJarIndex.from_jar_bytes(move jar_bytes)
+    let n = lazy.len().to_u32()
+    if n > 0u32 {
+        idx.add_lazy_source(move lazy)
+    }
+    n
+}
+
+/// Lazily indexes a `.jmod` into `idx` (Central Directory only; inflates on demand).
+/// Returns the number of `classes/**/*.class` entries registered. Pure.
+pub fn ClasspathIndex.index_jmod_lazy(mut idx: ClasspathIndex, move jmod_bytes: Vec<u8>) -> u32 {
+    let lazy = LazyJarIndex.from_jmod_bytes(move jmod_bytes)
+    let n = lazy.len().to_u32()
+    if n > 0u32 {
+        idx.add_lazy_source(move lazy)
+    }
+    n
+}
+
+/// Lazily indexes a `ct.sym` archive into `idx` (Central Directory only; inflates on demand).
+/// Returns the number of matching `.sig` entries registered. Pure.
+pub fn ClasspathIndex.index_ct_sym_lazy(mut idx: ClasspathIndex, move ct_sym_bytes: Vec<u8>, release: u32 = 21u32) -> u32 {
+    let lazy = LazyJarIndex.from_ct_sym_bytes(move ct_sym_bytes, release)
+    let n = lazy.len().to_u32()
+    if n > 0u32 {
+        idx.add_lazy_source(move lazy)
+    }
+    n
+}
+
+// ============================================================================
+// Filesystem JDK classpath loader (fast lazy on-demand indexing)
+// ============================================================================
+
+priv fn strip_trailing_slash(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 1 && raw[end - 1] == '/' {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// Loads the JDK standard library classpath from `java_home` using fast lazy
+/// Central Directory indexing (no upfront `.class` inflation):
+/// 1. `<java_home>/jmods/{java.base,java.logging,java.xml,java.sql}.jmod`
+/// 2. Else `<java_home>/lib/ct.sym` (matching `release`, default 21)
+/// 3. Else `<java_home>/jre/lib/rt.jar` (or `<java_home>/lib/rt.jar`)
+pub fn load_jdk_classpath(java_home: str, release: u32 = 21u32) -> ClasspathIndex needs { std.sys.Fs } {
+    let idx = ClasspathIndex.new()
+    if java_home == "" {
+        return idx
+    }
+    let root = strip_trailing_slash(java_home)
+
+    // 1. Try JDK 9+ .jmod archives
+    let jmod_names: Vec<str> = [
+        "java.base.jmod",
+        "java.logging.jmod",
+        "java.xml.jmod",
+        "java.sql.jmod",
+    ]
+    let loaded_jmods: u32 = 0u32
+    for name in jmod_names {
+        let path = "$root/jmods/$name"
+        if std.sys.Fs.exists(path) ?? false {
+            let maybe_bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            if maybe_bytes is .Some(bytes) {
+                loaded_jmods += idx.index_jmod_lazy(move bytes)
+            }
+        }
+    }
+    if loaded_jmods > 0u32 {
+        return idx
+    }
+
+    // 2. Fallback: <java_home>/lib/ct.sym
+    let ct_sym_path = "$root/lib/ct.sym"
+    if std.sys.Fs.exists(ct_sym_path) ?? false {
+        let maybe_bytes: Option<Vec<u8>> = try std.sys.Fs.read(ct_sym_path)
+        if maybe_bytes is .Some(bytes) {
+            let n = idx.index_ct_sym_lazy(move bytes, release)
+            if n > 0u32 {
+                return idx
+            }
+        }
+    }
+
+    // 3. Fallback: JDK 8 rt.jar
+    let rt_candidates: Vec<str> = [
+        "$root/jre/lib/rt.jar",
+        "$root/lib/rt.jar",
+    ]
+    for rt_path in rt_candidates {
+        if std.sys.Fs.exists(rt_path) ?? false {
+            let maybe_bytes: Option<Vec<u8>> = try std.sys.Fs.read(rt_path)
+            if maybe_bytes is .Some(bytes) {
+                let n = idx.index_jar_lazy(move bytes)
+                if n > 0u32 {
+                    return idx
+                }
+            }
+        }
+    }
+
+    idx
+}

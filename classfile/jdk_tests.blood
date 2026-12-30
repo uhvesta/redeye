@@ -1,0 +1,317 @@
+namespace redeye.classfile
+
+/// Helper: prepends the 4-byte `JM\x01\x00` `.jmod` magic header to a ZIP archive.
+priv fn wrap_as_jmod(zip_bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + zip_bytes.len())
+    out.push(JMOD_MAGIC_0)
+    out.push(JMOD_MAGIC_1)
+    out.push(JMOD_VERSION_MAJOR)
+    out.push(JMOD_VERSION_MINOR)
+    put_bytes(mut out, zip_bytes)
+    out
+}
+
+/// Builds synthetic `java/util/List` and `java/util/ArrayList` classfiles for testing.
+priv fn build_synthetic_jmod() -> Vec<u8> {
+    // interface java/util/List
+    let list_cls = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        "java/util/List",
+        "java/lang/Object",
+    )
+    list_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "size",
+        descriptor: "()I",
+        code: .None,
+        attributes: [],
+    })
+    list_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "get",
+        descriptor: "(I)Ljava/lang/Object;",
+        code: .None,
+        attributes: [],
+    })
+
+    // class java/util/ArrayList implements java/util/List
+    let arr_cls = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_SUPER,
+        "java/util/ArrayList",
+        "java/lang/Object",
+    )
+    arr_cls.interfaces.push("java/util/List")
+    let def_cap_cp = arr_cls.cp.integer(10)
+    arr_cls.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "DEFAULT_CAPACITY",
+        descriptor: "I",
+        attributes: [.ConstantValue(def_cap_cp)],
+    })
+    arr_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "<init>",
+        descriptor: "()V",
+        code: .None,
+        attributes: [],
+    })
+    arr_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "add",
+        descriptor: "(Ljava/lang/Object;)Z",
+        code: .None,
+        attributes: [],
+    })
+    arr_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "size",
+        descriptor: "()I",
+        code: .None,
+        attributes: [],
+    })
+
+    let jb = JarBuilder.new()
+    jb.add_entry("classes/java/util/List.class", emit_class(mut list_cls))
+    jb.add_entry("classes/java/util/ArrayList.class", emit_class(mut arr_cls))
+    jb.add_entry("legal/java.base/LICENSE", std.bytes.of_str("GPLv2+CPE"))
+    wrap_as_jmod(jb.finish())
+}
+
+/// Builds a synthetic `ct.sym` ZIP archive with `8BL/java/io/Closeable.sig`
+/// and `L/java/lang/Record.sig` (plus a JDK 9+ module-prefixed entry).
+priv fn build_synthetic_ct_sym() -> Vec<u8> {
+    // interface java/io/Closeable (available in Java 8, 11, 21)
+    let closeable = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        "java/io/Closeable",
+        "java/lang/Object",
+    )
+    let io_exc_cp = closeable.cp.class_info("java/io/IOException")
+    closeable.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "close",
+        descriptor: "()V",
+        code: .None,
+        attributes: [.Exceptions([io_exc_cp])],
+    })
+
+    // abstract class java/lang/Record (Java 16+ / 21 'L')
+    let record_cls = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT,
+        "java/lang/Record",
+        "java/lang/Object",
+    )
+    let marker_cp = record_cls.cp.string_info("RECORD")
+    record_cls.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "KIND",
+        descriptor: "Ljava/lang/String;",
+        attributes: [.ConstantValue(marker_cp)],
+    })
+    record_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "equals",
+        descriptor: "(Ljava/lang/Object;)Z",
+        code: .None,
+        attributes: [],
+    })
+    record_cls.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "hashCode",
+        descriptor: "()I",
+        code: .None,
+        attributes: [],
+    })
+
+    // Also include a real-JDK-style module-prefixed entry: 8BL/java.base/java/lang/AutoCloseable.sig
+    let auto_closeable = ClassModel.new(
+        JAVA_21,
+        ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        "java/lang/AutoCloseable",
+        "java/lang/Object",
+    )
+    auto_closeable.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+        name: "close",
+        descriptor: "()V",
+        code: .None,
+        attributes: [],
+    })
+
+    let jb = JarBuilder.new()
+    jb.add_entry("8BL/java/io/Closeable.sig", emit_class(mut closeable))
+    jb.add_entry("L/java/lang/Record.sig", emit_class(mut record_cls))
+    jb.add_entry("8BL/java.base/java/lang/AutoCloseable.sig", emit_class(mut auto_closeable))
+    jb.finish()
+}
+
+test "jmod_zip_slice strips 4-byte JM header and leaves plain ZIP untouched" {
+    let jb = JarBuilder.new()
+    jb.add_entry("hello.txt", std.bytes.of_str("world"))
+    let plain_zip = jb.finish()
+    let jmod = wrap_as_jmod(plain_zip.clone())
+
+    let stripped = jmod_zip_slice(jmod)
+    assert stripped.len() == plain_zip.len()
+    assert stripped[0] == 'P' && stripped[1] == 'K'
+
+    let unchanged = jmod_zip_slice(plain_zip)
+    assert unchanged.len() == plain_zip.len()
+    assert unchanged[0] == 'P' && unchanged[1] == 'K'
+}
+
+test "index_jmod_bytes eagerly parses JM+ZIP classes and resolves lookups" {
+    let jmod = build_synthetic_jmod()
+    let idx = ClasspathIndex.new()
+    let count = index_jmod_bytes(mut idx, jmod)
+    assert count == 2u32
+
+    // Lookup List and ArrayList
+    let .Some(list_ci) = lookup_class(idx, "java/util/List") else {
+        assert false
+        return
+    }
+    assert (list_ci.access_flags & ACC_INTERFACE) != 0u16
+
+    let .Some(arr_ci) = lookup_class(idx, "java/util/ArrayList") else {
+        assert false
+        return
+    }
+    assert arr_ci.interfaces.len() == 1
+    assert arr_ci.interfaces[0] == "java/util/List"
+
+    // Direct method on ArrayList
+    let add_ms = lookup_method(idx, "java/util/ArrayList", "add", 1u32)
+    assert add_ms.len() == 1
+    assert add_ms[0].descriptor == "(Ljava/lang/Object;)Z"
+
+    // Inherited interface method get(I) from java/util/List
+    let get_ms = lookup_method(idx, "java/util/ArrayList", "get", 1u32)
+    assert get_ms.len() == 1
+    assert get_ms[0].descriptor == "(I)Ljava/lang/Object;"
+
+    // Overridden method size() deduplicated to 1 result
+    let size_ms = lookup_method(idx, "java/util/ArrayList", "size", 0u32)
+    assert size_ms.len() == 1
+    assert size_ms[0].descriptor == "()I"
+
+    // Field lookup
+    assert lookup_field(idx, "java/util/ArrayList", "DEFAULT_CAPACITY") is .Some(f)
+        && f.descriptor == "I"
+        && f.constant_value is .Some(.Int(10))
+    assert lookup_field(idx, "java/util/ArrayList", "NON_EXISTENT") is .None
+}
+
+test "index_ct_sym_bytes filters by release code and falls back when unmatched" {
+    assert ct_sym_release_code(8u32) == '8'
+    assert ct_sym_release_code(11u32) == 'B'
+    assert ct_sym_release_code(17u32) == 'H'
+    assert ct_sym_release_code(21u32) == 'L'
+    assert ct_sym_release_code(24u32) == 'O'
+    assert ct_sym_release_code(25u32) == 'P'
+
+    let ct_sym = build_synthetic_ct_sym()
+
+    // Release 21 ('L') matches Closeable, Record, and AutoCloseable
+    let idx21 = ClasspathIndex.new()
+    let n21 = index_ct_sym_bytes(mut idx21, ct_sym, 21u32)
+    assert n21 == 3u32
+    assert lookup_class(idx21, "java/io/Closeable") is .Some(_)
+    assert lookup_class(idx21, "java/lang/Record") is .Some(_)
+    assert lookup_class(idx21, "java/lang/AutoCloseable") is .Some(_)
+
+    let close_ms = lookup_method(idx21, "java/io/Closeable", "close", 0u32)
+    assert close_ms.len() == 1
+    assert close_ms[0].exceptions.len() == 1
+    assert close_ms[0].exceptions[0] == "java/io/IOException"
+
+    assert lookup_field(idx21, "java/lang/Record", "KIND") is .Some(rf)
+        && rf.constant_value is .Some(.String(sv)) && sv == "RECORD"
+
+    // Release 8 ('8') matches Closeable & AutoCloseable, NOT Record (only in 'L')
+    let idx8 = ClasspathIndex.new()
+    let n8 = index_ct_sym_bytes(mut idx8, ct_sym, 8u32)
+    assert n8 == 2u32
+    assert lookup_class(idx8, "java/io/Closeable") is .Some(_)
+    assert lookup_class(idx8, "java/lang/AutoCloseable") is .Some(_)
+    assert lookup_class(idx8, "java/lang/Record") is .None
+
+    // Release 25 ('P') has no matching entries -> falls back to all .sig entries
+    let idx25 = ClasspathIndex.new()
+    let n25 = index_ct_sym_bytes(mut idx25, ct_sym, 25u32)
+    assert n25 == 3u32
+    assert lookup_class(idx25, "java/io/Closeable") is .Some(_)
+    assert lookup_class(idx25, "java/lang/Record") is .Some(_)
+}
+
+test "LazyJarIndex resolves jmod and ct.sym classes, methods, and fields on demand" {
+    let jmod = build_synthetic_jmod()
+    let ct_sym = build_synthetic_ct_sym()
+
+    let idx = ClasspathIndex.new()
+    let jmod_n = idx.index_jmod_lazy(move jmod)
+    let ctsym_n = idx.index_ct_sym_lazy(move ct_sym, 21u32)
+    assert jmod_n == 2u32
+    assert ctsym_n == 3u32
+    // Confirm nothing was eagerly parsed into idx.classes
+    assert idx.classes.len() == 0
+
+    // On-demand class, inherited method, and field lookups work transparently
+    assert lookup_class(idx, "java/util/List") is .Some(_)
+    assert lookup_class(idx, "java/util/ArrayList") is .Some(_)
+    assert lookup_class(idx, "java/io/Closeable") is .Some(_)
+    assert lookup_class(idx, "java/lang/Record") is .Some(_)
+    assert lookup_class(idx, "java/lang/AutoCloseable") is .Some(_)
+    assert lookup_class(idx, "java/lang/DoesNotExist") is .None
+
+    let get_ms = lookup_method(idx, "java/util/ArrayList", "get", 1u32)
+    assert get_ms.len() == 1
+    assert get_ms[0].descriptor == "(I)Ljava/lang/Object;"
+
+    let eq_ms = lookup_method(idx, "java/lang/Record", "equals", 1u32)
+    assert eq_ms.len() == 1
+    assert eq_ms[0].descriptor == "(Ljava/lang/Object;)Z"
+
+    assert lookup_field(idx, "java/util/ArrayList", "DEFAULT_CAPACITY") is .Some(f)
+        && f.constant_value is .Some(.Int(10))
+    assert lookup_field(idx, "java/lang/Record", "KIND") is .Some(rf)
+        && rf.constant_value is .Some(.String(sv)) && sv == "RECORD"
+}
+
+test "index_ct_sym_bytes default release is 21 and index_jar_lazy supports rt.jar + mixed inheritance" {
+    // 1. Verify default release = 21 ('L') when omitted
+    let ct_sym = build_synthetic_ct_sym()
+    let idx_default = ClasspathIndex.new()
+    let n = index_ct_sym_bytes(mut idx_default, ct_sym)
+    assert n == 3u32
+    assert lookup_class(idx_default, "java/lang/Record") is .Some(_)
+
+    // 2. Verify rt.jar lazy loading + inheritance across eager subclass & lazy superclass
+    let obj = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "java/lang/Object", "")
+    obj.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "toString",
+        descriptor: "()Ljava/lang/String;",
+        code: .None,
+        attributes: [],
+    })
+    let jb = JarBuilder.new()
+    jb.add_entry("java/lang/Object.class", emit_class(mut obj))
+    let rt_jar = jb.finish()
+
+    let sub = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "com/example/MyItem", "java/lang/Object")
+    let idx = ClasspathIndex.new()
+    idx.index_class_bytes(emit_class(mut sub))
+    let rt_n = idx.index_jar_lazy(move rt_jar)
+    assert rt_n == 1u32
+    assert idx.classes.len() == 1
+
+    // Inherited toString() resolved from lazy rt.jar superclass
+    let ts = lookup_method(idx, "com/example/MyItem", "toString", 0u32)
+    assert ts.len() == 1
+    assert ts[0].descriptor == "()Ljava/lang/String;"
+}
