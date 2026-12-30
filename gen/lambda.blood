@@ -18,7 +18,10 @@ fn Gen.find_lambdas(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
         if c.k == langserve.J_METHOD { if c.f & langserve.JF_CTOR == 0u8 { from = q.w.x.name(declared(q, cx, c.t)).clone() } }
         else if c.k == langserve.J_ECONST || c.k == langserve.J_INIT && c.f & langserve.JF_STATIC != 0u8 { from = "static" }
         else if c.k == langserve.J_FIELDS { if g.c.kind == langserve.K_INTERFACE || written_mods(cx, c.a, a.c.tree.node(a.c.tree.kid(c, 0)).a) & 0x0008u16 != 0u16 { from = "static" } }
-        g.lambdas_in(mut q, cx, mut a, k, from, mut counts)
+        if c.k == langserve.J_FIELDS {
+            for v in kids(a, c) { let vn = a.c.tree.node(v); if vn.n > 0u32 && vn.k != langserve.J_TYPE { g.ref_name = q.w.x.name(declared(q, cx, vn.t)).clone(); g.lambdas_in(mut q, cx, mut a, v, from, mut counts) } }
+            g.ref_name = ""
+        } else { g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
         if !g.why.is_empty() { return }
     }
 }
@@ -30,12 +33,16 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if !g.why.is_empty() { return }
     let at = g.lams.len()
     if made {
-        let c = counts.lookup(from) ?? 0u32
-        counts.insert(from.clone(), c + 1u32)
-        g.lams.push(Lam { node: id, name: "lambda$$$from$$$c", bare: true, caps: [], d: "" })
+        let of = if n.k == langserve.J_MREF && !g.ref_name.is_empty() { g.ref_name.clone() } else { from.clone() }
+        let c = counts.lookup(of) ?? 0u32
+        counts.insert(of.clone(), c + 1u32)
+        g.lams.push(Lam { node: id, name: "lambda$$$of$$$c", bare: true, caps: [], d: "" })
         g.lam_at.insert(id, at.to_u32())
     }
+    let was = g.ref_name.clone()
+    if made { g.ref_name = "" }
     for k in kids(a, n) { g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
+    g.ref_name = was
     if !made || !g.why.is_empty() { return }
     let caps: Vec<u32> = []
     if n.k == langserve.J_LAMBDA {
@@ -93,6 +100,7 @@ fn Gen.needs_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
             }
         }
     }
+    if r.k == langserve.JR_UNBOUND && r.site.k == langserve.TY_VAR { let seen = seen_as(mut q, r.site, r.r); if seen.k != langserve.TY_VAR { return true } }
     clone || r.spread || r.k == langserve.JR_ARRAY || r.k == langserve.JR_SUPER || r.k == langserve.JR_CTOR && (g.inner(q, r.site.r) || g.spot_of(r.site.r) != 0u8)
 }
 
@@ -224,6 +232,8 @@ fn Gen.mref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let t = g.type_of(mut q, cx, mut a, e)
         g.expr(mut q, cx, mut a, e, t)
         if !g.why.is_empty() { return langserve.JT_VOID }
+        let seen = seen_as(mut q, r.site, r.r)
+        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR { t = erased(mut q, seen); g.cast_to(mut q, t); r.site = seen }
         g.check_null(a, e)
         carried = desc(mut q, t)
     }
@@ -351,7 +361,14 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.m.emit(redeye.classfile.OP_DUP)
         if g.inner(q, r.site.r) { let ht = q.jt.inst(holder(q, r.site.r), 0, 0); if !g.outer_this(mut q, cx, n, ht) { return } }
     } else if r.k == langserve.JR_SUPER { g.m.load(0u32) }
-    else if r.k == langserve.JR_UNBOUND || r.k == langserve.JR_BOUND { g.m.load(slot); slot += 1u32; g.coerce(mut q, cx, n, from[0], st); i = 1 }
+    else if r.k == langserve.JR_UNBOUND || r.k == langserve.JR_BOUND { 
+        g.m.load(slot)
+        slot += 1u32
+        g.coerce(mut q, cx, n, from[0], st)
+        i = 1
+        let seen = seen_as(mut q, r.site, r.r)
+        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR { st = erased(mut q, seen); g.cast_to(mut q, st); r.site = seen }
+    }
     let fixed = if r.spread { r.params.len() - 1 } else { r.params.len() }
     for j in 0..fixed {
         let t = erased(mut q, r.params[j])
