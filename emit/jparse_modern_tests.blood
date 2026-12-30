@@ -1,0 +1,549 @@
+namespace redeye.emit
+
+// ============================================================================
+// Pure Native Tests for Java 8-25 Parser Extensions (jparse.blood)
+// ============================================================================
+
+test "jparse_switch_expr_type_and_record_patterns_with_guards" {
+    let src = "class Patterns {\n  static int eval(Object obj) {\n    return switch (obj) {\n      case String s when s.length() > 3 -> s.length();\n      case String s -> 0;\n      case Point(int x, int y) -> x + y;\n      case Box(Point(var x, var y)) when x > 0 -> {\n        int sum = x + y;\n        yield sum * 2;\n      }\n      case null -> -1;\n      case null, default -> -2;\n    };\n  }\n}\n"
+    let unit = parse_java(src)
+    assert(unit.types.len() == 1)
+    let m = unit.types[0].methods[0]
+    assert(m.name == "eval")
+    assert(m.body.len() == 1)
+
+    let sw_expr = match m.body[0] {
+        Stmt.Return(has_e, e, _) => {
+            assert(has_e)
+            e
+        },
+        _ => {
+            assert(false)
+            Expr.NoneExpr
+        },
+    }
+
+    match sw_expr {
+        Expr.SwitchExpr(scruts, arms) => {
+            assert(scruts.len() == 1)
+            assert(arms.len() == 6)
+
+            // Arm 0: case String s when s.length() > 3 -> s.length();
+            assert(!arms[0].is_default)
+            assert(arms[0].has_guard)
+            assert(!arms[0].is_block)
+            assert(arms[0].patterns.len() == 1)
+            match arms[0].patterns[0] {
+                SwitchPattern.TypePattern(ty, vn) => {
+                    assert(ty == "String")
+                    assert(vn == "s")
+                },
+                _ => assert(false),
+            }
+
+            // Arm 1: case String s -> 0;
+            assert(!arms[1].has_guard)
+            assert(arms[1].patterns.len() == 1)
+            match arms[1].patterns[0] {
+                SwitchPattern.TypePattern(ty, vn) => {
+                    assert(ty == "String")
+                    assert(vn == "s")
+                },
+                _ => assert(false),
+            }
+
+            // Arm 2: case Point(int x, int y) -> x + y;
+            assert(!arms[2].has_guard)
+            assert(arms[2].patterns.len() == 1)
+            match arms[2].patterns[0] {
+                SwitchPattern.RecordPattern(rty, subs) => {
+                    assert(rty == "Point")
+                    assert(subs.len() == 2)
+                    match subs[0] {
+                        SwitchPattern.TypePattern(t0, n0) => { assert(t0 == "int"); assert(n0 == "x") },
+                        _ => assert(false),
+                    }
+                    match subs[1] {
+                        SwitchPattern.TypePattern(t1, n1) => { assert(t1 == "int"); assert(n1 == "y") },
+                        _ => assert(false),
+                    }
+                },
+                _ => assert(false),
+            }
+
+            // Arm 3: case Box(Point(var x, var y)) when x > 0 -> { int sum = x + y; yield sum * 2; }
+            assert(arms[3].has_guard)
+            assert(arms[3].is_block)
+            assert(arms[3].body.len() == 2)
+            assert(is_yield_stmt(arms[3].body[1]))
+            match yield_stmt_expr(arms[3].body[1]) {
+                Expr.Binary(op, parts) => {
+                    assert(op == "*")
+                    assert(parts.len() == 2)
+                },
+                _ => assert(false),
+            }
+            match arms[3].patterns[0] {
+                SwitchPattern.RecordPattern(outer_ty, outer_subs) => {
+                    assert(outer_ty == "Box")
+                    assert(outer_subs.len() == 1)
+                    match outer_subs[0] {
+                        SwitchPattern.RecordPattern(inner_ty, inner_subs) => {
+                            assert(inner_ty == "Point")
+                            assert(inner_subs.len() == 2)
+                            match inner_subs[0] {
+                                SwitchPattern.TypePattern(t0, n0) => { assert(t0 == "var"); assert(n0 == "x") },
+                                _ => assert(false),
+                            }
+                            match inner_subs[1] {
+                                SwitchPattern.TypePattern(t1, n1) => { assert(t1 == "var"); assert(n1 == "y") },
+                                _ => assert(false),
+                            }
+                        },
+                        _ => assert(false),
+                    }
+                },
+                _ => assert(false),
+            }
+
+            // Arm 4: case null -> -1;
+            assert(!arms[4].is_default)
+            assert(arms[4].patterns.len() == 1)
+            match arms[4].patterns[0] {
+                SwitchPattern.NullPattern => {},
+                _ => assert(false),
+            }
+
+            // Arm 5: case null, default -> -2;
+            assert(arms[5].is_default)
+            assert(arms[5].patterns.len() == 2)
+            match arms[5].patterns[0] {
+                SwitchPattern.NullPattern => {},
+                _ => assert(false),
+            }
+            match arms[5].patterns[1] {
+                SwitchPattern.DefaultPattern => {},
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+}
+
+test "jparse_switch_stmt_patterns_and_colon_yield" {
+    let src = "class SwStmt {\n  static void run(Object o) {\n    switch (o) {\n      case String s when s.length() > 0 -> System.out.println(s);\n      case Point(int x, int y) -> { int z = x + y; }\n      case null, default -> System.out.println(\"other\");\n    }\n  }\n  static int colonYield(int k) {\n    int yield = 10;\n    yield += 1;\n    return switch (k) {\n      case 1: yield yield;\n      default: yield 0;\n    };\n  }\n}\n"
+    let unit = parse_java(src)
+    assert(unit.types.len() == 1)
+    assert(unit.types[0].methods.len() == 2)
+
+    let m0 = unit.types[0].methods[0]
+    match m0.body[0] {
+        Stmt.Switch(_, cases, _) => {
+            assert(cases.len() == 3)
+            assert(cases[0].is_arrow)
+            assert(cases[0].has_guard)
+            assert(cases[0].patterns.len() == 1)
+            assert(cases[1].is_arrow)
+            assert(cases[1].patterns.len() == 1)
+            assert(cases[2].is_arrow)
+            assert(cases[2].is_default)
+            assert(cases[2].patterns.len() == 2)
+        },
+        _ => assert(false),
+    }
+
+    let m1 = unit.types[0].methods[1]
+    assert(m1.body.len() == 3)
+    // `int yield = 10;` is LocalVar, `yield += 1;` is Assign (NOT YieldExpr!)
+    assert(!is_yield_stmt(m1.body[1]))
+    match m1.body[2] {
+        Stmt.Return(true, Expr.SwitchExpr(_, arms), _) => {
+            assert(arms.len() == 2)
+            assert(arms[0].is_block)
+            assert(arms[0].body.len() == 1)
+            assert(is_yield_stmt(arms[0].body[0]))
+            match yield_stmt_expr(arms[0].body[0]) {
+                Expr.Ident(n) => assert(n == "yield"),
+                _ => assert(false),
+            }
+            assert(arms[1].is_default)
+            assert(arms[1].is_block)
+            assert(is_yield_stmt(arms[1].body[0]))
+        },
+        _ => assert(false),
+    }
+}
+
+test "jparse_class_literals_all_forms" {
+    let src = "class ClassLits {\n  void test() {\n    Object c1 = String.class;\n    Object c2 = int.class;\n    Object c3 = void.class;\n    Object c4 = java.util.List.class;\n    Object c5 = String[].class;\n    Object c6 = int[][].class;\n    String nm = String.class.getName();\n  }\n}\n"
+    let unit = parse_java(src)
+    let stmts = unit.types[0].methods[0].body
+    assert(stmts.len() == 7)
+
+    let expected: Vec<str> = Vec.new()
+    expected.push("String")
+    expected.push("int")
+    expected.push("void")
+    expected.push("java.util.List")
+    expected.push("String[]")
+    expected.push("int[][]")
+
+    for i in 0..expected.len() {
+        match stmts[i] {
+            Stmt.LocalVar(_, _, true, Expr.ClassLit(ty), _) => {
+                assert(ty == expected[i])
+            },
+            _ => assert(false),
+        }
+    }
+
+    // Chained call on class literal: String.class.getName()
+    match stmts[6] {
+        Stmt.LocalVar(_, _, true, Expr.Call(recv, mname, args), _) => {
+            assert(mname == "getName")
+            assert(args.len() == 0)
+            assert(recv.len() == 1)
+            match recv[0] {
+                Expr.ClassLit(ty) => assert(ty == "String"),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+}
+
+test "jparse_qualified_this_super_new_multidim_and_compound_assign" {
+    let src = "class Outer {\n  int x;\n  class Inner {\n    int f(Outer outer, int n, int m, int[] a, int i) {\n      Outer o = Outer.this;\n      int v = Outer.super.foo(1, 2);\n      Inner in2 = outer.new Inner();\n      int[][] grid = new int[3][4];\n      String[][][] cube = new String[n][m][];\n      a[i++] += 1;\n      o.x *= 2;\n      a[0] >>>= 1;\n      return v;\n    }\n  }\n}\n"
+    let unit = parse_java(src)
+    assert(unit.types.len() == 1)
+    assert(unit.types[0].nested_types.len() == 1)
+    let inner = unit.types[0].nested_types[0]
+    let stmts = inner.methods[0].body
+    assert(stmts.len() == 9)
+
+    // 0: Outer.this
+    match stmts[0] {
+        Stmt.LocalVar(_, _, true, e, _) => {
+            let (ok, q) = is_qualified_this(e)
+            assert(ok)
+            assert(q == "Outer")
+        },
+        _ => assert(false),
+    }
+
+    // 1: Outer.super.foo(1, 2)
+    match stmts[1] {
+        Stmt.LocalVar(_, _, true, Expr.Call(recv, mname, args), _) => {
+            assert(mname == "foo")
+            assert(args.len() == 2)
+            assert(recv.len() == 1)
+            let (ok, q) = is_qualified_super(recv[0])
+            assert(ok)
+            assert(q == "Outer")
+        },
+        _ => assert(false),
+    }
+
+    // 2: outer.new Inner()
+    match stmts[2] {
+        Stmt.LocalVar(_, _, true, Expr.QualifiedNew(recv, iname, args), _) => {
+            assert(iname == "Inner")
+            assert(args.len() == 0)
+            assert(recv.len() == 1)
+            match recv[0] {
+                Expr.Ident(n) => assert(n == "outer"),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // 3: new int[3][4]
+    match stmts[3] {
+        Stmt.LocalVar(_, _, true, Expr.NewArray(ty, dims), _) => {
+            assert(ty == "int")
+            assert(dims.len() == 2)
+            assert(new_array_total_dims(ty, dims) == 2)
+        },
+        _ => assert(false),
+    }
+
+    // 4: new String[n][m][]
+    match stmts[4] {
+        Stmt.LocalVar(_, _, true, Expr.NewArray(ty, dims), _) => {
+            assert(ty == "String[]")
+            assert(dims.len() == 2)
+            assert(new_array_total_dims(ty, dims) == 3)
+        },
+        _ => assert(false),
+    }
+
+    // 5: a[i++] += 1
+    match stmts[5] {
+        Stmt.ExprStmt(Expr.Assign(op, parts), _) => {
+            assert(op == "+=")
+            assert(parts.len() == 2)
+            match parts[0] {
+                Expr.ArrayAccess(ap) => {
+                    assert(ap.len() == 2)
+                    match ap[1] {
+                        Expr.PostUnary(pop, _) => assert(pop == "++"),
+                        _ => assert(false),
+                    }
+                },
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // 6: o.x *= 2
+    match stmts[6] {
+        Stmt.ExprStmt(Expr.Assign(op, parts), _) => {
+            assert(op == "*=")
+            assert(parts.len() == 2)
+            match parts[0] {
+                Expr.FieldAccess(_, fname) => assert(fname == "x"),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // 7: a[0] >>>= 1
+    match stmts[7] {
+        Stmt.ExprStmt(Expr.Assign(op, parts), _) => {
+            assert(op == ">>>=")
+            assert(parts.len() == 2)
+            match parts[0] {
+                Expr.ArrayAccess(ap) => assert(ap.len() == 2),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+}
+
+test "jparse_full_annotations_and_at_interface_defaults" {
+    let src = "@Ann\n@Complex(k1 = \"v1\", k2 = {1, 2}, nested = @Inner(7))\npublic class Annotated {\n  @FieldAnn(42)\n  private int count;\n  @CtorAnn\n  public Annotated(@ParamAnn(\"p\") int c) { this.count = c; }\n  @MethodAnn(cls = String.class)\n  public void run(@NotNull String s) {}\n}\n@interface Foo {\n  String value() default \"x\";\n  int[] nums() default {1, 2};\n  Class<?> kind() default Object.class;\n  Inner sub() default @Inner(1);\n}\n@RecAnn\nrecord Rec(@CompAnn int a) {}\n@EnumAnn\nenum Color { @Deprecated RED, GREEN }\n"
+    let rich = parse_java_rich(src)
+    let unit = rich.unit
+    assert(unit.types.len() == 4)
+
+    // 0: Annotated class
+    assert(unit.types[0].name == "Annotated")
+    assert(unit.types[0].annotations.len() == 2)
+    assert(unit.types[0].annotations[0] == "Ann")
+    assert(unit.types[0].annotations[1] == "Complex")
+
+    // Check structured type_annotations for Annotated
+    let found_complex = false
+    for i in 0..rich.type_annotations.len() {
+        if rich.type_annotations[i].0 == "Annotated" {
+            let anns = rich.type_annotations[i].1
+            assert(anns.len() == 2)
+            assert(anns[0].name == "Ann")
+            assert(anns[0].args.len() == 0)
+            assert(anns[1].name == "Complex")
+            assert(anns[1].args.len() == 3)
+            assert(anns[1].args[0].name == "k1")
+            assert(anns[1].args[1].name == "k2")
+            match anns[1].args[1].value {
+                Expr.ArrayInit(_, elems) => assert(elems.len() == 2),
+                _ => assert(false),
+            }
+            assert(anns[1].args[2].name == "nested")
+            match anns[1].args[2].value {
+                Expr.AnnotationExpr(inner) => {
+                    assert(inner.name == "Inner")
+                    assert(inner.args.len() == 1)
+                    assert(inner.args[0].name == "value")
+                },
+                _ => assert(false),
+            }
+            found_complex = true
+        }
+    }
+    assert(found_complex)
+
+    // Check field, method, and param annotations recorded
+    assert(rich.field_annotations.len() >= 2) // count + RED
+    assert(rich.method_annotations.len() >= 2) // <init> + run
+    assert(rich.param_annotations.len() >= 3) // c + s + record component a
+
+    // 1: @interface Foo with defaults
+    let foo = unit.types[1]
+    assert(foo.name == "Foo")
+    match foo.kind {
+        TypeKind.Annotation => {},
+        _ => assert(false),
+    }
+    assert((foo.modifiers & ACC_ANNOTATION) != 0)
+    assert(foo.methods.len() == 4)
+    assert(!foo.methods[0].has_body)
+    assert(foo.methods[0].body.len() == 1) // default value preserved in MethodDecl too!
+    assert(rich.annotation_defaults.len() == 4)
+    assert(rich.annotation_defaults[0].0 == "Foo")
+    assert(rich.annotation_defaults[0].1 == "value")
+    match rich.annotation_defaults[0].2 {
+        Expr.StringLit(s) => assert(s == "\"x\""),
+        _ => assert(false),
+    }
+    assert(rich.annotation_defaults[1].1 == "nums")
+    match rich.annotation_defaults[1].2 {
+        Expr.ArrayInit(_, elems) => assert(elems.len() == 2),
+        _ => assert(false),
+    }
+    assert(rich.annotation_defaults[2].1 == "kind")
+    match rich.annotation_defaults[2].2 {
+        Expr.ClassLit(ty) => assert(ty == "Object"),
+        _ => assert(false),
+    }
+    assert(rich.annotation_defaults[3].1 == "sub")
+    match rich.annotation_defaults[3].2 {
+        Expr.AnnotationExpr(ann) => assert(ann.name == "Inner"),
+        _ => assert(false),
+    }
+
+    // 2: record Rec & 3: enum Color
+    assert(unit.types[2].name == "Rec")
+    assert(unit.types[2].annotations.len() == 1)
+    assert(unit.types[3].name == "Color")
+    assert(unit.types[3].enum_constants.len() == 2)
+    assert(unit.types[3].enum_constants[0] == "RED")
+    assert(unit.types[3].enum_constants[1] == "GREEN")
+}
+
+test "jparse_generics_multiple_bounds_wildcards_and_local_types" {
+    let src = "class Holder<T extends Number & Comparable<? super T>, U> {\n  T val;\n  static <K extends Comparable<? extends Object> & Cloneable> K pick(K a, java.util.List<?> xs, java.util.Map<String, java.util.List<Integer>> m) {\n    java.util.List<java.util.List<String>> nested = null;\n    class Local {\n      int x;\n      int get() { return x; }\n    }\n    record LocalRec(int a, int b) {}\n    enum LocalEnum { ONE, TWO }\n    return a;\n  }\n}\ninterface Repo<E extends Number & Comparable<? super E>> {}\nrecord Pair<A extends Number, B>(A first, B second) {}\n"
+    let rich = parse_java_rich(src)
+    let unit = rich.unit
+    assert(unit.types.len() == 3)
+
+    // Holder<T extends Number & Comparable<? super T>, U>
+    let holder = unit.types[0]
+    assert(holder.name == "Holder")
+    assert(holder.type_params.len() == 2)
+    assert(holder.type_params[0] == "T")
+    assert(holder.type_params[1] == "U")
+    // Field `T val;` erased to first bound `Number`
+    assert(holder.fields.len() == 1)
+    assert(holder.fields[0].ty == "Number")
+
+    // Check full TypeParamDecl with multiple bounds & wildcards
+    assert(rich.type_param_decls.len() == 3)
+    assert(rich.type_param_decls[0].0 == "Holder")
+    let htps = rich.type_param_decls[0].1
+    assert(htps.len() == 2)
+    assert(htps[0].name == "T")
+    assert(htps[0].bounds.len() == 2)
+    assert(htps[0].bounds[0].name == "Number")
+    assert(htps[0].bounds[1].name == "Comparable")
+    assert(htps[0].bounds[1].type_args.len() == 1)
+    match htps[0].bounds[1].type_args[0].wildcard {
+        WildcardKind.Super => assert(htps[0].bounds[1].type_args[0].ty.name == "T"),
+        _ => assert(false),
+    }
+    assert(format_type_ref(htps[0].bounds[1]) == "Comparable<? super T>")
+    assert(htps[1].name == "U")
+    assert(htps[1].bounds.len() == 0)
+
+    // Method generic type param with ? extends Object & Cloneable
+    assert(rich.method_type_param_decls.len() == 1)
+    assert(rich.method_type_param_decls[0].1 == "pick")
+    let mtps = rich.method_type_param_decls[0].2
+    assert(mtps.len() == 1)
+    assert(mtps[0].name == "K")
+    assert(mtps[0].bounds.len() == 2)
+    assert(format_type_ref(mtps[0].bounds[0]) == "Comparable<? extends Object>")
+    assert(mtps[0].bounds[1].name == "Cloneable")
+
+    // Local class, record, and enum inside pick()
+    assert(rich.local_types.len() == 3)
+    assert(rich.local_types[0].0 == "Holder")
+    assert(rich.local_types[0].1 == "pick")
+    assert(rich.local_types[0].2.name == "Local")
+    assert(rich.local_types[0].2.fields.len() == 1)
+    assert(rich.local_types[0].2.methods.len() == 1)
+
+    assert(rich.local_types[1].2.name == "LocalRec")
+    match rich.local_types[1].2.kind {
+        TypeKind.Record => assert(rich.local_types[1].2.record_components.len() == 2),
+        _ => assert(false),
+    }
+
+    assert(rich.local_types[2].2.name == "LocalEnum")
+    match rich.local_types[2].2.kind {
+        TypeKind.Enum => assert(rich.local_types[2].2.enum_constants.len() == 2),
+        _ => assert(false),
+    }
+
+    // Also attached to enclosing Holder.nested_types
+    assert(holder.nested_types.len() == 3)
+
+    // Interface Repo & Record Pair
+    assert(unit.types[1].name == "Repo")
+    assert(unit.types[1].type_params.len() == 1)
+    assert(unit.types[1].type_params[0] == "E")
+    assert(unit.types[2].name == "Pair")
+    assert(unit.types[2].type_params.len() == 2)
+}
+
+test "jparse_generic_casts_triple_gt_nested_at_interface_and_array_inits" {
+    let src = "class Edge {\n  @interface Tag { String label() default \"ok\"; }\n  int[] nums = {1, 2, 3};\n  java.util.Map<String, java.util.List<java.util.Set<Integer>>> deep;\n  void casts(Object o) {\n    java.util.List<String> a = (java.util.List<String>) o;\n    String[] b = (String[]) o;\n    int[][] c = (int[][]) o;\n    int[][] m = {{1, 2}, {3, 4}};\n    Object q = A.B.this;\n    Object qn = Outer.this.new Inner<String>(\"hi\");\n  }\n}\n"
+    let rich = parse_java_rich(src)
+    let unit = rich.unit
+    assert(unit.types.len() == 1)
+    let edge = unit.types[0]
+    assert(edge.nested_types.len() == 1)
+    match edge.nested_types[0].kind {
+        TypeKind.Annotation => {},
+        _ => assert(false),
+    }
+    assert(rich.annotation_defaults.len() == 1)
+    assert(rich.annotation_defaults[0].1 == "label")
+
+    assert(edge.fields.len() == 2)
+    assert(edge.fields[0].ty == "int[]")
+    assert(edge.fields[0].has_init)
+    assert(edge.fields[1].ty == "java.util.Map")
+
+    let stmts = edge.methods[0].body
+    assert(stmts.len() == 6)
+    match stmts[0] {
+        Stmt.LocalVar(_, _, true, Expr.Cast(ty, _), _) => assert(ty == "java.util.List"),
+        _ => assert(false),
+    }
+    match stmts[1] {
+        Stmt.LocalVar(_, _, true, Expr.Cast(ty, _), _) => assert(ty == "String[]"),
+        _ => assert(false),
+    }
+    match stmts[2] {
+        Stmt.LocalVar(_, _, true, Expr.Cast(ty, _), _) => assert(ty == "int[][]"),
+        _ => assert(false),
+    }
+    match stmts[3] {
+        Stmt.LocalVar(_, _, true, Expr.ArrayInit(_, elems), _) => assert(elems.len() == 2),
+        _ => assert(false),
+    }
+    match stmts[4] {
+        Stmt.LocalVar(_, _, true, e, _) => {
+            let (ok, q) = is_qualified_this(e)
+            assert(ok)
+            assert(q == "A.B")
+        },
+        _ => assert(false),
+    }
+    match stmts[5] {
+        Stmt.LocalVar(_, _, true, Expr.QualifiedNew(recv, iname, args), _) => {
+            assert(iname == "Inner")
+            assert(args.len() == 1)
+            assert(recv.len() == 1)
+            let (ok, q) = is_qualified_this(recv[0])
+            assert(ok)
+            assert(q == "Outer")
+        },
+        _ => assert(false),
+    }
+}
+
