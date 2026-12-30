@@ -1,5 +1,55 @@
 """Bazel Starlark rules for compiling Java with redeye as a persistent worker."""
 
+RedeyeToolchainInfo = provider(
+    doc = "Toolchain info exposing the redeye compiler and JavaBuilder drop-in wrapper.",
+    fields = {
+        "compiler": "Executable redeye binary or wrapper.",
+        "javabuilder": "Drop-in JavaBuilder wrapper script forwarding to redeye.",
+        "release": "Default Java --release version.",
+    },
+)
+
+def _redeye_java_toolchain_impl(ctx):
+    return [
+        platform_common.ToolchainInfo(
+            redeye = RedeyeToolchainInfo(
+                compiler = ctx.executable.compiler,
+                javabuilder = ctx.executable.javabuilder,
+                release = ctx.attr.release,
+            ),
+        ),
+    ]
+
+redeye_java_toolchain = rule(
+    implementation = _redeye_java_toolchain_impl,
+    attrs = {
+        "compiler": attr.label(
+            executable = True,
+            cfg = "exec",
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "javabuilder": attr.label(
+            executable = True,
+            cfg = "exec",
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "release": attr.string(default = "17"),
+    },
+    doc = """Defines a redeye Java toolchain for Bazel.
+
+To use redeye as a drop-in JavaBuilder with rules_java `java_library` / `java_test`:
+    java_toolchain(
+        name = "redeye_rules_java_toolchain",
+        javabuilder = ["//bazel:redeye_javabuilder"],
+        source_version = "17",
+        target_version = "17",
+    )
+    bazel build //... --extra_toolchains=//bazel:redeye_java_toolchain
+""",
+)
+
 RedeyeJavaInfo = provider(
     doc = "Compilation and runtime outputs produced by redeye_java_library.",
     fields = {
@@ -44,6 +94,7 @@ def _redeye_java_library_impl(ctx):
         arguments = ["--persistent_worker", worker_args],
         inputs = depset(ctx.files.srcs, transitive = [dep_compile_jars]),
         outputs = [class_jar, header_jar, jdeps_file],
+        use_default_shell_env = True,
         execution_requirements = {
             "supports-workers": "1",
             "supports-multiplex-workers": "1",
@@ -94,7 +145,11 @@ def _redeye_java_test_impl(ctx):
     script = """#!/usr/bin/env bash
 set -euo pipefail
 RUNFILES_DIR="${{TEST_SRCDIR:-$0.runfiles}}"
-OUT="$(java -cp "{cp}" "{main_class}")"
+JAVA_BIN="java"
+if [ -n "${{JAVA_HOME:-}}" ] && [ -x "${{JAVA_HOME}}/bin/java" ]; then
+    JAVA_BIN="${{JAVA_HOME}}/bin/java"
+fi
+OUT="$("$JAVA_BIN" -cp "{cp}" "{main_class}")"
 echo "$OUT"
 if [ -n "{expected}" ] && [ "$OUT" != "{expected}" ]; then
     echo "Expected '{expected}', got '$OUT'" >&2

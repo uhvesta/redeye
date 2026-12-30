@@ -1,4 +1,4 @@
-load(":redeye_rules.bzl", "redeye_java_library", "redeye_java_test")
+load(":redeye_rules.bzl", "redeye_java_library", "redeye_java_test", "redeye_java_toolchain")
 
 # Wrapper that locates the built redeye binary via REDEYE_BIN or repo-relative ../build/redeye
 genrule(
@@ -8,16 +8,16 @@ genrule(
     cmd = """cat << 'EOF' > $@
 #!/usr/bin/env bash
 set -euo pipefail
-if [ -n "${REDEYE_BIN:-}" ] && [ -x "${REDEYE_BIN}" ]; then
-    exec "${REDEYE_BIN}" "$@"
+if [ -n "$${REDEYE_BIN:-}" ] && [ -x "$${REDEYE_BIN}" ]; then
+    exec "$${REDEYE_BIN}" "$$@"
 fi
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$$(cd "$$(dirname "$$0")" && pwd)"
 for cand in \
-    "${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
-    "${SCRIPT_DIR}/../build/redeye" \
+    "$${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
+    "$${SCRIPT_DIR}/../build/redeye" \
     "./build/redeye"; do
-    if [ -x "$cand" ]; then
-        exec "$cand" "$@"
+    if [ -x "$$cand" ]; then
+        exec "$$cand" "$$@"
     fi
 done
 echo "redeye binary not found; set REDEYE_BIN or build ./build/redeye" >&2
@@ -25,6 +25,81 @@ exit 1
 EOF
 chmod +x $@
 """,
+)
+
+# Drop-in JavaBuilder adapter script for standard Bazel `java_toolchain(javabuilder = ...)`
+# Usage with rules_java:
+#   bazel test //... --extra_toolchains=//bazel:redeye_java_toolchain
+genrule(
+    name = "redeye_javabuilder",
+    outs = ["redeye_javabuilder.sh"],
+    tools = [":redeye_compiler"],
+    executable = True,
+    cmd = """cat << 'EOF' > $@
+#!/usr/bin/env bash
+set -euo pipefail
+# Translates Bazel JavaBuilder CLI flags (--sources, --classpath, --javacopts,
+# --output, --output_header, --output_deps_proto, --target_label, --persistent_worker)
+# into redeye flags and execs redeye.
+REDEYE_EXEC="$${REDEYE_BIN:-}"
+if [ -z "$$REDEYE_EXEC" ]; then
+    SCRIPT_DIR="$$(cd "$$(dirname "$$0")" && pwd)"
+    for cand in \
+        "$${SCRIPT_DIR}/redeye_bin.sh" \
+        "$${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
+        "./build/redeye"; do
+        if [ -x "$$cand" ]; then
+            REDEYE_EXEC="$$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$$REDEYE_EXEC" ]; then
+    echo "redeye_javabuilder: redeye binary not found; set REDEYE_BIN" >&2
+    exit 1
+fi
+
+ARGS=()
+while [ $$# -gt 0 ]; do
+    case "$$1" in
+        --persistent_worker)
+            exec "$$REDEYE_EXEC" --persistent_worker
+            ;;
+        --sources|--javacopts)
+            shift
+            ;;
+        --classpath)
+            shift
+            if [ $$# -gt 0 ]; then
+                ARGS+=("-cp" "$$1")
+                shift
+            fi
+            ;;
+        *)
+            ARGS+=("$$1")
+            shift
+            ;;
+    esac
+done
+exec "$$REDEYE_EXEC" "$${ARGS[@]}"
+EOF
+chmod +x $@
+""",
+)
+
+toolchain_type(name = "redeye_java_toolchain_type")
+
+redeye_java_toolchain(
+    name = "redeye_toolchain_impl",
+    compiler = ":redeye_compiler",
+    javabuilder = ":redeye_javabuilder",
+    release = "17",
+)
+
+toolchain(
+    name = "redeye_java_toolchain",
+    toolchain = ":redeye_toolchain_impl",
+    toolchain_type = ":redeye_java_toolchain_type",
 )
 
 genrule(
@@ -55,11 +130,29 @@ EOF
 """,
 )
 
+genrule(
+    name = "gen_stream_java",
+    outs = ["src/demo/StreamDemo.java"],
+    cmd = """cat << 'EOF' > $@
+package demo;
+import java.util.Arrays;
+import java.util.List;
+public class StreamDemo {
+    public static void main(String[] args) {
+        List<Integer> nums = Arrays.asList(10, 20, 12);
+        int sum = nums.stream().mapToInt(Integer::intValue).sum();
+        System.out.println(MathUtil.add(sum, 0));
+    }
+}
+EOF
+""",
+)
+
 redeye_java_library(
     name = "math_lib",
     srcs = [":gen_math_java"],
     compiler = ":redeye_compiler",
-    release = "21",
+    release = "17",
 )
 
 redeye_java_library(
@@ -67,12 +160,27 @@ redeye_java_library(
     srcs = [":gen_app_java"],
     deps = [":math_lib"],
     compiler = ":redeye_compiler",
-    release = "21",
+    release = "17",
+)
+
+redeye_java_library(
+    name = "stream_lib",
+    srcs = [":gen_stream_java"],
+    deps = [":math_lib"],
+    compiler = ":redeye_compiler",
+    release = "17",
 )
 
 redeye_java_test(
     name = "app_test",
     deps = [":app_lib"],
     main_class = "demo.App",
+    expected_output = "42",
+)
+
+redeye_java_test(
+    name = "stream_test",
+    deps = [":stream_lib"],
+    main_class = "demo.StreamDemo",
     expected_output = "42",
 )

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import glob
 import hashlib
 import os
 import shutil
@@ -288,6 +289,23 @@ def run_codec_self_test() -> None:
 # Live persistent worker e2e test
 # ---------------------------------------------------------------------------
 
+def detect_java_bin() -> Optional[str]:
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        cand = Path(java_home) / "bin" / "java"
+        if cand.exists():
+            return str(cand)
+    home = Path.home()
+    for pattern in (
+        str(home / ".local-jdks" / "jdk24" / "*" / "Contents" / "Home" / "bin" / "java"),
+        str(home / ".local-jdks" / "jdk24" / "*" / "bin" / "java"),
+    ):
+        matches = sorted(glob.glob(pattern))
+        if matches:
+            return matches[-1]
+    return shutil.which("java")
+
+
 def run_worker_e2e(redeye_bin: Path, java_bin: Optional[str]) -> None:
     with tempfile.TemporaryDirectory(prefix="redeye_worker_e2e_") as tmp:
         root = Path(tmp)
@@ -462,11 +480,69 @@ def run_worker_e2e(redeye_bin: Path, java_bin: Optional[str]) -> None:
             assert resp3.request_id == 3 and resp3.was_cancelled and resp3.exit_code == 0, f"bad cancel resp: {resp3}"
             assert resp4.request_id == 4 and not resp4.was_cancelled and resp4.exit_code == 0, f"bad mux resp: {resp4}"
 
+            # 4. Warm helper JVM fallback in --persistent_worker (java.util.List + Streams + Turbine .ijar)
+            stream_java = src_dir / "StreamWorkerDemo.java"
+            stream_java.write_text(
+                "package demo;\n"
+                "import java.util.Arrays;\n"
+                "import java.util.List;\n"
+                "public class StreamWorkerDemo {\n"
+                "    public static final int ANSWER = 42;\n"
+                "    public static void main(String[] args) {\n"
+                "        List<Integer> xs = Arrays.asList(20, 22);\n"
+                "        int sum = xs.stream().mapToInt(Integer::intValue).sum();\n"
+                "        System.out.println(sum);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            helper_jar = out_dir / "stream.jar"
+            helper_hjar = out_dir / "stream-hjar.jar"
+            helper_jdeps = out_dir / "stream.jdeps"
+            req5_helper = WorkRequest(
+                arguments=[
+                    "--release",
+                    "17",
+                    "--output",
+                    str(helper_jar),
+                    "--output_header",
+                    str(helper_hjar),
+                    "--output_deps_proto",
+                    str(helper_jdeps),
+                    "--target_label=//demo:stream",
+                    str(stream_java),
+                ],
+                inputs=[
+                    WorkerInput(path=str(stream_java), digest=sha256_bytes(stream_java)),
+                ],
+                request_id=5,
+            )
+            proc.stdin.write(write_delimited(encode_work_request(req5_helper)))
+            proc.stdin.flush()
+
+            raw5 = read_delimited_stream(proc.stdout)
+            assert raw5 is not None, "worker closed stdout on req5"
+            resp5 = decode_work_response(raw5)
+            assert resp5.exit_code == 0, f"req5 helper fallback failed: {resp5}"
+            assert resp5.request_id == 5
+            assert helper_jar.is_file() and helper_hjar.is_file() and helper_jdeps.is_file()
+            assert helper_hjar.stat().st_size < helper_jar.stat().st_size, (
+                f"expected Code-stripped ijar ({helper_hjar.stat().st_size}) < jar ({helper_jar.stat().st_size})"
+            )
+            if java_bin:
+                run5 = subprocess.run(
+                    [java_bin, "-cp", str(helper_jar), "demo.StreamWorkerDemo"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert run5.stdout.strip() == "42", f"expected 42, got {run5.stdout!r}"
+
             # Close stdin -> graceful shutdown
             proc.stdin.close()
             rc = proc.wait(timeout=10)
             assert rc == 0, f"worker exited with {rc}"
-            print("[worker-e2e] single, incremental, jar/ijar/jdeps, and multiplex cancel PASS")
+            print("[worker-e2e] single, incremental, jar/ijar/jdeps, multiplex cancel, and helper JVM fallback PASS")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -491,6 +567,7 @@ def run_bazel_e2e(repo_root: Path, redeye_bin: Path) -> None:
         "//...",
         "--strategy=RedeyeJavac=worker",
         "--action_env=REDEYE_BIN",
+        "--action_env=HOME",
         "--test_output=errors",
     ]
     print(f"[bazel-e2e] running: {' '.join(cmd)} in {bazel_dir}")
@@ -518,7 +595,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"[error] redeye binary not found at {redeye_bin}", file=sys.stderr)
         return 2
 
-    java_bin = shutil.which("java")
+    java_bin = detect_java_bin()
     run_worker_e2e(redeye_bin, java_bin)
 
     if not args.skip_bazel:

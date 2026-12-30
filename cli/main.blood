@@ -180,8 +180,131 @@ priv fn is_native_supported_import(imp: str) -> bool {
     false
 }
 
+/// Checks whether a flag in `extra_flags` is a Bazel JavaBuilder / worker metadata flag
+/// that should NOT be forwarded to `javac` or disqualify native Hottest compilation.
+fn is_bazel_metadata_flag(flag: str) -> bool {
+    flag == "--target_label"
+        || flag.starts_with("--target_label=")
+        || flag == "--rule_label"
+        || flag.starts_with("--rule_label=")
+        || flag == "--rule_kind"
+        || flag.starts_with("--rule_kind=")
+        || flag == "--strict_java_deps"
+        || flag.starts_with("--strict_java_deps=")
+        || flag == "--compress_jar"
+        || flag == "--reduce_classpath_mode"
+        || flag.starts_with("--reduce_classpath_mode=")
+        || flag == "--output_manifest_proto"
+        || flag.starts_with("--output_manifest_proto=")
+        || flag == "--native_header_output"
+        || flag.starts_with("--native_header_output=")
+        || flag == "--generated_sources_output"
+        || flag.starts_with("--generated_sources_output=")
+}
+
+fn bazel_flag_takes_separate_value(flag: str) -> bool {
+    flag == "--target_label"
+        || flag == "--rule_label"
+        || flag == "--rule_kind"
+        || flag == "--strict_java_deps"
+        || flag == "--reduce_classpath_mode"
+        || flag == "--output_manifest_proto"
+        || flag == "--native_header_output"
+        || flag == "--generated_sources_output"
+}
+
+/// Filters Bazel JavaBuilder metadata flags out of `extra_flags`, leaving only
+/// real `javac` flags that should be forwarded to the warm helper JVM.
+pub fn filter_javac_extra_flags(extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < extra.len() {
+        let f = extra[i]
+        if is_bazel_metadata_flag(f) {
+            if bazel_flag_takes_separate_value(f) && i + 1 < extra.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        out.push(f.clone())
+        i += 1
+    }
+    out
+}
+
+/// Strips method `Code` attributes from any compiled JVM `.class` binary to produce
+/// a Turbine-style header `.class` for `--output_header` / `--ijar`, preserving
+/// class/field/method ABI signatures, `ConstantValue`, `Exceptions`, and `SourceFile`.
+pub fn strip_class_to_header(class_bytes: Vec<u8>) -> Vec<u8> {
+    let ci = match redeye.classfile.read_class(class_bytes.view_of()) {
+        .Some(c) => c,
+        .None => return class_bytes.clone(),
+    }
+    let model = redeye.classfile.ClassModel.new(
+        ci.major_version,
+        ci.access_flags,
+        ci.this_class,
+        ci.super_class,
+    )
+    model.minor_version = ci.minor_version
+    for iface in ci.interfaces {
+        model.interfaces.push(iface.clone())
+    }
+    if ci.signature is .Some(sig) {
+        model.attributes.push(redeye.classfile.Attr.Signature(sig.clone()))
+    }
+    if ci.source_file is .Some(sf) {
+        model.attributes.push(redeye.classfile.Attr.SourceFile(sf.clone()))
+    }
+    for f in ci.fields {
+        let f_attrs: Vec<redeye.classfile.Attr> = []
+        if f.signature is .Some(sig) {
+            f_attrs.push(redeye.classfile.Attr.Signature(sig.clone()))
+        }
+        if f.constant_value is .Some(cv) {
+            let cv_idx: u16 = match cv {
+                .Int(v) => model.cp.integer(v),
+                .Float(bits) => model.cp.float_bits(bits),
+                .Long(v) => model.cp.long(v),
+                .Double(bits) => model.cp.double_bits(bits),
+                .String(s) => model.cp.string_info(s),
+            }
+            f_attrs.push(redeye.classfile.Attr.ConstantValue(cv_idx))
+        }
+        model.fields.push(redeye.classfile.FieldModel {
+            access_flags: f.access_flags,
+            name: f.name.clone(),
+            descriptor: f.descriptor.clone(),
+            attributes: f_attrs,
+        })
+    }
+    for m in ci.methods {
+        let m_attrs: Vec<redeye.classfile.Attr> = []
+        if m.signature is .Some(sig) {
+            m_attrs.push(redeye.classfile.Attr.Signature(sig.clone()))
+        }
+        if m.exceptions.len() > 0 {
+            let ex_cps: Vec<u16> = []
+            for ex in m.exceptions {
+                ex_cps.push(model.cp.class_info(ex))
+            }
+            m_attrs.push(redeye.classfile.Attr.Exceptions(ex_cps))
+        }
+        model.methods.push(redeye.classfile.MethodModel {
+            access_flags: m.access_flags,
+            name: m.name.clone(),
+            descriptor: m.descriptor.clone(),
+            code: .None,
+            attributes: m_attrs,
+        })
+    }
+    redeye.classfile.emit_header_class(mut model)
+}
+
 /// Checks whether a single Java source file uses constructs that require the warm helper JVM.
-priv fn source_needs_helper_jvm(src: str, unit: redeye.emit.ParsedUnit) -> Option<str> {
+fn source_needs_helper_jvm(src: str, unit: redeye.emit.ParsedUnit) -> Option<str> {
     if unit.types.len() == 0 {
         return .Some("no top-level type declarations parsed natively")
     }
@@ -232,7 +355,7 @@ priv fn check_native_eligibility(
     if opts.source_out_dir is .Some(_) {
         return .Some("-s generated sources dir requires warm helper JVM")
     }
-    if opts.extra_flags.len() > 0 || opts.werror || opts.xlint.len() > 0 || opts.parameters {
+    if filter_javac_extra_flags(opts.extra_flags).len() > 0 || opts.werror || opts.xlint.len() > 0 || opts.parameters {
         return .Some("advanced javac flags require warm helper JVM")
     }
     let i: u64 = 0
@@ -247,7 +370,7 @@ priv fn check_native_eligibility(
 
 /// Builds minimal HIR JClass skeletons from parsed units so `ir/native_plugins.blood`
 /// checks (e.g. EqualsHashCode, MissingOverride) run natively in `Hot` tier.
-priv fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDiag> {
+fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDiag> {
     let all_diags: Vec<redeye.ir.IrDiag> = []
     for unit in units {
         for td in unit.types {
@@ -352,7 +475,7 @@ priv fn compile_native_units(
     .Ok(())
 }
 
-priv fn collect_class_files(
+fn collect_class_files(
     dir: str,
     rel_prefix: str,
     mut out: Vec<(str, Vec<u8>)>,
@@ -378,7 +501,7 @@ priv fn collect_class_files(
     }
 }
 
-priv fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str> {
+fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str> {
     let jargs: Vec<str> = []
     if work_out_dir != "" {
         jargs.push("-d")
@@ -437,7 +560,7 @@ priv fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec
     if opts.nowarn { jargs.push("-nowarn") }
     if opts.werror { jargs.push("-Werror") }
     if opts.parameters { jargs.push("-parameters") }
-    for ef in opts.extra_flags {
+    for ef in filter_javac_extra_flags(opts.extra_flags) {
         jargs.push(ef.clone())
     }
     for src in opts.sources {
@@ -507,25 +630,15 @@ priv fn compile_via_helper(
         }
     }
 
-    // Pack --ijar / --output_header <ijar> if requested
+    // Pack --ijar / --output_header <ijar> if requested (real Turbine Code-stripped headers)
     if opts.ijar_path is .Some(ijar_path) {
+        let class_entries: Vec<(str, Vec<u8>)> = []
+        collect_class_files(work_out_dir, "", mut class_entries)
         let jb = redeye.classfile.JarBuilder.new()
         jb.set_manifest("", [])
-        let emitted_any = false
-        for unit in units {
-            let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
-            if hdr_bytes.len() > 0 && unit.types.len() > 0 {
-                let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
-                jb.add_entry("${internal}.class", hdr_bytes)
-                emitted_any = true
-            }
-        }
-        if !emitted_any {
-            let class_entries: Vec<(str, Vec<u8>)> = []
-            collect_class_files(work_out_dir, "", mut class_entries)
-            for pair in class_entries {
-                jb.add_entry(pair.0, pair.1)
-            }
+        for pair in class_entries {
+            let hdr_bytes = strip_class_to_header(pair.1)
+            jb.add_entry(pair.0, hdr_bytes)
         }
         let ijar_bytes = jb.finish()
         if write_file_ensuring_parent(ijar_path, ijar_bytes) is .Err(msg) {
@@ -586,7 +699,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
         if opts.verbose {
             std.sys.Stdio.eprintln("[redeye] entering persistent worker mode")
         }
-        return 0
+        return run_worker_stdio().to_u8()
     }
     if opts.sources.len() == 0 {
         std.sys.Stdio.eprintln("redeye: no source files")

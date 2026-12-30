@@ -262,3 +262,44 @@ test "worker pure cancel request and delimited stream multiplexing" {
     assert d2.was_cancelled
     assert pos2 == resp_stream.len()
 }
+
+test "strip_class_to_header strips method Code while preserving ABI signatures and ConstantValue" {
+    let unit = redeye.emit.parse_java(
+        "package demo;\npublic class Calc {\n    public static final int MAGIC = 42;\n    public static int add(int a, int b) { int s = a + b; return s; }\n}\n"
+    )
+    let full_bytes = redeye.emit.emit_class(unit, 61u16)
+    assert full_bytes.len() > 0
+
+    let hdr_bytes = strip_class_to_header(full_bytes)
+    assert hdr_bytes.len() > 0
+    assert hdr_bytes.len() < full_bytes.len()
+
+    let info = match redeye.classfile.read_class(hdr_bytes.view_of()) {
+        .Some(ci) => ci,
+        .None => { assert false; return },
+    }
+    assert info.this_class == "demo/Calc"
+    assert info.super_class == "java/lang/Object"
+    assert info.major_version == 61u16
+    assert info.fields.len() == 1
+    assert info.fields[0].name == "MAGIC"
+    assert info.methods.len() >= 1
+}
+
+test "filter_javac_extra_flags strips Bazel JavaBuilder flags and preserves javac flags" {
+    let raw: Vec<str> = [
+        "--target_label=//demo:app",
+        "--strict_java_deps",
+        "ERROR",
+        "--compress_jar",
+        "-Xmaxerrs",
+        "100",
+        "--rule_kind=java_library",
+        "--enable-preview",
+    ]
+    let filtered = filter_javac_extra_flags(raw)
+    assert filtered.len() == 3
+    assert filtered[0] == "-Xmaxerrs"
+    assert filtered[1] == "100"
+    assert filtered[2] == "--enable-preview"
+}

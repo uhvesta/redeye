@@ -657,10 +657,185 @@ priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { s
     .Ok(())
 }
 
+priv fn has_existing_classpath_entries(
+    cp: Vec<str>,
+    sandbox_dir: str,
+) -> bool needs { std.sys.Fs } {
+    for entry in cp {
+        let full = resolve_sandbox_path(sandbox_dir, entry)
+        if std.sys.Fs.exists(full) ?? false {
+            return true
+        }
+    }
+    false
+}
+
+priv fn worker_native_opts_eligible(
+    opts: CompileOpts,
+    sandbox_dir: str,
+) -> bool needs { std.sys.Fs } {
+    if has_existing_classpath_entries(opts.classpath, sandbox_dir) {
+        return false
+    }
+    if opts.module_path.len() > 0 {
+        return false
+    }
+    if opts.proc_mode is .Only {
+        return false
+    }
+    if opts.source_out_dir is .Some(_) {
+        return false
+    }
+    if filter_javac_extra_flags(opts.extra_flags).len() > 0
+        || opts.werror
+        || opts.xlint.len() > 0
+        || opts.parameters
+    {
+        return false
+    }
+    true
+}
+
+priv fn compile_worker_via_helper(
+    opts: CompileOpts,
+    req: redeye.worker.WorkRequest,
+    target_key: str,
+) -> redeye.worker.WorkResponse needs { std.sys.Host } {
+    let java_home = match redeye.ap.detect_java_home() {
+        .Some(jh) => jh,
+        .None => return redeye.worker.WorkResponse {
+            exit_code: 2,
+            output: "redeye: could not locate JAVA_HOME for warm helper JVM\n",
+            request_id: req.request_id,
+            was_cancelled: false,
+        },
+    }
+
+    let cwd = if req.sandbox_dir != "" {
+        std.sys.Fs.resolve(req.sandbox_dir) ?? req.sandbox_dir.clone()
+    } else {
+        std.sys.Fs.resolve(".") ?? "."
+    }
+
+    let using_staging = (opts.output_dir is .None) && (opts.output_jar is .Some(_) || opts.ijar_path is .Some(_))
+    let work_out_dir = match opts.output_dir {
+        .Some(d) => resolve_sandbox_path(req.sandbox_dir, d),
+        .None => {
+            if using_staging {
+                let pid = std.sys.Process.pid()
+                "/tmp/redeye-worker-out-${pid}-${req.request_id}"
+            } else {
+                cwd.clone()
+            }
+        }
+    }
+    if using_staging {
+        let _ = try std.sys.Fs.remove_tree(work_out_dir)
+    }
+    if work_out_dir != "." {
+        let _ = try std.sys.Fs.make_dir_all(work_out_dir)
+    }
+
+    let jargs = build_javac_args_for_helper(opts, work_out_dir)
+    let (rc, diag) = redeye.ap.compile_via_helper_jvm(java_home, jargs, cwd)
+    if rc != 0 {
+        if using_staging {
+            let _ = try std.sys.Fs.remove_tree(work_out_dir)
+        }
+        return redeye.worker.WorkResponse {
+            exit_code: rc,
+            output: diag,
+            request_id: req.request_id,
+            was_cancelled: false,
+        }
+    }
+
+    let class_entries: Vec<(str, Vec<u8>)> = Vec.new()
+    if (opts.output_jar is .Some(_)) || (opts.ijar_path is .Some(_)) {
+        collect_class_files(work_out_dir, "", mut class_entries)
+    }
+
+    // 1. Pack --output <jar> if requested
+    if opts.output_jar is .Some(jar_path) {
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        for pair in class_entries {
+            jb.add_entry(pair.0, pair.1)
+        }
+        let jar_bytes = jb.finish()
+        let dst = resolve_sandbox_path(req.sandbox_dir, jar_path)
+        match write_worker_file(dst, jar_bytes) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
+    }
+
+    // 2. Pack --ijar / --output_header <ijar> with real Code-stripped Turbine headers
+    if opts.ijar_path is .Some(ijar_path) {
+        let jb = redeye.classfile.JarBuilder.new()
+        jb.set_manifest("", [])
+        for pair in class_entries {
+            let hdr_bytes = strip_class_to_header(pair.1)
+            jb.add_entry(pair.0, hdr_bytes)
+        }
+        let ijar_bytes = jb.finish()
+        let dst = resolve_sandbox_path(req.sandbox_dir, ijar_path)
+        match write_worker_file(dst, ijar_bytes) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
+    }
+
+    // 3. Encode --jdeps / --output_deps_proto <jdeps> if requested
+    if opts.jdeps_path is .Some(jdeps_path) {
+        let jdeps_bytes = build_jdeps_bytes(opts, req.inputs, target_key)
+        let dst = resolve_sandbox_path(req.sandbox_dir, jdeps_path)
+        match write_worker_file(dst, jdeps_bytes) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
+    }
+
+    if using_staging {
+        let _ = try std.sys.Fs.remove_tree(work_out_dir)
+    }
+
+    redeye.worker.WorkResponse {
+        exit_code: 0,
+        output: diag,
+        request_id: req.request_id,
+        was_cancelled: false,
+    }
+}
+
 priv fn handle_work_request_fs(
     mut cache: redeye.worker.TargetCache,
     req: redeye.worker.WorkRequest,
-) -> redeye.worker.WorkResponse needs { std.sys.Fs } {
+) -> redeye.worker.WorkResponse needs { std.sys.Host } {
     if req.cancel {
         return redeye.worker.WorkResponse {
             exit_code: 0,
@@ -698,6 +873,19 @@ priv fn handle_work_request_fs(
     }
 
     let target_key = target_cache_key(opts)
+    let (tier, _) = choose_tier(opts)
+
+    // Route Hotish / Normal (or targets with existing external classpath / advanced flags)
+    // directly to the warm helper JVM with full .jar / Turbine .ijar / .jdeps generation.
+    let use_helper_directly = match tier {
+        .Hotish => true,
+        .Normal => true,
+        _ => !worker_native_opts_eligible(opts, req.sandbox_dir),
+    }
+    if use_helper_directly {
+        return compile_worker_via_helper(opts, req, target_key)
+    }
+
     let input_digests = build_input_digest_map(req.inputs)
     let plan_inputs: Vec<(str, u64)> = Vec.new()
     let digest_by_path: Map<str, u64> = Map.new()
@@ -732,6 +920,8 @@ priv fn handle_work_request_fs(
     let parsed_abis: Vec<redeye.worker.ParsedAbi> = Vec.new()
     let recompiled_paths: Vec<str> = Vec.new()
     let body_only_hits: u32 = 0
+    let needs_helper_fallback = false
+    let has_lombok_src = false
 
     for path in plan.changed_files {
         let content = try {
@@ -749,14 +939,13 @@ priv fn handle_work_request_fs(
                 }
             },
         }
+        if redeye.ir.has_lombok_annotation_in_source(content) {
+            has_lombok_src = true
+        }
         let unit = redeye.emit.parse_java(content)
-        if unit.types.len() == 0 {
-            return redeye.worker.WorkResponse {
-                exit_code: 1,
-                output: "redeye: no top-level type declarations found in: $path\n",
-                request_id: req.request_id,
-                was_cancelled: false,
-            }
+        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit) is .Some(_)) {
+            needs_helper_fallback = true
+            break
         }
         let abi = redeye.emit.file_abi_hash(unit)
         let exported = unit_exported_symbols(unit)
@@ -785,6 +974,10 @@ priv fn handle_work_request_fs(
         })
     }
 
+    if needs_helper_fallback || has_lombok_src {
+        return compile_worker_via_helper(opts, req, target_key)
+    }
+
     let affected = cache.compute_affected(target_key, plan, parsed_abis)
     let affected_set: Set<str> = Set.new()
     for aff_path in affected {
@@ -798,14 +991,13 @@ priv fn handle_work_request_fs(
                 was_cancelled: false,
             }
         }
+        if redeye.ir.has_lombok_annotation_in_source(content) {
+            has_lombok_src = true
+        }
         let unit = redeye.emit.parse_java(content)
-        if unit.types.len() == 0 {
-            return redeye.worker.WorkResponse {
-                exit_code: 1,
-                output: "redeye: no top-level type declarations found in: $aff_path\n",
-                request_id: req.request_id,
-                was_cancelled: false,
-            }
+        if unit.types.len() == 0 || (source_needs_helper_jvm(content, unit) is .Some(_)) {
+            needs_helper_fallback = true
+            break
         }
         let abi = redeye.emit.file_abi_hash(unit)
         let exported = unit_exported_symbols(unit)
@@ -823,6 +1015,36 @@ priv fn handle_work_request_fs(
             prefixes: prefixes,
             unit: unit,
         })
+    }
+
+    if needs_helper_fallback || has_lombok_src {
+        return compile_worker_via_helper(opts, req, target_key)
+    }
+
+    // Run native Hot-tier ErrorProne/Lombok checks when routed to Hot tier
+    if tier is .Hot {
+        let check_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
+        for info in recompiled_infos {
+            check_units.push(info.unit.clone())
+        }
+        let diags = run_hot_tier_checks(check_units)
+        let err_out = ""
+        let has_err = false
+        for d in diags {
+            let formatted = redeye.ir.format_ir_diag(d)
+            err_out.push("redeye: ${formatted}\n")
+            if d.severity is redeye.ir.IrDiagSeverity.Error {
+                has_err = true
+            }
+        }
+        if has_err {
+            return redeye.worker.WorkResponse {
+                exit_code: 1,
+                output: err_out,
+                request_id: req.request_id,
+                was_cancelled: false,
+            }
+        }
     }
 
     let unchanged_header_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
@@ -853,6 +1075,15 @@ priv fn handle_work_request_fs(
         body_only_hits,
         req.request_id,
     )
+
+    // Safety net: if native emitter produced 0 classes, fall back cleanly to warm helper JVM
+    let emitted_zero = match res.artifacts {
+        .Some(a) => a.class_files.len() == 0,
+        .None => true,
+    }
+    if emitted_zero {
+        return compile_worker_via_helper(opts, req, target_key)
+    }
 
     if res.artifacts is .Some(arts) {
         // Write .class files if -d is given (or if no --output jar is given)
@@ -939,7 +1170,7 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
 /// caller-owned `TargetCache`. Reads length-delimited `WorkRequest` protobufs
 /// until EOF, compiles incrementally, writes `.jar`/`.ijar`/`.jdeps`, and
 /// writes + flushes each length-delimited `WorkResponse` immediately.
-pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Host } {
     let in_buf: Vec<u8> = Vec.new()
     let chunk = std.bytes.Bytes.new()
 
