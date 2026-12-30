@@ -575,3 +575,112 @@ test "emit_qualified_imported_nested_type" {
     assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
     assert(contains_ascii(cls_bytes, "(Ljava/util/Map$$Entry;)Ljava/util/Map$$Entry;"))
 }
+
+test "emit_stream_pipeline_varargs_and_lambda_elem_inference" {
+    // Minimal Pure in-memory JDK stubs for Arrays, List, Stream, IntStream, Collectors, Integer
+    let cp_idx = redeye.classfile.ClasspathIndex.new()
+
+    let arrays_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC, "java/util/Arrays", "java/lang/Object",
+    )
+    arrays_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC | 0x0080u16,
+        name: "asList",
+        descriptor: "([Ljava/lang/Object;)Ljava/util/List;",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut arrays_m).view_of())
+
+    let list_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/List", "java/lang/Object",
+    )
+    list_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "stream",
+        descriptor: "()Ljava/util/stream/Stream;",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut list_m).view_of())
+
+    let stream_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/stream/Stream", "java/lang/Object",
+    )
+    stream_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "mapToInt",
+        descriptor: "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/IntStream;",
+        code: .None,
+        attributes: [],
+    })
+    stream_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "filter",
+        descriptor: "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;",
+        code: .None,
+        attributes: [],
+    })
+    stream_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "collect",
+        descriptor: "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut stream_m).view_of())
+
+    let int_stream_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/stream/IntStream", "java/lang/Object",
+    )
+    int_stream_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "sum",
+        descriptor: "()I",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut int_stream_m).view_of())
+
+    let collectors_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC, "java/util/stream/Collectors", "java/lang/Object",
+    )
+    collectors_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "toList",
+        descriptor: "()Ljava/util/stream/Collector;",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut collectors_m).view_of())
+
+    let int_m = redeye.classfile.ClassModel.new(
+        65u16, redeye.classfile.ACC_PUBLIC, "java/lang/Integer", "java/lang/Object",
+    )
+    int_m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC,
+        name: "intValue",
+        descriptor: "()I",
+        code: .None,
+        attributes: [],
+    })
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut int_m).view_of())
+
+    let src = "package demo;\nimport java.util.Arrays;\nimport java.util.List;\nimport java.util.stream.Collectors;\npublic class StreamDemo {\n  public static int total() {\n    List<Integer> xs = Arrays.asList(20, 22);\n    return xs.stream().mapToInt(Integer::intValue).sum();\n  }\n  public static List<String> filterPrefix(List<String> items, String p) {\n    return items.stream().filter(s -> s.startsWith(p)).collect(Collectors.toList());\n  }\n}\n"
+    let rich_units: Vec<RichParsedUnit> = [parse_java_rich(src)]
+    let emitted = emit_all_rich_units_with_cp(rich_units, 65, cp_idx)
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+    // Varargs packed into Arrays.asList([Ljava/lang/Object;)
+    assert(contains_ascii(cls_bytes, "([Ljava/lang/Object;)Ljava/util/List;"))
+    // MethodRef Integer::intValue targeted as ToIntFunction.applyAsInt
+    assert(contains_ascii(cls_bytes, "applyAsInt"))
+    assert(contains_ascii(cls_bytes, "(Ljava/lang/Integer;)I"))
+    // Lambda parameter `s` specialized to String via List<String> element inference
+    assert(contains_ascii(cls_bytes, "(Ljava/lang/String;)Z"))
+}

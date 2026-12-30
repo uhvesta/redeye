@@ -687,6 +687,9 @@ struct CodeEmitter {
     enclosing_internal: str,
     is_static: bool,
     target_ty: str,
+    lambda_param_ty: str,
+    var_elem_tys: Map<str, str>,
+    method_ret_elem_tys: Map<str, str>,
     extra_types: Vec<TypeDecl>,
     pkg: str,
     imports: Vec<str>,
@@ -902,6 +905,9 @@ fn CodeEmitter.new_shared(
         enclosing_internal: "",
         is_static: false,
         target_ty: "",
+        lambda_param_ty: "",
+        var_elem_tys: Map.new(),
+        method_ret_elem_tys: Map.new(),
         extra_types: Vec.new(),
         pkg: "",
         imports: Vec.new(),
@@ -937,6 +943,8 @@ fn CodeEmitter.reset_for_class(
     ce.bsm_table = redeye.classfile.BsmTable.new()
     ce.synth_methods = Vec.new()
     ce.extra_types = Vec.new()
+    ce.var_elem_tys = Map.new()
+    ce.lambda_param_ty = ""
 }
 
 fn CodeEmitter.new(
@@ -985,6 +993,9 @@ fn CodeEmitter.new(
         enclosing_internal: enclosing_internal.clone(),
         is_static: is_static,
         target_ty: "",
+        lambda_param_ty: "",
+        var_elem_tys: Map.new(),
+        method_ret_elem_tys: Map.new(),
         extra_types: Vec.new(),
         pkg: pkg.clone(),
         imports: imports.clone(),
@@ -1743,6 +1754,22 @@ fn CodeEmitter.maybe_box_for_overloads(
             }
         }
     }
+    // Otherwise, if actual is generic Object and all overloads expect the same specific reference type, cast it.
+    if actual == "Ljava/lang/Object;" && overloads.len() > 0 && arg_idx < overloads[0].len() {
+        let exp0 = overloads[0][arg_idx]
+        if is_ref_desc(exp0) && exp0 != "Ljava/lang/Object;" {
+            let all_same = true
+            for oi in 1..overloads.len() {
+                if arg_idx >= overloads[oi].len() || overloads[oi][arg_idx] != exp0 {
+                    all_same = false
+                    break
+                }
+            }
+            if all_same {
+                return ce.maybe_unbox_or_cast(mut cp, actual, exp0)
+            }
+        }
+    }
     actual.clone()
 }
 
@@ -1789,7 +1816,106 @@ fn CodeEmitter.find_varargs_method_in(
         cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types, ce.cp_idx)
         depth = depth + 1
     }
+    // Also check ClasspathIndex (JDK / external JARs) for varargs methods (e.g. Arrays.asList, Stream.of, String.format)
+    let queue: Vec<str> = Vec.new()
+    queue.push(owner_internal.clone())
+    let qi: u64 = 0
+    while qi < queue.len() && qi < 32 {
+        let qcur = queue[qi].clone()
+        qi = qi + 1
+        if ce.cp_idx.lookup_class(qcur) is .Some(ci) {
+            for mi in 0..ci.methods.len() {
+                let m = ci.methods[mi]
+                if m.name == name && (m.access_flags & ACC_VARARGS) == 0 {
+                    let ps = parse_method_param_descs(m.descriptor)
+                    if ps.len() == arg_count {
+                        return (false, "()V", "V", false, 0, "")
+                    }
+                }
+            }
+            for mi in 0..ci.methods.len() {
+                let m = ci.methods[mi]
+                if m.name == name && (m.access_flags & ACC_VARARGS) != 0 {
+                    let ps = parse_method_param_descs(m.descriptor)
+                    if ps.len() >= 1 && arg_count >= ps.len() - 1 {
+                        let fixed = ps.len() - 1
+                        let arr_desc = ps[fixed]
+                        let elem_desc = if arr_desc.len() > 1 && arr_desc.byte(0) == 91 {
+                            arr_desc[1..arr_desc.len()].clone()
+                        } else {
+                            "Ljava/lang/Object;"
+                        }
+                        let rd = parse_method_ret_desc(m.descriptor)
+                        let is_st = (m.access_flags & ACC_STATIC) != 0
+                        return (true, m.descriptor.clone(), rd, is_st, fixed, elem_desc)
+                    }
+                }
+            }
+            if ci.super_class != "" {
+                queue.push(ci.super_class.clone())
+            }
+            for ii in 0..ci.interfaces.len() {
+                queue.push(ci.interfaces[ii].clone())
+            }
+        }
+    }
     (false, "()V", "V", false, 0, "")
+}
+
+fn CodeEmitter.overload_target_ty(ce: CodeEmitter, overloads: Vec<Vec<str>>, arg_idx: u64) -> str {
+    if overloads.len() == 0 || arg_idx >= overloads[0].len() {
+        return ""
+    }
+    let d0 = overloads[0][arg_idx]
+    if d0.len() > 2 && d0.byte(0) == 76 && d0.byte(d0.len() - 1) == 59 {
+        let inner = d0[1..d0.len() - 1].clone()
+        if inner.starts_with("java/util/function/") || inner == "java/util/Comparator" || inner == "java/lang/Runnable" {
+            return desc_to_java_ty(d0)
+        }
+    }
+    ""
+}
+
+fn CodeEmitter.infer_stream_elem_ty(ce: CodeEmitter, e: Expr) -> str {
+    match e {
+        Expr.Ident(n) => {
+            try { ce.var_elem_tys.get(n)?.clone() } catch { std.NotFound { .. } => "" }
+        },
+        Expr.FieldAccess(_, fname) => {
+            try { ce.var_elem_tys.get(fname)?.clone() } catch { std.NotFound { .. } => "" }
+        },
+        Expr.Call(recv, name, args) => {
+            if name == "stream" || name == "parallelStream" || name == "filter"
+                || name == "distinct" || name == "sorted" || name == "peek"
+                || name == "limit" || name == "skip" || name == "keySet"
+            {
+                if recv.len() > 0 {
+                    return ce.infer_stream_elem_ty(recv[0])
+                }
+                return ""
+            }
+            if name == "values" && recv.len() > 0 {
+                match recv[0] {
+                    Expr.Ident(n) => {
+                        return try { ce.var_elem_tys.get("${n}#val")?.clone() } catch { std.NotFound { .. } => "" }
+                    },
+                    Expr.FieldAccess(_, fnm) => {
+                        return try { ce.var_elem_tys.get("${fnm}#val")?.clone() } catch { std.NotFound { .. } => "" }
+                    },
+                    _ => return "",
+                }
+            }
+            if (name == "asList" || name == "of") && args.len() > 0 {
+                match args[0] {
+                    Expr.IntLit(_) => return "java/lang/Integer",
+                    Expr.StringLit(_) => return "java/lang/String",
+                    _ => return "",
+                }
+            }
+            try { ce.method_ret_elem_tys.get(name)?.clone() } catch { std.NotFound { .. } => "" }
+        },
+        _ => "",
+    }
 }
 
 fn CodeEmitter.expr_is_matching_array(ce: CodeEmitter, e: Expr, arr_desc: str) -> bool {
@@ -3513,7 +3639,11 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     let overloads = ce.peek_method_overloads_params(owner, name, args.len())
                     let arg_descs: Vec<str> = Vec.new()
                     for i in 0..args.len() {
+                        let prev_t = ce.target_ty.clone()
+                        let ot = ce.overload_target_ty(overloads, i)
+                        if ot != "" { ce.target_ty = ot }
                         let ad = ce.emit_expr(mut cp, args[i])
+                        ce.target_ty = prev_t
                         let final_ad = ce.maybe_box_for_overloads(mut cp, ad, i, overloads)
                         ce.push_st(final_ad)
                         arg_descs.push(final_ad)
@@ -3533,7 +3663,10 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     ce.op_u2(184, mref, ret_delta - arg_words) // invokestatic
                     return final_ret
                 }
+                let prev_t_recv = ce.target_ty.clone()
+                ce.target_ty = ""
                 let rdesc = ce.emit_expr(mut cp, recv[0])
+                ce.target_ty = prev_t_recv
                 ce.push_st(rdesc)
                 let owner_pre = if rdesc.len() > 2 && rdesc.byte(0) == 76 {
                     rdesc[1..rdesc.len() - 1].clone()
@@ -3568,10 +3701,21 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     return va_rdesc
                 }
                 let overloads = ce.peek_method_overloads_params(owner_pre, name, args.len())
+                let stream_elem = if owner_pre == "java/util/stream/Stream" {
+                    ce.infer_stream_elem_ty(recv[0])
+                } else {
+                    ""
+                }
                 let arg_descs_str = "("
                 let arg_descs: Vec<str> = Vec.new()
                 for i in 0..args.len() {
+                    let prev_t = ce.target_ty.clone()
+                    let prev_lp = ce.lambda_param_ty.clone()
+                    ce.target_ty = ce.overload_target_ty(overloads, i)
+                    ce.lambda_param_ty = stream_elem.clone()
                     let ad = ce.emit_expr(mut cp, args[i])
+                    ce.target_ty = prev_t
+                    ce.lambda_param_ty = prev_lp
                     let final_ad = ce.maybe_box_for_overloads(mut cp, ad, i, overloads)
                     ce.push_st(final_ad)
                     arg_descs.push(final_ad.clone())
@@ -3739,6 +3883,28 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             } else if iface_int == "java/util/function/IntSupplier" {
                 sam_name = "getAsInt"
                 sam_ret_ty = "int"
+            } else if iface_int == "java/util/function/ToIntFunction" {
+                sam_name = "applyAsInt"
+                sam_ret_ty = "int"
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/ToLongFunction" {
+                sam_name = "applyAsLong"
+                sam_ret_ty = "long"
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/ToDoubleFunction" {
+                sam_name = "applyAsDouble"
+                sam_ret_ty = "double"
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/BiFunction" || iface_int == "java/util/function/BinaryOperator" {
+                sam_name = "apply"
+                sam_ret_ty = "Object"
+                sam_param_tys.push("Object")
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/BiPredicate" {
+                sam_name = "test"
+                sam_ret_ty = "boolean"
+                sam_param_tys.push("Object")
+                sam_param_tys.push("Object")
             } else if iface_int == "java/util/function/Predicate" {
                 sam_name = "test"
                 sam_ret_ty = "boolean"
@@ -3777,7 +3943,7 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             let d = "$$"
             let lam_name = "lambda${d}${lam_idx}"
 
-            // Build synthetic method params: [captured locals..., lambda params...]
+            // Build synthetic method params: [captured locals..., specialized lambda params...]
             let impl_params: Vec<ParamDecl> = Vec.new()
             let cap_descs = ""
             let cap_stack_slots: i32 = 0
@@ -3796,19 +3962,27 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 impl_params.push(ParamDecl { name: c_name.clone(), ty: desc_to_java_ty(c_desc) })
             }
             let sam_pdescs = ""
+            let inst_pdescs = ""
             for pi in 0..lparams.len() {
-                let pty = sam_param_tys[pi]
-                impl_params.push(ParamDecl { name: lparams[pi].clone(), ty: pty.clone() })
-                sam_pdescs = "${sam_pdescs}${ce.type_desc(pty)}"
+                let sam_pty = sam_param_tys[pi]
+                let inst_pty = if sam_pty == "Object" && ce.lambda_param_ty != "" {
+                    desc_to_java_ty("L${ce.lambda_param_ty};")
+                } else {
+                    sam_pty.clone()
+                }
+                impl_params.push(ParamDecl { name: lparams[pi].clone(), ty: inst_pty.clone() })
+                sam_pdescs = "${sam_pdescs}${ce.type_desc(sam_pty)}"
+                inst_pdescs = "${inst_pdescs}${ce.type_desc(inst_pty)}"
             }
             let sam_rdesc = ce.type_desc(sam_ret_ty)
             let sam_desc = "(${sam_pdescs})${sam_rdesc}"
+            let inst_desc = "(${inst_pdescs})${sam_rdesc}"
 
             let impl_pdescs = ""
             for ci in 0..caps.len() {
                 impl_pdescs = "${impl_pdescs}${caps[ci].desc}"
             }
-            impl_pdescs = "${impl_pdescs}${sam_pdescs}"
+            impl_pdescs = "${impl_pdescs}${inst_pdescs}"
             let impl_desc = "(${impl_pdescs})${sam_rdesc}"
 
             let mbody: Vec<Stmt> = if is_block {
@@ -3845,7 +4019,7 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             let impl_mr = cp.add_methodref(ce.this_internal, lam_name, impl_desc)
             let impl_kind: u8 = if ce.is_static { redeye.classfile.REF_INVOKESTATIC } else { redeye.classfile.REF_INVOKESPECIAL }
             let impl_mh = cp.add_method_handle(impl_kind, impl_mr)
-            let inst_mt = cp.add_method_type(sam_desc)
+            let inst_mt = cp.add_method_type(inst_desc)
             let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
 
             let factory_desc = "(${cap_descs})L${iface_int};"
@@ -3868,31 +4042,84 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             let bsm_mh = cp.add_method_handle(redeye.classfile.REF_INVOKESTATIC, bsm_mr)
             let sam_name = if iface_int == "java/util/function/Supplier" { "get" }
                 else if iface_int == "java/util/function/Consumer" || iface_int == "java/util/function/BiConsumer" { "accept" }
-                else if iface_int == "java/util/function/Predicate" { "test" }
+                else if iface_int == "java/util/function/Predicate" || iface_int == "java/util/function/BiPredicate" { "test" }
+                else if iface_int == "java/util/function/ToIntFunction" { "applyAsInt" }
+                else if iface_int == "java/util/function/ToLongFunction" { "applyAsLong" }
+                else if iface_int == "java/util/function/ToDoubleFunction" { "applyAsDouble" }
                 else if iface_int == "java/lang/Runnable" { "run" }
                 else if iface_int == "java/util/Comparator" { "compare" }
                 else { "apply" }
             let sam_desc = if iface_int == "java/util/function/Supplier" { "()Ljava/lang/Object;" }
                 else if iface_int == "java/util/function/Consumer" { "(Ljava/lang/Object;)V" }
+                else if iface_int == "java/util/function/BiConsumer" { "(Ljava/lang/Object;Ljava/lang/Object;)V" }
                 else if iface_int == "java/util/function/Predicate" { "(Ljava/lang/Object;)Z" }
+                else if iface_int == "java/util/function/BiPredicate" { "(Ljava/lang/Object;Ljava/lang/Object;)Z" }
+                else if iface_int == "java/util/function/ToIntFunction" { "(Ljava/lang/Object;)I" }
+                else if iface_int == "java/util/function/ToLongFunction" { "(Ljava/lang/Object;)J" }
+                else if iface_int == "java/util/function/ToDoubleFunction" { "(Ljava/lang/Object;)D" }
+                else if iface_int == "java/util/function/BiFunction" || iface_int == "java/util/function/BinaryOperator" { "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" }
                 else if iface_int == "java/lang/Runnable" { "()V" }
                 else if iface_int == "java/util/Comparator" { "(Ljava/lang/Object;Ljava/lang/Object;)I" }
                 else { "(Ljava/lang/Object;)Ljava/lang/Object;" }
             let sam_mt = cp.add_method_type(sam_desc)
+            let sam_params = parse_method_param_descs(sam_desc)
+            let sam_ret = parse_method_ret_desc(sam_desc)
+            let owner_int = ce.resolve_type(owner)
 
-            if owner == "String" && mname == "length" {
-                let impl_mr = cp.add_methodref("java/lang/String", "length", "()I")
-                let impl_mh = cp.add_method_handle(redeye.classfile.REF_INVOKEVIRTUAL, impl_mr)
-                let inst_mt = cp.add_method_type("(Ljava/lang/String;)Ljava/lang/Integer;")
-                let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
-                let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
-                ce.op_u2(186, indy_cp, 1)
-                ce.code.push(0)
-                ce.code.push(0)
-                return "L${iface_int};"
+            // 1. Unbound 0-arg instance method ref when SAM takes 1 arg (e.g. Integer::intValue, Rule.Phoneme::getPhonemeText, String::length)
+            if sam_params.len() == 1 && mname != "new" {
+                let empty_args: Vec<str> = Vec.new()
+                let (mf0, mdesc0, rdesc0, is_st0) = ce.find_method_in(owner_int, mname, empty_args)
+                if mf0 && !is_st0 {
+                    let inst_r = if sam_ret == "V" || sam_ret == "I" || sam_ret == "J" || sam_ret == "D" || sam_ret == "Z" {
+                        sam_ret.clone()
+                    } else if is_ref_desc(rdesc0) {
+                        rdesc0.clone()
+                    } else if rdesc0 == "I" { "Ljava/lang/Integer;" }
+                    else if rdesc0 == "J" { "Ljava/lang/Long;" }
+                    else if rdesc0 == "Z" { "Ljava/lang/Boolean;" }
+                    else if rdesc0 == "D" { "Ljava/lang/Double;" }
+                    else { "Ljava/lang/Object;" }
+                    let is_if = ce.is_interface_type(owner_int)
+                    let impl_mr = if is_if { cp.add_interface_methodref(owner_int, mname, mdesc0) } else { cp.add_methodref(owner_int, mname, mdesc0) }
+                    let impl_kind: u8 = if is_if { redeye.classfile.REF_INVOKEINTERFACE } else { redeye.classfile.REF_INVOKEVIRTUAL }
+                    let impl_mh = cp.add_method_handle(impl_kind, impl_mr)
+                    let inst_mt = cp.add_method_type("(L${owner_int};)${inst_r}")
+                    let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+                    let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
+                    ce.op_u2(186, indy_cp, 1)
+                    ce.code.push(0)
+                    ce.code.push(0)
+                    return "L${iface_int};"
+                }
             }
 
-            let owner_int = ce.resolve_type(owner)
+            // 2. Unbound 1-arg instance method ref when SAM takes 2 args (e.g. Integer::compareTo for Comparator)
+            if sam_params.len() == 2 && mname != "new" {
+                let one_self: Vec<str> = Vec.new()
+                one_self.push("L${owner_int};")
+                let (mf1, mdesc1, rdesc1, is_st1) = ce.find_method_in(owner_int, mname, one_self)
+                if mf1 && !is_st1 {
+                    let pdescs1 = parse_method_param_descs(mdesc1)
+                    let inst_p1 = if pdescs1.len() == 1 && is_ref_desc(pdescs1[0]) { pdescs1[0] } else { "Ljava/lang/Object;" }
+                    let inst_r1 = if sam_ret == "V" || sam_ret == "I" || sam_ret == "J" || sam_ret == "D" || sam_ret == "Z" {
+                        sam_ret.clone()
+                    } else if is_ref_desc(rdesc1) { rdesc1.clone() } else { "Ljava/lang/Object;" }
+                    let is_if = ce.is_interface_type(owner_int)
+                    let impl_mr = if is_if { cp.add_interface_methodref(owner_int, mname, mdesc1) } else { cp.add_methodref(owner_int, mname, mdesc1) }
+                    let impl_kind: u8 = if is_if { redeye.classfile.REF_INVOKEINTERFACE } else { redeye.classfile.REF_INVOKEVIRTUAL }
+                    let impl_mh = cp.add_method_handle(impl_kind, impl_mr)
+                    let inst_mt = cp.add_method_type("(L${owner_int};${inst_p1})${inst_r1}")
+                    let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+                    let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
+                    ce.op_u2(186, indy_cp, 1)
+                    ce.code.push(0)
+                    ce.code.push(0)
+                    return "L${iface_int};"
+                }
+            }
+
+            // 3. Static 1-arg method ref
             let dummy: Vec<str> = Vec.new()
             dummy.push("Ljava/lang/Object;")
             let (mf, mdesc, rdesc, is_st) = ce.find_method_in(owner_int, mname, dummy)
@@ -6097,6 +6324,14 @@ fn emit_type_class_with_ce(
             f_attrs.push(rva)
         }
         if lookup_field_ast(rich, td.name, f.name) is .Some(fast) {
+            if fast.type_args.len() >= 1 && fast.type_args[0].ty.name != "" {
+                let et0 = resolve_internal_name_in(fast.type_args[0].ty.name, unit.package_name, unit.imports, all_types, cp_idx)
+                ce.var_elem_tys.insert(f.name.clone(), et0)
+            }
+            if fast.type_args.len() >= 2 && fast.type_args[1].ty.name != "" {
+                let et1 = resolve_internal_name_in(fast.type_args[1].ty.name, unit.package_name, unit.imports, all_types, cp_idx)
+                ce.var_elem_tys.insert("${f.name}#val", et1)
+            }
             if type_ref_ast_uses_generics(fast, class_tp_names) {
                 let fsig = redeye.classfile.encode_field_signature(
                     ast_to_ref_type_sig(fast, class_tp_names, unit.package_name, unit.imports, all_types, cp_idx)
@@ -6569,6 +6804,21 @@ fn emit_type_class_with_ce(
         if !header_only && m.has_body {
             let is_st = (m_flags & ACC_STATIC) != 0
             ce.reset_for_method(rdesc, is_st, m.params)
+            if lookup_method_sig_ast(rich, td.name, m.name, m.params.len()) is .Some((p_asts_m, _)) {
+                for pai in 0..p_asts_m.len() {
+                    if pai < m.params.len() {
+                        let pa = p_asts_m[pai]
+                        if pa.type_args.len() >= 1 && pa.type_args[0].ty.name != "" {
+                            let et0 = resolve_internal_name_in(pa.type_args[0].ty.name, unit.package_name, unit.imports, all_types, cp_idx)
+                            ce.var_elem_tys.insert(m.params[pai].name.clone(), et0)
+                        }
+                        if pa.type_args.len() >= 2 && pa.type_args[1].ty.name != "" {
+                            let et1 = resolve_internal_name_in(pa.type_args[1].ty.name, unit.package_name, unit.imports, all_types, cp_idx)
+                            ce.var_elem_tys.insert("${m.params[pai].name}#val", et1)
+                        }
+                    }
+                }
+            }
             ce.emit_stmts(mut cp, m.body)
             if rdesc == "V" {
                 if ce.code.len() == 0 || ce.code[ce.code.len() - 1] != 177 {
@@ -7152,37 +7402,57 @@ fn build_light_cp(
     all_types: Vec<TypeEntry>,
     full_cp: view redeye.classfile.ClasspathIndex,
 ) -> redeye.classfile.ClasspathIndex {
-    let light = redeye.classfile.ClasspathIndex.new()
-    if full_cp.classes.len() == 0 && full_cp.lazy_sources.len() == 0 {
-        return light
-    }
-    let queue: Vec<str> = Vec.new()
-    let queued: Set<str> = Set.new()
+    let (all_needed, _) = collect_needed_cp_classes(units, full_cp)
+    build_light_cp_from_names(all_needed, full_cp)
+}
 
-    // Seed minimal core java.lang + reflection types (needed for .class literals & reflection calls)
+/// Collects `(all_needed, missing_only)` internal class names referenced by `units`
+/// in a single AST pass. `all_needed` can be passed to `build_light_cp_from_names` after
+/// preloading `missing_only`, avoiding a duplicate AST walk. Pure.
+pub fn collect_needed_cp_classes(
+    units: Vec<ParsedUnit>,
+    full_cp: view redeye.classfile.ClasspathIndex,
+) -> (Vec<str>, Vec<str>) {
+    let all_needed: Vec<str> = Vec.new()
+    let missing: Vec<str> = Vec.new()
+    if full_cp.classes.len() == 0 && full_cp.lazy_sources.len() == 0 {
+        return (all_needed, missing)
+    }
+    let all_types = collect_type_entries(units)
+    let seen: Set<str> = Set.new()
+
     let core: Vec<str> = [
         "java/lang/Object", "java/lang/String", "java/lang/Throwable",
         "java/lang/Class", "java/lang/reflect/Method", "java/lang/reflect/Field",
         "java/lang/reflect/Constructor", "java/lang/annotation/Annotation",
+        "java/util/stream/Stream", "java/util/stream/IntStream",
+        "java/util/stream/Collector", "java/util/stream/Collectors",
+        "java/util/Optional", "java/util/Comparator",
+        "java/util/function/Function", "java/util/function/Predicate",
+        "java/util/function/ToIntFunction", "java/util/function/Consumer",
     ]
     for c in core {
-        if !queued.contains(c) {
-            queued.insert(c.clone())
-            queue.push(c.clone())
+        if !seen.contains(c) && cp_has_class_fast(full_cp, c) {
+            seen.insert(c.clone())
+            all_needed.push(c.clone())
+            if !full_cp.classes.contains(c) {
+                missing.push(c.clone())
+            }
         }
     }
 
     for u in units {
-        // Seed explicit imports (including static member imports' owner classes and nested `$` classes)
         for imp in u.imports {
             if !imp.ends_with(".*") {
                 if resolve_dotted_in(imp, all_types, full_cp) is .Some(found) {
-                    if !queued.contains(found) {
-                        queued.insert(found.clone())
-                        queue.push(found)
+                    if !seen.contains(found) {
+                        seen.insert(found.clone())
+                        all_needed.push(found.clone())
+                        if !full_cp.classes.contains(found) {
+                            missing.push(found)
+                        }
                     }
                 } else {
-                    // Static import of member: strip last segment
                     let last_dot: i64 = -1
                     for i in 0..imp.len() {
                         if imp.byte(i) == 46 { last_dot = i.to_i64() }
@@ -7190,16 +7460,18 @@ fn build_light_cp(
                     if last_dot > 0 {
                         let owner = imp[0..last_dot.to_u64()].clone()
                         if resolve_dotted_in(owner, all_types, full_cp) is .Some(found) {
-                            if !queued.contains(found) {
-                                queued.insert(found.clone())
-                                queue.push(found)
+                            if !seen.contains(found) {
+                                seen.insert(found.clone())
+                                all_needed.push(found.clone())
+                                if !full_cp.classes.contains(found) {
+                                    missing.push(found)
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        // Collect all type hints in declarations & method bodies
         let hints: Map<str, bool> = Map.new()
         for td in u.types {
             collect_td_type_hints(td, mut hints)
@@ -7215,14 +7487,33 @@ fn build_light_cp(
                 continue
             }
             let resolved = resolve_internal_name_in(h, u.package_name, u.imports, all_types, full_cp)
-            if !queued.contains(resolved) && cp_has_class_fast(full_cp, resolved) {
-                queued.insert(resolved.clone())
-                queue.push(resolved)
+            if !seen.contains(resolved) && cp_has_class_fast(full_cp, resolved) {
+                seen.insert(resolved.clone())
+                all_needed.push(resolved.clone())
+                if !full_cp.classes.contains(resolved) {
+                    missing.push(resolved)
+                }
             }
         }
     }
+    (all_needed, missing)
+}
 
-    // BFS: decode queued classes + their superclasses and interfaces (no bloated 1-hop fan-out)
+/// Builds a lightweight zero-lazy-source `ClasspathIndex` directly from a pre-computed
+/// list of needed internal names (plus transitive superclasses/interfaces) with ZERO AST walk. Pure.
+pub fn build_light_cp_from_names(
+    needed: Vec<str>,
+    full_cp: view redeye.classfile.ClasspathIndex,
+) -> redeye.classfile.ClasspathIndex {
+    let light = redeye.classfile.ClasspathIndex.new()
+    let queue: Vec<str> = Vec.with_capacity(needed.len())
+    let queued: Set<str> = Set.new()
+    for n in needed {
+        if !queued.contains(n) {
+            queued.insert(n.clone())
+            queue.push(n.clone())
+        }
+    }
     let qi: u64 = 0
     while qi < queue.len() {
         let name = queue[qi].clone()
@@ -7245,6 +7536,17 @@ fn build_light_cp(
         }
     }
     light
+}
+
+/// Collects internal class names referenced by `units` (core reflection/lang types,
+/// explicit/static imports, and type hints) that exist in `full_cp`'s lazy sources
+/// and are not yet decoded in `full_cp.classes`. Pure.
+pub fn collect_missing_cp_classes(
+    units: Vec<ParsedUnit>,
+    full_cp: view redeye.classfile.ClasspathIndex,
+) -> Vec<str> {
+    let (_, missing) = collect_needed_cp_classes(units, full_cp)
+    missing
 }
 
 /// Pre-warms `full_cp.classes` with JDK (`java/` and `javax/`) `ClassInfo` records referenced
@@ -7286,13 +7588,25 @@ pub fn emit_all_rich_units_with_cp(
     } else {
         build_light_cp(units, all_types, cp)
     }
-    let ce = CodeEmitter.new_shared(all_types.clone(), cp_idx.clone())
+    let ce = CodeEmitter.new_shared(all_types.clone(), move cp_idx)
+    // Populate method_ret_elem_tys once for the batch so stream pipelines infer element types from method calls
+    for ri in 0..rich_units.len() {
+        let ru = rich_units[ri]
+        let u = ru.unit
+        for si in 0..ru.method_sig_asts.len() {
+            let (_, mname, _, r_ast) = ru.method_sig_asts[si]
+            if r_ast.type_args.len() >= 1 && r_ast.type_args[0].ty.name != "" {
+                let et = resolve_internal_name_in(r_ast.type_args[0].ty.name, u.package_name, u.imports, all_types, cp)
+                ce.method_ret_elem_tys.insert(mname.clone(), et)
+            }
+        }
+    }
     let out: Vec<(str, Vec<u8>)> = Vec.new()
     for ui in 0..rich_units.len() {
         let ru = rich_units[ui]
         let unit = ru.unit
         for i in 0..unit.types.len() {
-            emit_td_recursive(unit.types[i], unit, ru, rich_units, all_types, cp_idx, mut ce, major_version, "", mut out)
+            emit_td_recursive(unit.types[i], unit, ru, rich_units, all_types, cp, mut ce, major_version, "", mut out)
         }
     }
     out

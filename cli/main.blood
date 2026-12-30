@@ -131,14 +131,26 @@ priv fn join_with_sep(items: Vec<str>, sep: str) -> str {
 }
 
 priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+        return .Ok(())
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
     let parent = parent_dir_of(path)
     if parent != "" {
         std.sys.Fs.make_dir_all(parent) ?? {
             return .Err("could not create directory: $parent")
         }
     }
-    std.sys.Fs.write(path, data) ?? {
-        return .Err("could not write file: $path")
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not write file: $path"),
     }
     .Ok(())
 }
@@ -238,6 +250,18 @@ fn load_classpath_index(
     idx
 }
 
+priv fn cp_has_class_fast(cp_idx: redeye.classfile.ClasspathIndex, internal: str) -> bool {
+    if cp_idx.classes.contains(internal) {
+        return true
+    }
+    for src in cp_idx.lazy_sources {
+        if src.entries.contains(internal) {
+            return true
+        }
+    }
+    false
+}
+
 /// Checks whether a Java import is supported by redeye's pure native emitter.
 priv fn is_native_supported_import(imp: str, cp_idx: redeye.classfile.ClasspathIndex) -> bool {
     if imp.ends_with(".*") {
@@ -257,7 +281,7 @@ priv fn is_native_supported_import(imp: str, cp_idx: redeye.classfile.ClasspathI
         return true
     }
     let internal = imp_to_internal_name(imp)
-    if cp_idx.lookup_class(internal) is .Some(_) {
+    if cp_has_class_fast(cp_idx, internal) {
         return true
     }
     // Check static import of member on a class in ClasspathIndex (e.g. `com.ext.Util.CONST`)
@@ -272,7 +296,7 @@ priv fn is_native_supported_import(imp: str, cp_idx: redeye.classfile.ClasspathI
     }
     if last_slash > 0 {
         let owner = internal[0..last_slash.to_u64()].clone()
-        if cp_idx.lookup_class(owner) is .Some(_) {
+        if cp_has_class_fast(cp_idx, owner) {
             return true
         }
     }
@@ -420,27 +444,25 @@ fn source_needs_helper_jvm(
     if src.contains("javax.") {
         return .Some("javax.* reference requires warm helper JVM")
     }
-    if src.contains("java.util.stream.") || src.contains("java.util.concurrent.")
-        || src.contains(".stream()") || src.contains(".parallelStream()")
-    {
-        return .Some("advanced java.util.stream/concurrent requires warm helper JVM")
+    if src.contains("java.util.concurrent.") {
+        return .Some("advanced java.util.concurrent requires warm helper JVM")
     }
     if src.contains("java.io.") && !cp_has_package_prefix(cp_idx, "java/io/") {
         return .Some("java.io reference not in ClasspathIndex requires warm helper JVM")
     }
-    if src.contains("java.util.List") && (cp_idx.lookup_class("java/util/List") is .None) {
+    if src.contains("java.util.List") && !cp_has_class_fast(cp_idx, "java/util/List") {
         return .Some("java.util.List not in ClasspathIndex requires warm helper JVM")
     }
-    if src.contains("java.util.Map") && (cp_idx.lookup_class("java/util/Map") is .None) {
+    if src.contains("java.util.Map") && !cp_has_class_fast(cp_idx, "java/util/Map") {
         return .Some("java.util.Map not in ClasspathIndex requires warm helper JVM")
     }
-    if src.contains("java.util.Set") && (cp_idx.lookup_class("java/util/Set") is .None) {
+    if src.contains("java.util.Set") && !cp_has_class_fast(cp_idx, "java/util/Set") {
         return .Some("java.util.Set not in ClasspathIndex requires warm helper JVM")
     }
-    if src.contains("java.util.Arrays") && (cp_idx.lookup_class("java/util/Arrays") is .None) {
+    if src.contains("java.util.Arrays") && !cp_has_class_fast(cp_idx, "java/util/Arrays") {
         return .Some("java.util.Arrays not in ClasspathIndex requires warm helper JVM")
     }
-    if src.contains("java.util.Collections") && (cp_idx.lookup_class("java/util/Collections") is .None) {
+    if src.contains("java.util.Collections") && !cp_has_class_fast(cp_idx, "java/util/Collections") {
         return .Some("java.util.Collections not in ClasspathIndex requires warm helper JVM")
     }
     .None
@@ -923,6 +945,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
                 return compile_via_helper(opts, major, units, .Normal)
             }
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
+            let missing_cp = redeye.emit.collect_missing_cp_classes(units, cp_idx)
+            if missing_cp.len() > 0 {
+                let _ = cp_idx.preload_classes(missing_cp)
+            }
             match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
                 .Ok => {
                     emit_tier_trace(.Hottest)
@@ -959,6 +985,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
             // otherwise fall back seamlessly to the warm helper JVM.
             let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
             if !has_lombok_src && (check_native_eligibility(opts, sources_text, units, cp_idx) is .None) {
+                let missing_cp = redeye.emit.collect_missing_cp_classes(units, cp_idx)
+                if missing_cp.len() > 0 {
+                    let _ = cp_idx.preload_classes(missing_cp)
+                }
                 match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
                     .Ok => {
                         emit_tier_trace(.Hot)

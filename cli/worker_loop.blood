@@ -652,14 +652,26 @@ priv fn expand_argfiles_worker_fs(
 }
 
 priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+        return .Ok(())
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
     let parent = worker_parent_dir(path)
     if parent != "" {
         std.sys.Fs.make_dir_all(parent) ?? {
             return .Err("could not create directory: $parent")
         }
     }
-    std.sys.Fs.write(path, data) ?? {
-        return .Err("could not write file: $path")
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not write file: $path"),
     }
     .Ok(())
 }
@@ -853,156 +865,6 @@ priv fn worker_is_supported_import(
     false
 }
 
-priv fn expr_uses_stream_api(e: redeye.emit.Expr) -> bool {
-    match e {
-        redeye.emit.Expr.Call(recv, name, args) => {
-            if (name == "stream" || name == "parallelStream") && args.len() == 0 && recv.len() > 0 {
-                return true
-            }
-            for r in recv {
-                if expr_uses_stream_api(r) { return true }
-            }
-            for a in args {
-                if expr_uses_stream_api(a) { return true }
-            }
-            false
-        },
-        redeye.emit.Expr.FieldAccess(recv, _) => {
-            for r in recv { if expr_uses_stream_api(r) { return true } }
-            false
-        },
-        redeye.emit.Expr.NewObj(_, args) => {
-            for a in args { if expr_uses_stream_api(a) { return true } }
-            false
-        },
-        redeye.emit.Expr.QualifiedNew(recv, _, args) => {
-            for r in recv { if expr_uses_stream_api(r) { return true } }
-            for a in args { if expr_uses_stream_api(a) { return true } }
-            false
-        },
-        redeye.emit.Expr.Binary(_, parts) => {
-            for x in parts { if expr_uses_stream_api(x) { return true } }
-            false
-        },
-        redeye.emit.Expr.Unary(_, parts) => {
-            for x in parts { if expr_uses_stream_api(x) { return true } }
-            false
-        },
-        redeye.emit.Expr.Assign(_, parts) => {
-            for x in parts { if expr_uses_stream_api(x) { return true } }
-            false
-        },
-        redeye.emit.Expr.Ternary(parts) => {
-            for x in parts { if expr_uses_stream_api(x) { return true } }
-            false
-        },
-        redeye.emit.Expr.Cast(_, parts) => {
-            for x in parts { if expr_uses_stream_api(x) { return true } }
-            false
-        },
-        redeye.emit.Expr.Lambda(_, body, expr, is_block) => {
-            if is_block {
-                for s in body { if stmt_uses_stream_api(s) { return true } }
-                false
-            } else {
-                expr_uses_stream_api(expr)
-            }
-        },
-        _ => false,
-    }
-}
-
-priv fn stmt_uses_stream_api(s: redeye.emit.Stmt) -> bool {
-    match s {
-        redeye.emit.Stmt.LocalVar(_, _, has_init, init, _) => has_init && expr_uses_stream_api(init),
-        redeye.emit.Stmt.ExprStmt(e, _) => expr_uses_stream_api(e),
-        redeye.emit.Stmt.Return(has_e, e, _) => has_e && expr_uses_stream_api(e),
-        redeye.emit.Stmt.Throw(e, _) => expr_uses_stream_api(e),
-        redeye.emit.Stmt.Block(ss) => {
-            for st in ss { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.If(c, t, f, _) => {
-            if expr_uses_stream_api(c) { return true }
-            for st in t { if stmt_uses_stream_api(st) { return true } }
-            for st in f { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.While(c, b, _) => {
-            if expr_uses_stream_api(c) { return true }
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.DoWhile(b, c, _) => {
-            if expr_uses_stream_api(c) { return true }
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.For(inits, has_c, c, has_u, u, b, _) => {
-            for st in inits { if stmt_uses_stream_api(st) { return true } }
-            if has_c && expr_uses_stream_api(c) { return true }
-            if has_u && expr_uses_stream_api(u) { return true }
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.ForEach(_, _, iter, b, _) => {
-            if expr_uses_stream_api(iter) { return true }
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.Switch(sel, cases, _) => {
-            if expr_uses_stream_api(sel) { return true }
-            for c in cases {
-                for st in c.body { if stmt_uses_stream_api(st) { return true } }
-            }
-            false
-        },
-        redeye.emit.Stmt.Try(tb, catches, fb, _) => {
-            for st in tb { if stmt_uses_stream_api(st) { return true } }
-            for cc in catches {
-                for st in cc.body { if stmt_uses_stream_api(st) { return true } }
-            }
-            for st in fb { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.TryWithResources(res, tb, catches, fb, _) => {
-            for r in res { if expr_uses_stream_api(r.init) { return true } }
-            for st in tb { if stmt_uses_stream_api(st) { return true } }
-            for cc in catches {
-                for st in cc.body { if stmt_uses_stream_api(st) { return true } }
-            }
-            for st in fb { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.Synchronized(lock, b, _) => {
-            if expr_uses_stream_api(lock) { return true }
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        redeye.emit.Stmt.Labeled(_, b, _) => {
-            for st in b { if stmt_uses_stream_api(st) { return true } }
-            false
-        },
-        _ => false,
-    }
-}
-
-priv fn td_uses_stream_api(td: redeye.emit.TypeDecl) -> bool {
-    for f in td.fields {
-        if f.has_init && expr_uses_stream_api(f.init) { return true }
-    }
-    for c in td.constructors {
-        for s in c.body { if stmt_uses_stream_api(s) { return true } }
-    }
-    for m in td.methods {
-        for s in m.body { if stmt_uses_stream_api(s) { return true } }
-    }
-    for nt in td.nested_types {
-        if td_uses_stream_api(nt) { return true }
-    }
-    false
-}
-
 priv fn worker_source_needs_helper_jvm(
     unit: redeye.emit.ParsedUnit,
     cp_idx: redeye.classfile.ClasspathIndex,
@@ -1015,11 +877,6 @@ priv fn worker_source_needs_helper_jvm(
     for imp in unit.imports {
         if !worker_is_supported_import(imp, cp_idx, batch_types, batch_pkgs) {
             return .Some("external import '${imp}' not in ClasspathIndex or batch")
-        }
-    }
-    for td in unit.types {
-        if td_uses_stream_api(td) {
-            return .Some("java.util.stream pipeline requires generic target-type inference")
         }
     }
     .None
@@ -1545,18 +1402,46 @@ priv fn handle_work_request_fs(
         }
     }
 
-    // Pre-warm decoded JDK ClassInfo entries into the cached ClasspathIndex and get the
-    // lightweight zero-lazy-source ClasspathIndex for emission (no duplicate build_light_cp!)
+    // Pre-warm decoded JDK ClassInfo entries into the cached ClasspathIndex and build
+    // a tiny zero-lazy-source ClasspathIndex for emission in ONE AST pass (no duplicate walk!)
     let light_cp = if only_jar_cp && recompiled_infos.len() > 0 {
         let warm_units: Vec<redeye.emit.ParsedUnit> = Vec.with_capacity(recompiled_infos.len())
         for info in recompiled_infos {
             warm_units.push(info.unit.clone())
         }
-        redeye.emit.warm_jdk_cp_cache(mut state.cached_jdk_cp, warm_units)
+        let (all_needed, missing) = redeye.emit.collect_needed_cp_classes(warm_units, state.cached_jdk_cp)
+        if missing.len() > 0 {
+            if opts.classpath.len() == 0 {
+                let _ = state.cached_jdk_cp.preload_classes(missing)
+            } else {
+                let jdk_missing: Vec<str> = Vec.new()
+                for m in missing {
+                    if m.starts_with("java/") || m.starts_with("javax/") || m.starts_with("org/w3c/") || m.starts_with("org/xml/") {
+                        jdk_missing.push(m.clone())
+                    }
+                }
+                if jdk_missing.len() > 0 {
+                    let _ = state.cached_jdk_cp.preload_classes(jdk_missing)
+                }
+            }
+        }
+        redeye.emit.build_light_cp_from_names(all_needed, state.cached_jdk_cp)
     } else if only_jar_cp {
         redeye.classfile.ClasspathIndex.new()
     } else {
-        fallback_cp_holder
+        if recompiled_infos.len() > 0 {
+            let warm_units: Vec<redeye.emit.ParsedUnit> = Vec.with_capacity(recompiled_infos.len())
+            for info in recompiled_infos {
+                warm_units.push(info.unit.clone())
+            }
+            let (all_needed, missing) = redeye.emit.collect_needed_cp_classes(warm_units, fallback_cp_holder)
+            if missing.len() > 0 {
+                let _ = fallback_cp_holder.preload_classes(missing)
+            }
+            redeye.emit.build_light_cp_from_names(all_needed, fallback_cp_holder)
+        } else {
+            fallback_cp_holder
+        }
     }
 
     let res = finalize_incremental_compile(
