@@ -1,0 +1,705 @@
+namespace redeye.classfile
+
+// ============================================================================
+// 1. Annotations (JVMS §4.7.16–4.7.22)
+// ============================================================================
+
+/// High-level annotation element value covering all JVMS §4.7.16.1 tags:
+/// `B`, `C`, `D`, `F`, `I`, `J`, `S`, `Z`, `s`, `e`, `c`, `@`, `[`.
+pub enum AnnValue {
+    Byte(i8),
+    Char(u16),
+    Double(u64),
+    Float(u32),
+    Int(i32),
+    Long(i64),
+    Short(i16),
+    Bool(bool),
+    Str(str),
+    /// Enum constant: `(type_desc, const_name)`, e.g. `("Lcom/example/Mode;", "FAST")`.
+    Enum(str, str),
+    /// Class literal descriptor, e.g. `"Ljava/lang/String;"`, `"I"`, `"[Ljava/lang/String;"`, `"V"`.
+    Class(str),
+    /// Nested annotation (`'@'`).
+    Annotation(AnnEntry),
+    /// Array of element values (`'['`).
+    Array(Vec<AnnValue>),
+}
+
+/// Single `name = value` pair inside a JVM annotation.
+pub struct AnnPair {
+    pub name: str,
+    pub value: AnnValue,
+}
+
+/// High-level JVM annotation entry with descriptor (e.g. `"Ljava/lang/Deprecated;"`)
+/// and element-value pairs.
+pub struct AnnEntry {
+    pub type_desc: str,
+    pub pairs: Vec<AnnPair>,
+}
+
+priv fn lower_ann_value(mut cp: ConstPool, val: AnnValue) -> ElementValue {
+    match val {
+        .Byte(v) => .Const('B', cp.integer(v.to_i32()))
+        .Char(v) => .Const('C', cp.integer(v.to_i32()))
+        .Double(bits) => .Const('D', cp.double_bits(bits))
+        .Float(bits) => .Const('F', cp.float_bits(bits))
+        .Int(v) => .Const('I', cp.integer(v))
+        .Long(v) => .Const('J', cp.long(v))
+        .Short(v) => .Const('S', cp.integer(v.to_i32()))
+        .Bool(b) => {
+            let iv: i32 = if b { 1 } else { 0 }
+            .Const('Z', cp.integer(iv))
+        }
+        .Str(s) => .Const('s', cp.utf8(s))
+        .Enum(type_name, const_name) => {
+            let t_cp = cp.utf8(type_name)
+            let c_cp = cp.utf8(const_name)
+            .EnumConst(t_cp, c_cp)
+        }
+        .Class(desc) => .ClassInfo(cp.utf8(desc))
+        .Annotation(nested) => .Nested(lower_ann_entry(mut cp, nested))
+        .Array(elems) => {
+            let lowered: Vec<ElementValue> = []
+            for e in elems {
+                lowered.push(lower_ann_value(mut cp, e))
+            }
+            .Array(lowered)
+        }
+    }
+}
+
+priv fn lower_ann_entry(mut cp: ConstPool, ann: AnnEntry) -> Annotation {
+    let type_cp = cp.utf8(ann.type_desc)
+    let pairs: Vec<(u16, ElementValue)> = []
+    for p in ann.pairs {
+        let name_cp = cp.utf8(p.name)
+        let ev = lower_ann_value(mut cp, p.value)
+        pairs.push((name_cp, ev))
+    }
+    Annotation {
+        type_desc_cp: type_cp,
+        pairs: pairs,
+    }
+}
+
+priv fn encode_element_value_raw(mut cp: ConstPool, mut out: Vec<u8>, val: AnnValue) {
+    match val {
+        .Byte(v) => {
+            put_u1(mut out, 'B')
+            put_u2(mut out, cp.integer(v.to_i32()))
+        }
+        .Char(v) => {
+            put_u1(mut out, 'C')
+            put_u2(mut out, cp.integer(v.to_i32()))
+        }
+        .Double(bits) => {
+            put_u1(mut out, 'D')
+            put_u2(mut out, cp.double_bits(bits))
+        }
+        .Float(bits) => {
+            put_u1(mut out, 'F')
+            put_u2(mut out, cp.float_bits(bits))
+        }
+        .Int(v) => {
+            put_u1(mut out, 'I')
+            put_u2(mut out, cp.integer(v))
+        }
+        .Long(v) => {
+            put_u1(mut out, 'J')
+            put_u2(mut out, cp.long(v))
+        }
+        .Short(v) => {
+            put_u1(mut out, 'S')
+            put_u2(mut out, cp.integer(v.to_i32()))
+        }
+        .Bool(b) => {
+            let iv: i32 = if b { 1 } else { 0 }
+            put_u1(mut out, 'Z')
+            put_u2(mut out, cp.integer(iv))
+        }
+        .Str(s) => {
+            put_u1(mut out, 's')
+            put_u2(mut out, cp.utf8(s))
+        }
+        .Enum(type_name, const_name) => {
+            put_u1(mut out, 'e')
+            put_u2(mut out, cp.utf8(type_name))
+            put_u2(mut out, cp.utf8(const_name))
+        }
+        .Class(desc) => {
+            put_u1(mut out, 'c')
+            put_u2(mut out, cp.utf8(desc))
+        }
+        .Annotation(nested) => {
+            put_u1(mut out, '@')
+            encode_annotation_raw(mut cp, mut out, nested)
+        }
+        .Array(elems) => {
+            put_u1(mut out, '[')
+            put_u2(mut out, elems.len().to_u16())
+            for e in elems {
+                encode_element_value_raw(mut cp, mut out, e)
+            }
+        }
+    }
+}
+
+priv fn encode_annotation_raw(mut cp: ConstPool, mut out: Vec<u8>, ann: AnnEntry) {
+    put_u2(mut out, cp.utf8(ann.type_desc))
+    put_u2(mut out, ann.pairs.len().to_u16())
+    for p in ann.pairs {
+        put_u2(mut out, cp.utf8(p.name))
+        encode_element_value_raw(mut cp, mut out, p.value)
+    }
+}
+
+/// Builds a `RuntimeVisibleAnnotations` attribute (JVMS §4.7.16).
+pub fn build_runtime_visible_annotations(mut cp: ConstPool, anns: Vec<AnnEntry>) -> Attr {
+    let lowered: Vec<Annotation> = []
+    for a in anns {
+        lowered.push(lower_ann_entry(mut cp, a))
+    }
+    .RuntimeVisibleAnnotations(lowered)
+}
+
+/// Builds a `RuntimeInvisibleAnnotations` attribute (JVMS §4.7.17).
+pub fn build_runtime_invisible_annotations(mut cp: ConstPool, anns: Vec<AnnEntry>) -> Attr {
+    let payload: Vec<u8> = []
+    put_u2(mut payload, anns.len().to_u16())
+    for a in anns {
+        encode_annotation_raw(mut cp, mut payload, a)
+    }
+    .Raw("RuntimeInvisibleAnnotations", payload)
+}
+
+priv fn encode_param_annotations_payload(mut cp: ConstPool, params: Vec<Vec<AnnEntry>>) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    put_u1(mut payload, params.len().to_u8())
+    for p_anns in params {
+        put_u2(mut payload, p_anns.len().to_u16())
+        for a in p_anns {
+            encode_annotation_raw(mut cp, mut payload, a)
+        }
+    }
+    payload
+}
+
+/// Builds a `RuntimeVisibleParameterAnnotations` attribute (JVMS §4.7.18).
+pub fn build_runtime_visible_param_annotations(mut cp: ConstPool, params: Vec<Vec<AnnEntry>>) -> Attr {
+    .Raw("RuntimeVisibleParameterAnnotations", encode_param_annotations_payload(mut cp, params))
+}
+
+/// Builds a `RuntimeInvisibleParameterAnnotations` attribute (JVMS §4.7.19).
+pub fn build_runtime_invisible_param_annotations(mut cp: ConstPool, params: Vec<Vec<AnnEntry>>) -> Attr {
+    .Raw("RuntimeInvisibleParameterAnnotations", encode_param_annotations_payload(mut cp, params))
+}
+
+/// Builds an `AnnotationDefault` attribute for annotation interface elements (JVMS §4.7.22).
+pub fn build_annotation_default(mut cp: ConstPool, val: AnnValue) -> Attr {
+    let payload: Vec<u8> = []
+    encode_element_value_raw(mut cp, mut payload, val)
+    .Raw("AnnotationDefault", payload)
+}
+
+// ============================================================================
+// 2. Generic Signature Attribute (JVMS §4.7.9.1)
+// ============================================================================
+
+/// Primitive base types in JVM generic signatures (`B`, `C`, `D`, `F`, `I`, `J`, `S`, `Z`).
+pub enum PrimTypeSig {
+    Byte,
+    Char,
+    Double,
+    Float,
+    Int,
+    Long,
+    Short,
+    Bool,
+}
+
+/// Type argument in a parameterized class type signature (`*`, `+T`, `-T`, `T`).
+pub enum TypeArgSig {
+    Wildcard,
+    Extends(RefTypeSig),
+    Super(RefTypeSig),
+    Exact(RefTypeSig),
+}
+
+/// Suffix for a nested inner class in a `ClassTypeSig`, e.g. `.Inner<U>`.
+pub struct InnerClassTypeSig {
+    pub name: str,
+    pub type_args: Vec<TypeArgSig>,
+}
+
+/// Class type signature, e.g. `Ljava/util/Map<Ljava/lang/String;Ljava/lang/Integer;>.Entry<TK;TV;>;`.
+pub struct ClassTypeSig {
+    /// Internal binary name of the outermost class, e.g. `"java/util/Map"`.
+    pub internal_name: str,
+    pub type_args: Vec<TypeArgSig>,
+    pub inner_suffixes: Vec<InnerClassTypeSig>,
+}
+
+/// Non-array element type of an array signature.
+pub enum ArrayElemSig {
+    Prim(PrimTypeSig),
+    Class(ClassTypeSig),
+    TypeVar(str),
+}
+
+/// Reference type signature (class, type variable, or array with `dims >= 1`).
+pub enum RefTypeSig {
+    Class(ClassTypeSig),
+    TypeVar(str),
+    Array(u32, ArrayElemSig),
+}
+
+/// Any Java type signature (primitive or reference).
+pub enum JavaTypeSig {
+    Prim(PrimTypeSig),
+    Ref(RefTypeSig),
+}
+
+/// Method return type signature (`V` or `JavaTypeSig`).
+pub enum ReturnTypeSig {
+    Void,
+    Type(JavaTypeSig),
+}
+
+/// Method `throws` clause signature (`^ClassTypeSig` or `^TypeVar`).
+pub enum ThrowsSig {
+    Class(ClassTypeSig),
+    TypeVar(str),
+}
+
+/// Formal type parameter declaration, e.g. `T:Ljava/lang/Object;:Ljava/lang/Comparable<TT;>;`.
+pub struct TypeParamSig {
+    pub name: str,
+    /// Optional class bound. When `.None` and `iface_bounds` is empty, defaults to `Ljava/lang/Object;`.
+    /// When `.None` and `iface_bounds` is non-empty, encodes an empty class bound (`:`) before `:Iface`.
+    pub class_bound: Option<RefTypeSig>,
+    pub iface_bounds: Vec<RefTypeSig>,
+}
+
+/// Convenience constructor for a non-parameterized class type signature.
+pub fn ClassTypeSig.simple(internal_name: str) -> ClassTypeSig {
+    ClassTypeSig {
+        internal_name: internal_name.clone(),
+        type_args: [],
+        inner_suffixes: [],
+    }
+}
+
+/// Convenience constructor for a parameterized class type signature.
+pub fn ClassTypeSig.parameterized(internal_name: str, type_args: Vec<TypeArgSig>) -> ClassTypeSig {
+    ClassTypeSig {
+        internal_name: internal_name.clone(),
+        type_args: type_args.clone(),
+        inner_suffixes: [],
+    }
+}
+
+priv fn encode_prim_sig(p: PrimTypeSig) -> str {
+    match p {
+        .Byte => "B"
+        .Char => "C"
+        .Double => "D"
+        .Float => "F"
+        .Int => "I"
+        .Long => "J"
+        .Short => "S"
+        .Bool => "Z"
+    }
+}
+
+priv fn encode_type_args(args: Vec<TypeArgSig>) -> str {
+    if args.is_empty() {
+        return ""
+    }
+    let out = "<"
+    for a in args {
+        match a {
+            .Wildcard => {
+                out = "$out*"
+            }
+            .Extends(r) => {
+                let rs = encode_ref_type_sig(r)
+                out = "$out+$rs"
+            }
+            .Super(r) => {
+                let rs = encode_ref_type_sig(r)
+                out = "$out-$rs"
+            }
+            .Exact(r) => {
+                let rs = encode_ref_type_sig(r)
+                out = "$out$rs"
+            }
+        }
+    }
+    "$out>"
+}
+
+pub fn encode_class_type_sig(cls: ClassTypeSig) -> str {
+    let cname = cls.internal_name
+    let args_s = encode_type_args(cls.type_args)
+    let out = "L$cname$args_s"
+    for inner in cls.inner_suffixes {
+        let iname = inner.name
+        let iargs = encode_type_args(inner.type_args)
+        out = "$out.$iname$iargs"
+    }
+    "$out;"
+}
+
+pub fn encode_ref_type_sig(r: RefTypeSig) -> str {
+    match r {
+        .Class(c) => encode_class_type_sig(c)
+        .TypeVar(name) => "T$name;"
+        .Array(dims, elem) => {
+            let prefix = ""
+            let n = if dims == 0u32 { 1u32 } else { dims }
+            for _ in 0..n.to_u64() {
+                prefix = "$prefix["
+            }
+            let es = match elem {
+                .Prim(p) => encode_prim_sig(p)
+                .Class(c) => encode_class_type_sig(c)
+                .TypeVar(tv) => "T$tv;"
+            }
+            "$prefix$es"
+        }
+    }
+}
+
+pub fn encode_java_type_sig(t: JavaTypeSig) -> str {
+    match t {
+        .Prim(p) => encode_prim_sig(p)
+        .Ref(r) => encode_ref_type_sig(r)
+    }
+}
+
+priv fn encode_type_params(type_params: Vec<TypeParamSig>) -> str {
+    if type_params.is_empty() {
+        return ""
+    }
+    let out = "<"
+    for tp in type_params {
+        let tp_name = tp.name
+        out = "$out$tp_name"
+        match tp.class_bound {
+            .Some(cb) => {
+                let cbs = encode_ref_type_sig(cb)
+                out = "$out:$cbs"
+            }
+            .None => {
+                if tp.iface_bounds.is_empty() {
+                    out = "$out:Ljava/lang/Object;"
+                } else {
+                    out = "$out:"
+                }
+            }
+        }
+        for ib in tp.iface_bounds {
+            let ibs = encode_ref_type_sig(ib)
+            out = "$out:$ibs"
+        }
+    }
+    "$out>"
+}
+
+/// Encodes a JVMS §4.7.9.1 `ClassSignature`.
+pub fn encode_class_signature(
+    type_params: Vec<TypeParamSig>,
+    super_sig: ClassTypeSig,
+    iface_sigs: Vec<ClassTypeSig>,
+) -> str {
+    let tps = encode_type_params(type_params)
+    let sup = encode_class_type_sig(super_sig)
+    let out = "$tps$sup"
+    for iface in iface_sigs {
+        let isig = encode_class_type_sig(iface)
+        out = "$out$isig"
+    }
+    out
+}
+
+/// Encodes a JVMS §4.7.9.1 `MethodSignature`.
+pub fn encode_method_signature(
+    type_params: Vec<TypeParamSig>,
+    param_sigs: Vec<JavaTypeSig>,
+    ret_sig: ReturnTypeSig,
+    throws_sigs: Vec<ThrowsSig>,
+) -> str {
+    let tps = encode_type_params(type_params)
+    let out = "$tps("
+    for p in param_sigs {
+        let ps = encode_java_type_sig(p)
+        out = "$out$ps"
+    }
+    let rs = match ret_sig {
+        .Void => "V"
+        .Type(jt) => encode_java_type_sig(jt)
+    }
+    out = "$out)$rs"
+    for th in throws_sigs {
+        let ts = match th {
+            .Class(c) => encode_class_type_sig(c)
+            .TypeVar(tv) => "T$tv;"
+        }
+        out = "$out^$ts"
+    }
+    out
+}
+
+/// Encodes a JVMS §4.7.9.1 `FieldSignature`.
+pub fn encode_field_signature(field_sig: RefTypeSig) -> str {
+    encode_ref_type_sig(field_sig)
+}
+
+/// Builds a `Signature` attribute (JVMS §4.7.9).
+pub fn build_signature_attr(mut cp: ConstPool, sig: str) -> Attr {
+    let _ = cp.utf8("Signature")
+    let _ = cp.utf8(sig)
+    .Signature(sig.clone())
+}
+
+// ============================================================================
+// 3. InnerClasses, NestHost, NestMembers, EnclosingMethod (JVMS §4.7.6, §4.7.7, §4.7.28, §4.7.29)
+// ============================================================================
+
+/// High-level `InnerClasses` attribute entry (JVMS §4.7.6).
+/// Empty `outer_class` or `inner_name` is encoded as constant pool index `0`
+/// (as required for anonymous and local classes).
+pub struct InnerClassEntry {
+    pub inner_class: str,
+    pub outer_class: str,
+    pub inner_name: str,
+    pub access_flags: u16,
+}
+
+/// Builds an `InnerClasses` attribute (JVMS §4.7.6).
+pub fn build_inner_classes_attr(mut cp: ConstPool, entries: Vec<InnerClassEntry>) -> Attr {
+    let infos: Vec<InnerClassInfo> = []
+    for e in entries {
+        let inner_cp = cp.class_info(e.inner_class)
+        let outer_cp: u16 = if e.outer_class == "" {
+            0u16
+        } else {
+            cp.class_info(e.outer_class)
+        }
+        let name_cp: u16 = if e.inner_name == "" {
+            0u16
+        } else {
+            cp.utf8(e.inner_name)
+        }
+        infos.push(InnerClassInfo {
+            inner_class_cp: inner_cp,
+            outer_class_cp: outer_cp,
+            inner_name_cp: name_cp,
+            access_flags: e.access_flags,
+        })
+    }
+    .InnerClasses(infos)
+}
+
+/// Builds a `NestHost` attribute (JVMS §4.7.28).
+pub fn build_nest_host_attr(mut cp: ConstPool, host_internal: str) -> Attr {
+    .NestHost(cp.class_info(host_internal))
+}
+
+/// Builds a `NestMembers` attribute (JVMS §4.7.29).
+pub fn build_nest_members_attr(mut cp: ConstPool, members: Vec<str>) -> Attr {
+    let cps: Vec<u16> = []
+    for m in members {
+        cps.push(cp.class_info(m))
+    }
+    .NestMembers(cps)
+}
+
+/// Builds an `EnclosingMethod` attribute (JVMS §4.7.7).
+/// If `method_name == ""` or `method_desc == ""`, `method_index` is encoded as `0`.
+pub fn build_enclosing_method_attr(
+    mut cp: ConstPool,
+    class_internal: str,
+    method_name: str,
+    method_desc: str,
+) -> Attr {
+    let cls_cp = cp.class_info(class_internal)
+    let meth_cp: u16 = if method_name == "" || method_desc == "" {
+        0u16
+    } else {
+        cp.name_and_type(method_name, method_desc)
+    }
+    .EnclosingMethod(cls_cp, meth_cp)
+}
+
+// ============================================================================
+// 4. BootstrapMethods & invokedynamic Builders (JVMS §4.7.23)
+// ============================================================================
+
+/// Record field getter descriptor for `ObjectMethods.bootstrap`.
+pub struct RecordFieldGetter {
+    pub owner: str,
+    pub name: str,
+    pub desc: str,
+}
+
+/// Deduplicated `BootstrapMethods` table builder for `invokedynamic` / `ConstantDynamic`.
+pub struct BsmTable {
+    pub entries: Vec<BootstrapMethod>,
+    index: Map<str, u16>,
+}
+
+pub fn BsmTable.new() -> BsmTable {
+    BsmTable {
+        entries: [],
+        index: Map.new(),
+    }
+}
+
+pub fn BsmTable.len(t: BsmTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn BsmTable.is_empty(t: BsmTable) -> bool {
+    t.entries.is_empty()
+}
+
+/// Adds a bootstrap method entry, deduplicating identical `(method_ref_cp, arguments)` tuples.
+/// Returns the 0-based `bootstrap_method_attr_index` for `InvokeDynamic` / `Dynamic` CP entries.
+pub fn BsmTable.add(mut t: BsmTable, method_ref_cp: u16, arguments: Vec<u16>) -> u16 {
+    let key = "$method_ref_cp:"
+    for a in arguments {
+        key = "$key$a,"
+    }
+    let existing: Option<u16> = try {
+        .Some(t.index.get(key)?)
+    } catch {
+        _ => .None
+    }
+    if existing is .Some(idx) {
+        return idx
+    }
+    let idx = t.entries.len().to_u16()
+    t.entries.push(BootstrapMethod {
+        method_ref_cp: method_ref_cp,
+        arguments: arguments.clone(),
+    })
+    t.index.insert(key, idx)
+    idx
+}
+
+/// Adds a `java/lang/invoke/LambdaMetafactory.metafactory` bootstrap method entry and
+/// returns its 0-based `BootstrapMethods` index.
+pub fn BsmTable.add_lambda_metafactory(
+    mut t: BsmTable,
+    mut cp: ConstPool,
+    sam_method_type: str,
+    impl_ref_kind: u8,
+    impl_owner: str,
+    impl_name: str,
+    impl_desc: str,
+    instantiated_method_type: str,
+) -> u16 {
+    let bsm_mr = cp.methodref(
+        "java/lang/invoke/LambdaMetafactory",
+        "metafactory",
+        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+    )
+    let bsm_mh = cp.method_handle(REF_INVOKESTATIC, bsm_mr)
+
+    let sam_mt = cp.method_type(sam_method_type)
+    let impl_ref_cp = if impl_ref_kind == REF_INVOKEINTERFACE {
+        cp.interface_methodref(impl_owner, impl_name, impl_desc)
+    } else if impl_ref_kind <= REF_PUTSTATIC {
+        cp.fieldref(impl_owner, impl_name, impl_desc)
+    } else {
+        cp.methodref(impl_owner, impl_name, impl_desc)
+    }
+    let impl_mh = cp.method_handle(impl_ref_kind, impl_ref_cp)
+    let inst_mt = cp.method_type(instantiated_method_type)
+
+    t.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+}
+
+/// Adds a `java/lang/invoke/StringConcatFactory.makeConcatWithConstants` bootstrap method entry
+/// for the given recipe string and returns its 0-based `BootstrapMethods` index.
+pub fn BsmTable.add_string_concat_bsm(mut t: BsmTable, mut cp: ConstPool, recipe: str) -> u16 {
+    let bsm_mr = cp.methodref(
+        "java/lang/invoke/StringConcatFactory",
+        "makeConcatWithConstants",
+        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+    )
+    let bsm_mh = cp.method_handle(REF_INVOKESTATIC, bsm_mr)
+    let recipe_cp = cp.string_info(recipe)
+    t.add(bsm_mh, [recipe_cp])
+}
+
+/// Adds a `java/lang/runtime/ObjectMethods.bootstrap` entry for Java record `equals`,
+/// `hashCode`, and `toString`, and returns its 0-based `BootstrapMethods` index.
+pub fn BsmTable.add_object_methods_bsm(
+    mut t: BsmTable,
+    mut cp: ConstPool,
+    record_owner: str,
+    names: str,
+    field_getters: Vec<RecordFieldGetter>,
+) -> u16 {
+    let bsm_mr = cp.methodref(
+        "java/lang/runtime/ObjectMethods",
+        "bootstrap",
+        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+    )
+    let bsm_mh = cp.method_handle(REF_INVOKESTATIC, bsm_mr)
+    let args: Vec<u16> = [
+        cp.class_info(record_owner),
+        cp.string_info(names),
+    ]
+    for g in field_getters {
+        let fr = cp.fieldref(g.owner, g.name, g.desc)
+        args.push(cp.method_handle(REF_GETFIELD, fr))
+    }
+    t.add(bsm_mh, args)
+}
+
+/// Builds a `BootstrapMethods` attribute (JVMS §4.7.23) from this table.
+pub fn BsmTable.build_bootstrap_methods_attr(t: BsmTable, mut cp: ConstPool) -> Attr {
+    let _ = cp.utf8("BootstrapMethods")
+    .BootstrapMethods(t.entries.clone())
+}
+
+// ============================================================================
+// 5. MethodParameters & PermittedSubclasses Helpers (JVMS §4.7.24, §4.7.31)
+// ============================================================================
+
+/// Single parameter entry for `MethodParameters` attribute (JVMS §4.7.24).
+/// Empty `name` is encoded as constant pool index `0`.
+pub struct MethodParamEntry {
+    pub name: str,
+    pub access_flags: u16,
+}
+
+/// Builds a `MethodParameters` attribute (JVMS §4.7.24).
+pub fn build_method_parameters_attr(mut cp: ConstPool, params: Vec<MethodParamEntry>) -> Attr {
+    let payload: Vec<u8> = []
+    put_u1(mut payload, params.len().to_u8())
+    for p in params {
+        let name_cp: u16 = if p.name == "" {
+            0u16
+        } else {
+            cp.utf8(p.name)
+        }
+        put_u2(mut payload, name_cp)
+        put_u2(mut payload, p.access_flags)
+    }
+    .Raw("MethodParameters", payload)
+}
+
+/// Builds a `PermittedSubclasses` attribute (JVMS §4.7.31).
+pub fn build_permitted_subclasses_attr(mut cp: ConstPool, subclasses: Vec<str>) -> Attr {
+    let cps: Vec<u16> = []
+    for s in subclasses {
+        cps.push(cp.class_info(s))
+    }
+    .PermittedSubclasses(cps)
+}
