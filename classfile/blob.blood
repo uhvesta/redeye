@@ -1,0 +1,271 @@
+namespace redeye.classfile
+
+/// Class file bytes with constants still to be placed.
+///
+/// javac generates all code first, which places the constants that instructions use, and only then
+/// writes tables and attributes. A `Blob` keeps that order: `ref` leaves two bytes open and
+/// `resolve` fills them, first written first placed.
+pub struct Blob {
+    pub bytes: Vec<u8>,
+    /// `offset << 32 | constant`, in writing order.
+    priv refs: Vec<u64>,
+    priv resolved: u64,
+    /// Open attribute lists and attributes: the position of the count or length, and the count.
+    priv open: Vec<(u64, u32)>,
+    pub too_large: bool,
+}
+
+pub fn Blob.new() -> Blob {
+    Blob { bytes: [], refs: [], resolved: 0, open: [], too_large: false }
+}
+
+pub fn Blob.clear(mut b: Blob) {
+    b.bytes.clear()
+    b.refs.clear()
+    b.resolved = 0
+    b.open.clear()
+    b.too_large = false
+}
+
+@inline
+pub fn Blob.u1(mut b: Blob, v: u8) {
+    b.bytes.push_byte(v)
+}
+
+@inline
+pub fn Blob.u2(mut b: Blob, v: u16) {
+    b.bytes.push_u16_be(v)
+}
+
+@inline
+pub fn Blob.u4(mut b: Blob, v: u32) {
+    b.bytes.push_u32_be(v)
+}
+
+/// A table size; more than 65535 rows is a fault when the class is finished.
+pub fn Blob.count(mut b: Blob, n: u64) {
+    if n > 0xFFFF {
+        b.too_large = true
+    }
+    b.bytes.push_u16_be(n.to_u16())
+}
+
+/// The pool slot of `k`, filled in later. Constant 0 is slot 0.
+@inline
+pub fn Blob.ref(mut b: Blob, k: u32) {
+    if k != 0u32 {
+        b.refs.push((b.bytes.len() << 32u64) | k.to_u64())
+    }
+    b.bytes.push_u16_be(0u16)
+}
+
+/// Appends `more`, whose constants must be unresolved.
+pub fn Blob.append(mut b: Blob, more: Blob) {
+    let base = b.bytes.len() << 32u64
+    b.bytes.push_bytes(more.bytes)
+    for r in more.refs {
+        b.refs.push(r + base)
+    }
+    b.too_large = b.too_large || more.too_large
+}
+
+/// Places the constants written since the last call.
+pub fn Blob.resolve(mut b: Blob, mut cp: ConstPool) {
+    while b.resolved < b.refs.len() {
+        let r = b.refs[b.resolved]
+        let slot = cp.place((r & 0xFFFF_FFFFu64).to_u32())
+        b.bytes.put_u16_be(r >> 32u64, slot)
+        b.resolved = b.resolved + 1
+    }
+}
+
+/// Opens an `attributes` list: a class member's, a `Code`'s or a record component's.
+pub fn Blob.begin_attrs(mut b: Blob) {
+    b.open.push((b.bytes.len(), 0u32))
+    b.bytes.push_u16_be(0u16)
+}
+
+pub fn Blob.end_attrs(mut b: Blob) {
+    let top = b.open.len() - 1
+    let (at, n) = b.open[top]
+    b.open.truncate(top)
+    if n > 0xFFFFu32 {
+        b.too_large = true
+    }
+    b.bytes.put_u16_be(at, n.to_u16())
+}
+
+/// Opens an attribute in the innermost open list, or alone when there is none.
+pub fn Blob.begin_attr(mut b: Blob, mut cp: ConstPool, name: str) {
+    let k = cp.sym(name)
+    if !b.open.is_empty() {
+        let top = b.open.len() - 1
+        b.open[top].1 = b.open[top].1 + 1u32
+    }
+    b.ref(k)
+    b.open.push((b.bytes.len(), 0u32))
+    b.bytes.push_u32_be(0u32)
+}
+
+pub fn Blob.end_attr(mut b: Blob) {
+    let top = b.open.len() - 1
+    let at = b.open[top].0
+    b.open.truncate(top)
+    b.bytes.put_u32_be(at, (b.bytes.len() - at - 4).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+/// An attribute without content: `Deprecated`, `Synthetic`.
+pub fn Blob.empty_attr(mut b: Blob, mut cp: ConstPool, name: str) {
+    b.begin_attr(mut cp, name)
+    b.end_attr()
+}
+
+/// An attribute that is one constant: `Signature`, `SourceFile`, `ConstantValue`, `NestHost`.
+pub fn Blob.ref_attr(mut b: Blob, mut cp: ConstPool, name: str, k: u32) {
+    b.begin_attr(mut cp, name)
+    b.ref(k)
+    b.end_attr()
+}
+
+/// A counted list of constants: `Exceptions`, `NestMembers`, `PermittedSubclasses`.
+pub fn Blob.refs_attr(mut b: Blob, mut cp: ConstPool, name: str, ks: [u32]) {
+    b.begin_attr(mut cp, name)
+    b.count(ks.len())
+    for k in ks {
+        b.ref(k)
+    }
+    b.end_attr()
+}
+
+/// `method` is a name-and-type constant, or 0 outside a method.
+pub fn Blob.enclosing_method_attr(mut b: Blob, mut cp: ConstPool, class: u32, method: u32) {
+    b.begin_attr(mut cp, "EnclosingMethod")
+    b.ref(class)
+    b.ref(method)
+    b.end_attr()
+}
+
+/// One `InnerClasses` row as constants; `outer` and `name` are 0 for local and anonymous classes.
+@derive(Copy)
+pub struct InnerClassRow {
+    pub inner: u32,
+    pub outer: u32,
+    pub name: u32,
+    pub access: u16,
+}
+
+pub fn Blob.inner_classes_attr(mut b: Blob, mut cp: ConstPool, rows: [InnerClassRow]) {
+    b.begin_attr(mut cp, "InnerClasses")
+    b.count(rows.len())
+    for r in rows {
+        b.ref(r.inner)
+        b.ref(r.outer)
+        b.ref(r.name)
+        b.u2(r.access)
+    }
+    b.end_attr()
+}
+
+/// `RuntimeVisibleAnnotations` or `RuntimeInvisibleAnnotations`.
+pub fn Blob.annotations_attr(mut b: Blob, mut cp: ConstPool, name: str, anns: Vec<AnnEntry>) {
+    b.begin_attr(mut cp, name)
+    b.annotation_list(mut cp, anns)
+    b.end_attr()
+}
+
+/// `RuntimeVisibleParameterAnnotations` or `RuntimeInvisibleParameterAnnotations`.
+pub fn Blob.parameter_annotations_attr(mut b: Blob, mut cp: ConstPool, name: str, params: Vec<Vec<AnnEntry>>) {
+    b.begin_attr(mut cp, name)
+    b.u1(params.len().to_u8())
+    for anns in params {
+        b.annotation_list(mut cp, anns)
+    }
+    b.end_attr()
+}
+
+pub fn Blob.annotation_default_attr(mut b: Blob, mut cp: ConstPool, v: AnnValue) {
+    b.begin_attr(mut cp, "AnnotationDefault")
+    b.element_value(mut cp, v)
+    b.end_attr()
+}
+
+priv fn Blob.annotation_list(mut b: Blob, mut cp: ConstPool, anns: Vec<AnnEntry>) {
+    b.count(anns.len())
+    for a in anns {
+        b.annotation(mut cp, a)
+    }
+}
+
+/// The annotation without its position; type annotations write their target before it.
+pub fn Blob.annotation(mut b: Blob, mut cp: ConstPool, a: AnnEntry) {
+    b.text_ref(mut cp, a.type_desc)
+    b.count(a.pairs.len())
+    for p in a.pairs {
+        b.text_ref(mut cp, p.name)
+        b.element_value(mut cp, p.value)
+    }
+}
+
+pub fn Blob.text_ref(mut b: Blob, mut cp: ConstPool, s: str) {
+    let k = cp.sym(s)
+    b.ref(k)
+}
+
+priv fn Blob.int_element(mut b: Blob, mut cp: ConstPool, tag: u8, v: i32) {
+    b.u1(tag)
+    let k = cp.k_int(v)
+    b.ref(k)
+}
+
+pub fn Blob.element_value(mut b: Blob, mut cp: ConstPool, v: AnnValue) {
+    match v {
+        .Byte(x) => b.int_element(mut cp, 'B', x.to_i32()),
+        .Char(x) => b.int_element(mut cp, 'C', x.to_i32()),
+        .Short(x) => b.int_element(mut cp, 'S', x.to_i32()),
+        .Int(x) => b.int_element(mut cp, 'I', x),
+        .Bool(x) => b.int_element(mut cp, 'Z', if x { 1 } else { 0 }),
+        .Double(bits) => {
+            b.u1('D')
+            let k = cp.k_double(bits)
+            b.ref(k)
+        }
+        .Float(bits) => {
+            b.u1('F')
+            let k = cp.k_float(bits)
+            b.ref(k)
+        }
+        .Long(x) => {
+            b.u1('J')
+            let k = cp.k_long(x)
+            b.ref(k)
+        }
+        .Str(s) => {
+            b.u1('s')
+            b.text_ref(mut cp, s)
+        }
+        .Enum(type_desc, name) => {
+            b.u1('e')
+            b.text_ref(mut cp, type_desc)
+            b.text_ref(mut cp, name)
+        }
+        .Class(desc) => {
+            b.u1('c')
+            b.text_ref(mut cp, desc)
+        }
+        .Annotation(a) => {
+            b.u1('@')
+            b.annotation(mut cp, a)
+        }
+        .Array(vs) => {
+            b.u1('[')
+            b.count(vs.len())
+            for x in vs {
+                b.element_value(mut cp, x)
+            }
+        }
+    }
+}

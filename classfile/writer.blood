@@ -80,8 +80,6 @@ pub enum Attr {
     InnerClasses(Vec<InnerClassInfo>),
     EnclosingMethod(u16, u16),
     BootstrapMethods(Vec<BootstrapMethod>),
-    LineNumberTable(Vec<LineNumberEntry>),
-    LocalVariableTable(Vec<LocalVarEntry>),
     RuntimeVisibleAnnotations(Vec<Annotation>),
     Record(Vec<RecordComponent>),
     NestHost(u16),
@@ -99,12 +97,12 @@ pub struct FieldModel {
     pub attributes: Vec<Attr>,
 }
 
-/// JVM method_info model (JVMS §4.6).
+/// JVM method_info model (JVMS §4.6). `code` is what `MethodBuilder.finish` wrote.
 pub struct MethodModel {
     pub access_flags: u16,
     pub name: str,
     pub descriptor: str,
-    pub code: Option<CodeData>,
+    pub code: Option<Blob>,
     pub attributes: Vec<Attr>,
 }
 
@@ -232,27 +230,6 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             }
             (attr_name, payload)
         }
-        .LineNumberTable(lines) => {
-            let attr_name = cp.utf8("LineNumberTable")
-            put_u2(mut payload, lines.len().to_u16())
-            for l in lines {
-                put_u2(mut payload, l.start_pc)
-                put_u2(mut payload, l.line_number)
-            }
-            (attr_name, payload)
-        }
-        .LocalVariableTable(vars) => {
-            let attr_name = cp.utf8("LocalVariableTable")
-            put_u2(mut payload, vars.len().to_u16())
-            for v in vars {
-                put_u2(mut payload, v.start_pc)
-                put_u2(mut payload, v.length)
-                put_u2(mut payload, v.name_cp)
-                put_u2(mut payload, v.desc_cp)
-                put_u2(mut payload, v.index)
-            }
-            (attr_name, payload)
-        }
         .RuntimeVisibleAnnotations(anns) => {
             let attr_name = cp.utf8("RuntimeVisibleAnnotations")
             put_u2(mut payload, anns.len().to_u16())
@@ -353,43 +330,15 @@ fn encode_attrs(mut cp: ConstPool, attrs: Vec<Attr>) -> Vec<(u16, Vec<u8>)> {
 
 fn write_encoded_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) {
     put_u2(mut out, attrs.len().to_u16())
+    put_attrs(mut out, attrs)
+}
+
+fn put_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) {
     for a in attrs {
         put_u2(mut out, a.0)
         put_u4(mut out, a.1.len().to_u32())
         put_bytes(mut out, a.1)
     }
-}
-
-fn encode_code_attr(mut cp: ConstPool, code: CodeData) -> (u16, Vec<u8>) {
-    let code_name = cp.utf8("Code")
-    let payload: Vec<u8> = []
-    put_u2(mut payload, code.max_stack)
-    put_u2(mut payload, code.max_locals)
-    put_u4(mut payload, code.code.len().to_u32())
-    put_bytes(mut payload, code.code)
-    put_u2(mut payload, code.exceptions.len().to_u16())
-    for ex in code.exceptions {
-        put_u2(mut payload, ex.start_pc)
-        put_u2(mut payload, ex.end_pc)
-        put_u2(mut payload, ex.handler_pc)
-        put_u2(mut payload, ex.catch_type_cp)
-    }
-    let sub_attrs: Vec<(u16, Vec<u8>)> = []
-    if !code.line_numbers.is_empty() {
-        sub_attrs.push(encode_attr(mut cp, .LineNumberTable(code.line_numbers.clone())))
-    }
-    if !code.local_vars.is_empty() {
-        sub_attrs.push(encode_attr(mut cp, .LocalVariableTable(code.local_vars.clone())))
-    }
-    match code.stack_map {
-        .Some(smt) => {
-            let smt_name = cp.utf8("StackMapTable")
-            sub_attrs.push((smt_name, smt.clone()))
-        }
-        .None => {}
-    }
-    write_encoded_attrs(mut payload, sub_attrs)
-    (code_name, payload)
 }
 
 struct EncodedField {
@@ -404,6 +353,8 @@ struct EncodedMethod {
     name_cp: u16,
     desc_cp: u16,
     attrs: Vec<(u16, Vec<u8>)>,
+    /// The finished `Code` attribute, name and length included.
+    code: Vec<u8>,
 }
 
 fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
@@ -438,19 +389,17 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
         let name_cp = model.cp.utf8(m.name)
         let desc_cp = model.cp.utf8(m.descriptor)
         let attrs = encode_attrs(mut model.cp, m.attributes)
-        if !strip_code {
-            match m.code {
-                .Some(cd) => {
-                    attrs.push(encode_code_attr(mut model.cp, cd))
-                }
-                .None => {}
-            }
+        let code_attr = Blob.new()
+        if !strip_code && m.code is .Some(code) {
+            code_attr.append(code)
+            code_attr.resolve(mut model.cp)
         }
         enc_methods.push(EncodedMethod {
             access_flags: m.access_flags,
             name_cp: name_cp,
             desc_cp: desc_cp,
             attrs: attrs,
+            code: code_attr.bytes.clone(),
         })
     }
 
@@ -481,7 +430,10 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
         put_u2(mut out, em.access_flags)
         put_u2(mut out, em.name_cp)
         put_u2(mut out, em.desc_cp)
-        write_encoded_attrs(mut out, em.attrs)
+        let n_code: u64 = if em.code.is_empty() { 0 } else { 1 }
+        put_u2(mut out, (em.attrs.len() + n_code).to_u16())
+        put_bytes(mut out, em.code)
+        put_attrs(mut out, em.attrs)
     }
     write_encoded_attrs(mut out, enc_class_attrs)
     out

@@ -1,0 +1,761 @@
+namespace redeye.classfile
+
+// Expected bytes in the "as javac" tests come from `javap -v` on javac 24 output for the Java
+// source in each test's comment.
+
+priv struct Fixture {
+    cp: ConstPool,
+    m: MethodBuilder,
+    /// A static `void x()` of the class.
+    x: u32,
+    owner: u32,
+}
+
+priv fn fixture(desc: str, major: u16) -> Fixture {
+    let cp = ConstPool.new()
+    let owner = cp.k_class("T")
+    let name = cp.sym("x")
+    let void_desc = cp.sym("()V")
+    let x = cp.k_method(owner, name, void_desc)
+    let m = MethodBuilder.new()
+    let d = cp.sym(desc)
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: d, major: major })
+    Fixture { cp: move cp, m: move m, x: x, owner: owner }
+}
+
+priv fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in b {
+        out.push_hex(x.to_u64(), 2, .Lower)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The contents of `StackMapTable` when it is the last attribute, constants resolved.
+priv fn finish_frames(mut f: Fixture) -> str {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{ lines: false }) is .Err(e) {
+        return "$e"
+    }
+    let head = 14 + f.m.code.len() + 2 + f.m.catches.len() * 8 + 2
+    out.resolve(mut f.cp)
+    if out.bytes.len() <= head {
+        return ""
+    }
+    hex(out.bytes[head + 6..out.bytes.len()])
+}
+
+priv fn fault_of(mut f: Fixture) -> Option<AsmFault> {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{}) is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+test "loop with continue, lines and variables as javac" {
+    // int s = 0; for (int i = 0; i < n; i++) { if (i == 3) continue; s += i; } return s;
+    let f = fixture("(I)I", JAVA_21)
+    let int_desc = f.cp.sym("I")
+    let n_name = f.cp.sym("n")
+    let s_name = f.cp.sym("s")
+    let i_name = f.cp.sym("i")
+    f.m.name_local(0u32, n_name, int_desc, 0u32)
+    f.m.line(3u32)
+    let s = f.m.new_named_local(V_INT, s_name, int_desc, 0u32)
+    f.m.push_int(mut f.cp, 0)
+    f.m.store(s)
+    f.m.line(4u32)
+    let i = f.m.new_named_local(V_INT, i_name, int_desc, 0u32)
+    f.m.push_int(mut f.cp, 0)
+    f.m.store(i)
+    let head = f.m.entry_point()
+    f.m.load(i)
+    f.m.load(0u32)
+    let done = f.m.branch(OP_IF_ICMPGE)
+    f.m.line(5u32)
+    f.m.load(i)
+    f.m.push_int(mut f.cp, 3)
+    let not3 = f.m.branch(OP_IF_ICMPNE)
+    let next = f.m.branch(OP_GOTO)
+    f.m.land_here(not3)
+    f.m.line(6u32)
+    f.m.load(s)
+    f.m.load(i)
+    f.m.emit(OP_IADD)
+    f.m.store(s)
+    f.m.land_here(next)
+    f.m.line(4u32)
+    f.m.iinc(mut f.cp, i, 1)
+    let again = f.m.branch(OP_GOTO)
+    f.m.jump_back(again, head)
+    f.m.land_here(done)
+    f.m.end_scopes(i)
+    f.m.line(8u32)
+    f.m.load(s)
+    f.m.emit(OP_IRETURN)
+
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "033c033d1c1aa200151c06a00006a700071b1c603c840201a7ffec1bac"
+    assert frames == "0004fd000401010c03fa0005"
+    assert f.m.lines == [3u32, 0x20004u32, 0x90005u32, 0x110006u32, 0x150004u32, 0x1B0008u32]
+    assert f.m.max_depth == 2u32 && f.m.max_locals == 3
+    assert f.m.ranges.len() == 3
+    let r = f.m.ranges[0]
+    assert r.name == i_name && r.start == 4u32 && r.length == 23u32 && r.slot == 2u32
+    assert f.m.ranges[1].name == n_name && f.m.ranges[1].start == 0u32 && f.m.ranges[1].length == 29u32
+    assert f.m.ranges[2].name == s_name && f.m.ranges[2].start == 2u32 && f.m.ranges[2].length == 27u32
+}
+
+test "gotos to gotos go straight to the end as javac" {
+    // if (a) { if (b) x(); else y(); } else { x(); }
+    let f = fixture("(ZZ)V", JAVA_21)
+    f.m.load(0u32)
+    let outer_else = f.m.branch(OP_IFEQ)
+    f.m.load(1u32)
+    let inner_else = f.m.branch(OP_IFEQ)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let inner_done = f.m.branch(OP_GOTO)
+    f.m.land_here(inner_else)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.land_here(inner_done)
+    let done = f.m.branch(OP_GOTO)
+    f.m.land_here(outer_else)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "1a9900131b990009b80001a7000cb80001a70006b80001b1"
+    assert frames == "00030e0502"
+}
+
+test "a goto to the next instruction disappears" {
+    // if (a) { x(); } else { }
+    let f = fixture("(Z)V", JAVA_21)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let done = f.m.branch(OP_GOTO)
+    assert !f.m.is_alive()
+    f.m.land_here(done)
+    f.m.land_here(no)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "1a990006b80001b1"
+    assert frames == "000107"
+}
+
+test "try, finally and switch in a loop as javac" {
+    // int s = 0;
+    // for (int i = 0; i < n; i++) {
+    //     try { switch (i) { case 0: s += 1; break; case 2: continue; default: s += i; } }
+    //     finally { x(); }
+    // }
+    // return s;
+    let f = fixture("(I)I", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let s = f.m.new_local(V_INT)
+    f.m.push_int(mut f.cp, 0)
+    f.m.store(s)
+    let i = f.m.new_local(V_INT)
+    f.m.push_int(mut f.cp, 0)
+    f.m.store(i)
+    let head = f.m.entry_point()
+    f.m.load(i)
+    f.m.load(0u32)
+    let exit = f.m.branch(OP_IF_ICMPGE)
+
+    let start = f.m.pc()
+    let at_try = f.m.save_state()
+    f.m.load(i)
+    let sw = f.m.switch_begin([0, 2])
+    f.m.switch_case(sw, 0)
+    f.m.iinc(mut f.cp, s, 1)
+    let brk = f.m.branch(OP_GOTO)
+    f.m.switch_case(sw, 2)
+    let gap = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let next = f.m.branch(OP_GOTO)
+    let gap_end = f.m.pc()
+    f.m.switch_default(sw)
+    f.m.load(s)
+    f.m.load(i)
+    f.m.emit(OP_IADD)
+    f.m.store(s)
+    f.m.land_here(brk)
+    f.m.switch_end(sw)
+    let end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let done = f.m.branch(OP_GOTO)
+
+    let handler = f.m.entry_handler(at_try, throwable)
+    f.m.add_catch(mut f.cp, start, gap, handler, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, end, handler, 0u32)
+    let e = f.m.new_local(throwable)
+    f.m.store(e)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.load(e)
+    f.m.emit(OP_ATHROW)
+    f.m.end_scopes(e)
+    f.m.land_here(done)
+    f.m.land_here(next)
+    f.m.iinc(mut f.cp, i, 1)
+    let again = f.m.branch(OP_GOTO)
+    f.m.jump_back(again, head)
+    f.m.land_here(exit)
+    f.m.end_scopes(i)
+    f.m.load(s)
+    f.m.emit(OP_IRETURN)
+
+    let frames = finish_frames(mut f)
+    let head_code = "033c033d1c1aa200401cab00000000260000000200000000"
+    let cases = "0000001a0000000200000020840101a7000db80001a700131b1c603cb80001a70009"
+    let tail = "4eb800012dbf840201a7ffc11bac"
+    assert hex(f.m.code) == "$head_code$cases$tail"
+    let t = f.cp.place(throwable >> 4u32)
+    assert frames == "0008fd000401011f0505034507${hex([(t >> 8u16).to_u8(), t.to_u8()])}05fa0005"
+    assert f.m.max_depth == 2u32 && f.m.max_locals == 4
+    assert f.m.catches.len() == 2
+    assert f.m.catches[0].start == 9u32 && f.m.catches[0].end == 42u32 && f.m.catches[0].handler == 58u32
+    assert f.m.catches[1].start == 48u32 && f.m.catches[1].end == 52u32 && f.m.catches[1].handler == 58u32
+}
+
+test "uninitialized objects under a conditional as javac" {
+    // return new String(q ? "a" : null);
+    let f = fixture("(Z)Ljava/lang/Object;", JAVA_21)
+    let desc = f.cp.sym("(Ljava/lang/String;)V")
+    let init = f.cp.k_method(K_STRING, K_INIT, desc)
+    f.m.new_object(mut f.cp, K_STRING)
+    f.m.emit(OP_DUP)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    let a = f.cp.k_string("a")
+    f.m.ldc(mut f.cp, a)
+    let done = f.m.branch(OP_GOTO)
+    f.m.land_here(no)
+    f.m.emit(OP_ACONST_NULL)
+    f.m.force_stack_top(v_object(K_STRING))
+    f.m.land_here(done)
+    f.m.invoke(mut f.cp, OP_INVOKESPECIAL, init)
+    assert f.m.top() == v_object(K_STRING) && f.m.stack_depth() == 1u32
+    f.m.emit(OP_ARETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "bb0001591a9900081203a7000401b70005b0"
+    assert frames == "0002ff000d0001010002080000080000ff00000001010003080000080000070001"
+}
+
+test "labels give the same code as chains" {
+    let f = fixture("(I)V", JAVA_21)
+    let head = f.m.new_label()
+    let done = f.m.new_label()
+    f.m.place_loop(head)
+    f.m.load(0u32)
+    f.m.jump(OP_IFLE, done)
+    f.m.iinc(mut f.cp, 0u32, -1)
+    f.m.jump(OP_GOTO, head)
+    f.m.place(done)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "1a9e00098400ffa7fff9b1"
+    assert frames == "00020009"
+}
+
+test "int, long, float and double constants take javac's forms" {
+    let f = fixture("()V", JAVA_21)
+    for v in [-1i32, 5, 6, -128, 127, 128, -129, 32767, -32768, 32768] {
+        f.m.push_int(mut f.cp, v)
+        f.m.emit(OP_POP)
+    }
+    assert hex(f.m.code) == "02570857100657108057107f571100805711ff7f57117fff5711800057120157"
+    f.m.code.clear()
+    for v in [0i64, 1i64, 2i64] {
+        f.m.push_long(mut f.cp, v)
+        f.m.emit(OP_POP2)
+    }
+    // -0.0f and -0.0 are not the zero that fconst_0 and dconst_0 load.
+    for v in [0u32, 0x3F80_0000u32, 0x4000_0000u32, 0x8000_0000u32] {
+        f.m.push_float(mut f.cp, v)
+        f.m.emit(OP_POP)
+    }
+    for v in [0u64, 0x3FF0_0000_0000_0000u64, 0x8000_0000_0000_0000u64] {
+        f.m.push_double(mut f.cp, v)
+        f.m.emit(OP_POP2)
+    }
+    assert hex(f.m.code) == "09580a58140002580b570c570d571204570e580f5814000558"
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) is .None
+}
+
+test "wide and narrow local variable forms" {
+    let f = fixture("()V", JAVA_21)
+    for _ in 0..256 {
+        let _ = f.m.new_local(V_INT)
+    }
+    let far = f.m.new_local(V_LONG)
+    let near = 255u32
+    assert far == 256u32
+    f.m.push_int(mut f.cp, 0)
+    f.m.store(near)
+    f.m.emit(OP_LCONST_0)
+    f.m.store(far)
+    f.m.load(near)
+    f.m.emit(OP_POP)
+    f.m.load(far)
+    f.m.emit(OP_POP2)
+    f.m.iinc(mut f.cp, near, 127)
+    f.m.iinc(mut f.cp, near, 128)
+    f.m.iinc(mut f.cp, near, -32768)
+    f.m.iinc(mut f.cp, near, 40000)
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) is .None
+    assert hex(f.m.code) == "0336ff09c437010015ff57c41601005884ff7fc48400ff0080c48400ff800015ff12016036ffb1"
+    assert f.m.max_locals == 258
+}
+
+priv fn far_loop(mut f: Fixture, fat: bool) -> Result<(), AsmError> {
+    let desc = f.cp.sym("(I)V")
+    f.m.begin(mut f.cp, MethodShape { is_static: true, owner: f.owner, desc: desc, major: JAVA_21, fat: fat })
+    let head = f.m.entry_point()
+    f.m.load(0u32)
+    let done = f.m.branch(OP_IFLT)
+    for _ in 0..11000 {
+        f.m.iinc(mut f.cp, 0u32, 1)
+    }
+    let again = f.m.branch(OP_GOTO)
+    f.m.jump_back(again, head)
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    let out = Blob.new()
+    f.m.finish(mut f.cp, mut out, .{})
+}
+
+test "jumps over 32767 bytes ask for wide code, which inverts conditions" {
+    let f = fixture("(I)V", JAVA_21)
+    assert far_loop(mut f, false) is .Err(e) && e.fault == .NeedsWideJumps
+    assert far_loop(mut f, true).is_ok()
+    let code = f.m.code
+    let n = code.len()
+    // iload_0; ifge +8; goto_w to the return; ...; goto_w back; return
+    assert hex(code[0..9]) == "1a9c0008c8000080f2"
+    assert n == 1 + 8 + 33000 + 5 + 1
+    assert hex(code[n - 6..n]) == "c8ffff7f0fb1"
+    assert std.bytes.load_i32_be(code, 5) == (n - 1 - 4).to_i32()
+    assert std.bytes.load_i32_be(code, n - 5) == -((n - 6).to_i32())
+}
+
+test "stack shuffles keep types" {
+    let f = fixture("()V", JAVA_21)
+    f.m.emit(OP_ICONST_0)
+    f.m.emit(OP_FCONST_0)
+    f.m.emit(OP_DUP_X1)
+    assert f.m.stack == [V_FLOAT, V_INT, V_FLOAT]
+    f.m.emit(OP_SWAP)
+    assert f.m.stack == [V_FLOAT, V_FLOAT, V_INT]
+    f.m.emit(OP_DUP_X2)
+    assert f.m.stack == [V_INT, V_FLOAT, V_FLOAT, V_INT]
+    f.m.emit(OP_POP2)
+    f.m.emit(OP_POP2)
+    f.m.emit(OP_LCONST_0)
+    f.m.emit(OP_ICONST_0)
+    f.m.emit(OP_DUP_X2)
+    assert f.m.stack == [V_INT, V_LONG, V_INT]
+    f.m.emit(OP_POP)
+    f.m.emit(OP_DUP2_X1)
+    assert f.m.stack == [V_LONG, V_INT, V_LONG]
+    f.m.emit(OP_DUP2)
+    f.m.emit(OP_POP2)
+    f.m.emit(OP_DCONST_0)
+    f.m.emit(OP_DUP2_X2)
+    assert f.m.stack == [V_LONG, V_INT, V_DOUBLE, V_LONG, V_DOUBLE]
+    assert f.m.stack_depth() == 9u32
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) is .None
+    assert f.m.max_depth == 9u32
+}
+
+test "unreachable instructions are dropped" {
+    let f = fixture("()V", JAVA_21)
+    f.m.emit(OP_RETURN)
+    f.m.emit(OP_ICONST_0)
+    f.m.emit(OP_IADD)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    assert f.m.branch(OP_IFEQ) == 0u32
+    assert fault_of(mut f) is .None
+    assert f.m.code.len() == 1
+}
+
+test "operand, local and stack faults name the place" {
+    let f = fixture("(I)I", JAVA_21)
+    f.m.emit(OP_FCONST_0)
+    f.m.emit(OP_INEG)
+    f.m.emit(OP_IRETURN)
+    let e = f.m.fault()
+    assert e == .Some(AsmError { fault: .OperandType, pc: 2u32 })
+    assert fault_of(mut f) == .Some(.OperandType)
+
+    let g = fixture("()I", JAVA_21)
+    g.m.emit(OP_IADD)
+    assert fault_of(mut g) == .Some(.StackUnderflow)
+
+    let h = fixture("()I", JAVA_21)
+    let s = h.m.new_local(V_INT)
+    h.m.load(s)
+    h.m.emit(OP_IRETURN)
+    assert fault_of(mut h) == .Some(.UndefinedLocal)
+
+    let i = fixture("()I", JAVA_21)
+    i.m.emit(OP_RETURN)
+    assert fault_of(mut i) == .Some(.OperandType)
+
+    let j = fixture("()V", JAVA_21)
+    j.m.emit(OP_ICONST_0)
+    assert fault_of(mut j) == .Some(.FallsOffEnd)
+
+    let k = fixture("(I)V", JAVA_21)
+    k.m.load(0u32)
+    let _ = k.m.branch(OP_IFEQ)
+    k.m.emit(OP_RETURN)
+    assert fault_of(mut k) == .Some(.UnresolvedJump)
+}
+
+test "paths that disagree on the stack are faults" {
+    let f = fixture("(I)V", JAVA_21)
+    f.m.load(0u32)
+    let c = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    f.m.land_here(c)
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) == .Some(.StackHeight)
+
+    let g = fixture("(I)V", JAVA_21)
+    let a = g.cp.k_string("a")
+    let k = g.cp.k_class("java/lang/Long")
+    g.m.load(0u32)
+    let no = g.m.branch(OP_IFEQ)
+    g.m.ldc(mut g.cp, a)
+    let done = g.m.branch(OP_GOTO)
+    g.m.land_here(no)
+    g.m.ldc(mut g.cp, k)
+    g.m.land_here(done)
+    g.m.emit(OP_POP)
+    g.m.emit(OP_RETURN)
+    assert fault_of(mut g) == .Some(.StackMergeNeedsType)
+}
+
+test "a variable set on one path only is undefined after the join" {
+    let f = fixture("(I)I", JAVA_21)
+    let s = f.m.new_local(V_INT)
+    f.m.load(0u32)
+    let c = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s)
+    f.m.land_here(c)
+    f.m.load(s)
+    f.m.emit(OP_IRETURN)
+    assert fault_of(mut f) == .Some(.UndefinedLocal)
+}
+
+test "a loop may not lose a variable its head relies on" {
+    let f = fixture("()V", JAVA_21)
+    let s = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s)
+    let head = f.m.entry_point()
+    f.m.load(s)
+    f.m.emit(OP_POP)
+    f.m.end_scopes(s)
+    let t = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(t)
+    let c = f.m.branch(OP_GOTO)
+    f.m.jump_back(c, head)
+    assert fault_of(mut f) == .Some(.LocalMismatch)
+}
+
+test "a handler may not rely on a variable that changes in its range" {
+    let f = fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let s = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s)
+    let state = f.m.save_state()
+    let start = f.m.pc()
+    f.m.end_scopes(s)
+    let t = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(t)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    f.m.emit(OP_RETURN)
+    f.m.end_scopes(0u32)
+    let _ = f.m.new_local(V_INT)
+    let handler = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, handler, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) == .Some(.HandlerLocals)
+}
+
+test "constructors must initialize this, and only their own objects" {
+    let f = fixture("()V", JAVA_21)
+    let desc = f.cp.sym("()V")
+    let init = f.cp.k_method(K_OBJECT, K_INIT, desc)
+    let shape = MethodShape { is_static: false, is_init: true, owner: f.owner, desc: desc, major: JAVA_21 }
+    f.m.begin(mut f.cp, shape)
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) == .Some(.UninitializedThis)
+
+    f.m.begin(mut f.cp, shape)
+    f.m.load(0u32)
+    f.m.invoke(mut f.cp, OP_INVOKESPECIAL, init)
+    f.m.load(0u32)
+    assert f.m.top() == v_object(f.owner)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert fault_of(mut f) is .None
+
+    f.m.begin(mut f.cp, shape)
+    f.m.new_object(mut f.cp, K_STRING)
+    f.m.invoke(mut f.cp, OP_INVOKESPECIAL, init)
+    assert fault_of(mut f) == .Some(.BadInit)
+}
+
+priv fn switch_op(keys: [i32]) -> u8 {
+    let f = fixture("(I)V", JAVA_21)
+    f.m.load(0u32)
+    let sw = f.m.switch_begin(keys)
+    for k in keys {
+        f.m.switch_case(sw, k)
+    }
+    f.m.switch_end(sw)
+    f.m.emit(OP_RETURN)
+    if fault_of(mut f) is .Some(_) { 0u8 } else { f.m.code[1] }
+}
+
+// The widest spans for which javac 24 still emits a tableswitch.
+test "switches take the instruction javac takes" {
+    assert switch_op([1]) == OP_LOOKUPSWITCH
+    assert switch_op([1, 2]) == OP_LOOKUPSWITCH
+    assert switch_op([1, 2, 5]) == OP_TABLESWITCH
+    assert switch_op([1, 2, 6]) == OP_LOOKUPSWITCH
+    assert switch_op([1, 2, 3, 10]) == OP_TABLESWITCH
+    assert switch_op([1, 2, 3, 11]) == OP_LOOKUPSWITCH
+    assert switch_op([1, 2, 3, 4, 15]) == OP_TABLESWITCH
+    assert switch_op([1, 2, 3, 4, 16]) == OP_LOOKUPSWITCH
+    assert switch_op([3, 1, 2, 9]) == OP_TABLESWITCH
+    assert switch_op([-2147483648, 2147483647]) == OP_LOOKUPSWITCH
+}
+
+priv fn ranges_text(f: Fixture) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in f.m.ranges {
+        let name = std.text.from_utf8_lossy(f.cp.text_of(r.name))
+        out.push("$name ${r.start} ${r.length} ${r.slot} ${r.sig != 0u32}")
+    }
+    out
+}
+
+test "a variable has a range for each stretch where it is set, as javac" {
+    // static int g(boolean a, List<String> p) {
+    //     int v;
+    //     if (a) { v = 1; x(); } else { v = 2; }
+    //     List<String> q = p;
+    //     { long w = 5L; x(); }
+    //     float z = 2f;
+    //     x();
+    //     return v;
+    // }
+    let f = fixture("(ZLjava/util/List;)I", JAVA_21)
+    let list = f.cp.sym("Ljava/util/List;")
+    let strings = f.cp.sym("Ljava/util/List<Ljava/lang/String;>;")
+    let names: Vec<u32> = []
+    for n in ["a", "p", "v", "q", "w", "z", "Z", "I", "J", "F"] {
+        names.push(f.cp.sym(n))
+    }
+    f.m.name_local(0u32, names[0], names[6], 0u32)
+    f.m.name_local(1u32, names[1], list, strings)
+    let v = f.m.new_named_local(V_INT, names[2], names[7], 0u32)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.push_int(mut f.cp, 1)
+    f.m.store(v)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let done = f.m.branch(OP_GOTO)
+    f.m.land_here(no)
+    f.m.push_int(mut f.cp, 2)
+    f.m.store(v)
+    f.m.land_here(done)
+    let list_type = f.cp.v_desc(list)
+    let q = f.m.new_named_local(list_type, names[3], list, strings)
+    f.m.load(1u32)
+    f.m.store(q)
+    let w = f.m.new_named_local(V_LONG, names[4], names[8], 0u32)
+    f.m.push_long(mut f.cp, 5i64)
+    f.m.store(w)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.end_scopes(w)
+    let z = f.m.new_named_local(V_FLOAT, names[5], names[9], 0u32)
+    assert z == w
+    f.m.push_float(mut f.cp, 0x4000_0000u32)
+    f.m.store(z)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.load(v)
+    f.m.emit(OP_IRETURN)
+    let frames = finish_frames(mut f)
+    assert frames == "00020cfc000101"
+    assert f.m.code.len() == 32 && f.m.max_depth == 2u32 && f.m.max_locals == 6
+    assert ranges_text(f) == [
+        "v 6 6 2 false",
+        "w 21 3 4 false",
+        "a 0 32 0 false",
+        "p 0 32 1 true",
+        "v 14 18 2 false",
+        "q 16 16 3 true",
+        "z 27 5 4 false",
+    ]
+}
+
+test "a goto absorbs waiting jumps, and a lone goto to the next instruction goes away" {
+    // while (c) { l: { if (a) { x(); break l; } } continue; }
+    // The goto of `break` keeps its line; `continue` emits nothing.
+    let f = fixture("(ZZ)V", JAVA_21)
+    let head = f.m.entry_point()
+    f.m.line(6u32)
+    f.m.load(1u32)
+    let exit = f.m.branch(OP_IFEQ)
+    f.m.line(7u32)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.line(8u32)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.line(9u32)
+    let brk = f.m.branch(OP_GOTO)
+    f.m.land_here(no)
+    f.m.land_here(brk)
+    f.m.line(11u32)
+    let again = f.m.branch(OP_GOTO)
+    f.m.jump_back(again, head)
+    f.m.land_here(exit)
+    f.m.line(12u32)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "1b99000d1a99fffbb80001a7fff5b1"
+    assert frames == "0002000d"
+    assert f.m.lines == [6u32, 0x40007u32, 0x80008u32, 0xB0009u32, 0xE000Cu32]
+
+    // l: { break l; } x();
+    let g = fixture("()V", JAVA_21)
+    g.m.line(3u32)
+    let only = g.m.branch(OP_GOTO)
+    g.m.land_here(only)
+    g.m.line(4u32)
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    g.m.line(4u32)
+    g.m.emit(OP_RETURN)
+    assert finish_frames(mut g) == ""
+    assert hex(g.m.code) == "b80001b1"
+    assert g.m.lines == [4u32]
+}
+
+test "a scope that ends with a value in it is a boundary, as javac" {
+    // l: { int q = 5; break l; } x();
+    let f = fixture("()V", JAVA_21)
+    let name = f.cp.sym("q")
+    let desc = f.cp.sym("I")
+    let q = f.m.new_named_local(V_INT, name, desc, 0u32)
+    f.m.push_int(mut f.cp, 5)
+    f.m.store(q)
+    let brk = f.m.branch(OP_GOTO)
+    f.m.end_scopes(q)
+    f.m.land_here(brk)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    assert hex(f.m.code) == "083ba70003b80001b1"
+    assert frames == "000105"
+    assert ranges_text(f) == ["q 2 3 0 false"]
+
+    // while (c) { int q; if (a) { q = 1; x(); } }: `q` ends, so the test lands on the goto.
+    // int q; while (c) { if (a) { q = 1; x(); } }: the test goes to the head.
+    for inside in [true, false] {
+        let g = fixture("(ZZ)V", JAVA_21)
+        let name = g.cp.sym("q")
+        let desc = g.cp.sym("I")
+        let q = 2u32
+        if !inside {
+            let _ = g.m.new_named_local(V_INT, name, desc, 0u32)
+        }
+        let head = g.m.entry_point()
+        g.m.load(1u32)
+        let exit = g.m.branch(OP_IFEQ)
+        if inside {
+            let _ = g.m.new_named_local(V_INT, name, desc, 0u32)
+        }
+        g.m.load(0u32)
+        let no = g.m.branch(OP_IFEQ)
+        g.m.push_int(mut g.cp, 1)
+        g.m.store(q)
+        g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+        g.m.land_here(no)
+        if inside {
+            g.m.end_scopes(q)
+        }
+        let again = g.m.branch(OP_GOTO)
+        g.m.jump_back(again, head)
+        g.m.land_here(exit)
+        g.m.emit(OP_RETURN)
+        let frames = finish_frames(mut g)
+        if inside {
+            assert hex(g.m.code) == "1b99000f1a990008043db80001a7fff3b1"
+            assert frames == "0003000c02"
+            assert ranges_text(g) == ["q 10 3 2 false"]
+        } else {
+            assert hex(g.m.code) == "1b99000f1a99fffb043db80001a7fff3b1"
+            assert frames == "0002000f"
+            assert ranges_text(g) == ["q 10 6 2 false"]
+        }
+    }
+}
+
+test "breaks at the end of a switch, as javac" {
+    // while (c) { switch (i) { case 1: x(); break; case 2: x(); break; } }
+    // The first break goes to the end of the switch, where `default` goes too, and not to the
+    // head. The last one is gone.
+    let f = fixture("(IZ)V", JAVA_21)
+    let head = f.m.entry_point()
+    f.m.load(1u32)
+    let exit = f.m.branch(OP_IFEQ)
+    f.m.load(0u32)
+    let sw = f.m.switch_begin([1, 2])
+    f.m.switch_case(sw, 1)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let brk = f.m.branch(OP_GOTO)
+    f.m.switch_case(sw, 2)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let last = f.m.branch(OP_GOTO)
+    brk = f.m.merge_chains(brk, last)
+    f.m.land_here(brk)
+    f.m.switch_end(sw)
+    let again = f.m.branch(OP_GOTO)
+    f.m.jump_back(again, head)
+    f.m.land_here(exit)
+    f.m.emit(OP_RETURN)
+    let frames = finish_frames(mut f)
+    let head_code = "1b99002b1aab0000000000240000000200000001"
+    assert hex(f.m.code) == "${head_code}0000001b0000000200000021b80001a70006b80001a7ffd7b1"
+    assert frames == "0005001f050202"
+}
+
+test "javac writes a LocalVariableTable without rows when a value was never read" {
+    // { int q = 5; } x();
+    let f = fixture("()V", JAVA_21)
+    let name = f.cp.sym("q")
+    let desc = f.cp.sym("I")
+    let q = f.m.new_named_local(V_INT, name, desc, 0u32)
+    f.m.push_int(mut f.cp, 5)
+    f.m.store(q)
+    f.m.end_scopes(q)
+    f.m.emit(OP_RETURN)
+    let out = Blob.new()
+    assert f.m.finish(mut f.cp, mut out, .{ lines: false, vars: true }).is_ok()
+    let n = out.bytes.len()
+    assert n == 14 + 3 + 2 + 2 + 8
+    assert hex(out.bytes[n - 6..n]) == "000000020000"
+}

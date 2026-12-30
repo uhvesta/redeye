@@ -1,0 +1,2214 @@
+namespace redeye.classfile
+
+// How the assembler works
+//
+// `locals` and `stack` hold the verification types at the current point. Jumps do not keep types of
+// their own: they name a snapshot, a copy of both in one shared buffer, and equal neighbours share
+// one. Where paths meet, the types are compared slot by slot.
+//
+// Jumps that land here are not patched at once. They wait until an instruction or a boundary
+// (`settle`), because what follows may be a goto, which takes them over, and because the goto just
+// emitted is dropped when it only leads here. Until then `locals` already has the types behind the
+// landing, while `seen` has those of the code emitted so far. The difference is written to the
+// change log and the debug ranges when the jumps settle.
+//
+// All buffers are kept from method to method.
+
+/// Not an opcode: the condition that never jumps.
+pub const DONT_GOTO: u8 = 0xA8u8
+
+/// One exception table row. `catch_type` is a pool slot, 0 for any.
+@derive(Copy)
+pub struct CatchRow {
+    pub start: u32,
+    pub end: u32,
+    pub handler: u32,
+    pub catch_type: u16,
+}
+
+/// One range in which a named local variable holds a value.
+@derive(Copy)
+pub struct LocalRange {
+    pub start: u32,
+    pub length: u32,
+    pub slot: u32,
+    pub name: u32,
+    pub desc: u32,
+    pub sig: u32,
+}
+
+/// What `MethodBuilder.begin` needs to know about a method.
+@derive(Copy)
+pub struct MethodShape {
+    pub is_static: bool,
+    pub is_init: bool = false,
+    pub owner: u32,
+    pub desc: u32,
+    pub major: u16,
+    pub fat: bool = false,
+}
+
+/// A slot's variable. `name` is 0 without debug name; `since` is where the open range starts.
+@derive(Copy)
+priv struct Variable {
+    declared: u32,
+    name: u32,
+    desc: u32,
+    sig: u32,
+    since: u32,
+}
+
+/// Types at some point: `n_locals` slots and then `n_stack` operands, from `at` in `snap_types`.
+/// Trailing slots without a value are left out. `depth` counts words.
+@derive(Copy)
+priv struct Snapshot {
+    at: u32,
+    n_locals: u32,
+    n_stack: u32,
+    depth: u32,
+    /// Where `save_state` made it; `NOWHERE` in dead code.
+    pc: u32,
+}
+
+/// An unresolved jump. `next` links a chain into a ring; a chain's number is its last jump.
+@derive(Copy)
+priv struct Jump {
+    pc: u32,
+    snap: u32,
+    next: u32,
+}
+
+/// `guards` is where the `try` of a handler's frame began, `NOWHERE` for other frames.
+@derive(Copy)
+priv struct Frame {
+    pc: u32,
+    snap: u32,
+    guards: u32,
+}
+
+/// Slot `slot` has type `v` from `pc` on.
+@derive(Copy)
+priv struct LocalChange {
+    pc: u32,
+    slot: u32,
+    v: u32,
+}
+
+@derive(Copy)
+priv struct Label {
+    chain: u32,
+    pc: u32,
+}
+
+@derive(Copy)
+priv struct Switch {
+    /// The pc of the instruction; `NOWHERE` when it was dead and left out.
+    at: u32,
+    /// Position of the first jump offset (`tableswitch`) or pair (`lookupswitch`).
+    rows: u32,
+    n_rows: u32,
+    is_table: bool,
+    low: i32,
+    /// Keys without a body so far.
+    left: u32,
+    has_default: bool,
+    snap: u32,
+}
+
+priv const NOWHERE: u32 = 0xFFFF_FFFFu32
+/// The offset in a `tableswitch` row that no key asked for.
+priv const GAP: u32 = 0xFFFF_FFFFu32
+
+// What instructions without operands do to the stack (JVMS §6.5), by opcode. From the low end, four
+// bits each: the three operands from the top down, and the result; then the kind.
+// Operands are `V_*` tags, `ANY_REF` or `ANY_OBJECT`.
+priv const ANY_REF: u32 = 8u32
+priv const ANY_OBJECT: u32 = V_OBJECT
+priv const KIND_PLAIN: u32 = 1u32
+priv const KIND_SHUFFLE: u32 = 2u32
+priv const KIND_LEAVE: u32 = 3u32
+priv const KIND_JUMP: u32 = 4u32
+priv const EFFECTS: [u32; 256] = [
+    0x10000u32, 0x15000u32, 0x11000u32, 0x11000u32, 0x11000u32, 0x11000u32, 0x11000u32, 0x11000u32,
+    0x11000u32, 0x14000u32, 0x14000u32, 0x12000u32, 0x12000u32, 0x12000u32, 0x13000u32, 0x13000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x11071u32, 0x14071u32,
+    0x12071u32, 0x13071u32, 0x00000u32, 0x11071u32, 0x11071u32, 0x11071u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x10711u32,
+    0x10714u32, 0x10712u32, 0x10713u32, 0x10717u32, 0x10711u32, 0x10711u32, 0x10711u32, 0x20000u32,
+    0x20000u32, 0x20000u32, 0x20000u32, 0x20000u32, 0x20000u32, 0x20000u32, 0x20000u32, 0x20000u32,
+    0x11011u32, 0x14044u32, 0x12022u32, 0x13033u32, 0x11011u32, 0x14044u32, 0x12022u32, 0x13033u32,
+    0x11011u32, 0x14044u32, 0x12022u32, 0x13033u32, 0x11011u32, 0x14044u32, 0x12022u32, 0x13033u32,
+    0x11011u32, 0x14044u32, 0x12022u32, 0x13033u32, 0x11001u32, 0x14004u32, 0x12002u32, 0x13003u32,
+    0x11011u32, 0x14041u32, 0x11011u32, 0x14041u32, 0x11011u32, 0x14041u32, 0x11011u32, 0x14044u32,
+    0x11011u32, 0x14044u32, 0x11011u32, 0x14044u32, 0x00000u32, 0x14001u32, 0x12001u32, 0x13001u32,
+    0x11004u32, 0x12004u32, 0x13004u32, 0x11002u32, 0x14002u32, 0x13002u32, 0x11003u32, 0x14003u32,
+    0x12003u32, 0x11001u32, 0x11001u32, 0x11001u32, 0x11044u32, 0x11022u32, 0x11022u32, 0x11033u32,
+    0x11033u32, 0x40001u32, 0x40001u32, 0x40001u32, 0x40001u32, 0x40001u32, 0x40001u32, 0x40011u32,
+    0x40011u32, 0x40011u32, 0x40011u32, 0x40011u32, 0x40011u32, 0x40088u32, 0x40088u32, 0x40000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x30001u32, 0x30004u32, 0x30002u32, 0x30003u32,
+    0x30007u32, 0x30000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x11007u32, 0x30007u32,
+    0x00000u32, 0x00000u32, 0x10007u32, 0x10007u32, 0x00000u32, 0x00000u32, 0x40008u32, 0x40008u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,
+    0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32, 0x00000u32,]
+
+/// Which types each kind of operand takes, one bit per `V_*` tag.
+priv const TAKES: [u32; 16] = [
+    0u32, 0x002u32, 0x004u32, 0x008u32, 0x010u32, 0x020u32, 0x040u32, 0x0A0u32,
+    0x1E0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+]
+
+/// Assembles one method at a time, with javac's code layout.
+///
+/// Reuse one builder per thread: `begin` keeps the buffers.
+pub struct MethodBuilder {
+    pub code: Vec<u8>,
+    /// Something is due before the next instruction, or it is dead: call `ready`.
+    priv attn: bool,
+    /// The code so far runs on into the next instruction.
+    priv alive: bool,
+    priv frame_due: bool,
+    priv fat: bool,
+    priv is_init: bool,
+    /// Line to record at the next instruction, or 0.
+    priv line_due: u32,
+    /// Jumps that land on the next instruction.
+    priv waiting: u32,
+    /// The last pc handed out or jumped to. Code before it is final.
+    priv fixed: u32,
+    /// The last pc a forward jump was resolved to.
+    priv landed: u32,
+
+    priv stack: Vec<u32>,
+    priv depth: u32,
+    priv max_depth: u32,
+    /// These three have one entry for each slot below `next_local`.
+    priv locals: Vec<u32>,
+    priv seen: Vec<u32>,
+    priv vars: Vec<Variable>,
+    priv max_locals: u32,
+    /// A variable with a debug name had a value, if only for no instruction.
+    priv named_values: bool,
+
+    priv snaps: Vec<Snapshot>,
+    priv snap_types: Vec<u32>,
+    /// Entry 0 is unused.
+    priv jumps: Vec<Jump>,
+    priv open_jumps: u32,
+    priv frames: Vec<Frame>,
+    priv changes: Vec<LocalChange>,
+    priv labels: Vec<Label>,
+    priv switches: Vec<Switch>,
+    priv open_switches: u32,
+    priv sorted_keys: Vec<i32>,
+    /// `pc << 16 | line`.
+    priv lines: Vec<u32>,
+    pub catches: Vec<CatchRow>,
+    pub ranges: Vec<LocalRange>,
+
+    priv owner: u32,
+    priv result: u32,
+    priv major: u16,
+    priv first_fault: Option<AsmError>,
+}
+
+pub fn MethodBuilder.new() -> MethodBuilder {
+    MethodBuilder {
+        code: Vec.with_capacity(4096),
+        attn: true,
+        alive: false,
+        frame_due: false,
+        fat: false,
+        is_init: false,
+        line_due: 0u32,
+        waiting: 0u32,
+        fixed: NOWHERE,
+        landed: NOWHERE,
+        stack: Vec.with_capacity(64),
+        depth: 0u32,
+        max_depth: 0u32,
+        locals: Vec.with_capacity(64),
+        seen: Vec.with_capacity(64),
+        vars: Vec.with_capacity(64),
+        max_locals: 0u32,
+        named_values: false,
+        snaps: Vec.with_capacity(128),
+        snap_types: Vec.with_capacity(1024),
+        jumps: Vec.with_capacity(128),
+        open_jumps: 0u32,
+        frames: Vec.with_capacity(128),
+        changes: Vec.with_capacity(128),
+        labels: [],
+        switches: [],
+        open_switches: 0u32,
+        sorted_keys: [],
+        lines: Vec.with_capacity(128),
+        catches: [],
+        ranges: Vec.with_capacity(64),
+        owner: 0u32,
+        result: V_VOID,
+        major: 0u16,
+        first_fault: .None,
+    }
+}
+
+/// Starts a method. `this` and the parameters get the first slots and are defined.
+pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: MethodShape) {
+    m.code.clear()
+    m.attn = false
+    m.alive = true
+    m.frame_due = false
+    m.fat = shape.fat
+    m.is_init = shape.is_init
+    m.line_due = 0u32
+    m.waiting = 0u32
+    m.fixed = NOWHERE
+    m.landed = NOWHERE
+    m.stack.clear()
+    m.depth = 0u32
+    m.max_depth = 0u32
+    m.locals.clear()
+    m.seen.clear()
+    m.vars.clear()
+    m.max_locals = 0u32
+    m.named_values = false
+    m.snaps.clear()
+    m.snap_types.clear()
+    m.jumps.clear()
+    m.jumps.push(Jump { pc: 0u32, snap: 0u32, next: 0u32 })
+    m.open_jumps = 0u32
+    m.frames.clear()
+    m.changes.clear()
+    m.labels.clear()
+    m.switches.clear()
+    m.open_switches = 0u32
+    m.lines.clear()
+    m.catches.clear()
+    m.ranges.clear()
+    m.owner = shape.owner
+    m.major = shape.major
+    m.first_fault = .None
+
+    if !shape.is_static {
+        let _ = m.new_local(v_object(shape.owner))
+        m.locals[0] = if shape.is_init { V_UNINIT_THIS } else { v_object(shape.owner) }
+    }
+    let sig = cp.sig_of(shape.desc)
+    m.result = cp.sigs[sig + 2]
+    for i in 0..cp.sigs[sig + 1].to_u64() {
+        let v = cp.sigs[sig + 3 + i]
+        let slot = m.new_local(v)
+        m.locals[slot.to_u64()] = v
+    }
+    if m.locals.len() > 255 {
+        m.fail(.TooManyParameters)
+    }
+    m.sync()
+    // Snapshot 0 is the frame the method starts with.
+    let _ = m.snapshot()
+}
+
+/// Records a fault at the current pc, unless there is one already.
+@cold
+pub fn MethodBuilder.fail(mut m: MethodBuilder, fault: AsmFault) {
+    if m.first_fault is .None {
+        m.first_fault = .Some(AsmError { fault: fault, pc: m.here() })
+    }
+}
+
+pub fn MethodBuilder.fault(m: MethodBuilder) -> Option<AsmError> {
+    m.first_fault
+}
+
+@inline
+priv fn MethodBuilder.here(m: MethodBuilder) -> u32 {
+    m.code.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Before each instruction
+// ---------------------------------------------------------------------------
+
+/// Whether the next instruction is reachable. Others are dropped.
+pub fn MethodBuilder.is_alive(m: MethodBuilder) -> bool {
+    m.alive || m.waiting != 0u32
+}
+
+pub fn MethodBuilder.mark_dead(mut m: MethodBuilder) {
+    m.land()
+    m.leave()
+}
+
+@inline
+priv fn MethodBuilder.leave(mut m: MethodBuilder) {
+    m.alive = false
+    m.attn = true
+}
+
+/// Does what is due before an instruction. False when it is dead.
+@inline
+priv fn MethodBuilder.ready(mut m: MethodBuilder) -> bool {
+    if m.attn { m.prepare() } else { true }
+}
+
+@inline(never)
+priv fn MethodBuilder.prepare(mut m: MethodBuilder) -> bool {
+    if m.waiting != 0u32 {
+        m.settle()
+    }
+    m.prepare_goto()
+}
+
+/// `prepare` for a goto, which leaves waiting jumps alone.
+priv fn MethodBuilder.prepare_goto(mut m: MethodBuilder) -> bool {
+    if !m.alive {
+        return false
+    }
+    if m.frame_due {
+        m.capture_frame()
+        m.frame_due = false
+    }
+    if m.line_due != 0u32 {
+        m.record_line(m.line_due)
+        m.line_due = 0u32
+    }
+    m.attn = m.waiting != 0u32
+    true
+}
+
+/// The current pc as a boundary something will refer to: jumps land here and code before it stays
+/// as it is. Use it for exception ranges and type annotation offsets.
+pub fn MethodBuilder.pc(mut m: MethodBuilder) -> u32 {
+    if m.waiting != 0u32 {
+        m.settle()
+    }
+    m.fixed = m.here()
+    m.fixed
+}
+
+/// The next instruction belongs to `line`. Line 0 changes nothing.
+@inline
+pub fn MethodBuilder.line(mut m: MethodBuilder, line: u32) {
+    if line != 0u32 {
+        m.line_due = line
+        m.attn = true
+    }
+}
+
+/// Starts the due line at the current pc even if no instruction follows.
+pub fn MethodBuilder.mark_line(mut m: MethodBuilder) {
+    if m.line_due != 0u32 && m.is_alive() {
+        m.record_line(m.line_due)
+        m.line_due = 0u32
+    }
+}
+
+/// The last line given for a pc counts, and a line that goes on has one entry.
+priv fn MethodBuilder.record_line(mut m: MethodBuilder, number: u32) {
+    let pc = m.here()
+    if pc > 0xFFFFu32 {
+        return
+    }
+    let line = number & 0xFFFFu32
+    let n = m.lines.len()
+    while n > 0 && (m.lines[n - 1] >> 16u32) >= pc {
+        n = n - 1
+    }
+    m.lines.truncate(n)
+    if n == 0 || (m.lines[n - 1] & 0xFFFFu32) != line {
+        m.lines.push((pc << 16u32) | line)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local variables
+// ---------------------------------------------------------------------------
+
+/// Declares a variable of verification type `v` in the next free slot, without a value.
+pub fn MethodBuilder.new_local(mut m: MethodBuilder, v: u32) -> u32 {
+    m.new_named_local(v, 0u32, 0u32, 0u32)
+}
+
+/// Like `new_local`, for a variable that the debug tables show.
+pub fn MethodBuilder.new_named_local(mut m: MethodBuilder, v: u32, name: u32, desc: u32, sig: u32) -> u32 {
+    let slot = m.locals.len().to_u32()
+    m.push_slot(Variable { declared: v, name: name, desc: desc, sig: sig, since: 0u32 })
+    if v_width(v) == 2u32 {
+        m.push_slot(Variable { declared: V_TOP, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
+    }
+    let next = m.locals.len().to_u32()
+    if next > m.max_locals {
+        m.max_locals = next
+        if next > 0xFFFFu32 {
+            m.fail(.TooManyLocals)
+        }
+    }
+    slot
+}
+
+@inline
+priv fn MethodBuilder.push_slot(mut m: MethodBuilder, x: Variable) {
+    m.locals.push(V_TOP)
+    m.seen.push(V_TOP)
+    m.vars.push(x)
+}
+
+/// Gives `this` or a parameter its debug name.
+pub fn MethodBuilder.name_local(mut m: MethodBuilder, slot: u32, name: u32, desc: u32, sig: u32) {
+    let s = slot.to_u64()
+    if s >= m.vars.len() {
+        m.fail(.UndeclaredLocal)
+        return
+    }
+    m.vars[s].name = name
+    m.vars[s].desc = desc
+    m.vars[s].sig = sig
+    m.named_values = m.named_values || m.seen[s] != V_TOP
+}
+
+/// The declared type of a slot, `V_TOP` when no variable lives there.
+pub fn MethodBuilder.local_type(m: MethodBuilder, slot: u32) -> u32 {
+    if slot.to_u64() < m.vars.len() { m.vars[slot.to_u64()].declared } else { V_TOP }
+}
+
+/// The slot the next variable gets.
+pub fn MethodBuilder.next_local(m: MethodBuilder) -> u32 {
+    m.locals.len().to_u32()
+}
+
+/// Ends the scope of the variables in slots `first` and up.
+pub fn MethodBuilder.end_scopes(mut m: MethodBuilder, first: u32) {
+    let from = first.to_u64()
+    if from >= m.locals.len() {
+        return
+    }
+    let any = false
+    for s in from..m.seen.len() {
+        any = any || m.seen[s] != V_TOP
+    }
+    if any {
+        // The end of a value's range is a boundary for javac: a goto before it stays, also when it
+        // only leads here, and jumps that wait land here.
+        let _ = m.pc()
+        for s in from..m.seen.len() {
+            if m.seen[s] != V_TOP {
+                m.change_local(s, V_TOP)
+            }
+        }
+    }
+    m.locals.truncate(from)
+    m.seen.truncate(from)
+    m.vars.truncate(from)
+}
+
+/// Lets later variables start above every slot used so far (javac does this for `finally`).
+pub fn MethodBuilder.new_reg_segment(mut m: MethodBuilder) {
+    while m.locals.len() < m.max_locals.to_u64() {
+        m.push_slot(Variable { declared: V_TOP, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
+    }
+}
+
+/// Marks a variable as holding a value, as a store does.
+pub fn MethodBuilder.set_defined(mut m: MethodBuilder, slot: u32) {
+    let s = slot.to_u64()
+    if s >= m.vars.len() || m.vars[s].declared == V_TOP {
+        m.fail(.UndeclaredLocal)
+        return
+    }
+    if m.is_alive() {
+        m.locals[s] = m.vars[s].declared
+        if m.waiting == 0u32 {
+            m.sync()
+        }
+    }
+}
+
+/// Writes down that a slot has type `v` from here on.
+priv fn MethodBuilder.change_local(mut m: MethodBuilder, slot: u64, v: u32) {
+    let pc = m.here()
+    let old = m.seen[slot]
+    m.seen[slot] = v
+    m.changes.push(LocalChange { pc: pc, slot: slot.to_u32(), v: v })
+    if old == V_TOP {
+        m.vars[slot].since = pc
+        m.named_values = m.named_values || m.vars[slot].name != 0u32
+    } else if v == V_TOP {
+        m.close_range(slot, pc)
+    }
+}
+
+priv fn MethodBuilder.close_range(mut m: MethodBuilder, slot: u64, pc: u32) {
+    let x = m.vars[slot]
+    if x.name != 0u32 && pc > x.since {
+        m.ranges.push(LocalRange {
+            start: x.since,
+            length: pc - x.since,
+            slot: slot.to_u32(),
+            name: x.name,
+            desc: x.desc,
+            sig: x.sig,
+        })
+    }
+}
+
+/// Brings `seen` up to `locals` where code goes on with other types than the code before had.
+priv fn MethodBuilder.sync(mut m: MethodBuilder) {
+    for s in 0..m.locals.len() {
+        if m.locals[s] != m.seen[s] {
+            let v = m.locals[s]
+            m.change_local(s, v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand stack
+// ---------------------------------------------------------------------------
+
+/// The type on top of the stack, `V_TOP` when empty.
+pub fn MethodBuilder.top(m: MethodBuilder) -> u32 {
+    if m.stack.is_empty() { V_TOP } else { m.stack[m.stack.len() - 1] }
+}
+
+/// Words on the stack.
+pub fn MethodBuilder.stack_depth(m: MethodBuilder) -> u32 {
+    m.depth
+}
+
+/// Sets the static type of the reference on top. Do it at the end of both arms of a conditional or
+/// switch expression, so that they meet with the same type.
+pub fn MethodBuilder.force_stack_top(mut m: MethodBuilder, v: u32) {
+    if !m.is_alive() {
+        return
+    }
+    let have = m.top()
+    if have == v {
+        return
+    }
+    if have == V_TOP {
+        m.fail(.StackUnderflow)
+    } else if !v_is_ref(have) || !v_is_ref(v) {
+        m.fail(.OperandType)
+    } else {
+        let last = m.stack.len() - 1
+        m.stack[last] = v
+    }
+}
+
+@inline
+priv fn is_wide(v: u32) -> bool {
+    v == V_DOUBLE || v == V_LONG
+}
+
+@inline
+priv fn MethodBuilder.push(mut m: MethodBuilder, v: u32) {
+    m.stack.push(v)
+    m.depth = m.depth + if is_wide(v) { 2u32 } else { 1u32 }
+    if m.depth > m.max_depth {
+        m.max_depth = m.depth
+    }
+}
+
+/// Pops an operand that `kind` (an index of `TAKES`) allows, and returns its type.
+@inline
+priv fn MethodBuilder.pop(mut m: MethodBuilder, kind: u32) -> u32 {
+    let n = m.stack.len()
+    if n == 0 {
+        m.fail(.StackUnderflow)
+        return V_TOP
+    }
+    let v = m.stack[n - 1]
+    m.stack.truncate(n - 1)
+    m.depth = m.depth - if is_wide(v) { 2u32 } else { 1u32 }
+    if ((TAKES[(kind & 15u32).to_u64()] >> (v & 15u32)) & 1u32) == 0u32 {
+        m.fail(.OperandType)
+    }
+    v
+}
+
+/// Emits an instruction that has no operands.
+pub fn MethodBuilder.emit(mut m: MethodBuilder, op: u8) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    let effect = EFFECTS[op.to_u64()]
+    let kind = effect >> 16u32
+    if kind == 0u32 || kind == KIND_JUMP {
+        m.fail(.WrongEmitter)
+        return
+    }
+    m.code.push_byte(op)
+    if kind == KIND_SHUFFLE {
+        m.shuffle(op)
+        return
+    }
+    m.pop_operands(effect)
+    let result = (effect >> 12u32) & 15u32
+    if result != 0u32 {
+        m.push(result)
+    }
+    if kind == KIND_LEAVE {
+        m.check_leave(op)
+        m.leave()
+    }
+}
+
+@inline
+priv fn MethodBuilder.pop_operands(mut m: MethodBuilder, effect: u32) {
+    let e = effect & 0xFFFu32
+    while e != 0u32 {
+        let _ = m.pop(e)
+        e = e >> 4u32
+    }
+}
+
+/// A return must fit the method's result, and constructors must have called another.
+priv fn MethodBuilder.check_leave(mut m: MethodBuilder, op: u8) {
+    if op == OP_ATHROW {
+        return
+    }
+    let gives = if op == OP_RETURN { V_VOID } else { EFFECTS[op.to_u64()] & 15u32 }
+    if gives != (m.result & 15u32) {
+        m.fail(.OperandType)
+    }
+    if m.is_init && !m.locals.is_empty() && m.locals[0] == V_UNINIT_THIS {
+        m.fail(.UninitializedThis)
+    }
+}
+
+/// Where the operand that ends before `end` starts when `end` is taken as one two-word operand or
+/// two of one word.
+priv fn MethodBuilder.two_words(mut m: MethodBuilder, end: u64) -> u64 {
+    if end >= 1 && is_wide(m.stack[end - 1]) {
+        return end - 1
+    }
+    if end < 2 {
+        m.fail(.StackUnderflow)
+        return 0
+    }
+    if is_wide(m.stack[end - 2]) {
+        m.fail(.OperandType)
+    }
+    end - 2
+}
+
+/// The same for one word.
+priv fn MethodBuilder.one_word(mut m: MethodBuilder, end: u64) -> u64 {
+    if end < 1 {
+        m.fail(.StackUnderflow)
+        return 0
+    }
+    if is_wide(m.stack[end - 1]) {
+        m.fail(.OperandType)
+    }
+    end - 1
+}
+
+/// `dup*`, `pop*` and `swap`: all move whole operands (JVMS §2.11.6).
+priv fn MethodBuilder.shuffle(mut m: MethodBuilder, op: u8) {
+    let n = m.stack.len()
+    let from = if op == OP_POP || op == OP_DUP || op == OP_DUP_X1 || op == OP_DUP_X2 || op == OP_SWAP {
+        m.one_word(n)
+    } else {
+        m.two_words(n)
+    }
+    let to = from
+    if op == OP_DUP_X1 || op == OP_DUP2_X1 || op == OP_SWAP {
+        to = m.one_word(from)
+    } else if op == OP_DUP_X2 || op == OP_DUP2_X2 {
+        to = m.two_words(from)
+    }
+    if n == 0 {
+        return
+    }
+    if op == OP_POP || op == OP_POP2 {
+        while m.stack.len() > from {
+            let v = m.stack[m.stack.len() - 1]
+            m.depth = m.depth - v_width(v)
+            m.stack.truncate(m.stack.len() - 1)
+        }
+    } else if op == OP_SWAP {
+        let v = m.stack[from]
+        m.stack[from] = m.stack[to]
+        m.stack[to] = v
+    } else {
+        // Put a copy of `from..n` before `to`.
+        let count = n - from
+        for i in from..n {
+            let v = m.stack[i]
+            m.push(v)
+        }
+        let i = n
+        while i > to {
+            i = i - 1
+            m.stack[i + count] = m.stack[i]
+        }
+        for j in 0..count {
+            m.stack[to + j] = m.stack[n + j]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instructions on local variables
+// ---------------------------------------------------------------------------
+
+/// How far the `*load` and `*store` opcodes for a type are from those for `int`: i, l, f, d, a.
+@inline
+priv fn family(v: u32) -> u32 {
+    ((0x4_4441_3200u64 >> ((v & 15u32) * 4u32).to_u64()) & 15u64).to_u32()
+}
+
+/// The shortest form of a load or store. `op` is the form with an operand, `op0` that for slot 0.
+@inline
+priv fn MethodBuilder.local_insn(mut m: MethodBuilder, op: u8, op0: u8, v: u32, slot: u32) {
+    let f = family(v)
+    if slot < 4u32 {
+        m.code.push_byte((op0.to_u32() + f * 4u32 + slot).to_u8())
+    } else if slot < 256u32 {
+        m.code.push_byte((op.to_u32() + f).to_u8())
+        m.code.push_byte(slot.to_u8())
+    } else {
+        m.code.push_byte(OP_WIDE)
+        m.code.push_byte((op.to_u32() + f).to_u8())
+        m.code.push_u16_be(slot.to_u16())
+    }
+}
+
+/// Loads a variable with its declared type.
+pub fn MethodBuilder.load(mut m: MethodBuilder, slot: u32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    if slot.to_u64() >= m.locals.len() {
+        m.fail(.UndeclaredLocal)
+        return
+    }
+    let v = m.locals[slot.to_u64()]
+    if v == V_TOP {
+        m.fail(.UndefinedLocal)
+        return
+    }
+    m.local_insn(OP_ILOAD, OP_ILOAD_0, v, slot)
+    m.push(v)
+}
+
+/// Stores the top of the stack into a declared variable.
+pub fn MethodBuilder.store(mut m: MethodBuilder, slot: u32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    let s = slot.to_u64()
+    let v = m.local_type(slot)
+    if v == V_TOP {
+        m.fail(.UndeclaredLocal)
+        return
+    }
+    m.local_insn(OP_ISTORE, OP_ISTORE_0, v, slot)
+    let _ = m.pop(v)
+    if m.locals[s] != v {
+        m.locals[s] = v
+        m.change_local(s, v)
+    }
+}
+
+/// Adds a constant to an `int` variable: `iinc`, or load, add and store beyond 16 bits.
+@overflow(wrap)
+pub fn MethodBuilder.iinc(mut m: MethodBuilder, mut cp: ConstPool, slot: u32, by: i32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    if by < -32768 || by > 32767 {
+        m.load(slot)
+        m.push_int(mut cp, by)
+        m.emit(OP_IADD)
+        m.store(slot)
+        return
+    }
+    if slot.to_u64() >= m.locals.len() {
+        m.fail(.UndeclaredLocal)
+        return
+    }
+    let v = m.locals[slot.to_u64()]
+    if v != V_INT {
+        m.fail(if v == V_TOP { .UndefinedLocal } else { .OperandType })
+        return
+    }
+    if slot < 256u32 && by >= -128 && by <= 127 {
+        m.code.push_byte(OP_IINC)
+        m.code.push_byte(slot.to_u8())
+        m.code.push_byte(by.to_u8())
+    } else {
+        m.code.push_byte(OP_WIDE)
+        m.code.push_byte(OP_IINC)
+        m.code.push_u16_be(slot.to_u16())
+        m.code.push_u16_be(by.to_u16())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub fn MethodBuilder.push_int(mut m: MethodBuilder, mut cp: ConstPool, v: i32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    if v >= -1 && v <= 5 {
+        m.code.push_byte((v + 3).to_u8())
+    } else if v >= -128 && v <= 127 {
+        m.code.push_byte(OP_BIPUSH)
+        m.code.push_byte(v.to_u8())
+    } else if v >= -32768 && v <= 32767 {
+        m.code.push_byte(OP_SIPUSH)
+        m.code.push_u16_be(v.to_u16())
+    } else {
+        let k = cp.k_int(v)
+        m.ldc(mut cp, k)
+        return
+    }
+    m.push(V_INT)
+}
+
+pub fn MethodBuilder.push_long(mut m: MethodBuilder, mut cp: ConstPool, v: i64) {
+    if v == 0i64 {
+        m.emit(OP_LCONST_0)
+    } else if v == 1i64 {
+        m.emit(OP_LCONST_1)
+    } else if m.is_alive() {
+        let k = cp.k_long(v)
+        m.ldc(mut cp, k)
+    }
+}
+
+/// `bits` as `Float.floatToRawIntBits`; `-0.0f` is loaded from the pool.
+pub fn MethodBuilder.push_float(mut m: MethodBuilder, mut cp: ConstPool, bits: u32) {
+    if bits == 0u32 {
+        m.emit(OP_FCONST_0)
+    } else if bits == 0x3F80_0000u32 {
+        m.emit(OP_FCONST_1)
+    } else if bits == 0x4000_0000u32 {
+        m.emit(OP_FCONST_2)
+    } else if m.is_alive() {
+        let k = cp.k_float(bits)
+        m.ldc(mut cp, k)
+    }
+}
+
+/// `bits` as `Double.doubleToRawLongBits`; `-0.0` is loaded from the pool.
+pub fn MethodBuilder.push_double(mut m: MethodBuilder, mut cp: ConstPool, bits: u64) {
+    if bits == 0u64 {
+        m.emit(OP_DCONST_0)
+    } else if bits == 0x3FF0_0000_0000_0000u64 {
+        m.emit(OP_DCONST_1)
+    } else if m.is_alive() {
+        let k = cp.k_double(bits)
+        m.ldc(mut cp, k)
+    }
+}
+
+/// The type a loadable constant (JVMS §5.1) has on the stack, `V_TOP` for others.
+priv fn loaded_type(mut cp: ConstPool, k: u32) -> u32 {
+    let tag = cp.tag_of(k)
+    if tag == TAG_STRING {
+        v_object(K_STRING)
+    } else if tag == TAG_INTEGER {
+        V_INT
+    } else if tag == TAG_CLASS {
+        v_object(K_CLASS)
+    } else if tag == TAG_LONG {
+        V_LONG
+    } else if tag == TAG_DOUBLE {
+        V_DOUBLE
+    } else if tag == TAG_FLOAT {
+        V_FLOAT
+    } else if tag == TAG_METHOD_TYPE {
+        v_object(K_METHOD_TYPE)
+    } else if tag == TAG_METHOD_HANDLE {
+        v_object(K_METHOD_HANDLE)
+    } else if tag == TAG_DYNAMIC {
+        let (_, _, desc) = cp.member_of(k)
+        cp.v_desc(desc)
+    } else {
+        V_TOP
+    }
+}
+
+/// Loads a pool constant with `ldc`, `ldc_w` or `ldc2_w`: a number, string, class, method type,
+/// method handle or dynamic constant. The numbers above have shorter forms.
+pub fn MethodBuilder.ldc(mut m: MethodBuilder, mut cp: ConstPool, k: u32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    let v = loaded_type(mut cp, k)
+    if v == V_TOP || v == V_VOID {
+        m.fail(.OperandType)
+        return
+    }
+    let slot = cp.place(k)
+    if is_wide(v) {
+        m.code.push_byte(OP_LDC2_W)
+        m.code.push_u16_be(slot)
+    } else if slot < 256u16 {
+        m.code.push_byte(OP_LDC)
+        m.code.push_byte(slot.to_u8())
+    } else {
+        m.code.push_byte(OP_LDC_W)
+        m.code.push_u16_be(slot)
+    }
+    m.push(v)
+}
+
+// ---------------------------------------------------------------------------
+// Members, objects and arrays
+// ---------------------------------------------------------------------------
+
+/// Starts an instruction with a pool operand. False when it is dead.
+@inline
+priv fn MethodBuilder.with_constant(mut m: MethodBuilder, mut cp: ConstPool, op: u8, k: u32) -> bool {
+    if m.attn && !m.prepare() {
+        return false
+    }
+    m.code.push_byte(op)
+    m.code.push_u16_be(cp.place(k))
+    true
+}
+
+/// `getstatic`, `putstatic`, `getfield` or `putfield` on a field constant.
+pub fn MethodBuilder.field(mut m: MethodBuilder, mut cp: ConstPool, op: u8, field: u32) {
+    if op < OP_GETSTATIC || op > OP_PUTFIELD {
+        m.fail(.WrongEmitter)
+        return
+    }
+    if !m.with_constant(mut cp, op, field) {
+        return
+    }
+    let (owner, _, desc) = cp.member_of(field)
+    let v = cp.v_desc(desc)
+    if op == OP_PUTFIELD || op == OP_PUTSTATIC {
+        let _ = m.pop(v)
+    }
+    if op == OP_PUTFIELD && m.top() == V_UNINIT_THIS && owner == m.owner {
+        // A constructor may set its own fields before it calls another (JVMS §4.10.1.9.putfield).
+        let _ = m.pop(ANY_REF)
+    } else if op == OP_PUTFIELD || op == OP_GETFIELD {
+        let _ = m.pop(ANY_OBJECT)
+    }
+    if op == OP_GETFIELD || op == OP_GETSTATIC {
+        m.push(v)
+    }
+}
+
+/// Pops the arguments of a method descriptor, last one first.
+@inline
+priv fn MethodBuilder.pop_arguments(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
+    let i = cp.sigs[sig + 1].to_u64()
+    while i > 0 {
+        i = i - 1
+        let _ = m.pop(cp.sigs[sig + 3 + i])
+    }
+}
+
+@inline
+priv fn MethodBuilder.push_result(mut m: MethodBuilder, v: u32) {
+    if v != V_VOID {
+        m.push(v)
+    }
+}
+
+/// `invokevirtual`, `invokespecial`, `invokestatic` or `invokeinterface` on a method constant.
+pub fn MethodBuilder.invoke(mut m: MethodBuilder, mut cp: ConstPool, op: u8, method: u32) {
+    if op < OP_INVOKEVIRTUAL || op > OP_INVOKEINTERFACE {
+        m.fail(.WrongEmitter)
+        return
+    }
+    if !m.with_constant(mut cp, op, method) {
+        return
+    }
+    let (owner, name, desc) = cp.member_of(method)
+    let sig = cp.sig_of(desc)
+    let words = cp.sigs[sig] + if op == OP_INVOKESTATIC { 0u32 } else { 1u32 }
+    if words > 255u32 {
+        m.fail(.TooManyParameters)
+    }
+    if op == OP_INVOKEINTERFACE {
+        m.code.push_byte(words.to_u8())
+        m.code.push_byte(0u8)
+    }
+    m.pop_arguments(cp, sig)
+    if op == OP_INVOKESPECIAL && name == K_INIT {
+        m.initialize(cp, owner)
+    } else if op != OP_INVOKESTATIC {
+        let _ = m.pop(ANY_OBJECT)
+    }
+    m.push_result(cp.sigs[sig + 2])
+}
+
+/// `<init>` of `class` ran: every copy of the uninitialized object on top is an object now.
+priv fn MethodBuilder.initialize(mut m: MethodBuilder, cp: ConstPool, class: u32) {
+    let raw = m.pop(ANY_REF)
+    let tag = raw & 15u32
+    let v = V_TOP
+    if tag == V_UNINIT_THIS {
+        // `class` may also be the superclass, which only the caller knows.
+        v = v_object(m.owner)
+    } else if tag == V_UNINIT {
+        let operand = std.bytes.load_u16_be(m.code, (raw >> 4u32).to_u64() + 1)
+        if cp.constant_at(operand) == class {
+            v = v_object(class)
+        }
+    }
+    if v == V_TOP {
+        m.fail(.BadInit)
+        return
+    }
+    for i in 0..m.stack.len() {
+        if m.stack[i] == raw {
+            m.stack[i] = v
+        }
+    }
+    for s in 0..m.locals.len() {
+        if m.locals[s] == raw {
+            m.locals[s] = v
+            m.change_local(s, v)
+        }
+    }
+}
+
+pub fn MethodBuilder.invoke_dynamic(mut m: MethodBuilder, mut cp: ConstPool, k: u32) {
+    if !m.with_constant(mut cp, OP_INVOKEDYNAMIC, k) {
+        return
+    }
+    m.code.push_u16_be(0u16)
+    let (_, _, desc) = cp.member_of(k)
+    let sig = cp.sig_of(desc)
+    if cp.sigs[sig] > 255u32 {
+        m.fail(.TooManyParameters)
+    }
+    m.pop_arguments(cp, sig)
+    m.push_result(cp.sigs[sig + 2])
+}
+
+/// `new`: pushes an uninitialized object that only `<init>` of `class` turns into a value.
+pub fn MethodBuilder.new_object(mut m: MethodBuilder, mut cp: ConstPool, class: u32) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    let site = m.here()
+    let _ = m.with_constant(mut cp, OP_NEW, class)
+    m.push(V_UNINIT | (site << 4u32))
+}
+
+pub fn MethodBuilder.checkcast(mut m: MethodBuilder, mut cp: ConstPool, class: u32) {
+    if m.with_constant(mut cp, OP_CHECKCAST, class) {
+        let _ = m.pop(ANY_OBJECT)
+        m.push(v_object(class))
+    }
+}
+
+pub fn MethodBuilder.instance_of(mut m: MethodBuilder, mut cp: ConstPool, class: u32) {
+    if m.with_constant(mut cp, OP_INSTANCEOF, class) {
+        let _ = m.pop(ANY_OBJECT)
+        m.push(V_INT)
+    }
+}
+
+/// An array of a primitive type; `atype` is a `T_*` code.
+pub fn MethodBuilder.new_prim_array(mut m: MethodBuilder, mut cp: ConstPool, atype: u8) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    if atype < T_BOOLEAN || atype > T_LONG {
+        m.fail(.OperandType)
+        return
+    }
+    m.code.push_byte(OP_NEWARRAY)
+    m.code.push_byte(atype)
+    let _ = m.pop(V_INT)
+    // The descriptors in the order of the `T_*` codes.
+    let at = (atype - T_BOOLEAN).to_u64() * 2
+    let names: [u8] = "[Z[C[F[D[B[S[I[J"
+    let class = cp.k_class(names[at..at + 2])
+    m.push(v_object(class))
+}
+
+/// `anewarray`: an array whose elements are `element`, a class or array class.
+pub fn MethodBuilder.new_array(mut m: MethodBuilder, mut cp: ConstPool, element: u32) {
+    if m.with_constant(mut cp, OP_ANEWARRAY, element) {
+        let _ = m.pop(V_INT)
+        m.push(v_object(cp.k_array_of(element)))
+    }
+}
+
+/// `multianewarray` with `dims` lengths on the stack; `array` is the class of the result.
+pub fn MethodBuilder.new_multi_array(mut m: MethodBuilder, mut cp: ConstPool, array: u32, dims: u8) {
+    if m.with_constant(mut cp, OP_MULTIANEWARRAY, array) {
+        m.code.push_byte(dims)
+        for _ in 0u8..dims {
+            let _ = m.pop(V_INT)
+        }
+        m.push(v_object(array))
+    }
+}
+
+/// `aaload`: pushes the component type of the array under the index.
+pub fn MethodBuilder.array_load(mut m: MethodBuilder, mut cp: ConstPool) {
+    if m.attn && !m.prepare() {
+        return
+    }
+    m.code.push_byte(OP_AALOAD)
+    let _ = m.pop(V_INT)
+    let array = m.pop(ANY_OBJECT)
+    let v = V_NULL
+    if (array & 15u32) == V_OBJECT {
+        v = cp.v_component(array >> 4u32)
+        if (v & 15u32) != V_OBJECT {
+            m.fail(.OperandType)
+            v = V_NULL
+        }
+    }
+    m.push(v)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots and meeting paths
+// ---------------------------------------------------------------------------
+
+/// A snapshot of the current types, the last one again if they are the same.
+priv fn MethodBuilder.snapshot(mut m: MethodBuilder) -> u32 {
+    let n = m.locals.len()
+    while n > 0 && m.locals[n - 1] == V_TOP {
+        n = n - 1
+    }
+    let count = m.snaps.len()
+    if count > 0 && m.is_snapshot(m.snaps[count - 1], n) {
+        return (count - 1).to_u32()
+    }
+    let at = m.snap_types.len()
+    for i in 0..n {
+        m.snap_types.push(m.locals[i])
+    }
+    for v in m.stack {
+        m.snap_types.push(v)
+    }
+    m.snaps.push(Snapshot {
+        at: at.to_u32(),
+        n_locals: n.to_u32(),
+        n_stack: m.stack.len().to_u32(),
+        depth: m.depth,
+        pc: NOWHERE,
+    })
+    count.to_u32()
+}
+
+/// Whether `s` has the current stack and the first `n` slots.
+priv fn MethodBuilder.is_snapshot(m: MethodBuilder, s: Snapshot, n: u64) -> bool {
+    if s.n_locals.to_u64() != n || s.n_stack.to_u64() != m.stack.len() {
+        return false
+    }
+    let at = s.at.to_u64()
+    for i in 0..n {
+        if m.snap_types[at + i] != m.locals[i] {
+            return false
+        }
+    }
+    for i in 0..m.stack.len() {
+        if m.snap_types[at + n + i] != m.stack[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The type slot `slot` has in `s`, `V_TOP` if the variable that lives there now is another one.
+@inline
+priv fn MethodBuilder.snap_local(m: MethodBuilder, s: Snapshot, slot: u64) -> u32 {
+    if slot >= s.n_locals.to_u64() {
+        return V_TOP
+    }
+    let v = m.snap_types[s.at.to_u64() + slot]
+    if v == m.vars[slot].declared || v == V_UNINIT_THIS { v } else { V_TOP }
+}
+
+/// Goes on with the types of a snapshot.
+priv fn MethodBuilder.restore(mut m: MethodBuilder, snap: u32) {
+    let s = m.snaps[snap.to_u64()]
+    for i in 0..m.locals.len() {
+        m.locals[i] = m.snap_local(s, i)
+    }
+    m.stack.clear()
+    let at = s.at.to_u64() + s.n_locals.to_u64()
+    for i in 0..s.n_stack.to_u64() {
+        m.stack.push(m.snap_types[at + i])
+    }
+    m.depth = s.depth
+}
+
+/// Another path with the types of `snap` comes in: only what both have remains.
+priv fn MethodBuilder.meet(mut m: MethodBuilder, snap: u32) {
+    let s = m.snaps[snap.to_u64()]
+    for i in 0..m.locals.len() {
+        if m.locals[i] != V_TOP && m.snap_local(s, i) != m.locals[i] {
+            m.locals[i] = V_TOP
+        }
+    }
+    if s.depth != m.depth || s.n_stack.to_u64() != m.stack.len() {
+        m.fail(.StackHeight)
+        return
+    }
+    let at = s.at.to_u64() + s.n_locals.to_u64()
+    for i in 0..m.stack.len() {
+        let a = m.stack[i]
+        let b = m.snap_types[at + i]
+        if a != b {
+            if a == V_NULL && v_is_ref(b) {
+                m.stack[i] = b
+            } else if !(b == V_NULL && v_is_ref(a)) {
+                m.fail(if v_is_ref(a) && v_is_ref(b) { .StackMergeNeedsType } else { .OperandType })
+            }
+        }
+    }
+}
+
+/// A path with the types of `snap` arrives where `frame` is already written.
+priv fn MethodBuilder.check_against(mut m: MethodBuilder, snap: u32, frame: u32) {
+    if snap == frame {
+        return
+    }
+    let s = m.snaps[snap.to_u64()]
+    let f = m.snaps[frame.to_u64()]
+    for i in 0..f.n_locals.to_u64() {
+        let want = m.snap_types[f.at.to_u64() + i]
+        if want != V_TOP && (i >= s.n_locals.to_u64() || m.snap_types[s.at.to_u64() + i] != want) {
+            m.fail(.LocalMismatch)
+        }
+    }
+    if s.depth != f.depth || s.n_stack != f.n_stack {
+        m.fail(.StackHeight)
+        return
+    }
+    for i in 0..f.n_stack.to_u64() {
+        let have = m.snap_types[(s.at + s.n_locals).to_u64() + i]
+        let want = m.snap_types[(f.at + f.n_locals).to_u64() + i]
+        if have != want && !(have == V_NULL && v_is_ref(want)) {
+            m.fail(if v_is_ref(have) && v_is_ref(want) { .StackMergeNeedsType } else { .OperandType })
+        }
+    }
+}
+
+/// Saves the current types, for `entry_state` and `entry_handler`. Take `pc()` first.
+pub fn MethodBuilder.save_state(mut m: MethodBuilder) -> u32 {
+    let s = m.snaps[m.snapshot().to_u64()]
+    s.pc = if m.is_alive() { m.here() } else { NOWHERE }
+    m.snaps.push(s)
+    (m.snaps.len() - 1).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Jumps
+// ---------------------------------------------------------------------------
+
+/// The jump taken when `op` is not. `OP_GOTO` and `DONT_GOTO` are each other's opposite.
+pub fn negate_jump(op: u8) -> u8 {
+    // `ifnull` and `ifnonnull` pair as even and odd, the others as odd and even.
+    if op == OP_IFNULL || op == OP_IFNONNULL { op ^ 1u8 } else { ((op + 1u8) ^ 1u8) - 1u8 }
+}
+
+/// Emits a jump (`OP_GOTO`, `OP_IF*`, or `DONT_GOTO` for none) and returns it as a chain: a set of
+/// jumps to the same unknown target, 0 when empty. Give each chain to one `land_here`, `jump_back`
+/// or `merge_chains`.
+///
+/// A goto takes over the jumps that would land on it, and is itself left out in dead code.
+pub fn MethodBuilder.branch(mut m: MethodBuilder, op: u8) -> u32 {
+    if op == OP_GOTO {
+        return m.branch_goto()
+    }
+    if op == DONT_GOTO || (m.attn && !m.prepare()) {
+        return 0u32
+    }
+    let effect = EFFECTS[op.to_u64()]
+    if (effect >> 16u32) != KIND_JUMP {
+        m.fail(.WrongEmitter)
+        return 0u32
+    }
+    if m.fat {
+        // Over a `goto_w`, with the opposite condition.
+        m.code.push_byte(negate_jump(op))
+        m.code.push_u16_be(8u16)
+    } else {
+        m.code.push_byte(op)
+        m.code.push_u16_be(0u16)
+    }
+    m.pop_operands(effect)
+    let snap = m.snapshot()
+    if !m.fat {
+        return m.add_jump(m.here() - 3u32, snap)
+    }
+    let chain = m.goto_insn(snap)
+    m.fixed = m.here()
+    m.landed = m.fixed
+    m.frame_due = true
+    m.attn = true
+    chain
+}
+
+priv fn MethodBuilder.branch_goto(mut m: MethodBuilder) -> u32 {
+    if !m.is_alive() {
+        return 0u32
+    }
+    // The types behind the landing hold for all jumps that go on from it.
+    let snap = m.snapshot()
+    let chain = m.waiting
+    if chain != 0u32 {
+        let j = chain
+        while true {
+            m.jumps[j.to_u64()].snap = snap
+            j = m.jumps[j.to_u64()].next
+            if j == chain {
+                break
+            }
+        }
+        if m.alive {
+            let _ = m.prepare_goto()
+        }
+        m.waiting = 0u32
+    } else if m.attn {
+        let _ = m.prepare_goto()
+    }
+    if m.alive {
+        let own = m.goto_insn(snap)
+        chain = m.merge_chains(chain, own)
+    }
+    m.leave()
+    chain
+}
+
+priv fn MethodBuilder.goto_insn(mut m: MethodBuilder, snap: u32) -> u32 {
+    let pc = m.here()
+    if m.fat {
+        m.code.push_byte(OP_GOTO_W)
+        m.code.push_u32_be(0u32)
+    } else {
+        m.code.push_byte(OP_GOTO)
+        m.code.push_u16_be(0u16)
+    }
+    m.add_jump(pc, snap)
+}
+
+priv fn MethodBuilder.add_jump(mut m: MethodBuilder, pc: u32, snap: u32) -> u32 {
+    let id = m.jumps.len().to_u32()
+    m.jumps.push(Jump { pc: pc, snap: snap, next: id })
+    m.open_jumps = m.open_jumps + 1u32
+    id
+}
+
+/// One chain with the jumps of both.
+pub fn MethodBuilder.merge_chains(mut m: MethodBuilder, a: u32, b: u32) -> u32 {
+    if a == 0u32 {
+        return b
+    }
+    if b == 0u32 {
+        return a
+    }
+    // Cut both rings after their last jump and tie them to one.
+    let first = m.jumps[a.to_u64()].next
+    m.jumps[a.to_u64()].next = m.jumps[b.to_u64()].next
+    m.jumps[b.to_u64()].next = first
+    b
+}
+
+/// The jumps of `chain` land on the next instruction.
+pub fn MethodBuilder.land_here(mut m: MethodBuilder, chain: u32) {
+    if chain == 0u32 {
+        return
+    }
+    let j = chain
+    let last = NOWHERE
+    while true {
+        j = m.jumps[j.to_u64()].next
+        let snap = m.jumps[j.to_u64()].snap
+        if snap != last {
+            if last == NOWHERE && !m.is_alive() {
+                m.restore(snap)
+            } else {
+                m.meet(snap)
+            }
+            last = snap
+        }
+        if j == chain {
+            break
+        }
+    }
+    m.waiting = m.merge_chains(m.waiting, chain)
+    m.attn = true
+}
+
+/// The jumps of `chain` go to `pc`, which `entry_point` returned.
+pub fn MethodBuilder.jump_back(mut m: MethodBuilder, chain: u32, pc: u32) {
+    if chain == 0u32 {
+        return
+    }
+    let frame = m.frame_index(pc)
+    if frame == NOWHERE {
+        m.fail(.NoFrameAtTarget)
+    }
+    let j = chain
+    let last = NOWHERE
+    while true {
+        j = m.jumps[j.to_u64()].next
+        let snap = m.jumps[j.to_u64()].snap
+        if snap != last && frame != NOWHERE {
+            m.check_against(snap, m.frames[frame.to_u64()].snap)
+            last = snap
+        }
+        m.aim(j, pc)
+        if j == chain {
+            break
+        }
+    }
+}
+
+/// Writes the target of a jump.
+priv fn MethodBuilder.aim(mut m: MethodBuilder, jump: u32, target: u32) {
+    let pc = m.jumps[jump.to_u64()].pc
+    let at = pc.to_u64()
+    let offset = target.to_i64() - pc.to_i64()
+    if m.code[at] == OP_GOTO_W {
+        m.code.put_u32_be(at + 1, offset.to_u32())
+    } else {
+        if (offset > 32767i64 || offset < -32768i64) && m.first_fault is .None {
+            m.first_fault = .Some(AsmError { fault: .NeedsWideJumps, pc: pc })
+        }
+        m.code.put_u16_be(at + 1, offset.to_u16())
+    }
+    m.open_jumps = m.open_jumps - 1u32
+}
+
+/// After `land_here(chain)` with the exit of a loop or switch: variables in slots `first` and up
+/// are not visible behind it.
+pub fn MethodBuilder.exclude_locals(mut m: MethodBuilder, chain: u32, first: u32) {
+    if chain == 0u32 {
+        return
+    }
+    for s in first.to_u64()..m.locals.len() {
+        m.locals[s] = V_TOP
+    }
+    if m.waiting == 0u32 {
+        m.sync()
+    }
+}
+
+/// Resolves the jumps that wait for the next instruction.
+pub fn MethodBuilder.land(mut m: MethodBuilder) {
+    if m.waiting != 0u32 {
+        m.settle()
+    }
+}
+
+/// Resolves the waiting jumps to the current pc, or to that of a goto which only leads here.
+priv fn MethodBuilder.settle(mut m: MethodBuilder) {
+    let chain = m.waiting
+    let dropped = m.drop_last_goto(chain)
+    let pc = m.here()
+    let alone = dropped != 0u32
+    let j = chain
+    while true {
+        j = m.jumps[j.to_u64()].next
+        if j != dropped {
+            m.aim(j, pc)
+            alone = false
+        }
+        if j == chain {
+            break
+        }
+    }
+    m.waiting = 0u32
+    m.alive = true
+    if !alone {
+        m.frame_due = true
+        m.fixed = pc
+        m.landed = pc
+    }
+    m.sync()
+    m.attn = true
+}
+
+/// Takes back the last instruction if it is a goto of `chain`, and returns that jump.
+priv fn MethodBuilder.drop_last_goto(mut m: MethodBuilder, chain: u32) -> u32 {
+    let last = (m.jumps.len() - 1).to_u32()
+    let pc = m.jumps[last.to_u64()].pc
+    let end = m.here()
+    if pc + 3u32 != end || m.fixed == end || m.code[pc.to_u64()] != OP_GOTO {
+        return 0u32
+    }
+    let j = m.jumps[chain.to_u64()].next
+    while j != last {
+        if j == chain {
+            return 0u32
+        }
+        j = m.jumps[j.to_u64()].next
+    }
+    m.code.truncate(pc.to_u64())
+    m.open_jumps = m.open_jumps - 1u32
+    // `mark_line` may have started a line behind it.
+    let n = m.lines.len()
+    if n > 0 && (m.lines[n - 1] >> 16u32) > pc {
+        let line = m.lines[n - 1] & 0xFFFFu32
+        m.lines.truncate(n - 1)
+        m.record_line(line)
+    }
+    last
+}
+
+// ---------------------------------------------------------------------------
+// Entries and frames
+// ---------------------------------------------------------------------------
+
+/// Writes down the current types as the frame of the current pc.
+priv fn MethodBuilder.capture_frame(mut m: MethodBuilder) {
+    let pc = m.here()
+    let snap = m.snapshot()
+    let n = m.frames.len()
+    if n > 0 && m.frames[n - 1].pc == pc {
+        m.frames[n - 1].snap = snap
+    } else {
+        m.frames.push(Frame { pc: pc, snap: snap, guards: NOWHERE })
+    }
+}
+
+/// The frame at `pc`, `NOWHERE` if there is none.
+priv fn MethodBuilder.frame_index(mut m: MethodBuilder, pc: u32) -> u32 {
+    if m.frame_due && m.alive && pc == m.here() {
+        // More may change before the instruction comes, so the frame stays due.
+        m.capture_frame()
+    }
+    let low: u64 = 0
+    let high = m.frames.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.frames[mid].pc < pc {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < m.frames.len() && m.frames[low].pc == pc { low.to_u32() } else { NOWHERE }
+}
+
+priv fn MethodBuilder.enter(mut m: MethodBuilder) {
+    m.alive = true
+    m.frame_due = true
+    m.attn = true
+    m.sync()
+}
+
+/// A point that later jumps go back to, such as a loop's head. Returns its pc for `jump_back`.
+pub fn MethodBuilder.entry_point(mut m: MethodBuilder) -> u32 {
+    let pc = m.pc()
+    if m.alive {
+        m.frame_due = true
+        m.attn = true
+    }
+    pc
+}
+
+/// Continues at the current pc with a saved state. Code that falls through must agree with it.
+pub fn MethodBuilder.entry_state(mut m: MethodBuilder, state: u32) -> u32 {
+    let pc = m.pc()
+    if state.to_u64() >= m.snaps.len() || m.snaps[state.to_u64()].pc == NOWHERE {
+        return pc
+    }
+    if m.alive {
+        let now = m.snapshot()
+        m.check_against(now, state)
+    }
+    m.restore(state)
+    m.enter()
+    pc
+}
+
+/// Starts an exception handler: the locals of `state`, saved where the `try` began, and the
+/// exception, of type `v`, on the stack.
+pub fn MethodBuilder.entry_handler(mut m: MethodBuilder, state: u32, v: u32) -> u32 {
+    let pc = m.pc()
+    if state.to_u64() >= m.snaps.len() || m.snaps[state.to_u64()].pc == NOWHERE {
+        return pc
+    }
+    if m.alive {
+        m.fail(.StackHeight)
+    }
+    if (v & 15u32) != V_OBJECT {
+        m.fail(.HandlerStack)
+    }
+    m.restore(state)
+    m.stack.clear()
+    m.depth = 0u32
+    m.push(v)
+    m.enter()
+    m.capture_frame()
+    let last = m.frames.len() - 1
+    m.frames[last].guards = m.snaps[state.to_u64()].pc
+    pc
+}
+
+/// Adds an exception table row; `catch_type` is a class constant or 0 for any exception. Call it
+/// once per range when `finally` code leaves gaps. Rows keep their order.
+pub fn MethodBuilder.add_catch(mut m: MethodBuilder, mut cp: ConstPool, start: u32, end: u32, handler: u32, catch_type: u32) {
+    if start == end {
+        return
+    }
+    if start > end || end > m.here() {
+        m.fail(.BadRange)
+        return
+    }
+    if end > 0xFFFFu32 || handler > 0xFFFFu32 {
+        m.fail(.CodeTooLargeForTry)
+        return
+    }
+    let frame = m.frame_index(handler)
+    if frame == NOWHERE {
+        m.fail(.NoFrameAtTarget)
+        return
+    }
+    m.check_handler(start, end, m.frames[frame.to_u64()])
+    let slot = if catch_type == 0u32 { 0u16 } else { cp.place(catch_type) }
+    m.catches.push(CatchRow { start: start, end: end, handler: handler, catch_type: slot })
+}
+
+/// Every instruction of the range must have the locals of the handler's frame (JVMS §4.10.1.6).
+priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, frame: Frame) {
+    let f = m.snaps[frame.snap.to_u64()]
+    if f.n_stack != 1u32 || (m.snap_types[(f.at + f.n_locals).to_u64()] & 15u32) != V_OBJECT {
+        m.fail(.HandlerStack)
+    }
+    // The first change after `start`.
+    let low: u64 = 0
+    let high = m.changes.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.changes[mid].pc <= start {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if frame.guards != start {
+        for s in 0..f.n_locals.to_u64() {
+            let want = m.snap_types[f.at.to_u64() + s]
+            if want != V_TOP && m.type_before(low, s.to_u32()) != want {
+                m.fail(.HandlerLocals)
+            }
+        }
+    }
+    let i = low
+    while i < m.changes.len() && m.changes[i].pc < end {
+        let c = m.changes[i]
+        i = i + 1
+        if c.slot < f.n_locals {
+            let want = m.snap_types[(f.at + c.slot).to_u64()]
+            if want != V_TOP && c.v != want {
+                // A later change at the same pc is the one that counts.
+                let j = i
+                while j < m.changes.len() && m.changes[j].pc == c.pc {
+                    j = j + 1
+                }
+                if m.type_before(j, c.slot) != want {
+                    m.fail(.HandlerLocals)
+                }
+            }
+        }
+    }
+}
+
+/// The type of a slot after the first `n` changes.
+priv fn MethodBuilder.type_before(m: MethodBuilder, n: u64, slot: u32) -> u32 {
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if m.changes[i].slot == slot {
+            return m.changes[i].v
+        }
+    }
+    V_TOP
+}
+
+// ---------------------------------------------------------------------------
+// Labels
+// ---------------------------------------------------------------------------
+
+/// A label for `jump`. Place it once: with `place` for jumps that come before it, or with
+/// `place_loop` if jumps also come after it.
+pub fn MethodBuilder.new_label(mut m: MethodBuilder) -> u32 {
+    m.labels.push(Label { chain: 0u32, pc: NOWHERE })
+    (m.labels.len() - 1).to_u32()
+}
+
+pub fn MethodBuilder.jump(mut m: MethodBuilder, op: u8, label: u32) {
+    let chain = m.branch(op)
+    if chain == 0u32 {
+        return
+    }
+    let l = m.labels[label.to_u64()]
+    if l.pc == NOWHERE {
+        let all = m.merge_chains(l.chain, chain)
+        m.labels[label.to_u64()].chain = all
+    } else {
+        m.jump_back(chain, l.pc)
+    }
+}
+
+/// Puts a label before the next instruction, for the jumps emitted so far.
+pub fn MethodBuilder.place(mut m: MethodBuilder, label: u32) {
+    let chain = m.labels[label.to_u64()].chain
+    m.labels[label.to_u64()].chain = 0u32
+    m.land_here(chain)
+}
+
+/// Puts a label before the next instruction, for jumps before and after it.
+pub fn MethodBuilder.place_loop(mut m: MethodBuilder, label: u32) {
+    m.place(label)
+    let pc = m.entry_point()
+    m.labels[label.to_u64()].pc = pc
+}
+
+// ---------------------------------------------------------------------------
+// Switches
+// ---------------------------------------------------------------------------
+
+/// Pops an int and emits `tableswitch` or `lookupswitch`, whichever javac picks for `keys` (the
+/// case constants, any order, without `default`). Then `switch_case` or `switch_default` before
+/// each body, and `switch_end` after the last.
+pub fn MethodBuilder.switch_begin(mut m: MethodBuilder, keys: [i32]) -> u32 {
+    let id = m.switches.len().to_u32()
+    let sw = Switch {
+        at: NOWHERE,
+        rows: 0u32,
+        n_rows: 0u32,
+        is_table: false,
+        low: 0,
+        left: keys.len().to_u32(),
+        has_default: false,
+        snap: 0u32,
+    }
+    if m.attn && !m.prepare() {
+        m.switches.push(sw)
+        return id
+    }
+    let n = keys.len()
+    let low = std.i32.MAX
+    let high = std.i32.MIN
+    for k in keys {
+        low = if k < low { k } else { low }
+        high = if k > high { k } else { high }
+    }
+    let span = high.to_i64() - low.to_i64() + 1i64
+    // Fits javac 24's choice on both sides of the limit, for 1 to 250 keys.
+    sw.is_table = n > 0 && span <= 5i64 * n.to_i64() - 10i64
+    sw.at = m.here()
+    sw.low = low
+    m.code.push_byte(if sw.is_table { OP_TABLESWITCH } else { OP_LOOKUPSWITCH })
+    while m.code.len() % 4 != 0 {
+        m.code.push_byte(0u8)
+    }
+    m.code.push_u32_be(0u32)
+    if sw.is_table {
+        m.code.push_u32_be(low.to_u32())
+        m.code.push_u32_be(high.to_u32())
+        sw.rows = m.here()
+        sw.n_rows = span.to_u32()
+        for _ in 0..span.to_u64() {
+            m.code.push_u32_be(GAP)
+        }
+        for k in keys {
+            let at = sw.rows.to_u64() + (k.to_i64() - low.to_i64()).to_u64() * 4
+            if std.bytes.load_u32_be(m.code, at) != GAP {
+                m.fail(.DuplicateSwitchKey)
+            }
+            m.code.put_u32_be(at, 0u32)
+        }
+    } else {
+        m.code.push_u32_be(n.to_u32())
+        sw.rows = m.here()
+        sw.n_rows = n.to_u32()
+        m.push_pairs(keys)
+    }
+    let _ = m.pop(V_INT)
+    sw.snap = m.snapshot()
+    m.switches.push(sw)
+    m.open_switches = m.open_switches + 1u32
+    m.leave()
+    id
+}
+
+/// The keys of a `lookupswitch` in ascending order, each with an open offset.
+priv fn MethodBuilder.push_pairs(mut m: MethodBuilder, keys: [i32]) {
+    m.sorted_keys.clear()
+    let ascending = true
+    for k in keys {
+        let n = m.sorted_keys.len()
+        ascending = ascending && (n == 0 || m.sorted_keys[n - 1] <= k)
+        m.sorted_keys.push(k)
+    }
+    if !ascending {
+        m.sorted_keys.sort()
+    }
+    for i in 0..m.sorted_keys.len() {
+        if i > 0 && m.sorted_keys[i] == m.sorted_keys[i - 1] {
+            m.fail(.DuplicateSwitchKey)
+        }
+        m.code.push_u32_be(m.sorted_keys[i].to_u32())
+        m.code.push_u32_be(0u32)
+    }
+}
+
+/// Where the offset for `key` is, 0 if the switch does not have it.
+priv fn MethodBuilder.key_offset(m: MethodBuilder, sw: Switch, key: i32) -> u64 {
+    let rows = sw.rows.to_u64()
+    if sw.is_table {
+        let i = key.to_i64() - sw.low.to_i64()
+        if i < 0i64 || i >= sw.n_rows.to_i64() {
+            return 0
+        }
+        let at = rows + i.to_u64() * 4
+        return if std.bytes.load_u32_be(m.code, at) == GAP { 0 } else { at }
+    }
+    let low: u64 = 0
+    let high = sw.n_rows.to_u64()
+    while low < high {
+        let mid = (low + high) / 2
+        if std.bytes.load_u32_be(m.code, rows + mid * 8).to_i32() < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let at = rows + low * 8
+    if low < sw.n_rows.to_u64() && std.bytes.load_u32_be(m.code, at).to_i32() == key { at + 4 } else { 0 }
+}
+
+/// The switch jumps here, and code before may fall through.
+priv fn MethodBuilder.enter_body(mut m: MethodBuilder, sw: Switch) -> u32 {
+    let pc = m.pc()
+    if m.alive {
+        m.meet(sw.snap)
+    } else {
+        m.restore(sw.snap)
+    }
+    m.enter()
+    m.landed = pc
+    pc - sw.at
+}
+
+/// The code after this belongs to case `key`. Several keys may share a body.
+pub fn MethodBuilder.switch_case(mut m: MethodBuilder, id: u32, key: i32) {
+    let sw = m.switches[id.to_u64()]
+    if sw.at == NOWHERE {
+        return
+    }
+    let at = m.key_offset(sw, key)
+    if at == 0 {
+        m.fail(.UnresolvedJump)
+        return
+    }
+    if std.bytes.load_u32_be(m.code, at) != 0u32 {
+        m.fail(.DuplicateSwitchKey)
+        return
+    }
+    let offset = m.enter_body(sw)
+    m.code.put_u32_be(at, offset)
+    m.switches[id.to_u64()].left = sw.left - 1u32
+}
+
+/// The code after this is the `default` body.
+pub fn MethodBuilder.switch_default(mut m: MethodBuilder, id: u32) {
+    let sw = m.switches[id.to_u64()]
+    if sw.at == NOWHERE {
+        return
+    }
+    if sw.has_default {
+        m.fail(.DuplicateSwitchKey)
+        return
+    }
+    let offset = m.enter_body(sw)
+    let at = sw.rows.to_u64() - if sw.is_table { 12 } else { 8 }
+    m.code.put_u32_be(at, offset)
+    m.switches[id.to_u64()].has_default = true
+}
+
+/// Completes a switch. Without a `default` body, other values continue here, so land the `break`
+/// jumps first.
+pub fn MethodBuilder.switch_end(mut m: MethodBuilder, id: u32) {
+    let sw = m.switches[id.to_u64()]
+    if sw.at == NOWHERE {
+        return
+    }
+    if !sw.has_default {
+        m.switch_default(id)
+    }
+    m.open_switches = m.open_switches - 1u32
+    if sw.left > 0u32 {
+        m.fail(.UnresolvedJump)
+        return
+    }
+    if sw.is_table {
+        let other = std.bytes.load_u32_be(m.code, sw.rows.to_u64() - 12)
+        for i in 0..sw.n_rows.to_u64() {
+            let at = sw.rows.to_u64() + i * 4
+            if std.bytes.load_u32_be(m.code, at) == GAP {
+                m.code.put_u32_be(at, other)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Code attribute
+// ---------------------------------------------------------------------------
+
+/// Which optional tables of `Code` to write (`javac -g:lines,vars`).
+@derive(Copy)
+pub struct DebugTables {
+    pub lines: bool = true,
+    pub vars: bool = false,
+}
+
+/// Checks the method and writes its `Code` attribute into `out`, an open attribute list.
+///
+/// `NeedsWideJumps` asks to generate the method again from `begin` with `fat: true`, as javac does.
+pub fn MethodBuilder.finish(mut m: MethodBuilder, mut cp: ConstPool, mut out: Blob, debug: DebugTables) -> Result<(), AsmError> {
+    if m.finish_open(mut cp, mut out, debug) is .Err(e) {
+        return .Err(e)
+    }
+    m.close_code(mut out)
+    .Ok(())
+}
+
+priv fn MethodBuilder.check_complete(mut m: MethodBuilder, cp: ConstPool) {
+    if m.code.len() > 0xFFFF {
+        // Wide jumps would not help.
+        if m.first_fault is .None || (m.first_fault is .Some(e) && e.fault == .NeedsWideJumps) {
+            m.first_fault = .Some(AsmError { fault: .CodeTooLarge, pc: m.here() })
+        }
+    }
+    if m.is_alive() || m.landed == m.here() {
+        m.fail(.FallsOffEnd)
+    }
+    if m.open_jumps != 0u32 || m.open_switches != 0u32 {
+        m.fail(.UnresolvedJump)
+    }
+    if m.max_depth > 0xFFFFu32 {
+        m.fail(.TooMuchStack)
+    }
+    if m.catches.len() > 0xFFFF || m.ranges.len() > 0xFFFF {
+        m.fail(.TableTooLarge)
+    }
+    if cp.fault is .Some(f) {
+        m.fail(f)
+    }
+}
+
+/// Like `finish`, but leaves the attribute list of `Code` open for more, such as
+/// `RuntimeVisibleTypeAnnotations`. End it with `close_code`.
+pub fn MethodBuilder.finish_open(mut m: MethodBuilder, mut cp: ConstPool, mut out: Blob, debug: DebugTables) -> Result<(), AsmError> {
+    let end = m.here()
+    for s in 0..m.seen.len() {
+        if m.seen[s] != V_TOP {
+            m.close_range(s, end)
+            m.seen[s] = V_TOP
+        }
+    }
+    m.check_complete(cp)
+    if m.first_fault is .Some(e) {
+        return .Err(e)
+    }
+    out.begin_attr(mut cp, "Code")
+    out.u2(m.max_depth.to_u16())
+    out.u2(m.max_locals.to_u16())
+    out.u4(end)
+    out.bytes.push_bytes(m.code)
+    out.u2(m.catches.len().to_u16())
+    for c in m.catches {
+        out.u2(c.start.to_u16())
+        out.u2(c.end.to_u16())
+        out.u2(c.handler.to_u16())
+        out.u2(c.catch_type)
+    }
+    out.begin_attrs()
+    if debug.lines && !m.lines.is_empty() {
+        out.begin_attr(mut cp, "LineNumberTable")
+        out.u2(m.lines.len().to_u16())
+        for l in m.lines {
+            out.u4(l)
+        }
+        out.end_attr()
+    }
+    // javac writes the table without rows too.
+    if debug.vars && (m.named_values || !m.ranges.is_empty()) {
+        m.write_ranges(mut cp, mut out)
+    }
+    if !m.frames.is_empty() && m.major >= 50u16 {
+        m.write_frames(mut cp, mut out)
+    }
+    .Ok(())
+}
+
+pub fn MethodBuilder.close_code(m: MethodBuilder, mut out: Blob) {
+    out.end_attrs()
+    out.end_attr()
+}
+
+/// `LocalVariableTable`, and `LocalVariableTypeTable` for variables with a generic type.
+priv fn MethodBuilder.write_ranges(m: MethodBuilder, mut cp: ConstPool, mut out: Blob) {
+    out.begin_attr(mut cp, "LocalVariableTable")
+    out.u2(m.ranges.len().to_u16())
+    let generic: u64 = 0
+    for r in m.ranges {
+        write_range(mut out, r, r.desc)
+        if r.sig != 0u32 {
+            generic = generic + 1
+        }
+    }
+    out.end_attr()
+    if generic == 0 {
+        return
+    }
+    out.begin_attr(mut cp, "LocalVariableTypeTable")
+    out.u2(generic.to_u16())
+    for r in m.ranges {
+        if r.sig != 0u32 {
+            write_range(mut out, r, r.sig)
+        }
+    }
+    out.end_attr()
+}
+
+priv fn write_range(mut out: Blob, r: LocalRange, type_text: u32) {
+    out.u2(r.start.to_u16())
+    out.u2(r.length.to_u16())
+    out.ref(r.name)
+    out.ref(type_text)
+    out.u2(r.slot.to_u16())
+}
+
+/// `StackMapTable` (JVMS §4.7.4). Each frame is told by its difference from the one before.
+priv fn MethodBuilder.write_frames(m: MethodBuilder, mut cp: ConstPool, mut out: Blob) {
+    out.begin_attr(mut cp, "StackMapTable")
+    out.u2(m.frames.len().to_u16())
+    let before = m.snaps[0]
+    // The first offset counts from pc 0, later ones from the pc after the last frame's.
+    let from: u32 = 0u32
+    for f in m.frames {
+        let s = m.snaps[f.snap.to_u64()]
+        m.write_frame(mut out, before, s, f.pc - from)
+        before = s
+        from = f.pc + 1u32
+    }
+    out.end_attr()
+}
+
+priv fn MethodBuilder.write_frame(m: MethodBuilder, mut out: Blob, a: Snapshot, b: Snapshot, delta: u32) {
+    let types: [u32] = m.snap_types
+    let was: [u32] = types[a.at.to_u64()..(a.at + a.n_locals).to_u64()]
+    let now: [u32] = types[b.at.to_u64()..(b.at + b.n_locals).to_u64()]
+    let stack: [u32] = types[(b.at + b.n_locals).to_u64()..(b.at + b.n_locals + b.n_stack).to_u64()]
+    if stack.len() < 2 {
+        let common = if was.len() < now.len() { was.len() } else { now.len() }
+        let i: u64 = 0
+        while a.at != b.at && i < common && was[i] == now[i] {
+            i = i + 1
+        }
+        if a.at == b.at || i == common {
+            if was.len() == now.len() {
+                write_same_locals(mut out, stack, delta)
+                return
+            }
+            let n = if stack.len() > 0 {
+                4
+            } else if was.len() > common {
+                entries_from(was, common)
+            } else {
+                entries_from(now, common)
+            }
+            if n < 4 {
+                if was.len() > common {
+                    out.u1(251u8 - n.to_u8())
+                    out.u2(delta.to_u16())
+                } else {
+                    out.u1(251u8 + n.to_u8())
+                    out.u2(delta.to_u16())
+                    write_types(mut out, now, common)
+                }
+                return
+            }
+        }
+    }
+    out.u1(255u8)
+    out.u2(delta.to_u16())
+    out.u2(entries_from(now, 0).to_u16())
+    write_types(mut out, now, 0)
+    out.u2(stack.len().to_u16())
+    for v in stack {
+        write_type(mut out, v)
+    }
+}
+
+/// `same_frame` or `same_locals_1_stack_item_frame`, extended when `delta` needs it.
+priv fn write_same_locals(mut out: Blob, stack: [u32], delta: u32) {
+    let base: u32 = if stack.len() == 0 { 0u32 } else { 64u32 }
+    if delta < 64u32 {
+        out.u1((base + delta).to_u8())
+    } else {
+        out.u1(if stack.len() == 0 { 251u8 } else { 247u8 })
+        out.u2(delta.to_u16())
+    }
+    for v in stack {
+        write_type(mut out, v)
+    }
+}
+
+/// The first slot at or after `from` that starts an entry: not the second half of a `long`.
+@inline
+priv fn entry_start(slots: [u32], from: u64) -> u64 {
+    if from > 0 && is_wide(slots[from - 1]) { from + 1 } else { from }
+}
+
+/// How many verification types tell the slots `from` and up.
+priv fn entries_from(slots: [u32], from: u64) -> u64 {
+    let n: u64 = 0
+    let i = entry_start(slots, from)
+    while i < slots.len() {
+        n = n + 1
+        i = i + if is_wide(slots[i]) { 2 } else { 1 }
+    }
+    n
+}
+
+priv fn write_types(mut out: Blob, slots: [u32], from: u64) {
+    let i = entry_start(slots, from)
+    while i < slots.len() {
+        write_type(mut out, slots[i])
+        i = i + if is_wide(slots[i]) { 2 } else { 1 }
+    }
+}
+
+/// A `verification_type_info`.
+@inline
+priv fn write_type(mut out: Blob, v: u32) {
+    let tag = v & 15u32
+    out.u1(tag.to_u8())
+    if tag == V_OBJECT {
+        out.ref(v >> 4u32)
+    } else if tag == V_UNINIT {
+        out.u2((v >> 4u32).to_u16())
+    }
+}

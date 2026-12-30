@@ -1,0 +1,139 @@
+namespace redeye.classfile
+
+test "constants take slots as javac does: the user first, then breadth first" {
+    let cp = ConstPool.new()
+    let name = cp.sym("run")
+    let desc = cp.sym("()V")
+    let owner = cp.k_class("A")
+    let m = cp.k_method(owner, name, desc)
+    let other_name = cp.sym("other")
+    let other = cp.k_method(owner, other_name, desc)
+    assert cp.count() == 1u16
+    assert cp.place(m) == 1u16
+    // #1 Methodref #2.#3, #2 Class #4, #3 NameAndType #5:#6, #4 A, #5 run, #6 ()V
+    assert cp.place(owner) == 2u16
+    assert cp.tag_of(cp.constant_at(3u16)) == TAG_NAME_AND_TYPE
+    assert cp.place(cp.name_of(owner)) == 4u16
+    assert cp.place(name) == 5u16 && cp.place(desc) == 6u16
+    assert cp.place(other) == 7u16
+    assert cp.count() == 10u16
+}
+
+test "strings are modified UTF-8" {
+    assert encode_mutf8("a") == [0x61u8]
+    assert encode_mutf8("\u{0}") == [0xC0u8, 0x80u8]
+    assert encode_mutf8("\u{e9}") == [0xC3u8, 0xA9u8]
+    // U+1F600 is the pair D83D DE00.
+    let face: Vec<u8> = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+    assert encode_mutf8("\u{1F600}") == face
+    let cp = ConstPool.new()
+    assert cp.sym("\u{1F600}") == cp.sym_utf16([0xD83Du16, 0xDE00u16])
+    let lone = cp.sym_utf16([0xD800u16, 0u16])
+    assert cp.text_of(lone).to_vec() == [0xEDu8, 0xA0u8, 0x80u8, 0xC0u8, 0x80u8]
+}
+
+test "numbers are compared by bits, and NaNs are one" {
+    let cp = ConstPool.new()
+    assert cp.k_float(0u32) != cp.k_float(0x8000_0000u32)
+    assert cp.k_double(0u64) != cp.k_double(0x8000_0000_0000_0000u64)
+    assert cp.k_float(0x7FC0_0001u32) == cp.k_float(0xFFC0_0000u32)
+    assert cp.k_float(0x7F80_0000u32) != cp.k_float(0x7FC0_0000u32)
+    assert cp.k_int(0) != cp.k_float(0u32)
+    assert cp.k_long(1i64) != cp.k_double(1u64)
+}
+
+test "descriptors give words, types and components" {
+    let cp = ConstPool.new()
+    let d = cp.sym("(I[JLjava/lang/String;D[[Ljava/lang/String;)J")
+    let s = cp.sig_of(d)
+    assert cp.sigs[s] == 6u32 && cp.sigs[s + 1] == 5u32 && cp.sigs[s + 2] == V_LONG
+    assert cp.sigs[s + 5] == v_object(K_STRING)
+    let nested = cp.sigs[s + 7] >> 4u32
+    let inner = cp.v_component(nested)
+    assert cp.v_component(inner >> 4u32) == v_object(K_STRING)
+    assert cp.k_array_of(K_STRING) == inner >> 4u32
+    assert cp.k_array_of(inner >> 4u32) == nested
+    assert cp.fault is .None
+    for bad in ["", "(", "()", "(V)V", "(Lx)V", "()VV", "I"] {
+        cp.clear()
+        let b = cp.sym(bad)
+        let _ = cp.sig_of(b)
+        assert cp.fault == .Some(.BadDescriptor)
+    }
+}
+
+test "too many constants and too long strings are faults" {
+    let w = ClassWriter.new()
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    // 65535 is the largest constant_pool_count; class A takes two slots.
+    for i in 0..65532 {
+        let _ = w.cp.integer(i.to_i32())
+    }
+    assert w.finish().is_ok()
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    for i in 0..65533 {
+        let _ = w.cp.integer(i.to_i32())
+    }
+    assert w.finish() is .Err(e) && e.fault == .PoolTooLarge
+
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    let long: Vec<u8> = Vec.filled(65536, 'x')
+    let k = w.cp.sym_mutf8(long)
+    let _ = w.cp.place(k)
+    assert w.finish() is .Err(e) && e.fault == .StringTooLong
+}
+
+test "equal bootstrap methods share a row, in order of use" {
+    let w = ClassWriter.new()
+    let owner = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let name = w.cp.sym("b")
+    let desc = w.cp.sym("()V")
+    let method = w.cp.k_method(owner, name, desc)
+    let handle = w.cp.k_method_handle(REF_INVOKESTATIC, method)
+    let one = w.cp.k_int(1)
+    let two = w.cp.k_int(2)
+    let b1 = w.cp.bootstrap(handle, [one])
+    let b2 = w.cp.bootstrap(handle, [two])
+    assert w.cp.bootstrap(handle, [one]) == b1 && b1 != b2
+    let second = w.cp.k_invoke_dynamic(b2, name, desc)
+    let first = w.cp.k_invoke_dynamic(b1, name, desc)
+    let _ = w.cp.place(second)
+    let _ = w.cp.place(first)
+    let .Ok(bytes) = w.finish() else {
+        assert false
+        return
+    }
+    // The table ends the file: two rows of handle, 1, argument.
+    let n = bytes.len()
+    assert read_u2(bytes, n - 14) == 2u16
+    assert read_u2(bytes, n - 12) == w.cp.place(handle)
+    assert read_u2(bytes, n - 8) == w.cp.place(two)
+    assert read_u2(bytes, n - 2) == w.cp.place(one)
+    assert read_class(bytes) is .Some(_)
+}
+
+test "arguments of all bootstrap rows take slots before the first handle, as javac" {
+    // Slots after `BootstrapMethods` in a class with two lambdas and a `switch` on enum constants:
+    // arguments row by row, rows that arguments add included, then the handles.
+    let w = ClassWriter.new()
+    let owner = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let name = w.cp.sym("b")
+    let desc = w.cp.sym("()V")
+    let int_desc = w.cp.sym("I")
+    let method = w.cp.k_method(owner, name, desc)
+    let handle = w.cp.k_method_handle(REF_INVOKESTATIC, method)
+    let other = w.cp.k_method_handle(REF_INVOKEVIRTUAL, method)
+    let one = w.cp.k_int(1)
+    let two = w.cp.k_int(2)
+    let inner = w.cp.bootstrap(other, [two])
+    let nested = w.cp.k_dynamic(inner, name, int_desc)
+    let outer = w.cp.bootstrap(handle, [nested, one])
+    let k = w.cp.k_invoke_dynamic(outer, name, desc)
+    let _ = w.cp.place(k)
+    assert w.finish().is_ok()
+    let nested_at = w.cp.place(nested)
+    assert w.cp.place(one) == nested_at + 3u16
+    assert w.cp.place(two) == nested_at + 4u16
+    assert w.cp.place(handle) == nested_at + 5u16
+    assert w.cp.place(other) == nested_at + 7u16
+}

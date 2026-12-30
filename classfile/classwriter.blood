@@ -1,0 +1,186 @@
+namespace redeye.classfile
+
+/// Writes one class with javac's constant pool order.
+///
+/// Write members into `fields` and `methods` (in that order or interleaved), class attributes into
+/// `attrs`; then `seal`, add `InnerClasses` if the pool needs it, and `finish`. `begin` starts the
+/// next class in the same buffers.
+pub struct ClassWriter {
+    pub cp: ConstPool,
+    pub fields: Blob,
+    pub methods: Blob,
+    pub attrs: Blob,
+    priv minor: u16,
+    priv major: u16,
+    priv access: u16,
+    priv this_class: u32,
+    priv super_class: u32,
+    priv interfaces: Vec<u32>,
+    priv n_fields: u64,
+    priv n_methods: u64,
+    priv sealed: bool,
+}
+
+pub fn ClassWriter.new() -> ClassWriter {
+    ClassWriter {
+        cp: ConstPool.new(),
+        fields: Blob.new(),
+        methods: Blob.new(),
+        attrs: Blob.new(),
+        minor: 0u16,
+        major: 0u16,
+        access: 0u16,
+        this_class: 0u32,
+        super_class: 0u32,
+        interfaces: [],
+        n_fields: 0,
+        n_methods: 0,
+        sealed: false,
+    }
+}
+
+/// Starts a class and returns its class constant. `super_class` is empty for `java/lang/Object`
+/// and modules. Constants of the class before are void.
+pub fn ClassWriter.begin(mut w: ClassWriter, major: u16, access: u16, this_class: str, super_class: str) -> u32 {
+    if w.cp.nodes.len() > 0 {
+        w.cp.clear()
+    }
+    w.fields.clear()
+    w.methods.clear()
+    w.attrs.clear()
+    w.attrs.begin_attrs()
+    w.minor = 0u16
+    w.major = major
+    w.access = access
+    w.this_class = w.cp.k_class(this_class)
+    w.super_class = if super_class.is_empty() { 0u32 } else { w.cp.k_class(super_class) }
+    w.interfaces.clear()
+    w.n_fields = 0
+    w.n_methods = 0
+    w.sealed = false
+    w.this_class
+}
+
+/// 65535 for a class that uses preview features.
+pub fn ClassWriter.set_minor(mut w: ClassWriter, minor: u16) {
+    w.minor = minor
+}
+
+pub fn ClassWriter.major_version(w: ClassWriter) -> u16 {
+    w.major
+}
+
+pub fn ClassWriter.interface(mut w: ClassWriter, class: u32) {
+    w.interfaces.push(class)
+}
+
+/// Opens a field; its attributes go into `fields` until `end_field`.
+pub fn ClassWriter.begin_field(mut w: ClassWriter, access: u16, name: u32, desc: u32) {
+    w.n_fields = w.n_fields + 1
+    w.fields.u2(access)
+    w.fields.ref(name)
+    w.fields.ref(desc)
+    w.fields.begin_attrs()
+}
+
+pub fn ClassWriter.end_field(mut w: ClassWriter) {
+    w.fields.end_attrs()
+}
+
+/// Opens a method; `MethodBuilder.finish` and other attributes go into `methods` until
+/// `end_method`.
+pub fn ClassWriter.begin_method(mut w: ClassWriter, access: u16, name: u32, desc: u32) {
+    w.n_methods = w.n_methods + 1
+    w.methods.u2(access)
+    w.methods.ref(name)
+    w.methods.ref(desc)
+    w.methods.begin_attrs()
+}
+
+pub fn ClassWriter.end_method(mut w: ClassWriter) {
+    w.methods.end_attrs()
+}
+
+/// Places every constant written so far and adds `BootstrapMethods`. After it the pool holds all
+/// classes that `InnerClasses` must list; only that attribute may still follow.
+pub fn ClassWriter.seal(mut w: ClassWriter) {
+    if w.sealed {
+        return
+    }
+    w.sealed = true
+    let _ = w.cp.place(w.this_class)
+    if w.super_class != 0u32 {
+        let _ = w.cp.place(w.super_class)
+    }
+    for k in w.interfaces {
+        let _ = w.cp.place(k)
+    }
+    w.fields.resolve(mut w.cp)
+    w.methods.resolve(mut w.cp)
+    w.attrs.resolve(mut w.cp)
+    if !w.cp.boots.is_empty() {
+        w.bootstrap_methods()
+    }
+}
+
+/// Writes `BootstrapMethods`. Arguments of all rows take slots before the first handle does.
+priv fn ClassWriter.bootstrap_methods(mut w: ClassWriter) {
+    w.attrs.begin_attr(mut w.cp, "BootstrapMethods")
+    w.attrs.resolve(mut w.cp)
+    // A dynamic constant among the arguments may add rows while this runs.
+    let row: u64 = 0
+    while row < w.cp.boots.len() {
+        let at = w.cp.nodes[w.cp.boots[row].to_u64()].a.to_u64()
+        for i in 0..w.cp.boot_specs[at + 1].to_u64() {
+            let arg = w.cp.boot_specs[at + 2 + i]
+            let _ = w.cp.place(arg)
+        }
+        row = row + 1
+    }
+    w.attrs.count(w.cp.boots.len())
+    for r in 0..w.cp.boots.len() {
+        let at = w.cp.nodes[w.cp.boots[r].to_u64()].a.to_u64()
+        let n = w.cp.boot_specs[at + 1].to_u64()
+        w.attrs.ref(w.cp.boot_specs[at])
+        w.attrs.count(n)
+        for i in 0..n {
+            w.attrs.ref(w.cp.boot_specs[at + 2 + i])
+        }
+    }
+    w.attrs.end_attr()
+    w.attrs.resolve(mut w.cp)
+}
+
+/// The class file, or why there is none.
+pub fn ClassWriter.finish(mut w: ClassWriter) -> Result<Vec<u8>, AsmError> {
+    w.seal()
+    w.attrs.end_attrs()
+    w.attrs.resolve(mut w.cp)
+    if w.cp.fault is .Some(f) {
+        return .Err(AsmError { fault: f, pc: 0u32 })
+    }
+    if w.fields.too_large || w.methods.too_large || w.attrs.too_large
+        || w.n_fields > 0xFFFF || w.n_methods > 0xFFFF || w.interfaces.len() > 0xFFFF {
+        return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+    }
+    let size = 24 + w.cp.out.len() + w.interfaces.len() * 2 + w.fields.bytes.len() + w.methods.bytes.len()
+        + w.attrs.bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push_u32_be(CLASS_MAGIC)
+    out.push_u16_be(w.minor)
+    out.push_u16_be(w.major)
+    w.cp.write_to(mut out)
+    out.push_u16_be(w.access)
+    out.push_u16_be(w.cp.place(w.this_class))
+    out.push_u16_be(if w.super_class == 0u32 { 0u16 } else { w.cp.place(w.super_class) })
+    out.push_u16_be(w.interfaces.len().to_u16())
+    for k in w.interfaces {
+        out.push_u16_be(w.cp.place(k))
+    }
+    out.push_u16_be(w.n_fields.to_u16())
+    out.push_bytes(w.fields.bytes)
+    out.push_u16_be(w.n_methods.to_u16())
+    out.push_bytes(w.methods.bytes)
+    out.push_bytes(w.attrs.bytes)
+    .Ok(move out)
+}
