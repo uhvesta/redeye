@@ -1,0 +1,2 @@
+class T { }
+/* never ends
