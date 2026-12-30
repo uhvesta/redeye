@@ -27,7 +27,14 @@ fn Gen.has_member(mut g: Gen, mut q: langserve.Q, site: langserve.Ty) -> bool ne
 fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let ids: Vec<u32> = []
     selects(a, id, true, mut ids)
-    for i in ids { g.home(mut q, cx, mut a, i) }
+    for i in ids {
+        // `homes` has placed the simple names of other classes.
+        if a.c.tree.node(i).k == langserve.J_NAME {
+            let r = q.jattr_name(cx, mut a, i)
+            if r.k != langserve.JN_FIELD || !g.has_member(mut q, r.site) { continue }
+        }
+        g.home(mut q, cx, mut a, i)
+    }
 }
 
 /// The outermost `x.y` of `id`, in the order written; simple names too with `names`.
@@ -40,6 +47,7 @@ fn selects(a: langserve.JAttr, id: u32, names: bool, mut out: Vec<u32>) {
 
 /// Enters what comes first: the qualified constants of static constant fields, then what `early` finds, last first.
 fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) needs { langserve.Stop } {
+    let quals: Vec<u32> = []
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k != langserve.J_FIELDS { continue }
@@ -48,13 +56,25 @@ fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         if g.c.kind != langserve.K_INTERFACE && mods & 0x0018u16 != 0x0018u16 { continue }
         for i in 1..vs.len() {
             let v = a.c.tree.node(vs[i])
-            if v.n > 0u32 && !(q.jattr_field_const(declared(q, cx, v.t)) is .None) { g.constant_home(mut q, cx, mut a, a.c.tree.kid(v, 0)) }
+            if v.n > 0u32 && !(q.jattr_field_const(declared(q, cx, v.t)) is .None) { selects(a, a.c.tree.kid(v, 0), false, mut quals) }
         }
     }
+    for k in quals { g.home(mut q, cx, mut a, k) }
     let ids: Vec<u32> = []
     for k in ks { g.early(mut q, cx, mut a, k, mut ids) }
     let i = ids.len()
     while i > 0 { i -= 1; g.home(mut q, cx, mut a, ids[i]) }
+}
+
+/// What condition `id` always is, also when it is no constant expression, as `true || x` is not.
+fn settled(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> Option<bool> needs { langserve.Stop } {
+    if q.jattr_const(cx, mut a, id) is .Bool(v) { return .Some(v) }
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_PAREN { return settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) }
+    let and = n.k == langserve.J_BIN && n.x == langserve.pk("&&")
+    if !and && !(n.k == langserve.J_BIN && n.x == langserve.pk("||")) { return .None }
+    let l = settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) ?? return .None
+    if l == and { settled(mut q, cx, mut a, a.c.tree.kid(n, 1)) } else { .Some(l) }
 }
 
 /// Constants written as a simple name that is no member of this class, and the qualified ones in a condition that is
@@ -72,12 +92,12 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_IF | langserve.J_COND => {
             let c = a.c.tree.kid(n, 0)
             g.early(mut q, cx, mut a, c, mut out)
-            let v = q.jattr_const(cx, mut a, c)
+            let v = settled(mut q, cx, mut a, c)
             for i in 1..n.n.to_u64() {
-                if v is .Bool(b) { if b != (i == 1) { continue } }
+                if v is .Some(b) { if b != (i == 1) { continue } }
                 g.early(mut q, cx, mut a, a.c.tree.kid(n, i), mut out)
             }
-            if v is .Bool(_) { selects(a, c, false, mut out) }
+            if v is .Some(_) { selects(a, c, false, mut out) }
         }
         _ => { for k in kids(a, n) { g.early(mut q, cx, mut a, k, mut out) } }
     }
