@@ -28,18 +28,25 @@ fn Gen.end_gap(mut g: Gen, i: u64) {
     g.exits[i].gaps.push(p)
 }
 
-/// Registers `handler` for `[from, to)` without the gaps.
-fn Gen.guard(mut g: Gen, from: u32, to: u32, gaps: Vec<u32>, handler: u32, kind: u32) {
+/// `[from, to)` without the gaps.
+fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
     let at = from
     let i: u64 = 0
     while i + 1 < gaps.len() {
         if gaps[i] >= from && gaps[i] < to {
-            if gaps[i] > at { g.m.add_catch(mut g.w.cp, at, gaps[i], handler, kind) }
+            if gaps[i] > at { out.push((at, gaps[i])) }
             at = gaps[i + 1]
         }
         i += 2
     }
-    if at < to { g.m.add_catch(mut g.w.cp, at, to, handler, kind) }
+    if at < to { out.push((at, to)) }
+    out
+}
+
+/// Registers `handler` for `[from, to)` without the gaps.
+fn Gen.guard(mut g: Gen, from: u32, to: u32, gaps: Vec<u32>, handler: u32, kind: u32) {
+    for s in spans(from, to, gaps) { g.m.add_catch(mut g.w.cp, s.0, s.1, handler, kind) }
 }
 
 fn Gen.throwable(mut g: Gen) -> u32 { g.w.cp.v_class("java/lang/Throwable") }
@@ -76,13 +83,15 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let v = g.vtype(mut q, vt)
         g.line(cx, c.a)
         let h = g.m.entry_handler(state, v)
-        for k in kinds { g.guard(start, end, body_gaps, h, k) }
+        for s in spans(start, end, body_gaps) { for k in kinds { g.m.add_catch(mut g.w.cp, s.0, s.1, h, k) } }
         let slot = g.declare(mut q, cx, c.t, vt)
         g.m.store(slot)
         g.block(mut q, cx, mut a, block)
-        let done = if i == catches && last == langserve.NONE { 0u32 } else { g.after_part(mut q, cx, mut a, me, block, last, n.b) }
-        out = g.m.merge_chains(out, done)
         g.m.end_scopes(first)
+        if i == catches && last == langserve.NONE { if g.m.is_alive() { g.line(cx, n.b - 1u32) } } else {
+            let done = g.after_part(mut q, cx, mut a, me, block, last, n.b)
+            out = g.m.merge_chains(out, done)
+        }
     }
     if last != langserve.NONE {
         let all = g.exits[me].gaps.clone()
@@ -97,8 +106,11 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         g.m.store(s)
         // A store of two bytes is guarded too.
         if s > 3u32 { stop = g.m.pc() }
-        g.guard(start, stop, all, h, 0u32)
+        // The stretch that reaches the handler is entered once the last block is written.
+        let parts = spans(start, stop, all)
+        for s in parts { if s.1 != stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
         g.block(mut q, cx, mut a, ln)
+        for s in parts { if s.1 == stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
         if g.m.is_alive() {
             g.line(cx, ln.b - 1u32)
             g.m.load(s)
@@ -295,7 +307,14 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         }
         let cn = g.cname(mut q, t)
         let iface = q.w.x.sym(langserve.Ref { file: q.jt.nodes[t.to_u64()].file, sym: q.jt.nodes[t.to_u64()].sym }).kind == langserve.K_INTERFACE
-        if iface { g.interface_call(cn, "iterator", "()Ljava/util/Iterator;") } else { g.virtual_(cn, "iterator", "()Ljava/util/Iterator;") }
+        let d = "()Ljava/util/Iterator;"
+        let full = q.jattr_ty(cx, mut a, ks[1])
+        if full.k == langserve.TY_INST {
+            // A class of its own iterator type.
+            let hit = q.java_method(full, langserve.hash_str("iterator"), 0u32, langserve.JArgs {})
+            if hit.r.sym != langserve.NONE { d = q.jattr_method_desc(hit.r) ?? d }
+        }
+        if iface { g.interface_call(cn, "iterator", d) } else { g.virtual_(cn, "iterator", d) }
         src = g.m.new_local(g.w.cp.v_class("java/util/Iterator"))
         g.m.store(src)
     }

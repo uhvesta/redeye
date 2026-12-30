@@ -128,6 +128,10 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         } else if !g.push(c, want) { g.no(cx, n, "constant of another type") }
         return
     }
+    if n.k == langserve.J_COND && !is_ref(want) && want != langserve.JT_VOID {
+        let own = g.type_of(mut q, cx, mut a, id)
+        if !is_ref(own) && own != want { g.arm = want }
+    }
     g.loose = true
     let t = g.value(mut q, cx, mut a, id)
     g.loose = false
@@ -215,6 +219,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         }
         langserve.J_COND => {
             let t = g.type_of(mut q, cx, mut a, id)
+            if g.arm != langserve.JT_UNK { t = g.arm; g.arm = langserve.JT_UNK }
             g.line(cx, spot(a, ks[0]))
             let r = g.cond(mut q, cx, mut a, ks[0])
             let no = g.jump_false(r)
@@ -239,7 +244,10 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_CAST => {
             if n.x != 1u32 { g.no(cx, n, "cast to several types"); return langserve.JT_VOID }
             let t = g.type_of(mut q, cx, mut a, id)
+            if a.c.tree.node(bare(a, ks[1])).k == langserve.J_CALL { g.poly = t }
             let f = g.value(mut q, cx, mut a, ks[1])
+            g.poly = langserve.JT_UNK
+            if f == langserve.JT_NULL && t != erased(mut q, q.java_lang("Object")) { g.cast_to(mut q, t) }
             g.coerce(mut q, cx, n, f, t)
             t
         }
@@ -505,6 +513,11 @@ fn Gen.args(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     for i in 0..fixed { let t = erased(mut q, c.params[i]); if t == langserve.JT_UNK { g.no(cx, n, "parameter type not certain"); return }; 
         // Casts follow the parameter's type in this call.
         if c.params[i].k == langserve.TY_VAR { let at = if i < c.actual.len() { erased(mut q, c.actual[i]) } else { langserve.JT_UNK }; if at == langserve.JT_UNK { g.no(cx, n, "parameter type not certain"); return }; if is_ref(at) { t = at } }
+        if is_ref(t) && q.jt.nodes[t.to_u64()].k == langserve.JK_ARRAY && i < c.actual.len() {
+            let e = c.params[i].clone()
+            while e.is_b("array") { e = e.arg(0) }
+            if e.k == langserve.TY_VAR { let at = erased(mut q, c.actual[i]); if at != langserve.JT_UNK && is_ref(at) { t = at } }
+        }
         g.expr(mut q, cx, mut a, args[i], t)
      }
     if !c.spread { return }
@@ -518,6 +531,12 @@ fn Gen.args(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     for i in fixed..args.len { g.put_elem(mut q, cx, mut a, args[i], (i - fixed).to_i32(), e) }
 }
 
+fn bare(a: langserve.JAttr, id: u32) -> u32 {
+    let at = id
+    while a.c.tree.node(at).k == langserve.J_PAREN { at = a.c.tree.kid(a.c.tree.node(at), 0) }
+    at
+}
+
 fn Gen.cast_to(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.checkcast(mut g.w.cp, k) }
 
 fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
@@ -526,6 +545,8 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let ks = kids(a, n)
     let from: u64 = if n.f & langserve.JF_RECV != 0u8 { 1 } else { 0 }
     let h = cx.toks[n.t.to_u64()].h
+    let poly = g.poly
+    g.poly = langserve.JT_UNK
     if from == 0 && (h == langserve.hash_str("this") || h == langserve.hash_str("super")) {
         if c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
         g.m.load(0u32)
@@ -566,6 +587,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let y = q.w.x.sym(c.r)
     if g.hidden_from(mut q, c.r) { g.no(cx, n, "access method"); return langserve.JT_VOID }
     let is_static = y.flags & langserve.S_STATIC != 0u16
+    if from == 1 && !is_static && g.free_shape(mut q, c.r) { return g.poly_call(mut q, cx, mut a, n, ks, c, poly) }
     let loose = g.loose
     g.loose = false
     g.receiver(mut q, cx, mut a, n, c.site, is_static)
@@ -602,6 +624,37 @@ fn seen_as(mut q: langserve.Q, site: langserve.Ty, r: langserve.Ref) -> langserv
     let home = inst(langserve.Ref { file: r.file, sym: q.w.x.sym(r).parent })
     let (s, h) = (erased(mut q, site), erased(mut q, home))
     if q.java_goes_j(h, s) == 1u8 { site.clone() } else { home }
+}
+
+/// Whether `r` takes its descriptor from the call (JLS 15.12.3): a native `Object...` method of `MethodHandle` or `VarHandle`.
+fn Gen.free_shape(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    let own = q.jattr_binary(langserve.Ref { file: r.file, sym: q.w.x.sym(r).parent })
+    if own != "java/lang/invoke/MethodHandle" && own != "java/lang/invoke/VarHandle" { return false }
+    let d = q.jattr_method_desc(r) ?? ""
+    let name = q.w.x.name(r)
+    d.starts_with("([Ljava/lang/Object;)") && (own == "java/lang/invoke/VarHandle" || name == "invoke" || name == "invokeExact")
+}
+
+fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, c: langserve.JCallee, want: u32) -> u32 needs { langserve.Stop } {
+    g.loose = false
+    g.receiver(mut q, cx, mut a, n, c.site, false)
+    let d = "("
+    for i in 1..ks.len() {
+        let t = g.type_of(mut q, cx, mut a, ks[i])
+        if !g.why.is_empty() { return langserve.JT_VOID }
+        g.expr(mut q, cx, mut a, ks[i], t)
+        d.push(if t == langserve.JT_NULL { "Ljava/lang/Void;" } else { desc(mut q, t) })
+    }
+    // A declared type other than `Object` stays.
+    let raw = erased(mut q, c.ret)
+    if raw == erased(mut q, q.java_lang("Object")) && want != langserve.JT_UNK { raw = want }
+    let o = g.owner(mut q, c.site, c.r)
+    let nk = g.w.cp.sym(q.w.x.name(c.r))
+    let dk = g.w.cp.sym("$d)${desc(mut q, raw)}")
+    let k = g.w.cp.k_method(o, nk, dk)
+    g.line(cx, n.x)
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, k)
+    raw
 }
 
 /// Whether `r` is private to another class and the class files are too old for nestmates.
