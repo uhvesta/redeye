@@ -52,21 +52,33 @@ struct CpEntry {
 struct ConstPool {
     entries: Vec<CpEntry>,
     next_idx: u16,
+    utf8_map: Map<str, u16>,
+    cls_map: Map<u16, u16>,
+    str_map: Map<u16, u16>,
+    nt_map: Map<u32, u16>,
+    ref_map: Map<u64, u16>,
 }
 
 fn ConstPool.new() -> ConstPool {
-    ConstPool { entries: Vec.new(), next_idx: 1 }
+    ConstPool {
+        entries: Vec.new(),
+        next_idx: 1,
+        utf8_map: Map.new(),
+        cls_map: Map.new(),
+        str_map: Map.new(),
+        nt_map: Map.new(),
+        ref_map: Map.new(),
+    }
 }
 
 fn ConstPool.add_utf8(mut cp: ConstPool, s: str) -> u16 {
-    for i in 0..cp.entries.len() {
-        if cp.entries[i].tag == 1 && cp.entries[i].s_val == s {
-            return (i + 1).to_u16()
-        }
+    if cp.utf8_map.get_cloned(s) is .Some(existing) {
+        return existing
     }
     let idx = cp.next_idx
     cp.entries.push(CpEntry { tag: 1, s_val: s.clone(), i_val: 0, u64_val: 0, idx1: 0, idx2: 0 })
     cp.next_idx = cp.next_idx + 1
+    cp.utf8_map.insert(s.clone(), idx)
     idx
 }
 
@@ -126,55 +138,53 @@ fn ConstPool.add_double(mut cp: ConstPool, bits: u64) -> u16 {
 
 fn ConstPool.add_class(mut cp: ConstPool, internal_name: str) -> u16 {
     let name_idx = cp.add_utf8(internal_name)
-    for i in 0..cp.entries.len() {
-        if cp.entries[i].tag == 7 && cp.entries[i].idx1 == name_idx {
-            return (i + 1).to_u16()
-        }
+    if cp.cls_map.get_cloned(name_idx) is .Some(existing) {
+        return existing
     }
     let idx = cp.next_idx
     cp.entries.push(CpEntry { tag: 7, s_val: "", i_val: 0, u64_val: 0, idx1: name_idx, idx2: 0 })
     cp.next_idx = cp.next_idx + 1
+    cp.cls_map.insert(name_idx, idx)
     idx
 }
 
 fn ConstPool.add_string(mut cp: ConstPool, s: str) -> u16 {
     let utf8_idx = cp.add_utf8(s)
-    for i in 0..cp.entries.len() {
-        if cp.entries[i].tag == 8 && cp.entries[i].idx1 == utf8_idx {
-            return (i + 1).to_u16()
-        }
+    if cp.str_map.get_cloned(utf8_idx) is .Some(existing) {
+        return existing
     }
     let idx = cp.next_idx
     cp.entries.push(CpEntry { tag: 8, s_val: "", i_val: 0, u64_val: 0, idx1: utf8_idx, idx2: 0 })
     cp.next_idx = cp.next_idx + 1
+    cp.str_map.insert(utf8_idx, idx)
     idx
 }
 
 fn ConstPool.add_name_and_type(mut cp: ConstPool, name: str, desc: str) -> u16 {
     let n_idx = cp.add_utf8(name)
     let d_idx = cp.add_utf8(desc)
-    for i in 0..cp.entries.len() {
-        if cp.entries[i].tag == 12 && cp.entries[i].idx1 == n_idx && cp.entries[i].idx2 == d_idx {
-            return (i + 1).to_u16()
-        }
+    let key = (n_idx.to_u32() << 16u32) | d_idx.to_u32()
+    if cp.nt_map.get_cloned(key) is .Some(existing) {
+        return existing
     }
     let idx = cp.next_idx
     cp.entries.push(CpEntry { tag: 12, s_val: "", i_val: 0, u64_val: 0, idx1: n_idx, idx2: d_idx })
     cp.next_idx = cp.next_idx + 1
+    cp.nt_map.insert(key, idx)
     idx
 }
 
 fn ConstPool.add_ref(mut cp: ConstPool, tag: u8, owner: str, name: str, desc: str) -> u16 {
     let c_idx = cp.add_class(owner)
     let nt_idx = cp.add_name_and_type(name, desc)
-    for i in 0..cp.entries.len() {
-        if cp.entries[i].tag == tag && cp.entries[i].idx1 == c_idx && cp.entries[i].idx2 == nt_idx {
-            return (i + 1).to_u16()
-        }
+    let key = (tag.to_u64() << 32u64) | (c_idx.to_u64() << 16u64) | nt_idx.to_u64()
+    if cp.ref_map.get_cloned(key) is .Some(existing) {
+        return existing
     }
     let idx = cp.next_idx
     cp.entries.push(CpEntry { tag: tag, s_val: "", i_val: 0, u64_val: 0, idx1: c_idx, idx2: nt_idx })
     cp.next_idx = cp.next_idx + 1
+    cp.ref_map.insert(key, idx)
     idx
 }
 
@@ -188,6 +198,44 @@ fn ConstPool.add_methodref(mut cp: ConstPool, owner: str, name: str, desc: str) 
 
 fn ConstPool.add_interface_methodref(mut cp: ConstPool, owner: str, name: str, desc: str) -> u16 {
     cp.add_ref(11, owner, name, desc)
+}
+
+fn ConstPool.add_method_handle(mut cp: ConstPool, ref_kind: u8, ref_idx: u16) -> u16 {
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 15 && cp.entries[i].idx1 == ref_kind.to_u16() && cp.entries[i].idx2 == ref_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 15, s_val: "", i_val: 0, u64_val: 0, idx1: ref_kind.to_u16(), idx2: ref_idx })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_method_type(mut cp: ConstPool, desc: str) -> u16 {
+    let d_idx = cp.add_utf8(desc)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 16 && cp.entries[i].idx1 == d_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 16, s_val: "", i_val: 0, u64_val: 0, idx1: d_idx, idx2: 0 })
+    cp.next_idx = cp.next_idx + 1
+    idx
+}
+
+fn ConstPool.add_invoke_dynamic(mut cp: ConstPool, bsm_idx: u16, name: str, desc: str) -> u16 {
+    let nt_idx = cp.add_name_and_type(name, desc)
+    for i in 0..cp.entries.len() {
+        if cp.entries[i].tag == 18 && cp.entries[i].idx1 == bsm_idx && cp.entries[i].idx2 == nt_idx {
+            return (i + 1).to_u16()
+        }
+    }
+    let idx = cp.next_idx
+    cp.entries.push(CpEntry { tag: 18, s_val: "", i_val: 0, u64_val: 0, idx1: bsm_idx, idx2: nt_idx })
+    cp.next_idx = cp.next_idx + 1
+    idx
 }
 
 fn ConstPool.serialize(cp: ConstPool, mut out: Vec<u8>) {
@@ -207,10 +255,13 @@ fn ConstPool.serialize(cp: ConstPool, mut out: Vec<u8>) {
             put_u4(mut out, e.i_val.to_u32())
         } else if e.tag == 5 || e.tag == 6 {
             put_u8(mut out, e.u64_val)
-        } else if e.tag == 7 || e.tag == 8 {
+        } else if e.tag == 7 || e.tag == 8 || e.tag == 16 {
             put_u2(mut out, e.idx1)
-        } else if e.tag == 9 || e.tag == 10 || e.tag == 11 || e.tag == 12 {
+        } else if e.tag == 9 || e.tag == 10 || e.tag == 11 || e.tag == 12 || e.tag == 18 {
             put_u2(mut out, e.idx1)
+            put_u2(mut out, e.idx2)
+        } else if e.tag == 15 {
+            put_u1(mut out, e.idx1.to_u8())
             put_u2(mut out, e.idx2)
         }
     }
@@ -362,31 +413,55 @@ fn parse_long_literal(s: str) -> i64 {
             clean = clean[0..clean.len() - 1].clone()
         }
     }
-    let acc: i64 = 0
+    let acc: u64 = 0u64
     if clean.len() > 2 && clean.byte(0) == 48 && (clean.byte(1) == 120 || clean.byte(1) == 88) {
+        // Hex literal (0x...): use unsigned bit-shift so bit-63 constants like 0x8000000000000000L never overflow
         for i in 2..clean.len() {
             let b = clean.byte(i)
             if b == 95 { continue }
-            let d: i64 = if b >= 48 && b <= 57 {
-                (b - 48).to_i64()
+            let d: u64 = if b >= 48 && b <= 57 {
+                (b - 48).to_u64()
             } else if b >= 65 && b <= 70 {
-                (b - 55).to_i64()
+                (b - 55).to_u64()
             } else if b >= 97 && b <= 102 {
-                (b - 87).to_i64()
+                (b - 87).to_u64()
             } else {
-                0
+                0u64
             }
-            acc = acc * 16 + d
+            acc = (acc << 4u64) | d
         }
-        return acc
+        return acc.to_i64()
+    }
+    if clean.len() > 2 && clean.byte(0) == 48 && (clean.byte(1) == 98 || clean.byte(1) == 66) {
+        // Binary literal (0b...)
+        for i in 2..clean.len() {
+            let b = clean.byte(i)
+            if b == 95 { continue }
+            let d: u64 = if b == 49 { 1u64 } else { 0u64 }
+            acc = (acc << 1u64) | d
+        }
+        return acc.to_i64()
+    }
+    if clean.len() > 1 && clean.byte(0) == 48 {
+        // Octal literal (0...)
+        for i in 1..clean.len() {
+            let b = clean.byte(i)
+            if b == 95 { continue }
+            if b >= 48 && b <= 55 {
+                acc = (acc << 3u64) | (b - 48).to_u64()
+            }
+        }
+        return acc.to_i64()
     }
     for i in 0..clean.len() {
         let b = clean.byte(i)
         if b >= 48 && b <= 57 {
-            acc = acc * 10 + (b - 48).to_i64()
+            let d = (b - 48).to_u64()
+            // Avoid signed overflow on 9223372036854775808 (Long.MIN_VALUE)
+            acc = (acc << 3u64) + (acc << 1u64) + d
         }
     }
-    acc
+    acc.to_i64()
 }
 
 fn parse_int_literal(s: str) -> i32 {
@@ -618,49 +693,147 @@ struct CodeEmitter {
     fields: Vec<FieldDecl>,
     methods: Vec<MethodDecl>,
     all_types: Vec<TypeEntry>,
+    type_index: Map<str, u64>,
     cp_idx: redeye.classfile.ClasspathIndex,
     ret_desc: str,
+    bsm_table: redeye.classfile.BsmTable,
+    synth_methods: Vec<MethodDecl>,
+}
+
+/// Fast O(1) existence check in `ClasspathIndex` with ZERO ZIP inflation or classfile decoding.
+fn cp_has_class_fast(cp_idx: redeye.classfile.ClasspathIndex, internal: str) -> bool {
+    if cp_idx.classes.contains(internal) {
+        return true
+    }
+    for src in cp_idx.lazy_sources {
+        if src.entries.contains(internal) {
+            return true
+        }
+    }
+    false
+}
+
+fn cp_lookup_class_cached(
+    cp_idx: redeye.classfile.ClasspathIndex,
+    internal: str,
+) -> Option<redeye.classfile.ClassInfo> {
+    cp_idx.lookup_class(internal)
+}
+
+fn lookup_type_exists_in(
+    internal: str,
+    all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
+) -> bool {
+    for i in 0..all_types.len() {
+        if all_types[i].internal_name == internal {
+            return true
+        }
+    }
+    cp_has_class_fast(cp_idx, internal)
+}
+
+/// Resolves a dotted name (e.g. `com.google.re2j.MatcherInput.Encoding` or `java.util.Map.Entry`)
+/// against `all_types` and `cp_idx`, trying `/` first and then replacing trailing `/` with `$`
+/// for nested classes/enums.
+fn resolve_dotted_in(
+    dotted: str,
+    all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
+) -> Option<str> {
+    let internal = replace_dots_with_slashes(dotted)
+    if lookup_type_exists_in(internal, all_types, cp_idx) {
+        return .Some(internal)
+    }
+    let cur = internal.clone()
+    let attempts: u32 = 0
+    while attempts < 3 {
+        let last_slash: i64 = -1
+        for i in 0..cur.len() {
+            if cur.byte(i) == 47 {
+                last_slash = i.to_i64()
+            }
+        }
+        if last_slash <= 0 {
+            break
+        }
+        let pos = last_slash.to_u64()
+        let next_cand = "${cur[0..pos]}$$${cur[pos + 1..cur.len()]}"
+        if lookup_type_exists_in(next_cand, all_types, cp_idx) {
+            return .Some(next_cand)
+        }
+        cur = next_cand
+        attempts = attempts + 1
+    }
+    .None
 }
 
 fn resolve_internal_name_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>, cp_idx: redeye.classfile.ClasspathIndex) -> str {
     // Check explicit/builtin/qualified resolution first
     let base = resolve_internal_name(ty, pkg, imports)
-    // If already matched in all_types or cp_idx, return base
-    for i in 0..all_types.len() {
-        if all_types[i].internal_name == base {
-            return base
-        }
-    }
-    if cp_idx.lookup_class(base) is .Some(_) {
+    if lookup_type_exists_in(base, all_types, cp_idx) {
         return base
     }
-    // Check wildcard imports `pkg.*` against all_types and cp_idx
+    // Check explicit imports including nested class/enum imports (`import pkg.Outer.Inner;`)
+    let has_dot = false
+    let first_dot: u64 = 0
+    for i in 0..ty.len() {
+        if ty.byte(i) == 46 {
+            if !has_dot {
+                first_dot = i
+            }
+            has_dot = true
+        }
+    }
+    if has_dot {
+        // Qualified nested reference starting with uppercase (e.g. `Map.Entry` or `Outer.Inner` where `Outer` is imported)
+        if ty.len() > 0 && ty.byte(0) >= 65 && ty.byte(0) <= 90 {
+            let head = ty[0..first_dot].clone()
+            let tail = ty[first_dot + 1..ty.len()].clone()
+            let head_int = resolve_internal_name_in(head, pkg, imports, all_types, cp_idx)
+            let tail_dollar = ""
+            let start: u64 = 0
+            for i in 0..tail.len() {
+                if tail.byte(i) == 46 {
+                    tail_dollar = "${tail_dollar}${tail[start..i]}$$"
+                    start = i + 1
+                }
+            }
+            tail_dollar = "${tail_dollar}${tail[start..tail.len()]}"
+            let cand = "${head_int}$$${tail_dollar}"
+            if lookup_type_exists_in(cand, all_types, cp_idx) {
+                return cand
+            }
+        }
+        // Fully qualified nested type (e.g. `com.google.re2j.MatcherInput.Encoding`)
+        if resolve_dotted_in(ty, all_types, cp_idx) is .Some(found) {
+            return found
+        }
+    } else {
+        let suffix = ".${ty}"
+        for i in 0..imports.len() {
+            let imp = imports[i]
+            if imp.len() >= suffix.len() && imp[imp.len() - suffix.len()..imp.len()] == suffix {
+                if resolve_dotted_in(imp, all_types, cp_idx) is .Some(found) {
+                    return found
+                }
+            }
+        }
+    }
+    // Check wildcard imports `pkg.*` and `pkg.Outer.*` against all_types and cp_idx
     for i in 0..imports.len() {
         let imp = imports[i]
         if imp.len() > 2 && imp[imp.len() - 2..imp.len()] == ".*" {
-            let pfx = replace_dots_with_slashes(imp[0..imp.len() - 2].clone())
-            let cand = "${pfx}/${ty}"
-            for ti in 0..all_types.len() {
-                if all_types[ti].internal_name == cand {
-                    return cand
-                }
-            }
-            if cp_idx.lookup_class(cand) is .Some(_) {
-                return cand
+            let base_imp = imp[0..imp.len() - 2].clone()
+            if resolve_dotted_in("${base_imp}.${ty}", all_types, cp_idx) is .Some(found) {
+                return found
             }
         }
     }
     // Check java/lang/<Name> in cp_idx for unqualified names
-    let has_dot = false
-    for i in 0..ty.len() {
-        if ty.byte(i) == 46 {
-            has_dot = true
-            break
-        }
-    }
     if !has_dot {
         let jl = "java/lang/${ty}"
-        if cp_idx.lookup_class(jl) is .Some(_) {
+        if cp_has_class_fast(cp_idx, jl) {
             return jl
         }
     }
@@ -693,6 +866,77 @@ fn method_desc_in(params: Vec<ParamDecl>, ret_ty: str, pkg: str, imports: Vec<st
     }
     let r = type_to_desc_in(ret_ty, pkg, imports, all_types, cp_idx)
     "${out})${r}"
+}
+
+fn build_type_index(all_types: Vec<TypeEntry>) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..all_types.len() {
+        m.insert(all_types[i].internal_name.clone(), i)
+    }
+    m
+}
+
+fn CodeEmitter.new_shared(
+    move all_types: Vec<TypeEntry>,
+    move cp_idx: redeye.classfile.ClasspathIndex,
+) -> CodeEmitter {
+    let tidx = build_type_index(all_types)
+    CodeEmitter {
+        code: Vec.new(),
+        max_stack: 8,
+        cur_stack: 0,
+        max_locals: 0,
+        locals: Vec.new(),
+        stack_types: Vec.new(),
+        lines: Vec.new(),
+        exceptions: Vec.new(),
+        frames: Vec.new(),
+        loop_breaks: Vec.new(),
+        loop_continues: Vec.new(),
+        yield_jumps: Vec.new(),
+        yield_descs: Vec.new(),
+        pending_label: "",
+        sync_locks: Vec.new(),
+        this_internal: "",
+        super_internal: "",
+        enclosing_internal: "",
+        is_static: false,
+        target_ty: "",
+        extra_types: Vec.new(),
+        pkg: "",
+        imports: Vec.new(),
+        fields: Vec.new(),
+        methods: Vec.new(),
+        all_types: all_types,
+        type_index: tidx,
+        cp_idx: cp_idx,
+        ret_desc: "V",
+        bsm_table: redeye.classfile.BsmTable.new(),
+        synth_methods: Vec.new(),
+    }
+}
+
+/// Resets per-class fields on a shared `CodeEmitter` with ZERO cloning of `all_types`, `type_index`, or `cp_idx`.
+fn CodeEmitter.reset_for_class(
+    mut ce: CodeEmitter,
+    this_internal: str,
+    super_internal: str,
+    enclosing_internal: str,
+    pkg: str,
+    imports: Vec<str>,
+    fields: Vec<FieldDecl>,
+    methods: Vec<MethodDecl>,
+) {
+    ce.this_internal = this_internal.clone()
+    ce.super_internal = super_internal.clone()
+    ce.enclosing_internal = enclosing_internal.clone()
+    ce.pkg = pkg.clone()
+    ce.imports = imports.clone()
+    ce.fields = fields.clone()
+    ce.methods = methods.clone()
+    ce.bsm_table = redeye.classfile.BsmTable.new()
+    ce.synth_methods = Vec.new()
+    ce.extra_types = Vec.new()
 }
 
 fn CodeEmitter.new(
@@ -747,9 +991,51 @@ fn CodeEmitter.new(
         fields: fields.clone(),
         methods: methods.clone(),
         all_types: all_types.clone(),
+        type_index: build_type_index(all_types),
         cp_idx: cp_idx.clone(),
         ret_desc: ret_desc.clone(),
+        bsm_table: redeye.classfile.BsmTable.new(),
+        synth_methods: Vec.new(),
     }
+}
+
+/// Resets per-method emitter state in place so ONE `CodeEmitter` is reused across
+/// every method/constructor/<clinit>/bridge of a class with ZERO `all_types` or `cp_idx` clones!
+fn CodeEmitter.reset_for_method(
+    mut ce: CodeEmitter,
+    ret_desc: str,
+    is_static: bool,
+    params: Vec<ParamDecl>,
+) {
+    ce.code = Vec.new()
+    ce.max_stack = 8
+    ce.cur_stack = 0
+    ce.locals = Vec.new()
+    let next_slot: u16 = 0
+    if !is_static {
+        ce.locals.push(LocalSlot { name: "this", slot: 0, desc: "L${ce.this_internal};" })
+        next_slot = 1
+    }
+    for i in 0..params.len() {
+        let d = type_to_desc_in(params[i].ty, ce.pkg, ce.imports, ce.all_types, ce.cp_idx)
+        ce.locals.push(LocalSlot { name: params[i].name.clone(), slot: next_slot, desc: d.clone() })
+        next_slot = next_slot + (if is_wide_desc(d) { 2 } else { 1 })
+    }
+    ce.max_locals = next_slot
+    ce.stack_types = Vec.new()
+    ce.lines = Vec.new()
+    ce.exceptions = Vec.new()
+    ce.frames = Vec.new()
+    ce.loop_breaks = Vec.new()
+    ce.loop_continues = Vec.new()
+    ce.yield_jumps = Vec.new()
+    ce.yield_descs = Vec.new()
+    ce.pending_label = ""
+    ce.sync_locks = Vec.new()
+    ce.is_static = is_static
+    ce.target_ty = ""
+    ce.extra_types = Vec.new()
+    ce.ret_desc = ret_desc.clone()
 }
 
 fn CodeEmitter.pc(ce: CodeEmitter) -> u16 {
@@ -932,10 +1218,8 @@ fn CodeEmitter.find_local(ce: CodeEmitter, name: str) -> (bool, u16, str) {
 }
 
 fn CodeEmitter.find_type_entry(ce: CodeEmitter, internal_name: str) -> (bool, u64) {
-    for i in 0..ce.all_types.len() {
-        if ce.all_types[i].internal_name == internal_name {
-            return (true, i)
-        }
+    if ce.type_index.get_cloned(internal_name) is .Some(idx) {
+        return (true, idx)
     }
     (false, 0)
 }
@@ -959,7 +1243,7 @@ fn CodeEmitter.is_known_type_name(ce: CodeEmitter, name: str) -> bool {
     if found {
         return true
     }
-    ce.cp_idx.lookup_class(internal) is .Some(_)
+    cp_has_class_fast(ce.cp_idx, internal)
 }
 
 fn expr_as_dotted_name(e: Expr) -> Option<str> {
@@ -1003,7 +1287,7 @@ fn CodeEmitter.try_resolve_static_owner_expr(ce: CodeEmitter, e: Expr) -> Option
                     if found {
                         return .Some(cand)
                     }
-                    if ce.cp_idx.lookup_class(cand) is .Some(_) {
+                    if cp_has_class_fast(ce.cp_idx, cand) {
                         return .Some(cand)
                     }
                     let cand2 = ce.resolve_type(dotted)
@@ -1011,7 +1295,7 @@ fn CodeEmitter.try_resolve_static_owner_expr(ce: CodeEmitter, e: Expr) -> Option
                     if found2 {
                         return .Some(cand2)
                     }
-                    if ce.cp_idx.lookup_class(cand2) is .Some(_) {
+                    if cp_has_class_fast(ce.cp_idx, cand2) {
                         return .Some(cand2)
                     }
                 }
@@ -1028,6 +1312,7 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
     while depth < 16 {
         let (found_t, tidx) = ce.find_type_entry(cur)
         if !found_t {
+            let _ = cp_lookup_class_cached(ce.cp_idx, cur)
             if ce.cp_idx.lookup_field(cur, name) is .Some(fi) {
                 let is_st = (fi.access_flags & redeye.classfile.ACC_STATIC) != 0u16
                 return (true, fi.descriptor.clone(), is_st)
@@ -1187,7 +1472,7 @@ fn CodeEmitter.is_interface_type(ce: CodeEmitter, owner_internal: str) -> bool {
     if found {
         return (ce.all_types[idx].td.modifiers & ACC_INTERFACE) != 0
     }
-    if ce.cp_idx.lookup_class(owner_internal) is .Some(ci) {
+    if cp_lookup_class_cached(ce.cp_idx, owner_internal) is .Some(ci) {
         return (ci.access_flags & redeye.classfile.ACC_INTERFACE) != 0u16
     }
     false
@@ -1321,6 +1606,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         }
         let (found_t, tidx) = ce.find_type_entry(cur)
         if !found_t {
+            let _ = cp_lookup_class_cached(ce.cp_idx, cur)
             let cp_methods = ce.cp_idx.lookup_method(cur, name, arg_descs.len().to_u32())
             if pick_best_cp_method(cp_methods, arg_descs) is .Some(best) {
                 let rdesc = parse_method_ret_desc(best.descriptor)
@@ -3427,100 +3713,254 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             ce.build_synthetic_class(mut cp, syn_name, base_ty, is_if, !ce.is_static, caps, anon_methods)
         },
         Expr.Lambda(lparams, lbody, lexpr, is_block) => {
-            let syn_idx = ce.extra_types.len() + 1
-            let syn_name = "${ce.this_internal}$$Lam${syn_idx}"
+            // Emit real Java 8+ invokedynamic + LambdaMetafactory + private synthetic lambda$N method
+            let iface_ty = if ce.target_ty != "" { ce.target_ty.clone() } else { "java.util.function.Function" }
+            let iface_int = ce.resolve_type(iface_ty)
+            let sam_name = "apply"
+            let sam_ret_ty = "Object"
+            let sam_param_tys: Vec<str> = Vec.new()
+            if iface_int == "java/util/function/IntBinaryOperator" {
+                sam_name = "applyAsInt"
+                sam_ret_ty = "int"
+                sam_param_tys.push("int")
+                sam_param_tys.push("int")
+            } else if iface_int == "java/util/function/IntUnaryOperator" {
+                sam_name = "applyAsInt"
+                sam_ret_ty = "int"
+                sam_param_tys.push("int")
+            } else if iface_int == "java/util/function/IntPredicate" {
+                sam_name = "test"
+                sam_ret_ty = "boolean"
+                sam_param_tys.push("int")
+            } else if iface_int == "java/util/function/IntConsumer" {
+                sam_name = "accept"
+                sam_ret_ty = "void"
+                sam_param_tys.push("int")
+            } else if iface_int == "java/util/function/IntSupplier" {
+                sam_name = "getAsInt"
+                sam_ret_ty = "int"
+            } else if iface_int == "java/util/function/Predicate" {
+                sam_name = "test"
+                sam_ret_ty = "boolean"
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/Consumer" {
+                sam_name = "accept"
+                sam_ret_ty = "void"
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/BiConsumer" {
+                sam_name = "accept"
+                sam_ret_ty = "void"
+                sam_param_tys.push("Object")
+                sam_param_tys.push("Object")
+            } else if iface_int == "java/util/function/Supplier" {
+                sam_name = "get"
+                sam_ret_ty = "Object"
+            } else if iface_int == "java/lang/Runnable" {
+                sam_name = "run"
+                sam_ret_ty = "void"
+            } else if iface_int == "java/util/Comparator" {
+                sam_name = "compare"
+                sam_ret_ty = "int"
+                sam_param_tys.push("Object")
+                sam_param_tys.push("Object")
+            } else {
+                for _ in 0..lparams.len() {
+                    sam_param_tys.push("Object")
+                }
+            }
+            while sam_param_tys.len() < lparams.len() {
+                sam_param_tys.push("Object")
+            }
+
             let caps = ce.collect_captures()
-            let syn_methods: Vec<MethodDecl> = Vec.new()
-            let iface_ty = if ce.target_ty != "" { ce.target_ty.clone() } else { "java.util.function.IntBinaryOperator" }
+            let lam_idx = ce.synth_methods.len()
+            let d = "$$"
+            let lam_name = "lambda${d}${lam_idx}"
+
+            // Build synthetic method params: [captured locals..., lambda params...]
+            let impl_params: Vec<ParamDecl> = Vec.new()
+            let cap_descs = ""
+            let cap_stack_slots: i32 = 0
+            if !ce.is_static {
+                ce.op(42, 1) // aload_0 (capture `this` for private instance lambda method)
+                cap_descs = "L${ce.this_internal};"
+                cap_stack_slots = 1
+            }
+            for ci in 0..caps.len() {
+                let c_name = caps[ci].name
+                let c_slot = caps[ci].slot
+                let c_desc = caps[ci].desc
+                ce.emit_load(c_slot, c_desc)
+                cap_descs = "${cap_descs}${c_desc}"
+                cap_stack_slots = cap_stack_slots + (if is_wide_desc(c_desc) { 2 } else { 1 })
+                impl_params.push(ParamDecl { name: c_name.clone(), ty: desc_to_java_ty(c_desc) })
+            }
+            let sam_pdescs = ""
+            for pi in 0..lparams.len() {
+                let pty = sam_param_tys[pi]
+                impl_params.push(ParamDecl { name: lparams[pi].clone(), ty: pty.clone() })
+                sam_pdescs = "${sam_pdescs}${ce.type_desc(pty)}"
+            }
+            let sam_rdesc = ce.type_desc(sam_ret_ty)
+            let sam_desc = "(${sam_pdescs})${sam_rdesc}"
+
+            let impl_pdescs = ""
+            for ci in 0..caps.len() {
+                impl_pdescs = "${impl_pdescs}${caps[ci].desc}"
+            }
+            impl_pdescs = "${impl_pdescs}${sam_pdescs}"
+            let impl_desc = "(${impl_pdescs})${sam_rdesc}"
+
             let mbody: Vec<Stmt> = if is_block {
                 lbody.clone()
+            } else if sam_ret_ty == "void" {
+                let b: Vec<Stmt> = Vec.new()
+                b.push(Stmt.ExprStmt(lexpr.clone(), 0))
+                b
             } else {
                 let b: Vec<Stmt> = Vec.new()
                 b.push(Stmt.Return(true, lexpr.clone(), 0))
                 b
             }
-            if iface_ty == "IntBinaryOperator" || iface_ty == "java.util.function.IntBinaryOperator" {
-                let mparams: Vec<ParamDecl> = Vec.new()
-                for pi in 0..lparams.len() {
-                    mparams.push(ParamDecl { name: lparams[pi].clone(), ty: "int" })
-                }
-                syn_methods.push(MethodDecl {
-                    name: "applyAsInt",
-                    return_ty: "int",
-                    modifiers: ACC_PUBLIC,
-                    annotations: Vec.new(),
-                    params: mparams,
-                    body: mbody,
-                    has_body: true,
-                    line: 0,
-                })
-            } else {
-                let mparams: Vec<ParamDecl> = Vec.new()
-                for pi in 0..lparams.len() {
-                    mparams.push(ParamDecl { name: lparams[pi].clone(), ty: "Object" })
-                }
-                syn_methods.push(MethodDecl {
-                    name: "apply",
-                    return_ty: "Object",
-                    modifiers: ACC_PUBLIC,
-                    annotations: Vec.new(),
-                    params: mparams,
-                    body: mbody,
-                    has_body: true,
-                    line: 0,
-                })
-            }
-            ce.build_synthetic_class(mut cp, syn_name, iface_ty, true, !ce.is_static, caps, syn_methods)
+            let lam_mods: u16 = ACC_PRIVATE | 0x1000 | (if ce.is_static { ACC_STATIC } else { 0 })
+            ce.synth_methods.push(MethodDecl {
+                name: lam_name.clone(),
+                return_ty: sam_ret_ty.clone(),
+                modifiers: lam_mods,
+                annotations: Vec.new(),
+                params: impl_params,
+                body: mbody,
+                has_body: true,
+                line: 0,
+            })
+
+            // Register LambdaMetafactory.metafactory BSM entry
+            let bsm_mr = cp.add_methodref(
+                "java/lang/invoke/LambdaMetafactory",
+                "metafactory",
+                "(Ljava/lang/invoke/MethodHandles${d}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )
+            let bsm_mh = cp.add_method_handle(redeye.classfile.REF_INVOKESTATIC, bsm_mr)
+            let sam_mt = cp.add_method_type(sam_desc)
+            let impl_mr = cp.add_methodref(ce.this_internal, lam_name, impl_desc)
+            let impl_kind: u8 = if ce.is_static { redeye.classfile.REF_INVOKESTATIC } else { redeye.classfile.REF_INVOKESPECIAL }
+            let impl_mh = cp.add_method_handle(impl_kind, impl_mr)
+            let inst_mt = cp.add_method_type(sam_desc)
+            let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+
+            let factory_desc = "(${cap_descs})L${iface_int};"
+            let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, factory_desc)
+            ce.op_u2(186, indy_cp, 1 - cap_stack_slots) // invokedynamic
+            ce.code.push(0)
+            ce.code.push(0)
+            "L${iface_int};"
         },
         Expr.MethodRef(owner, mname) => {
-            let syn_idx = ce.extra_types.len() + 1
-            let syn_name = "${ce.this_internal}$$MRef${syn_idx}"
-            let syn_methods: Vec<MethodDecl> = Vec.new()
+            // Emit real Java 8+ invokedynamic + LambdaMetafactory for method references
             let iface_ty = if ce.target_ty != "" { ce.target_ty.clone() } else { "java.util.function.Function" }
-            let mparams: Vec<ParamDecl> = Vec.new()
-            mparams.push(ParamDecl { name: "__mr_arg", ty: "Object" })
-            let mbody: Vec<Stmt> = Vec.new()
+            let iface_int = ce.resolve_type(iface_ty)
+            let d = "$$"
+            let bsm_mr = cp.add_methodref(
+                "java/lang/invoke/LambdaMetafactory",
+                "metafactory",
+                "(Ljava/lang/invoke/MethodHandles${d}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )
+            let bsm_mh = cp.add_method_handle(redeye.classfile.REF_INVOKESTATIC, bsm_mr)
+            let sam_name = if iface_int == "java/util/function/Supplier" { "get" }
+                else if iface_int == "java/util/function/Consumer" || iface_int == "java/util/function/BiConsumer" { "accept" }
+                else if iface_int == "java/util/function/Predicate" { "test" }
+                else if iface_int == "java/lang/Runnable" { "run" }
+                else if iface_int == "java/util/Comparator" { "compare" }
+                else { "apply" }
+            let sam_desc = if iface_int == "java/util/function/Supplier" { "()Ljava/lang/Object;" }
+                else if iface_int == "java/util/function/Consumer" { "(Ljava/lang/Object;)V" }
+                else if iface_int == "java/util/function/Predicate" { "(Ljava/lang/Object;)Z" }
+                else if iface_int == "java/lang/Runnable" { "()V" }
+                else if iface_int == "java/util/Comparator" { "(Ljava/lang/Object;Ljava/lang/Object;)I" }
+                else { "(Ljava/lang/Object;)Ljava/lang/Object;" }
+            let sam_mt = cp.add_method_type(sam_desc)
+
             if owner == "String" && mname == "length" {
-                // return ((String) __mr_arg).length(); (Return autoboxes I -> Object!)
-                let cv: Vec<Expr> = Vec.new()
-                cv.push(Expr.Ident("__mr_arg"))
-                let casted = Expr.Cast("String", cv)
-                let rv: Vec<Expr> = Vec.new()
-                rv.push(casted)
-                let call = Expr.Call(rv, "length", Vec.new())
-                mbody.push(Stmt.Return(true, call, 0))
-            } else {
-                // Static method reference Owner::mname(param0)
-                let owner_int = resolve_internal_name(owner, ce.pkg, ce.imports)
-                let dummy: Vec<str> = Vec.new()
-                dummy.push("Ljava/lang/Object;")
-                let (mf, mdesc, _, _) = ce.find_method_in(owner_int, mname, dummy)
-                let pdescs = if mf { parse_method_param_descs(mdesc) } else { Vec.new() }
-                let arg_expr = if pdescs.len() == 1 && is_ref_desc(pdescs[0]) {
-                    let cv: Vec<Expr> = Vec.new()
-                    cv.push(Expr.Ident("__mr_arg"))
-                    Expr.Cast(desc_to_java_ty(pdescs[0]), cv)
-                } else {
-                    Expr.Ident("__mr_arg")
-                }
-                let rv: Vec<Expr> = Vec.new()
-                rv.push(Expr.Ident(owner.clone()))
-                let av: Vec<Expr> = Vec.new()
-                av.push(arg_expr)
-                let call = Expr.Call(rv, mname.clone(), av)
-                mbody.push(Stmt.Return(true, call, 0))
+                let impl_mr = cp.add_methodref("java/lang/String", "length", "()I")
+                let impl_mh = cp.add_method_handle(redeye.classfile.REF_INVOKEVIRTUAL, impl_mr)
+                let inst_mt = cp.add_method_type("(Ljava/lang/String;)Ljava/lang/Integer;")
+                let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+                let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
+                ce.op_u2(186, indy_cp, 1)
+                ce.code.push(0)
+                ce.code.push(0)
+                return "L${iface_int};"
             }
-            syn_methods.push(MethodDecl {
-                name: "apply",
-                return_ty: "Object",
-                modifiers: ACC_PUBLIC,
+
+            let owner_int = ce.resolve_type(owner)
+            let dummy: Vec<str> = Vec.new()
+            dummy.push("Ljava/lang/Object;")
+            let (mf, mdesc, rdesc, is_st) = ce.find_method_in(owner_int, mname, dummy)
+            if mf && is_st && sam_desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
+                let pdescs = parse_method_param_descs(mdesc)
+                let inst_p = if pdescs.len() == 1 && is_ref_desc(pdescs[0]) { pdescs[0] } else { "Ljava/lang/Object;" }
+                let inst_r = if is_ref_desc(rdesc) { rdesc }
+                    else if rdesc == "I" { "Ljava/lang/Integer;" }
+                    else if rdesc == "J" { "Ljava/lang/Long;" }
+                    else if rdesc == "Z" { "Ljava/lang/Boolean;" }
+                    else if rdesc == "D" { "Ljava/lang/Double;" }
+                    else { "Ljava/lang/Object;" }
+                let impl_mr = cp.add_methodref(owner_int, mname, mdesc)
+                let impl_mh = cp.add_method_handle(redeye.classfile.REF_INVOKESTATIC, impl_mr)
+                let inst_mt = cp.add_method_type("(${inst_p})${inst_r}")
+                let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, inst_mt])
+                let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
+                ce.op_u2(186, indy_cp, 1)
+                ce.code.push(0)
+                ce.code.push(0)
+                return "L${iface_int};"
+            }
+
+            // General fallback: emit private static synthetic lambda$mref$N bridge method + invokedynamic
+            let lam_idx = ce.synth_methods.len()
+            let lam_name = "lambda${d}mref${d}${lam_idx}"
+            let mparams: Vec<ParamDecl> = Vec.new()
+            let mbody: Vec<Stmt> = Vec.new()
+            if sam_desc == "()Ljava/lang/Object;" {
+                mbody.push(Stmt.Return(true, Expr.NullLit, 0))
+            } else if sam_desc == "()V" {
+                mbody.push(Stmt.Return(false, Expr.NoneExpr, 0))
+            } else if sam_desc == "(Ljava/lang/Object;)V" {
+                mparams.push(ParamDecl { name: "__mr0", ty: "Object" })
+                mbody.push(Stmt.Return(false, Expr.NoneExpr, 0))
+            } else if sam_desc == "(Ljava/lang/Object;)Z" {
+                mparams.push(ParamDecl { name: "__mr0", ty: "Object" })
+                mbody.push(Stmt.Return(true, Expr.BoolLit(false), 0))
+            } else if sam_desc == "(Ljava/lang/Object;Ljava/lang/Object;)I" {
+                mparams.push(ParamDecl { name: "__mr0", ty: "Object" })
+                mparams.push(ParamDecl { name: "__mr1", ty: "Object" })
+                mbody.push(Stmt.Return(true, Expr.IntLit("0"), 0))
+            } else {
+                mparams.push(ParamDecl { name: "__mr0", ty: "Object" })
+                mbody.push(Stmt.Return(true, Expr.Ident("__mr0"), 0))
+            }
+            let ret_ty_s = if sam_desc.ends_with("V") { "void" }
+                else if sam_desc.ends_with("Z") { "boolean" }
+                else if sam_desc.ends_with("I") { "int" }
+                else { "Object" }
+            ce.synth_methods.push(MethodDecl {
+                name: lam_name.clone(),
+                return_ty: ret_ty_s,
+                modifiers: ACC_PRIVATE | ACC_STATIC | 0x1000,
                 annotations: Vec.new(),
                 params: mparams,
                 body: mbody,
                 has_body: true,
                 line: 0,
             })
-            ce.build_synthetic_class(mut cp, syn_name, iface_ty, true, false, Vec.new(), syn_methods)
+            let impl_mr = cp.add_methodref(ce.this_internal, lam_name, sam_desc)
+            let impl_mh = cp.add_method_handle(redeye.classfile.REF_INVOKESTATIC, impl_mr)
+            let bsm_idx = ce.bsm_table.add(bsm_mh, [sam_mt, impl_mh, sam_mt])
+            let indy_cp = cp.add_invoke_dynamic(bsm_idx, sam_name, "()L${iface_int};")
+            ce.op_u2(186, indy_cp, 1)
+            ce.code.push(0)
+            ce.code.push(0)
+            "L${iface_int};"
         },
         Expr.ClassLit(ty) => {
             if ty == "void" {
@@ -5393,13 +5833,73 @@ fn emit_instance_field_inits(
     }
 }
 
+fn strip_td_for_index(td: TypeDecl) -> TypeDecl {
+    let sfields: Vec<FieldDecl> = Vec.with_capacity(td.fields.len())
+    for f in td.fields {
+        sfields.push(FieldDecl {
+            name: f.name.clone(),
+            ty: f.ty.clone(),
+            modifiers: f.modifiers,
+            annotations: Vec.new(),
+            init: Expr.NoneExpr,
+            has_init: false,
+            line: f.line,
+        })
+    }
+    let sctors: Vec<MethodDecl> = Vec.with_capacity(td.constructors.len())
+    for c in td.constructors {
+        sctors.push(MethodDecl {
+            name: c.name.clone(),
+            return_ty: c.return_ty.clone(),
+            modifiers: c.modifiers,
+            annotations: Vec.new(),
+            params: c.params.clone(),
+            body: Vec.new(),
+            has_body: c.has_body,
+            line: c.line,
+        })
+    }
+    let smethods: Vec<MethodDecl> = Vec.with_capacity(td.methods.len())
+    for m in td.methods {
+        smethods.push(MethodDecl {
+            name: m.name.clone(),
+            return_ty: m.return_ty.clone(),
+            modifiers: m.modifiers,
+            annotations: Vec.new(),
+            params: m.params.clone(),
+            body: Vec.new(),
+            has_body: m.has_body,
+            line: m.line,
+        })
+    }
+    TypeDecl {
+        kind: td.kind.clone(),
+        name: td.name.clone(),
+        modifiers: td.modifiers,
+        annotations: td.annotations.clone(),
+        type_params: td.type_params.clone(),
+        super_name: td.super_name.clone(),
+        interfaces: td.interfaces.clone(),
+        permits: Vec.new(),
+        record_components: td.record_components.clone(),
+        enum_constants: td.enum_constants.clone(),
+        enum_const_args: Vec.new(),
+        fields: sfields,
+        constructors: sctors,
+        methods: smethods,
+        nested_types: Vec.new(),
+        enclosing_type: td.enclosing_type.clone(),
+        line: td.line,
+    }
+}
+
 fn collect_type_entries_from_td(td: TypeDecl, pkg: str, imports: Vec<str>, mut out: Vec<TypeEntry>) {
     let internal = resolve_internal_name(td.name, pkg, imports)
     out.push(TypeEntry {
         pkg: pkg.clone(),
         imports: imports.clone(),
         internal_name: internal,
-        td: td.clone(),
+        td: strip_td_for_index(td),
     })
     for ni in 0..td.nested_types.len() {
         collect_type_entries_from_td(td.nested_types[ni], pkg, imports, mut out)
@@ -5474,6 +5974,22 @@ fn emit_type_class(
     all_rich: Vec<RichParsedUnit>,
     all_types: Vec<TypeEntry>,
     cp_idx: redeye.classfile.ClasspathIndex,
+    major_version: u16,
+    header_only: bool,
+    nest_host_internal: str,
+) -> (Vec<u8>, Vec<TypeDecl>) {
+    let ce = CodeEmitter.new_shared(all_types.clone(), cp_idx.clone())
+    emit_type_class_with_ce(td, unit, rich, all_rich, all_types, cp_idx, mut ce, major_version, header_only, nest_host_internal)
+}
+
+fn emit_type_class_with_ce(
+    td: TypeDecl,
+    unit: ParsedUnit,
+    rich: RichParsedUnit,
+    all_rich: Vec<RichParsedUnit>,
+    all_types: Vec<TypeEntry>,
+    cp_idx: redeye.classfile.ClasspathIndex,
+    mut ce: CodeEmitter,
     major_version: u16,
     header_only: bool,
     nest_host_internal: str,
@@ -5598,6 +6114,13 @@ fn emit_type_class(
 
     // Methods
     let methods_out: Vec<EmittedMethod> = Vec.new()
+    if !header_only {
+        let stripped_self = strip_td_for_index(td)
+        ce.reset_for_class(
+            this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
+            stripped_self.fields, stripped_self.methods,
+        )
+    }
 
     // Default constructor if class/record/enum has no explicit constructor
     if !is_interface && td.constructors.len() == 0 {
@@ -5620,10 +6143,7 @@ fn emit_type_class(
         let ctor_desc = cp.add_utf8(ctor_desc_s)
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only {
-            let ce = CodeEmitter.new(
-                this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, cp_idx, "V", false, ctor_params,
-            )
+            ce.reset_for_method("V", false, ctor_params)
             if is_enum {
                 ce.op(42, 1) // aload_0
                 ce.op(43, 1) // aload_1 (__enum_name)
@@ -5676,10 +6196,7 @@ fn emit_type_class(
         let m_desc = cp.add_utf8("()${rdesc}")
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only {
-            let ce = CodeEmitter.new(
-                this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, cp_idx, rdesc, false, Vec.new(),
-            )
+            ce.reset_for_method(rdesc, false, Vec.new())
             ce.op(42, 1)
             let fref = cp.add_fieldref(this_internal, rc.name, rdesc)
             ce.op_u2(180, fref, 0)
@@ -5848,10 +6365,7 @@ fn emit_type_class(
         let m_desc = cp.add_utf8(method_desc_in(eff_params, "void", unit.package_name, unit.imports, all_types, cp_idx))
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only && c.has_body {
-            let ce = CodeEmitter.new(
-                this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, cp_idx, "V", false, eff_params,
-            )
+            ce.reset_for_method("V", false, eff_params)
             if is_enum {
                 ce.op(42, 1) // aload_0
                 ce.op(43, 1) // aload_1
@@ -5967,10 +6481,7 @@ fn emit_type_class(
     if !header_only && has_static_init {
         let m_name = cp.add_utf8("<clinit>")
         let m_desc = cp.add_utf8("()V")
-        let ce = CodeEmitter.new(
-            this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-            td.fields, td.methods, all_types, cp_idx, "V", true, Vec.new(),
-        )
+        ce.reset_for_method("V", true, Vec.new())
         if is_enum {
             for ei in 0..td.enum_constants.len() {
                 let cname = td.enum_constants[ei]
@@ -6057,10 +6568,7 @@ fn emit_type_class(
         }
         if !header_only && m.has_body {
             let is_st = (m_flags & ACC_STATIC) != 0
-            let ce = CodeEmitter.new(
-                this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, cp_idx, rdesc, is_st, m.params,
-            )
+            ce.reset_for_method(rdesc, is_st, m.params)
             ce.emit_stmts(mut cp, m.body)
             if rdesc == "V" {
                 if ce.code.len() == 0 || ce.code[ce.code.len() - 1] != 177 {
@@ -6129,27 +6637,20 @@ fn emit_type_class(
             for pi in 0..m.params.len() {
                 p_descs.push(type_to_desc_in(m.params[pi].ty, unit.package_name, unit.imports, all_types, cp_idx))
             }
-            let tmp_ce = CodeEmitter.new(
-                this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                td.fields, td.methods, all_types, cp_idx, rdesc, false, Vec.new(),
-            )
-            let (sf, smdesc, srdesc, _) = tmp_ce.find_method_in(super_internal, m.name, p_descs)
+            let (sf, smdesc, srdesc, _) = ce.find_method_in(super_internal, m.name, p_descs)
             if sf && smdesc != m_desc_s && srdesc != rdesc && is_ref_desc(srdesc) && is_ref_desc(rdesc) {
-                let bce = CodeEmitter.new(
-                    this_internal, super_internal, enclosing_internal, unit.package_name, unit.imports,
-                    td.fields, td.methods, all_types, cp_idx, srdesc, false, m.params,
-                )
-                bce.op(42, 1) // aload_0
+                ce.reset_for_method(srdesc, false, m.params)
+                ce.op(42, 1) // aload_0
                 for pi in 0..m.params.len() {
                     let pd = type_to_desc_in(m.params[pi].ty, unit.package_name, unit.imports, all_types, cp_idx)
-                    let (fl, slot, _) = bce.find_local(m.params[pi].name)
-                    if fl { bce.emit_load(slot, pd) }
+                    let (fl, slot, _) = ce.find_local(m.params[pi].name)
+                    if fl { ce.emit_load(slot, pd) }
                 }
                 let target_ref = cp.add_methodref(this_internal, m.name, m_desc_s)
-                bce.op_u2(182, target_ref, 0)
-                bce.op(176, -1) // areturn
+                ce.op_u2(182, target_ref, 0)
+                ce.op(176, -1) // areturn
                 let b_attrs: Vec<Vec<u8>> = Vec.new()
-                b_attrs.push(bce.build_code_attribute(mut cp))
+                b_attrs.push(ce.build_code_attribute(mut cp))
                 methods_out.push(EmittedMethod {
                     access_flags: m_flags | 0x1040, // ACC_SYNTHETIC | ACC_BRIDGE
                     name_idx: cp.add_utf8(m.name),
@@ -6160,8 +6661,56 @@ fn emit_type_class(
         }
     }
 
-    // Class attributes: PermittedSubclasses, RuntimeVisibleAnnotations, Signature, InnerClasses, NestHost/NestMembers
+    // Emit synthetic lambda$... methods generated for invokedynamic LambdaMetafactory sites
+    let si: u64 = 0
+    while !header_only && si < ce.synth_methods.len() {
+        let sm = ce.synth_methods[si].clone()
+        si = si + 1
+        let sm_name = cp.add_utf8(sm.name)
+        let sm_desc_s = method_desc_in(sm.params, sm.return_ty, unit.package_name, unit.imports, all_types, cp_idx)
+        let sm_desc = cp.add_utf8(sm_desc_s)
+        let sm_rdesc = type_to_desc_in(sm.return_ty, unit.package_name, unit.imports, all_types, cp_idx)
+        let sm_is_st = (sm.modifiers & ACC_STATIC) != 0
+        ce.reset_for_method(sm_rdesc, sm_is_st, sm.params)
+        ce.emit_stmts(mut cp, sm.body)
+        if sm_rdesc == "V" {
+            if ce.code.len() == 0 || ce.code[ce.code.len() - 1] != 177 {
+                ce.op(177, 0)
+            }
+        }
+        let sm_attrs: Vec<Vec<u8>> = Vec.new()
+        sm_attrs.push(ce.build_code_attribute(mut cp))
+        for ei in 0..ce.extra_types.len() {
+            collected_extras.push(ce.extra_types[ei].clone())
+        }
+        methods_out.push(EmittedMethod {
+            access_flags: sm.modifiers,
+            name_idx: sm_name,
+            desc_idx: sm_desc,
+            attrs: sm_attrs,
+        })
+    }
+
+    // Class attributes: BootstrapMethods, PermittedSubclasses, RuntimeVisibleAnnotations, Signature, InnerClasses, NestHost/NestMembers
     let cls_attrs: Vec<Vec<u8>> = Vec.new()
+    if !header_only && !ce.bsm_table.is_empty() {
+        let bsm_name = cp.add_utf8("BootstrapMethods")
+        let bsm_payload: Vec<u8> = Vec.new()
+        put_u2(mut bsm_payload, ce.bsm_table.entries.len().to_u16())
+        for bi in 0..ce.bsm_table.entries.len() {
+            let bm = ce.bsm_table.entries[bi]
+            put_u2(mut bsm_payload, bm.method_ref_cp)
+            put_u2(mut bsm_payload, bm.arguments.len().to_u16())
+            for ai in 0..bm.arguments.len() {
+                put_u2(mut bsm_payload, bm.arguments[ai])
+            }
+        }
+        let bsm_attr: Vec<u8> = Vec.new()
+        put_u2(mut bsm_attr, bsm_name)
+        put_u4(mut bsm_attr, bsm_payload.len().to_u32())
+        put_bytes(mut bsm_attr, bsm_payload)
+        cls_attrs.push(bsm_attr)
+    }
     if td.permits.len() > 0 {
         let ps_name = cp.add_utf8("PermittedSubclasses")
         let ps_idxs: Vec<u16> = Vec.new()
@@ -6356,23 +6905,367 @@ fn emit_td_recursive(
     all_rich: Vec<RichParsedUnit>,
     all_types: Vec<TypeEntry>,
     cp_idx: redeye.classfile.ClasspathIndex,
+    mut ce: CodeEmitter,
     major_version: u16,
     nest_host_internal: str,
     mut out: Vec<(str, Vec<u8>)>,
 ) {
     let internal = resolve_internal_name_in(td.name, unit.package_name, unit.imports, all_types, cp_idx)
-    let (bytes, extras) = emit_type_class(td, unit, rich, all_rich, all_types, cp_idx, major_version, false, nest_host_internal)
+    let (bytes, extras) = emit_type_class_with_ce(td, unit, rich, all_rich, all_types, cp_idx, mut ce, major_version, false, nest_host_internal)
     out.push(("${internal}.class", bytes))
     let child_host = if nest_host_internal == "" { internal.clone() } else { nest_host_internal.clone() }
     for ni in 0..td.nested_types.len() {
-        emit_td_recursive(td.nested_types[ni], unit, rich, all_rich, all_types, cp_idx, major_version, child_host, mut out)
+        emit_td_recursive(td.nested_types[ni], unit, rich, all_rich, all_types, cp_idx, mut ce, major_version, child_host, mut out)
     }
     for ei in 0..extras.len() {
         let ex_td = extras[ei]
         let ex_int = resolve_internal_name_in(ex_td.name, unit.package_name, unit.imports, all_types, cp_idx)
-        let (ex_bytes, _) = emit_type_class(ex_td, unit, rich, all_rich, all_types, cp_idx, major_version, false, child_host)
+        let (ex_bytes, _) = emit_type_class_with_ce(ex_td, unit, rich, all_rich, all_types, cp_idx, mut ce, major_version, false, child_host)
         out.push(("${ex_int}.class", ex_bytes))
     }
+}
+
+fn extract_desc_class_name(desc: str) -> Option<str> {
+    let i: u64 = 0
+    while i < desc.len() && desc.byte(i) == 91 { // '['
+        i = i + 1
+    }
+    if i < desc.len() && desc.byte(i) == 76 { // 'L'
+        let start = i + 1
+        let end = start
+        while end < desc.len() && desc.byte(end) != 59 { // ';'
+            end = end + 1
+        }
+        if end > start {
+            return .Some(desc[start..end].clone())
+        }
+    }
+    .None
+}
+
+fn add_hint(mut names: Map<str, bool>, n: str) {
+    if n != "" && !names.contains(n) {
+        names.insert(n.clone(), true)
+    }
+}
+
+fn collect_expr_type_hints(e: Expr, mut names: Map<str, bool>) {
+    match e {
+        Expr.Ident(n) => {
+            if n.len() > 0 && n.byte(0) >= 65 && n.byte(0) <= 90 {
+                add_hint(mut names, n)
+            }
+        },
+        Expr.NewObj(ty, args) => {
+            add_hint(mut names, ty)
+            for a in args { collect_expr_type_hints(a, mut names) }
+        },
+        Expr.QualifiedNew(recv, ty, args) => {
+            add_hint(mut names, ty)
+            for r in recv { collect_expr_type_hints(r, mut names) }
+            for a in args { collect_expr_type_hints(a, mut names) }
+        },
+        Expr.NewArray(ty, dims) => {
+            add_hint(mut names, ty)
+            for d in dims { collect_expr_type_hints(d, mut names) }
+        },
+        Expr.ArrayInit(ty, elems) => {
+            add_hint(mut names, ty)
+            for x in elems { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.ArrayAccess(parts) => {
+            for x in parts { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.Cast(ty, inner) => {
+            add_hint(mut names, ty)
+            for x in inner { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.InstanceOf(inner, ty, _) => {
+            add_hint(mut names, ty)
+            for x in inner { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.ClassLit(ty) => {
+            add_hint(mut names, ty)
+        },
+        Expr.Call(recv, _, args) => {
+            for r in recv { collect_expr_type_hints(r, mut names) }
+            for a in args { collect_expr_type_hints(a, mut names) }
+        },
+        Expr.FieldAccess(recv, _) => {
+            for r in recv { collect_expr_type_hints(r, mut names) }
+        },
+        Expr.Binary(_, parts) => {
+            for x in parts { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.Unary(_, inner) => {
+            for x in inner { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.PostUnary(_, inner) => {
+            for x in inner { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.Ternary(parts) => {
+            for x in parts { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.Assign(_, parts) => {
+            for x in parts { collect_expr_type_hints(x, mut names) }
+        },
+        Expr.AnonClass(base_ty, args, methods) => {
+            add_hint(mut names, base_ty)
+            for a in args { collect_expr_type_hints(a, mut names) }
+            for m in methods {
+                add_hint(mut names, m.return_ty)
+                for p in m.params { add_hint(mut names, p.ty) }
+                for s in m.body { collect_stmt_type_hints(s, mut names) }
+            }
+        },
+        Expr.Lambda(_, body, expr, is_block) => {
+            if is_block {
+                for s in body { collect_stmt_type_hints(s, mut names) }
+            } else {
+                collect_expr_type_hints(expr, mut names)
+            }
+        },
+        Expr.MethodRef(owner, _) => {
+            add_hint(mut names, owner)
+        },
+        Expr.SwitchExpr(sel, arms) => {
+            for x in sel { collect_expr_type_hints(x, mut names) }
+            for arm in arms {
+                for s in arm.body { collect_stmt_type_hints(s, mut names) }
+                collect_expr_type_hints(arm.expr, mut names)
+            }
+        },
+        Expr.YieldExpr(parts) => {
+            for x in parts { collect_expr_type_hints(x, mut names) }
+        },
+        _ => {},
+    }
+}
+
+fn collect_stmt_type_hints(s: Stmt, mut names: Map<str, bool>) {
+    match s {
+        Stmt.LocalVar(ty, _, has_init, init, _) => {
+            add_hint(mut names, ty)
+            if has_init { collect_expr_type_hints(init, mut names) }
+        },
+        Stmt.ExprStmt(e, _) => collect_expr_type_hints(e, mut names),
+        Stmt.Return(_, e, _) => collect_expr_type_hints(e, mut names),
+        Stmt.Throw(e, _) => collect_expr_type_hints(e, mut names),
+        Stmt.Block(ss) => {
+            for st in ss { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.If(c, t, f, _) => {
+            collect_expr_type_hints(c, mut names)
+            for st in t { collect_stmt_type_hints(st, mut names) }
+            for st in f { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.While(c, b, _) => {
+            collect_expr_type_hints(c, mut names)
+            for st in b { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.DoWhile(b, c, _) => {
+            for st in b { collect_stmt_type_hints(st, mut names) }
+            collect_expr_type_hints(c, mut names)
+        },
+        Stmt.For(inits, has_c, c, has_u, u, b, _) => {
+            for st in inits { collect_stmt_type_hints(st, mut names) }
+            if has_c { collect_expr_type_hints(c, mut names) }
+            if has_u { collect_expr_type_hints(u, mut names) }
+            for st in b { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.ForEach(ty, _, iter, b, _) => {
+            add_hint(mut names, ty)
+            collect_expr_type_hints(iter, mut names)
+            for st in b { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.Switch(sel, cases, _) => {
+            collect_expr_type_hints(sel, mut names)
+            for c in cases {
+                for st in c.body { collect_stmt_type_hints(st, mut names) }
+            }
+        },
+        Stmt.Try(tb, catches, fb, _) => {
+            for st in tb { collect_stmt_type_hints(st, mut names) }
+            for cc in catches {
+                add_hint(mut names, cc.ex_type)
+                for et in cc.extra_types { add_hint(mut names, et) }
+                for st in cc.body { collect_stmt_type_hints(st, mut names) }
+            }
+            for st in fb { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.TryWithResources(res, tb, catches, fb, _) => {
+            for r in res {
+                add_hint(mut names, r.ty)
+                collect_expr_type_hints(r.init, mut names)
+            }
+            for st in tb { collect_stmt_type_hints(st, mut names) }
+            for cc in catches {
+                add_hint(mut names, cc.ex_type)
+                for et in cc.extra_types { add_hint(mut names, et) }
+                for st in cc.body { collect_stmt_type_hints(st, mut names) }
+            }
+            for st in fb { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.Synchronized(lock, b, _) => {
+            collect_expr_type_hints(lock, mut names)
+            for st in b { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.Labeled(_, inner, _) => {
+            for st in inner { collect_stmt_type_hints(st, mut names) }
+        },
+        Stmt.Assert(c, has_m, m, _) => {
+            collect_expr_type_hints(c, mut names)
+            if has_m { collect_expr_type_hints(m, mut names) }
+        },
+        _ => {},
+    }
+}
+
+fn collect_td_type_hints(td: TypeDecl, mut names: Map<str, bool>) {
+    if td.super_name != "" { add_hint(mut names, td.super_name) }
+    for iface in td.interfaces { add_hint(mut names, iface) }
+    for ann in td.annotations { add_hint(mut names, ann) }
+    for rc in td.record_components { add_hint(mut names, rc.ty) }
+    for f in td.fields {
+        add_hint(mut names, f.ty)
+        if f.has_init { collect_expr_type_hints(f.init, mut names) }
+    }
+    for c in td.constructors {
+        for p in c.params { add_hint(mut names, p.ty) }
+        for s in c.body { collect_stmt_type_hints(s, mut names) }
+    }
+    for m in td.methods {
+        add_hint(mut names, m.return_ty)
+        for p in m.params { add_hint(mut names, p.ty) }
+        for s in m.body { collect_stmt_type_hints(s, mut names) }
+    }
+    for nt in td.nested_types {
+        collect_td_type_hints(nt, mut names)
+    }
+}
+
+/// Builds a tiny, zero-lazy-source `ClasspathIndex` containing ONLY the decoded `ClassInfo`
+/// records referenced by `units` (plus their superclasses, interfaces, and 1-hop field/return types).
+/// Eliminates cloning 20MB+ `.jmod` byte buffers inside `CodeEmitter.new` and avoids repeated ZIP inflation.
+fn build_light_cp(
+    units: Vec<ParsedUnit>,
+    all_types: Vec<TypeEntry>,
+    full_cp: view redeye.classfile.ClasspathIndex,
+) -> redeye.classfile.ClasspathIndex {
+    let light = redeye.classfile.ClasspathIndex.new()
+    if full_cp.classes.len() == 0 && full_cp.lazy_sources.len() == 0 {
+        return light
+    }
+    let queue: Vec<str> = Vec.new()
+    let queued: Set<str> = Set.new()
+
+    // Seed minimal core java.lang + reflection types (needed for .class literals & reflection calls)
+    let core: Vec<str> = [
+        "java/lang/Object", "java/lang/String", "java/lang/Throwable",
+        "java/lang/Class", "java/lang/reflect/Method", "java/lang/reflect/Field",
+        "java/lang/reflect/Constructor", "java/lang/annotation/Annotation",
+    ]
+    for c in core {
+        if !queued.contains(c) {
+            queued.insert(c.clone())
+            queue.push(c.clone())
+        }
+    }
+
+    for u in units {
+        // Seed explicit imports (including static member imports' owner classes and nested `$` classes)
+        for imp in u.imports {
+            if !imp.ends_with(".*") {
+                if resolve_dotted_in(imp, all_types, full_cp) is .Some(found) {
+                    if !queued.contains(found) {
+                        queued.insert(found.clone())
+                        queue.push(found)
+                    }
+                } else {
+                    // Static import of member: strip last segment
+                    let last_dot: i64 = -1
+                    for i in 0..imp.len() {
+                        if imp.byte(i) == 46 { last_dot = i.to_i64() }
+                    }
+                    if last_dot > 0 {
+                        let owner = imp[0..last_dot.to_u64()].clone()
+                        if resolve_dotted_in(owner, all_types, full_cp) is .Some(found) {
+                            if !queued.contains(found) {
+                                queued.insert(found.clone())
+                                queue.push(found)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Collect all type hints in declarations & method bodies
+        let hints: Map<str, bool> = Map.new()
+        for td in u.types {
+            collect_td_type_hints(td, mut hints)
+        }
+        for raw_h in hints.keys_view() {
+            let h = raw_h.clone()
+            while h.len() >= 2 && h[h.len() - 2..h.len()] == "[]" {
+                h = h[0..h.len() - 2].clone()
+            }
+            if h == "" || h == "void" || h == "int" || h == "long" || h == "boolean"
+                || h == "double" || h == "float" || h == "byte" || h == "char" || h == "short"
+            {
+                continue
+            }
+            let resolved = resolve_internal_name_in(h, u.package_name, u.imports, all_types, full_cp)
+            if !queued.contains(resolved) && cp_has_class_fast(full_cp, resolved) {
+                queued.insert(resolved.clone())
+                queue.push(resolved)
+            }
+        }
+    }
+
+    // BFS: decode queued classes + their superclasses and interfaces (no bloated 1-hop fan-out)
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let name = queue[qi].clone()
+        qi = qi + 1
+        if light.classes.contains(name) {
+            continue
+        }
+        if full_cp.lookup_class(name) is .Some(ci) {
+            if ci.super_class != "" && !queued.contains(ci.super_class) {
+                queued.insert(ci.super_class.clone())
+                queue.push(ci.super_class.clone())
+            }
+            for iface in ci.interfaces {
+                if iface != "" && !queued.contains(iface) {
+                    queued.insert(iface.clone())
+                    queue.push(iface.clone())
+                }
+            }
+            light.classes.insert(name, ci)
+        }
+    }
+    light
+}
+
+/// Pre-warms `full_cp.classes` with JDK (`java/` and `javax/`) `ClassInfo` records referenced
+/// by `units`, and returns the lightweight zero-lazy-source `ClasspathIndex` ready for emission.
+pub fn warm_jdk_cp_cache(
+    mut full_cp: redeye.classfile.ClasspathIndex,
+    units: Vec<ParsedUnit>,
+) -> redeye.classfile.ClasspathIndex {
+    if full_cp.lazy_sources.len() == 0 {
+        return full_cp.clone()
+    }
+    let all_types = collect_type_entries(units)
+    let light = build_light_cp(units, all_types, full_cp)
+    for k in light.classes.keys_view() {
+        if (k.starts_with("java/") || k.starts_with("javax/")) && !full_cp.classes.contains(k) {
+            if light.classes.get_cloned(k) is .Some(ci) {
+                full_cp.classes.insert(k.clone(), ci)
+            }
+        }
+    }
+    light
 }
 
 pub fn emit_all_rich_units_with_cp(
@@ -6385,13 +7278,21 @@ pub fn emit_all_rich_units_with_cp(
         units.push(rich_units[ri].unit.clone())
     }
     let all_types = collect_type_entries(units)
-    let cp_idx = cp.clone()
+    let cp_idx: redeye.classfile.ClasspathIndex = if cp.lazy_sources.len() == 0 {
+        redeye.classfile.ClasspathIndex {
+            classes: cp.classes.clone(),
+            lazy_sources: Vec.new(),
+        }
+    } else {
+        build_light_cp(units, all_types, cp)
+    }
+    let ce = CodeEmitter.new_shared(all_types.clone(), cp_idx.clone())
     let out: Vec<(str, Vec<u8>)> = Vec.new()
     for ui in 0..rich_units.len() {
         let ru = rich_units[ui]
         let unit = ru.unit
         for i in 0..unit.types.len() {
-            emit_td_recursive(unit.types[i], unit, ru, rich_units, all_types, cp_idx, major_version, "", mut out)
+            emit_td_recursive(unit.types[i], unit, ru, rich_units, all_types, cp_idx, mut ce, major_version, "", mut out)
         }
     }
     out
