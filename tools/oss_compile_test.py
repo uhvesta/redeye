@@ -64,12 +64,28 @@ class TargetResult:
     java_files: int
     class_files: int
     javac_ms: float
-    redeye_cli_ms: float
+    warm_javac_ms: float
     redeye_worker_ms: float
+    tier: str
+    fallback_reason: str
     jar_bytes: int
     ijar_bytes: int
     javap_ok: bool
     error: str = ""
+
+
+def parse_worker_tier(output: str) -> tuple[str, str]:
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("[redeye] tier="):
+            rest = line[len("[redeye] tier="):]
+            parts = rest.split(" ", 1)
+            tier = parts[0]
+            reason = ""
+            if len(parts) > 1 and "reason=" in parts[1]:
+                reason = parts[1].split("reason=", 1)[1].strip()
+            return tier, reason
+    return "?", ""
 
 
 def detect_jdk_tool(tool_name: str) -> Path:
@@ -201,7 +217,7 @@ def run_oss_suite(
     with tempfile.TemporaryDirectory(prefix="redeye_oss_test_") as tmp_str:
         tmp_root = Path(tmp_str)
 
-        # Start ONE warm persistent worker process for all OSS targets
+        # Start ONE warm persistent worker process for all OSS targets (redeye native + fallback)
         worker = subprocess.Popen(
             [str(redeye_bin), "--persistent_worker"],
             stdin=subprocess.PIPE,
@@ -209,6 +225,15 @@ def run_oss_suite(
             stderr=subprocess.PIPE,
         )
         assert worker.stdin is not None and worker.stdout is not None and worker.stderr is not None
+
+        # Start ONE warm helper-JVM worker (forced Tier 4 via -Xlint:none) for apples-to-apples warm javac baseline
+        warm_worker = subprocess.Popen(
+            [str(redeye_bin), "--persistent_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert warm_worker.stdin is not None and warm_worker.stdout is not None and warm_worker.stderr is not None
 
         try:
             for req_id, (target, srcs, cp_jars) in enumerate(targets, start=1):
@@ -239,8 +264,10 @@ def run_oss_suite(
                             java_files=len(srcs),
                             class_files=0,
                             javac_ms=javac_ms,
-                            redeye_cli_ms=0.0,
+                            warm_javac_ms=0.0,
                             redeye_worker_ms=0.0,
+                            tier="ERR",
+                            fallback_reason="",
                             jar_bytes=0,
                             ijar_bytes=0,
                             javap_ok=False,
@@ -249,55 +276,48 @@ def run_oss_suite(
                     )
                     continue
 
-                # 2. redeye CLI compile (producing .jar, .ijar, .jdeps)
-                cli_jar = tdir / f"{target.name}-cli.jar"
-                cli_ijar = tdir / f"{target.name}-cli-hjar.jar"
-                cli_jdeps = tdir / f"{target.name}-cli.jdeps"
-                cli_argfile = tdir / "redeye_cli.args"
-                cli_argfile.write_text(
+                # 2. Warm javac (Tier 4 helper JVM) baseline
+                warm_jar = tdir / f"{target.name}-warm.jar"
+                warm_ijar = tdir / f"{target.name}-warm-hjar.jar"
+                warm_jdeps = tdir / f"{target.name}-warm.jdeps"
+                warm_argfile = tdir / "warm_javac.args"
+                warm_argfile.write_text(
                     "\n".join(
                         [
                             "--release",
                             target.release,
                             *cp_flags,
                             "-nowarn",
+                            "-Xlint:none",
                             "--output",
-                            str(cli_jar),
+                            str(warm_jar),
                             "--output_header",
-                            str(cli_ijar),
+                            str(warm_ijar),
                             "--output_deps_proto",
-                            str(cli_jdeps),
+                            str(warm_jdeps),
+                            f"--target_label=//oss:{target.name}",
                             *src_strs,
                         ]
                     )
                     + "\n",
                     encoding="utf-8",
                 )
-                t0 = time.perf_counter()
-                cli_res = subprocess.run(
-                    [str(redeye_bin), f"@{cli_argfile}"],
-                    capture_output=True,
-                    text=True,
+                warm_req = worker_proto.WorkRequest(
+                    arguments=[f"@{warm_argfile}"],
+                    request_id=req_id,
                 )
-                redeye_cli_ms = (time.perf_counter() - t0) * 1000.0
-                if cli_res.returncode != 0:
-                    results.append(
-                        TargetResult(
-                            name=target.name,
-                            java_files=len(srcs),
-                            class_files=0,
-                            javac_ms=javac_ms,
-                            redeye_cli_ms=redeye_cli_ms,
-                            redeye_worker_ms=0.0,
-                            jar_bytes=0,
-                            ijar_bytes=0,
-                            javap_ok=False,
-                            error=f"redeye CLI failed (rc={cli_res.returncode}): {(cli_res.stderr or cli_res.stdout)[:200]}",
-                        )
-                    )
-                    continue
+                t0 = time.perf_counter()
+                warm_worker.stdin.write(worker_proto.write_delimited(worker_proto.encode_work_request(warm_req)))
+                warm_worker.stdin.flush()
+                raw_warm = worker_proto.read_delimited_stream(warm_worker.stdout)
+                warm_javac_ms = (time.perf_counter() - t0) * 1000.0
+                if raw_warm is None:
+                    raise RuntimeError(f"warm helper worker closed stdout on {target.name}")
+                warm_resp = worker_proto.decode_work_response(raw_warm)
+                if warm_resp.exit_code != 0:
+                    warm_javac_ms = 0.0
 
-                # 3. redeye --persistent_worker compile (warm worker + warm helper JVM)
+                # 3. redeye --persistent_worker compile (with --verbose to capture exact Tier & fallback reason)
                 w_jar = tdir / f"{target.name}-worker.jar"
                 w_ijar = tdir / f"{target.name}-worker-hjar.jar"
                 w_jdeps = tdir / f"{target.name}-worker.jdeps"
@@ -309,6 +329,7 @@ def run_oss_suite(
                             target.release,
                             *cp_flags,
                             "-nowarn",
+                            "--verbose",
                             "--output",
                             str(w_jar),
                             "--output_header",
@@ -337,6 +358,7 @@ def run_oss_suite(
                     raise RuntimeError(f"persistent worker closed stdout on {target.name}: {stderr_text}")
 
                 resp = worker_proto.decode_work_response(raw_resp)
+                tier, fallback_reason = parse_worker_tier(resp.output)
                 if resp.exit_code != 0:
                     results.append(
                         TargetResult(
@@ -344,8 +366,10 @@ def run_oss_suite(
                             java_files=len(srcs),
                             class_files=0,
                             javac_ms=javac_ms,
-                            redeye_cli_ms=redeye_cli_ms,
+                            warm_javac_ms=warm_javac_ms,
                             redeye_worker_ms=redeye_worker_ms,
+                            tier=tier,
+                            fallback_reason=fallback_reason,
                             jar_bytes=0,
                             ijar_bytes=0,
                             javap_ok=False,
@@ -373,8 +397,10 @@ def run_oss_suite(
                         java_files=len(srcs),
                         class_files=class_count,
                         javac_ms=javac_ms,
-                        redeye_cli_ms=redeye_cli_ms,
+                        warm_javac_ms=warm_javac_ms,
                         redeye_worker_ms=redeye_worker_ms,
+                        tier=tier,
+                        fallback_reason=fallback_reason,
                         jar_bytes=w_jar.stat().st_size if w_jar.is_file() else 0,
                         ijar_bytes=w_ijar.stat().st_size if w_ijar.is_file() else 0,
                         javap_ok=javap_ok,
@@ -384,49 +410,62 @@ def run_oss_suite(
 
             worker.stdin.close()
             worker.wait(timeout=10)
+            warm_worker.stdin.close()
+            warm_worker.wait(timeout=10)
         finally:
             if worker.poll() is None:
                 worker.kill()
                 worker.wait()
+            if warm_worker.poll() is None:
+                warm_worker.kill()
+                warm_worker.wait()
 
     return results
 
 
 def print_summary(results: list[TargetResult]) -> None:
     header = (
-        f"{'Project':<20} {'Java':>5} {'Class':>6} "
-        f"{'javac ms':>9} {'CLI ms':>9} {'Worker ms':>10} {'Speedup':>8} "
-        f"{'JAR KB':>8} {'iJAR KB':>8} {'Verify':>7}"
+        f"{'Project':<20} {'Java':>4} {'Cls':>4} "
+        f"{'Cold ms':>8} {'Warm ms':>8} {'Redeye ms':>9} "
+        f"{'vsCold':>7} {'vsWarm':>7} {'Tier':<8} {'Verify':>6}"
     )
     print(header)
     print("-" * len(header))
     total_java = 0
     total_cls = 0
     total_javac = 0.0
-    total_cli = 0.0
+    total_warm = 0.0
     total_worker = 0.0
+    hottest_count = 0
     for r in results:
         total_java += r.java_files
         total_cls += r.class_files
         total_javac += r.javac_ms
-        total_cli += r.redeye_cli_ms
+        total_warm += r.warm_javac_ms
         total_worker += r.redeye_worker_ms
-        speedup = (r.javac_ms / r.redeye_worker_ms) if r.redeye_worker_ms > 0 else 0.0
+        if r.tier == "Hottest":
+            hottest_count += 1
+        vs_cold = (r.javac_ms / r.redeye_worker_ms) if r.redeye_worker_ms > 0 else 0.0
+        vs_warm = (r.warm_javac_ms / r.redeye_worker_ms) if r.redeye_worker_ms > 0 else 0.0
         status = "PASS" if r.javap_ok and not r.error else "FAIL"
         print(
-            f"{r.name:<20} {r.java_files:>5} {r.class_files:>6} "
-            f"{r.javac_ms:>9.1f} {r.redeye_cli_ms:>9.1f} {r.redeye_worker_ms:>10.1f} {speedup:>7.2f}x "
-            f"{r.jar_bytes / 1024.0:>8.1f} {r.ijar_bytes / 1024.0:>8.1f} {status:>7}"
+            f"{r.name:<20} {r.java_files:>4} {r.class_files:>4} "
+            f"{r.javac_ms:>8.1f} {r.warm_javac_ms:>8.1f} {r.redeye_worker_ms:>9.1f} "
+            f"{vs_cold:>6.2f}x {vs_warm:>6.2f}x {r.tier:<8} {status:>6}"
         )
+        if r.fallback_reason:
+            print(f"  fallback: {r.fallback_reason}")
         if r.error:
             print(f"  ERROR: {r.error}")
     print("-" * len(header))
-    total_speedup = (total_javac / total_worker) if total_worker > 0 else 0.0
+    total_vs_cold = (total_javac / total_worker) if total_worker > 0 else 0.0
+    total_vs_warm = (total_warm / total_worker) if total_worker > 0 else 0.0
     passed = sum(1 for r in results if r.javap_ok and not r.error)
     print(
-        f"{'TOTAL':<20} {total_java:>5} {total_cls:>6} "
-        f"{total_javac:>9.1f} {total_cli:>9.1f} {total_worker:>10.1f} {total_speedup:>7.2f}x "
-        f"{'':>8} {'':>8} {passed}/{len(results)}"
+        f"{'TOTAL':<20} {total_java:>4} {total_cls:>4} "
+        f"{total_javac:>8.1f} {total_warm:>8.1f} {total_worker:>9.1f} "
+        f"{total_vs_cold:>6.2f}x {total_vs_warm:>6.2f}x "
+        f"{hottest_count}/{len(results)} T1  {passed}/{len(results)}"
     )
 
 

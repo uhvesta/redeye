@@ -193,11 +193,16 @@ test "distilled_oracle_generics_lambdas_and_inner_classes" {
     let src = "import java.util.function.Function;\nimport java.util.function.IntBinaryOperator;\nclass Box<T> { T v; Box(T v) { this.v = v; } T get() { return v; } }\nclass IntBox extends Box<Integer> { IntBox(Integer v) { super(v); } Integer get() { return super.get() + 1; } }\nclass Outer {\n  private final int s;\n  Outer(int s) { this.s = s; }\n  static class SN { int v() { return 1; } }\n  class In { int r() { return s; } }\n  static <T extends Comparable<T>> T maxOf(T a, T b) { return a.compareTo(b) >= 0 ? a : b; }\n  Runnable mk(int d) { return new Runnable() { public void run() { System.out.println(s + d); } }; }\n  static void lam() { int k = 5; IntBinaryOperator f = (a, b) -> a + b + k; Function<String, Integer> g = String::length; }\n}\n"
     let unit = parse_java(src)
     let classes = emit_all_classes(unit, 65)
-    // Box, IntBox, Outer, Outer$SN, Outer$In, Outer$Anon1, Outer$Lam1, Outer$MRef2
-    assert(classes.len() >= 8)
+    // Box, IntBox, Outer, Outer$SN, Outer$In, Outer$Anon1 (lambdas/method refs use invokedynamic, no extra .class files!)
+    assert(classes.len() == 6)
+    let saw_indy = false
     for i in 0..classes.len() {
         assert(has_cafebabe(classes[i].1))
+        if contains_ascii(classes[i].1, "LambdaMetafactory") {
+            saw_indy = true
+        }
     }
+    assert(saw_indy)
 }
 
 test "distilled_oracle_multi_unit_static_dispatch" {
@@ -488,4 +493,85 @@ test "emit_with_cp_boxing_int_to_object_and_unboxing" {
     assert(contains_ascii(cls_bytes, "intValue"))
     assert(contains_byte(cls_bytes, 185)) // invokeinterface
     assert(contains_byte(cls_bytes, 192)) // checkcast
+}
+
+test "emit_cross_package_and_nested_enum_import" {
+    let util_src = "package com.foo.util;\npublic class Preconditions {\n  public static void check(boolean ok) {\n    if (!ok) throw new IllegalArgumentException();\n  }\n}\n"
+    let outer_src = "package com.google.re2j;\npublic class MatcherInput {\n  public enum Encoding { UTF_8, UTF_16 }\n}\n"
+    let user_src = "package com.foo.app;\nimport com.foo.util.Preconditions;\nimport com.google.re2j.MatcherInput.Encoding;\npublic class UseBoth {\n  public static Encoding pick(boolean ok) {\n    Preconditions.check(ok);\n    return Encoding.UTF_8;\n  }\n}\n"
+
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(util_src))
+    units.push(parse_java(outer_src))
+    units.push(parse_java(user_src))
+
+    let emitted = emit_all_units(units, 65)
+    let found_user = false
+    for pair in emitted {
+        assert(has_cafebabe(pair.1))
+        assert(redeye.classfile.read_class(pair.1.view_of()) is .Some(_))
+        if pair.0 == "com/foo/app/UseBoth.class" {
+            found_user = true
+            assert(contains_ascii(pair.1, "com/foo/util/Preconditions"))
+            assert(contains_ascii(pair.1, "com/google/re2j/MatcherInput$$Encoding"))
+            assert(contains_ascii(pair.1, "(Z)Lcom/google/re2j/MatcherInput$$Encoding;"))
+        }
+    }
+    assert(found_user)
+}
+
+test "emit_lambda_invokedynamic_metafactory" {
+    let src = "import java.util.function.Function;\nimport java.util.function.IntBinaryOperator;\npublic class LamIndy {\n  static String shout(String s) { return s; }\n  public static int run(int offset) {\n    IntBinaryOperator adder = (a, b) -> a + b + offset;\n    Function f1 = LamIndy::shout;\n    Function f2 = String::length;\n    return adder.applyAsInt(3, 4);\n  }\n}\n"
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(src))
+
+    let emitted = emit_all_units(units, 65)
+    // Real invokedynamic emits NO synthetic $Lam1 / $MRef1 .class files!
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+    assert(contains_ascii(cls_bytes, "java/lang/invoke/LambdaMetafactory"))
+    assert(contains_ascii(cls_bytes, "metafactory"))
+    assert(contains_ascii(cls_bytes, "BootstrapMethods"))
+    assert(contains_ascii(cls_bytes, "lambda$$0"))
+    assert(contains_byte(cls_bytes, 186)) // invokedynamic opcode
+}
+
+test "emit_unsigned_64bit_hex_long_literal" {
+    // Distilled from Apache commons-codec MurmurHash3 / XXHash32 / CRC64 bit-63 hex constants
+    let src = "public class HexLongs {\n  public static final long C1 = 0xc96c5795d7870f42L;\n  public static final long C2 = 0x8000000000000000L;\n  public static final long C3 = 0xFFFFFFFFFFFFFFFFL;\n  public static final long B1 = 0b1010_0101L;\n  public static final long O1 = 0777L;\n  public static long mix(long x) { return (x ^ C1) + C2 + C3 + B1 + O1; }\n}\n"
+    let unit = parse_java(src)
+    let cls_bytes = emit_class(unit, 65)
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+}
+
+test "emit_qualified_imported_nested_type" {
+    let map_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/Map",
+        "java/lang/Object",
+    )
+    let entry_model = redeye.classfile.ClassModel.new(
+        65u16,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_INTERFACE | redeye.classfile.ACC_ABSTRACT,
+        "java/util/Map$$Entry",
+        "java/lang/Object",
+    )
+    let cp_idx = redeye.classfile.ClasspathIndex.new()
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut map_model).view_of())
+    redeye.classfile.index_class_bytes(mut cp_idx, redeye.classfile.emit_header_class(mut entry_model).view_of())
+
+    let src = "package demo;\nimport java.util.Map;\npublic class EntryUser {\n  public static Map.Entry id(Map.Entry e) { return e; }\n}\n"
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(parse_java(src))
+
+    let emitted = emit_all_units_with_cp(units, 65, cp_idx)
+    assert(emitted.len() == 1)
+    let cls_bytes = emitted[0].1
+    assert(has_cafebabe(cls_bytes))
+    assert(redeye.classfile.read_class(cls_bytes.view_of()) is .Some(_))
+    assert(contains_ascii(cls_bytes, "(Ljava/util/Map$$Entry;)Ljava/util/Map$$Entry;"))
 }
