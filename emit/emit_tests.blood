@@ -212,3 +212,78 @@ test "distilled_oracle_multi_unit_static_dispatch" {
     assert(has_cafebabe(classes[1].1))
     assert(contains_ascii(classes[1].1, "Helper"))
 }
+
+fn contains_byte(haystack: Vec<u8>, needle: u8) -> bool {
+    for i in 0..haystack.len() {
+        if haystack[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "distilled_oracle_try_with_resources_and_multicatch" {
+    let src = "class R implements AutoCloseable { public void close() {} }\nclass T {\n  static String run(int x) {\n    try (R r1 = new R(); R r2 = new R()) {\n      if (x == 1) throw new IllegalArgumentException(\"a\");\n      if (x == 2) throw new IllegalStateException(\"b\");\n      int i = 0; do { i++; } while (i < 3);\n      return \"ok\";\n    } catch (IllegalArgumentException | IllegalStateException e) {\n      return e.getMessage();\n    }\n  }\n}\n"
+    let unit = parse_java(src)
+    let classes = emit_all_classes(unit, 65)
+    assert(classes.len() == 2)
+    assert(has_cafebabe(classes[0].1))
+    assert(has_cafebabe(classes[1].1))
+    assert(contains_ascii(classes[1].1, "addSuppressed"))
+    assert(contains_ascii(classes[1].1, "close"))
+    assert(contains_ascii(classes[1].1, "java/lang/IllegalArgumentException"))
+    assert(contains_ascii(classes[1].1, "java/lang/IllegalStateException"))
+    assert(contains_ascii(classes[1].1, "StackMapTable"))
+}
+
+test "distilled_oracle_labeled_loops_sync_and_assert" {
+    let src = "class S {\n  final Object lock = new Object();\n  int run(int n) {\n    assert n > 0 : \"neg:\" + n;\n    int total = 0;\n    outer:\n    for (int i = 0; i < n; i++) {\n      for (int j = 0; j < n; j++) {\n        if (j == 1) continue outer;\n        if (i == 2) break outer;\n        synchronized (lock) {\n          total += i + j;\n        }\n      }\n    }\n    return total;\n  }\n}\n"
+    let unit = parse_java(src)
+    let bytes = emit_class(unit, 65)
+    assert(has_cafebabe(bytes))
+    assert(contains_ascii(bytes, "assertionsDisabled"))
+    assert(contains_ascii(bytes, "desiredAssertionStatus"))
+    assert(contains_ascii(bytes, "java/lang/AssertionError"))
+    assert(contains_byte(bytes, 194)) // monitorenter
+    assert(contains_byte(bytes, 195)) // monitorexit
+    assert(contains_ascii(bytes, "StackMapTable"))
+}
+
+test "distilled_oracle_instanceof_pattern_text_blocks_and_varargs" {
+    let tb = "\"\"\"\n            line1\n              line2\n            \"\"\""
+    let unq = unquote_string(tb)
+    assert(unq == "line1\n  line2\n")
+
+    let src = "class M {\n  static String join(String sep, String... parts) {\n    return parts.length > 0 ? parts[0] : sep;\n  }\n  static int sum(int... xs) {\n    int s = 0; for (int x : xs) s += x; return s;\n  }\n  static int desc(Object o) {\n    if (o instanceof String s && s.length() > 0) return s.length();\n    return sum(1, 2, 3) + join(\"-\", \"a\", \"b\").length();\n  }\n}\n"
+    let unit = parse_java(src)
+    assert((unit.types[0].methods[0].modifiers & ACC_VARARGS) != 0)
+    assert((unit.types[0].methods[1].modifiers & ACC_VARARGS) != 0)
+    let bytes = emit_class(unit, 65)
+    assert(has_cafebabe(bytes))
+    assert(contains_ascii(bytes, "([Ljava/lang/String;)Ljava/lang/String;") || contains_ascii(bytes, "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;"))
+    assert(contains_ascii(bytes, "([I)I"))
+    assert(contains_ascii(bytes, "StackMapTable"))
+}
+
+test "distilled_oracle_sealed_permits_ternary_and_multi_pkg_imports" {
+    let u1 = parse_java("package a.b;\npublic class Util {\n  public static int FACTOR = 3;\n  public static int scale(int x) { return x * FACTOR; }\n}\n")
+    let u2 = parse_java("package c.d;\nimport a.b.*;\nimport static a.b.Util.scale;\nimport static a.b.Util.FACTOR;\nsealed interface Shape permits Circle, Rect { int area(); }\nfinal class Circle implements Shape { public int area() { return scale(FACTOR); } }\nnon-sealed class Rect implements Shape { public int area() { return Util.scale(2); } }\npublic class Main {\n  static Shape pick(boolean b) { return b ? new Circle() : new Rect(); }\n  public static int run(boolean b) { return pick(b).area(); }\n}\n")
+    assert(u2.types.len() == 4)
+    assert(u2.types[0].permits.len() == 2)
+    let units: Vec<ParsedUnit> = Vec.new()
+    units.push(u1)
+    units.push(u2)
+    let classes = emit_all_units(units, 65)
+    assert(classes.len() == 5)
+    for i in 0..classes.len() {
+        assert(has_cafebabe(classes[i].1))
+    }
+    // Shape class (index 1) has PermittedSubclasses attribute
+    assert(contains_ascii(classes[1].1, "PermittedSubclasses"))
+    assert(contains_ascii(classes[1].1, "c/d/Circle"))
+    assert(contains_ascii(classes[1].1, "c/d/Rect"))
+    // Main class (index 4) resolves cross-package import static & wildcard
+    assert(contains_ascii(classes[4].1, "c/d/Shape"))
+    assert(contains_ascii(classes[2].1, "a/b/Util"))
+    assert(contains_ascii(classes[3].1, "a/b/Util"))
+}

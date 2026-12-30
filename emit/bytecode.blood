@@ -228,7 +228,19 @@ pub fn resolve_internal_name(ty: str, pkg: str, imports: Vec<str>) -> str {
     if ty == "Exception" || ty == "java.lang.Exception" { return "java/lang/Exception" }
     if ty == "RuntimeException" || ty == "java.lang.RuntimeException" { return "java/lang/RuntimeException" }
     if ty == "IllegalArgumentException" || ty == "java.lang.IllegalArgumentException" { return "java/lang/IllegalArgumentException" }
+    if ty == "IllegalStateException" || ty == "java.lang.IllegalStateException" { return "java/lang/IllegalStateException" }
+    if ty == "NullPointerException" || ty == "java.lang.NullPointerException" { return "java/lang/NullPointerException" }
+    if ty == "ArithmeticException" || ty == "java.lang.ArithmeticException" { return "java/lang/ArithmeticException" }
+    if ty == "IndexOutOfBoundsException" || ty == "java.lang.IndexOutOfBoundsException" { return "java/lang/IndexOutOfBoundsException" }
+    if ty == "ArrayIndexOutOfBoundsException" || ty == "java.lang.ArrayIndexOutOfBoundsException" { return "java/lang/ArrayIndexOutOfBoundsException" }
+    if ty == "NumberFormatException" || ty == "java.lang.NumberFormatException" { return "java/lang/NumberFormatException" }
+    if ty == "UnsupportedOperationException" || ty == "java.lang.UnsupportedOperationException" { return "java/lang/UnsupportedOperationException" }
+    if ty == "ClassCastException" || ty == "java.lang.ClassCastException" { return "java/lang/ClassCastException" }
+    if ty == "AssertionError" || ty == "java.lang.AssertionError" { return "java/lang/AssertionError" }
+    if ty == "Error" || ty == "java.lang.Error" { return "java/lang/Error" }
     if ty == "Throwable" || ty == "java.lang.Throwable" { return "java/lang/Throwable" }
+    if ty == "AutoCloseable" || ty == "java.lang.AutoCloseable" { return "java/lang/AutoCloseable" }
+    if ty == "Class" || ty == "java.lang.Class" { return "java/lang/Class" }
     if ty == "Integer" || ty == "java.lang.Integer" { return "java/lang/Integer" }
     if ty == "Long" || ty == "java.lang.Long" { return "java/lang/Long" }
     if ty == "Double" || ty == "java.lang.Double" { return "java/lang/Double" }
@@ -386,7 +398,126 @@ fn parse_double_bits(s: str) -> u64 {
     }
 }
 
+fn unquote_text_block(s: str) -> str {
+    // Strip opening """ and closing """
+    let body = s[3..s.len() - 3].clone()
+    // Step 1: skip optional horizontal whitespace on opening line + first line terminator
+    let pos: u64 = 0
+    while pos < body.len() && (body.byte(pos) == 32 || body.byte(pos) == 9 || body.byte(pos) == 12) {
+        pos = pos + 1
+    }
+    if pos < body.len() && body.byte(pos) == 13 {
+        pos = pos + 1
+        if pos < body.len() && body.byte(pos) == 10 {
+            pos = pos + 1
+        }
+    } else if pos < body.len() && body.byte(pos) == 10 {
+        pos = pos + 1
+    }
+    // Normalize \r\n and \r to \n
+    let norm_bytes: Vec<u8> = Vec.new()
+    let ni = pos
+    while ni < body.len() {
+        let b = body.byte(ni)
+        if b == 13 {
+            norm_bytes.push(10)
+            if ni + 1 < body.len() && body.byte(ni + 1) == 10 {
+                ni = ni + 2
+            } else {
+                ni = ni + 1
+            }
+        } else {
+            norm_bytes.push(b)
+            ni = ni + 1
+        }
+    }
+    let norm = std.text.from_utf8_lossy(norm_bytes)
+
+    // Step 2: Split into lines and compute JLS §3.10.6 incidental whitespace
+    let lines: Vec<str> = Vec.new()
+    let lstart: u64 = 0
+    for i in 0..norm.len() {
+        if norm.byte(i) == 10 {
+            lines.push(norm[lstart..i].clone())
+            lstart = i + 1
+        }
+    }
+    lines.push(norm[lstart..norm.len()].clone())
+
+    let has_min = false
+    let min_indent: u64 = 0
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let ws: u64 = 0
+        while ws < ln.len() && (ln.byte(ws) == 32 || ln.byte(ws) == 9 || ln.byte(ws) == 12) {
+            ws = ws + 1
+        }
+        let is_blank = ws == ln.len()
+        if !is_blank || li + 1 == lines.len() {
+            if !has_min || ws < min_indent {
+                min_indent = ws
+                has_min = true
+            }
+        }
+    }
+
+    // Reassemble after stripping min_indent and trailing horizontal whitespace
+    let stripped_bytes: Vec<u8> = Vec.new()
+    for li in 0..lines.len() {
+        if li > 0 {
+            stripped_bytes.push(10)
+        }
+        let ln = lines[li]
+        let ws: u64 = 0
+        while ws < ln.len() && (ln.byte(ws) == 32 || ln.byte(ws) == 9 || ln.byte(ws) == 12) {
+            ws = ws + 1
+        }
+        if ws == ln.len() {
+            continue
+        }
+        let start = if min_indent < ln.len() { min_indent } else { ln.len() }
+        let end = ln.len()
+        while end > start && (ln.byte(end - 1) == 32 || ln.byte(end - 1) == 9 || ln.byte(end - 1) == 12) {
+            end = end - 1
+        }
+        for ci in start..end {
+            stripped_bytes.push(ln.byte(ci))
+        }
+    }
+    let stripped = std.text.from_utf8_lossy(stripped_bytes)
+
+    // Step 3: Interpret escape sequences (including \<newline> line continuation and \s)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < stripped.len() {
+        let b = stripped.byte(i)
+        if b == 92 && i + 1 < stripped.len() {
+            let n = stripped.byte(i + 1)
+            if n == 10 {
+                // Line continuation: drop \ and \n
+            } else if n == 115 { out.push(32) } // \s -> space
+            else if n == 110 { out.push(10) }
+            else if n == 114 { out.push(13) }
+            else if n == 116 { out.push(9) }
+            else if n == 34 { out.push(34) }
+            else if n == 39 { out.push(39) }
+            else if n == 92 { out.push(92) }
+            else if n == 98 { out.push(8) }
+            else if n == 102 { out.push(12) }
+            else { out.push(n) }
+            i = i + 2
+        } else {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 fn unquote_string(s: str) -> str {
+    if s.len() >= 6 && s[0..3] == "\"\"\"" && s[s.len() - 3..s.len()] == "\"\"\"" {
+        return unquote_text_block(s)
+    }
     if s.len() >= 2 && s.byte(0) == 34 && s.byte(s.len() - 1) == 34 {
         let inner = s[1..s.len() - 1].clone()
         let out: Vec<u8> = Vec.new()
@@ -457,8 +588,10 @@ struct CodeEmitter {
     lines: Vec<LineEntry>,
     exceptions: Vec<ExEntry>,
     frames: Vec<StackFrame>,
-    loop_breaks: Vec<Vec<u64>>,
-    loop_continues: Vec<Vec<u64>>,
+    loop_breaks: Vec<(str, Vec<u64>)>,
+    loop_continues: Vec<(str, Vec<u64>)>,
+    pending_label: str,
+    sync_locks: Vec<(u16, str)>,
     this_internal: str,
     super_internal: str,
     enclosing_internal: str,
@@ -471,6 +604,59 @@ struct CodeEmitter {
     methods: Vec<MethodDecl>,
     all_types: Vec<TypeEntry>,
     ret_desc: str,
+}
+
+fn resolve_internal_name_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+    // Check explicit/builtin/qualified resolution first
+    let base = resolve_internal_name(ty, pkg, imports)
+    // If already matched a builtin, qualified name, or explicit import, or exists in all_types:
+    for i in 0..all_types.len() {
+        if all_types[i].internal_name == base {
+            return base
+        }
+    }
+    // Check wildcard imports `pkg.*` against all_types
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        if imp.len() > 2 && imp[imp.len() - 2..imp.len()] == ".*" {
+            let pfx = replace_dots_with_slashes(imp[0..imp.len() - 2].clone())
+            let cand = "${pfx}/${ty}"
+            for ti in 0..all_types.len() {
+                if all_types[ti].internal_name == cand {
+                    return cand
+                }
+            }
+        }
+    }
+    base
+}
+
+fn type_to_desc_in(ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+    if ty.len() >= 2 && ty[ty.len() - 2..ty.len()] == "[]" {
+        let elem = type_to_desc_in(ty[0..ty.len() - 2].clone(), pkg, imports, all_types)
+        return "[${elem}"
+    }
+    if ty == "void" { return "V" }
+    if ty == "boolean" { return "Z" }
+    if ty == "byte" { return "B" }
+    if ty == "char" { return "C" }
+    if ty == "short" { return "S" }
+    if ty == "int" { return "I" }
+    if ty == "long" { return "J" }
+    if ty == "float" { return "F" }
+    if ty == "double" { return "D" }
+    let internal = resolve_internal_name_in(ty, pkg, imports, all_types)
+    "L${internal};"
+}
+
+fn method_desc_in(params: Vec<ParamDecl>, ret_ty: str, pkg: str, imports: Vec<str>, all_types: Vec<TypeEntry>) -> str {
+    let out = "("
+    for i in 0..params.len() {
+        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types)
+        out = "${out}${d}"
+    }
+    let r = type_to_desc_in(ret_ty, pkg, imports, all_types)
+    "${out})${r}"
 }
 
 fn CodeEmitter.new(
@@ -493,7 +679,7 @@ fn CodeEmitter.new(
         next_slot = 1
     }
     for i in 0..params.len() {
-        let d = type_to_desc(params[i].ty, pkg, imports)
+        let d = type_to_desc_in(params[i].ty, pkg, imports, all_types)
         locals.push(LocalSlot { name: params[i].name.clone(), slot: next_slot, desc: d.clone() })
         next_slot = next_slot + (if is_wide_desc(d) { 2 } else { 1 })
     }
@@ -509,6 +695,8 @@ fn CodeEmitter.new(
         frames: Vec.new(),
         loop_breaks: Vec.new(),
         loop_continues: Vec.new(),
+        pending_label: "",
+        sync_locks: Vec.new(),
         this_internal: this_internal.clone(),
         super_internal: super_internal.clone(),
         enclosing_internal: enclosing_internal.clone(),
@@ -526,6 +714,22 @@ fn CodeEmitter.new(
 
 fn CodeEmitter.pc(ce: CodeEmitter) -> u16 {
     ce.code.len().to_u16()
+}
+
+fn CodeEmitter.has_frame_at(ce: CodeEmitter, pc: u16) -> bool {
+    for i in 0..ce.frames.len() {
+        if ce.frames[i].pc == pc {
+            return true
+        }
+    }
+    false
+}
+
+fn CodeEmitter.last_op_is_terminal(ce: CodeEmitter) -> bool {
+    if ce.code.len() == 0 { return false }
+    if ce.has_frame_at(ce.pc()) { return false }
+    let op = ce.code[ce.code.len() - 1]
+    op == 172 || op == 173 || op == 174 || op == 175 || op == 176 || op == 177 || op == 191
 }
 
 fn CodeEmitter.bump_stack(mut ce: CodeEmitter, delta: i32) {
@@ -696,13 +900,21 @@ fn CodeEmitter.find_type_entry(ce: CodeEmitter, internal_name: str) -> (bool, u6
     (false, 0)
 }
 
+fn CodeEmitter.resolve_type(ce: CodeEmitter, ty: str) -> str {
+    resolve_internal_name_in(ty, ce.pkg, ce.imports, ce.all_types)
+}
+
+fn CodeEmitter.type_desc(ce: CodeEmitter, ty: str) -> str {
+    type_to_desc_in(ty, ce.pkg, ce.imports, ce.all_types)
+}
+
 fn CodeEmitter.is_known_type_name(ce: CodeEmitter, name: str) -> bool {
     if name == "System" || name == "Integer" || name == "Long" || name == "Double" ||
        name == "Float" || name == "Boolean" || name == "Math" || name == "String" ||
        name == "Objects" || name == "Character" {
         return true
     }
-    let internal = resolve_internal_name(name, ce.pkg, ce.imports)
+    let internal = ce.resolve_type(name)
     let (found, _) = ce.find_type_entry(internal)
     found
 }
@@ -718,14 +930,14 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
         let te = ce.all_types[tidx]
         for i in 0..te.td.fields.len() {
             if te.td.fields[i].name == name {
-                let d = type_to_desc(te.td.fields[i].ty, te.pkg, te.imports)
+                let d = type_to_desc_in(te.td.fields[i].ty, te.pkg, te.imports, ce.all_types)
                 let is_st = (te.td.fields[i].modifiers & ACC_STATIC) != 0
                 return (true, d, is_st)
             }
         }
         for i in 0..te.td.record_components.len() {
             if te.td.record_components[i].name == name {
-                let d = type_to_desc(te.td.record_components[i].ty, te.pkg, te.imports)
+                let d = type_to_desc_in(te.td.record_components[i].ty, te.pkg, te.imports, ce.all_types)
                 return (true, d, false)
             }
         }
@@ -737,7 +949,7 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
         if te.td.super_name == "" || te.td.super_name == "java.lang.Object" {
             break
         }
-        cur = resolve_internal_name(te.td.super_name, te.pkg, te.imports)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
         depth = depth + 1
     }
     (false, "", false)
@@ -746,7 +958,7 @@ fn CodeEmitter.find_field_in(ce: CodeEmitter, owner_internal: str, name: str) ->
 fn CodeEmitter.find_field(ce: CodeEmitter, name: str) -> (bool, str, bool) {
     for i in 0..ce.fields.len() {
         if ce.fields[i].name == name {
-            let d = type_to_desc(ce.fields[i].ty, ce.pkg, ce.imports)
+            let d = ce.type_desc(ce.fields[i].ty)
             let is_st = (ce.fields[i].modifiers & ACC_STATIC) != 0
             return (true, d, is_st)
         }
@@ -770,16 +982,46 @@ fn params_match_descs(params: Vec<ParamDecl>, arg_descs: Vec<str>, pkg: str, imp
 fn lookup_builtin_method(owner: str, name: str, arg_descs: Vec<str>) -> (bool, str, str, bool) {
     if owner == "java/lang/String" {
         if name == "length" && arg_descs.len() == 0 { return (true, "()I", "I", false) }
+        if name == "isEmpty" && arg_descs.len() == 0 { return (true, "()Z", "Z", false) }
         if name == "toUpperCase" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
         if name == "toLowerCase" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
+        if name == "trim" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
+        if name == "strip" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
         if name == "equals" && arg_descs.len() == 1 { return (true, "(Ljava/lang/Object;)Z", "Z", false) }
         if name == "compareTo" && arg_descs.len() == 1 { return (true, "(Ljava/lang/String;)I", "I", false) }
         if name == "charAt" && arg_descs.len() == 1 { return (true, "(I)C", "C", false) }
+        if name == "startsWith" && arg_descs.len() == 1 { return (true, "(Ljava/lang/String;)Z", "Z", false) }
+        if name == "endsWith" && arg_descs.len() == 1 { return (true, "(Ljava/lang/String;)Z", "Z", false) }
+        if name == "contains" && arg_descs.len() == 1 { return (true, "(Ljava/lang/CharSequence;)Z", "Z", false) }
+        if name == "indexOf" && arg_descs.len() == 1 { return (true, "(Ljava/lang/String;)I", "I", false) }
+        if name == "substring" && arg_descs.len() == 1 { return (true, "(I)Ljava/lang/String;", "Ljava/lang/String;", false) }
+        if name == "substring" && arg_descs.len() == 2 { return (true, "(II)Ljava/lang/String;", "Ljava/lang/String;", false) }
+        if name == "replace" && arg_descs.len() == 2 { return (true, "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;", "Ljava/lang/String;", false) }
         if name == "valueOf" && arg_descs.len() == 1 {
             let ad = arg_descs[0]
             let p = if is_ref_desc(ad) { "Ljava/lang/Object;" } else { ad }
             return (true, "(${p})Ljava/lang/String;", "Ljava/lang/String;", true)
         }
+    }
+    if owner == "java/lang/Math" {
+        if (name == "max" || name == "min") && arg_descs.len() == 2 {
+            if arg_descs[0] == "J" { return (true, "(JJ)J", "J", true) }
+            if arg_descs[0] == "D" { return (true, "(DD)D", "D", true) }
+            return (true, "(II)I", "I", true)
+        }
+        if name == "abs" && arg_descs.len() == 1 {
+            if arg_descs[0] == "J" { return (true, "(J)J", "J", true) }
+            if arg_descs[0] == "D" { return (true, "(D)D", "D", true) }
+            return (true, "(I)I", "I", true)
+        }
+    }
+    if owner == "java/util/Objects" {
+        if name == "equals" && arg_descs.len() == 2 { return (true, "(Ljava/lang/Object;Ljava/lang/Object;)Z", "Z", true) }
+        if name == "toString" && arg_descs.len() == 1 { return (true, "(Ljava/lang/Object;)Ljava/lang/String;", "Ljava/lang/String;", true) }
+        if name == "requireNonNull" && arg_descs.len() == 1 { return (true, "(Ljava/lang/Object;)Ljava/lang/Object;", "Ljava/lang/Object;", true) }
+    }
+    if owner == "java/lang/AutoCloseable" {
+        if name == "close" && arg_descs.len() == 0 { return (true, "()V", "V", false) }
     }
     if owner == "java/lang/StringBuilder" {
         if name == "length" && arg_descs.len() == 0 { return (true, "()I", "I", false) }
@@ -797,9 +1039,10 @@ fn lookup_builtin_method(owner: str, name: str, arg_descs: Vec<str>) -> (bool, s
         if name == "equals" && arg_descs.len() == 1 { return (true, "(Ljava/lang/Object;)Z", "Z", false) }
         if name == "hashCode" && arg_descs.len() == 0 { return (true, "()I", "I", false) }
     }
-    if owner == "java/lang/Throwable" || owner == "java/lang/Exception" ||
-       owner == "java/lang/RuntimeException" || owner == "java/lang/IllegalArgumentException" {
+    if owner == "java/lang/Throwable" || owner.ends_with("Exception") || owner.ends_with("Error") {
         if name == "getMessage" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
+        if name == "getSuppressed" && arg_descs.len() == 0 { return (true, "()[Ljava/lang/Throwable;", "[Ljava/lang/Throwable;", false) }
+        if name == "addSuppressed" && arg_descs.len() == 1 { return (true, "(Ljava/lang/Throwable;)V", "V", false) }
     }
     if owner == "java/lang/Enum" {
         if name == "name" && arg_descs.len() == 0 { return (true, "()Ljava/lang/String;", "Ljava/lang/String;", false) }
@@ -828,6 +1071,7 @@ fn lookup_builtin_method(owner: str, name: str, arg_descs: Vec<str>) -> (bool, s
 fn CodeEmitter.is_interface_type(ce: CodeEmitter, owner_internal: str) -> bool {
     if owner_internal == "java/lang/Runnable" ||
        owner_internal == "java/lang/Comparable" ||
+       owner_internal == "java/lang/AutoCloseable" ||
        owner_internal == "java/util/function/IntBinaryOperator" ||
        owner_internal == "java/util/function/Function" {
         return true
@@ -855,19 +1099,28 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         // Exact param descriptor match first
         for i in 0..te.td.methods.len() {
             let m = te.td.methods[i]
-            if m.name == name && params_match_descs(m.params, arg_descs, te.pkg, te.imports) {
-                let d = method_desc(m.params, m.return_ty, te.pkg, te.imports)
-                let rd = type_to_desc(m.return_ty, te.pkg, te.imports)
-                let is_st = (m.modifiers & ACC_STATIC) != 0
-                return (true, d, rd, is_st)
+            if m.name == name && m.params.len() == arg_descs.len() {
+                let all_match = true
+                for pi in 0..m.params.len() {
+                    if type_to_desc_in(m.params[pi].ty, te.pkg, te.imports, ce.all_types) != arg_descs[pi] {
+                        all_match = false
+                        break
+                    }
+                }
+                if all_match {
+                    let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
+                    let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
+                    let is_st = (m.modifiers & ACC_STATIC) != 0
+                    return (true, d, rd, is_st)
+                }
             }
         }
         // Arity match fallback (handles subclass arguments like Dog passed to Animal or Object)
         for i in 0..te.td.methods.len() {
             let m = te.td.methods[i]
             if m.name == name && m.params.len() == arg_descs.len() {
-                let d = method_desc(m.params, m.return_ty, te.pkg, te.imports)
-                let rd = type_to_desc(m.return_ty, te.pkg, te.imports)
+                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
+                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
                 let is_st = (m.modifiers & ACC_STATIC) != 0
                 return (true, d, rd, is_st)
             }
@@ -877,7 +1130,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
             for i in 0..te.td.record_components.len() {
                 let rc = te.td.record_components[i]
                 if rc.name == name {
-                    let rd = type_to_desc(rc.ty, te.pkg, te.imports)
+                    let rd = type_to_desc_in(rc.ty, te.pkg, te.imports, ce.all_types)
                     return (true, "()${rd}", rd, false)
                 }
             }
@@ -896,7 +1149,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         }
         // Check implemented interfaces for default/abstract methods
         for ii in 0..te.td.interfaces.len() {
-            let iface_int = resolve_internal_name(te.td.interfaces[ii], te.pkg, te.imports)
+            let iface_int = resolve_internal_name_in(te.td.interfaces[ii], te.pkg, te.imports, ce.all_types)
             let (ifound, im, ir, ist) = ce.find_method_in(iface_int, name, arg_descs)
             if ifound {
                 return (true, im, ir, ist)
@@ -905,7 +1158,7 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         if te.td.super_name == "" {
             break
         }
-        cur = resolve_internal_name(te.td.super_name, te.pkg, te.imports)
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
         depth = depth + 1
     }
     // Check Object methods as final fallback
@@ -914,6 +1167,247 @@ fn CodeEmitter.find_method_in(ce: CodeEmitter, owner_internal: str, name: str, a
         return (true, om, or_d, os)
     }
     (false, "()V", "V", false)
+}
+
+fn CodeEmitter.find_varargs_method_in(
+    ce: CodeEmitter,
+    owner_internal: str,
+    name: str,
+    arg_count: u64,
+) -> (bool, str, str, bool, u64, str) {
+    let cur = owner_internal.clone()
+    let depth: u32 = 0
+    while depth < 16 {
+        let (found_t, tidx) = ce.find_type_entry(cur)
+        if !found_t {
+            break
+        }
+        let te = ce.all_types[tidx]
+        // If there is an exact non-varargs match for arg_count, prefer it
+        for i in 0..te.td.methods.len() {
+            let m = te.td.methods[i]
+            if m.name == name && (m.modifiers & ACC_VARARGS) == 0 && m.params.len() == arg_count {
+                return (false, "()V", "V", false, 0, "")
+            }
+        }
+        for i in 0..te.td.methods.len() {
+            let m = te.td.methods[i]
+            if m.name == name && (m.modifiers & ACC_VARARGS) != 0 && m.params.len() >= 1 && arg_count >= m.params.len() - 1 {
+                let d = method_desc_in(m.params, m.return_ty, te.pkg, te.imports, ce.all_types)
+                let rd = type_to_desc_in(m.return_ty, te.pkg, te.imports, ce.all_types)
+                let is_st = (m.modifiers & ACC_STATIC) != 0
+                let fixed = m.params.len() - 1
+                let arr_desc = type_to_desc_in(m.params[fixed].ty, te.pkg, te.imports, ce.all_types)
+                let elem_desc = if arr_desc.len() > 1 && arr_desc.byte(0) == 91 {
+                    arr_desc[1..arr_desc.len()].clone()
+                } else {
+                    "Ljava/lang/Object;"
+                }
+                return (true, d, rd, is_st, fixed, elem_desc)
+            }
+        }
+        if te.td.super_name == "" {
+            break
+        }
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        depth = depth + 1
+    }
+    (false, "()V", "V", false, 0, "")
+}
+
+fn CodeEmitter.expr_is_matching_array(ce: CodeEmitter, e: Expr, arr_desc: str) -> bool {
+    match e {
+        Expr.Ident(n) => {
+            let (fl, _, ld) = ce.find_local(n)
+            if fl { return ld == arr_desc }
+            let (ff, fd, _) = ce.find_field(n)
+            if ff { return fd == arr_desc }
+            false
+        },
+        Expr.NewArray(ty, _) => {
+            "[${ce.type_desc(ty)}" == arr_desc
+        },
+        Expr.ArrayInit(full_ty, _) => {
+            ce.type_desc(full_ty) == arr_desc
+        },
+        _ => false,
+    }
+}
+
+fn CodeEmitter.emit_varargs_pack(
+    mut ce: CodeEmitter,
+    mut cp: ConstPool,
+    args: Vec<Expr>,
+    fixed_count: u64,
+    elem_desc: str,
+) {
+    let arr_desc = "[${elem_desc}"
+    if args.len() == fixed_count + 1 && ce.expr_is_matching_array(args[fixed_count], arr_desc) {
+        let _ = ce.emit_expr(mut cp, args[fixed_count])
+        return
+    }
+    let var_count = args.len() - fixed_count
+    ce.emit_int_const(mut cp, var_count.to_i32())
+    if elem_desc == "I" {
+        ce.op_u1(188, 10, 0) // newarray T_INT
+    } else if elem_desc == "J" {
+        ce.op_u1(188, 11, 0) // newarray T_LONG
+    } else if elem_desc == "D" {
+        ce.op_u1(188, 7, 0) // newarray T_DOUBLE
+    } else if elem_desc == "Z" {
+        ce.op_u1(188, 4, 0) // newarray T_BOOLEAN
+    } else {
+        let cls_name = if elem_desc.len() > 2 && elem_desc.byte(0) == 76 && elem_desc.byte(elem_desc.len() - 1) == 59 {
+            elem_desc[1..elem_desc.len() - 1].clone()
+        } else {
+            elem_desc.clone()
+        }
+        let cls_idx = cp.add_class(cls_name)
+        ce.op_u2(189, cls_idx, 0) // anewarray
+    }
+    ce.push_st(arr_desc)
+    for vi in 0..var_count {
+        ce.op(89, 1) // dup
+        ce.push_st(arr_desc)
+        ce.emit_int_const(mut cp, vi.to_i32())
+        ce.push_st("I")
+        let ad = ce.emit_expr(mut cp, args[fixed_count + vi])
+        let _ = ce.maybe_box(mut cp, ad, elem_desc)
+        ce.pop_st()
+        ce.pop_st()
+        if elem_desc == "I" { ce.op(79, -3) }
+        else if elem_desc == "J" { ce.op(80, -4) }
+        else if elem_desc == "D" { ce.op(82, -4) }
+        else if elem_desc == "Z" { ce.op(84, -3) }
+        else { ce.op(83, -3) } // aastore
+    }
+    ce.pop_st()
+}
+
+fn CodeEmitter.find_static_import_method(
+    ce: CodeEmitter,
+    name: str,
+    arg_descs: Vec<str>,
+) -> (bool, str, str, str) {
+    for i in 0..ce.imports.len() {
+        let imp = ce.imports[i]
+        let suffix = ".${name}"
+        if imp.len() > suffix.len() && imp[imp.len() - suffix.len()..imp.len()] == suffix {
+            let owner_dotted = imp[0..imp.len() - suffix.len()].clone()
+            let owner_int = ce.resolve_type(owner_dotted)
+            let (mf, mdesc, rdesc, is_st) = ce.find_method_in(owner_int, name, arg_descs)
+            if mf && is_st {
+                return (true, owner_int, mdesc, rdesc)
+            }
+        } else if imp.len() > 2 && imp[imp.len() - 2..imp.len()] == ".*" {
+            let owner_dotted = imp[0..imp.len() - 2].clone()
+            let owner_int = ce.resolve_type(owner_dotted)
+            let (mf, mdesc, rdesc, is_st) = ce.find_method_in(owner_int, name, arg_descs)
+            if mf && is_st {
+                return (true, owner_int, mdesc, rdesc)
+            }
+        }
+    }
+    (false, "", "()V", "V")
+}
+
+fn CodeEmitter.find_static_import_field(ce: CodeEmitter, name: str) -> (bool, str, str) {
+    for i in 0..ce.imports.len() {
+        let imp = ce.imports[i]
+        let suffix = ".${name}"
+        let owner_dotted = ""
+        if imp.len() > suffix.len() && imp[imp.len() - suffix.len()..imp.len()] == suffix {
+            owner_dotted = imp[0..imp.len() - suffix.len()].clone()
+        } else if imp.len() > 2 && imp[imp.len() - 2..imp.len()] == ".*" {
+            owner_dotted = imp[0..imp.len() - 2].clone()
+        }
+        if owner_dotted != "" {
+            let owner_int = ce.resolve_type(owner_dotted)
+            if owner_int == "java/lang/Math" && (name == "PI" || name == "E") {
+                return (true, "java/lang/Math", "D")
+            }
+            let (ff, fdesc, is_st) = ce.find_field_in(owner_int, name)
+            if ff && is_st {
+                return (true, owner_int, fdesc)
+            }
+        }
+    }
+    (false, "", "")
+}
+
+fn is_null_expr(e: Expr) -> bool {
+    match e {
+        Expr.NullLit => true,
+        _ => false,
+    }
+}
+
+fn CodeEmitter.superclass_chain(ce: CodeEmitter, internal_name: str) -> Vec<str> {
+    let chain: Vec<str> = Vec.new()
+    let cur = internal_name.clone()
+    let depth: u32 = 0
+    while depth < 16 {
+        chain.push(cur.clone())
+        if cur == "java/lang/Object" {
+            break
+        }
+        let (ft, tidx) = ce.find_type_entry(cur)
+        if !ft {
+            chain.push("java/lang/Object")
+            break
+        }
+        let te = ce.all_types[tidx]
+        if te.td.super_name == "" {
+            chain.push("java/lang/Object")
+            break
+        }
+        cur = resolve_internal_name_in(te.td.super_name, te.pkg, te.imports, ce.all_types)
+        depth = depth + 1
+    }
+    chain
+}
+
+fn CodeEmitter.merge_descs(ce: CodeEmitter, d1: str, d2: str) -> str {
+    if d1 == d2 {
+        return d1.clone()
+    }
+    if !is_ref_desc(d1) || !is_ref_desc(d2) {
+        if d1 == "D" || d2 == "D" { return "D" }
+        if d1 == "J" || d2 == "J" { return "J" }
+        return d1.clone()
+    }
+    if d1.byte(0) == 76 && d2.byte(0) == 76 {
+        let c1 = d1[1..d1.len() - 1].clone()
+        let c2 = d2[1..d2.len() - 1].clone()
+        let ch1 = ce.superclass_chain(c1)
+        let ch2 = ce.superclass_chain(c2)
+        for i in 0..ch1.len() {
+            for j in 0..ch2.len() {
+                if ch1[i] == ch2[j] {
+                    if ch1[i] != "java/lang/Object" {
+                        return "L${ch1[i]};"
+                    }
+                }
+            }
+        }
+        // Check shared directly-implemented interface
+        let (f1, i1) = ce.find_type_entry(c1)
+        let (f2, i2) = ce.find_type_entry(c2)
+        if f1 && f2 {
+            let te1 = ce.all_types[i1]
+            let te2 = ce.all_types[i2]
+            for a in 0..te1.td.interfaces.len() {
+                let if1 = resolve_internal_name_in(te1.td.interfaces[a], te1.pkg, te1.imports, ce.all_types)
+                for b in 0..te2.td.interfaces.len() {
+                    let if2 = resolve_internal_name_in(te2.td.interfaces[b], te2.pkg, te2.imports, ce.all_types)
+                    if if1 == if2 {
+                        return "L${if1};"
+                    }
+                }
+            }
+        }
+    }
+    "Ljava/lang/Object;"
 }
 
 fn CodeEmitter.find_ctor_params(ce: CodeEmitter, owner_internal: str, arity: u64) -> (bool, Vec<str>) {
@@ -1173,6 +1667,7 @@ fn CodeEmitter.build_synthetic_class(
         type_params: Vec.new(),
         super_name: super_n,
         interfaces: ifaces,
+        permits: Vec.new(),
         record_components: Vec.new(),
         enum_constants: Vec.new(),
         enum_const_args: Vec.new(),
@@ -1288,6 +1783,12 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                     return efdesc
                 }
             }
+            let (sif, si_owner, si_desc) = ce.find_static_import_field(name)
+            if sif {
+                let fref = cp.add_fieldref(si_owner, name, si_desc)
+                ce.op_u2(178, fref, if is_wide_desc(si_desc) { 2 } else { 1 }) // getstatic
+                return si_desc
+            }
             // Fallback: push 0
             ce.op(3, 1)
             "I"
@@ -1321,7 +1822,12 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                         let (fl, _, _) = ce.find_local(rn)
                         let (ff, _, _) = ce.find_field(rn)
                         if !fl && !ff && ce.is_known_type_name(rn) {
-                            let owner = resolve_internal_name(rn, ce.pkg, ce.imports)
+                            let owner = ce.resolve_type(rn)
+                            if owner == "java/lang/Math" && (member == "PI" || member == "E") {
+                                let fref = cp.add_fieldref("java/lang/Math", member, "D")
+                                ce.op_u2(178, fref, 2)
+                                return "D"
+                            }
                             let (sf, fdesc, _) = ce.find_field_in(owner, member)
                             let desc = if sf { fdesc } else { "I" }
                             let fref = cp.add_fieldref(owner, member, desc)
@@ -1577,14 +2083,27 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
         },
         Expr.Ternary(parts) => {
             if parts.len() == 3 {
+                let saved_cond = ce.locals.len()
                 let _ = ce.emit_expr(mut cp, parts[0])
                 let j_else = ce.emit_branch_placeholder(153, -1) // ifeq
+                let saved_then = ce.locals.len()
                 let td = ce.emit_expr(mut cp, parts[1])
+                ce.truncate_locals(saved_then)
                 let j_end = ce.emit_branch_placeholder(167, 0)
                 ce.patch_branch(j_else, ce.pc())
-                let _ = ce.emit_expr(mut cp, parts[2])
-                ce.patch_branch_with_stack(j_end, ce.pc(), td)
-                return td
+                let saved_else = ce.locals.len()
+                let ed = ce.emit_expr(mut cp, parts[2])
+                ce.truncate_locals(saved_else)
+                let merged = if is_null_expr(parts[1]) {
+                    ed.clone()
+                } else if is_null_expr(parts[2]) {
+                    td.clone()
+                } else {
+                    ce.merge_descs(td, ed)
+                }
+                ce.truncate_locals(saved_cond)
+                ce.patch_branch_with_stack(j_end, ce.pc(), merged)
+                return merged
             }
             "I"
         },
@@ -1699,7 +2218,7 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
             "I"
         },
         Expr.NewObj(ty, args) => {
-            let internal = resolve_internal_name(ty, ce.pkg, ce.imports)
+            let internal = ce.resolve_type(ty)
             let cls_idx = cp.add_class(internal)
             let new_pc = ce.pc()
             ce.op_u2(187, cls_idx, 1) // new
@@ -1921,6 +2440,33 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 return "V"
             }
             if recv.len() == 0 {
+                // Check varargs method on this class first
+                let (va_found, va_mdesc, va_rdesc, va_is_st, va_fixed, va_elem) = ce.find_varargs_method_in(ce.this_internal, name, args.len())
+                if va_found {
+                    if !va_is_st {
+                        ce.op(42, 1) // aload_0
+                        ce.push_st("L${ce.this_internal};")
+                    }
+                    let va_params = parse_method_param_descs(va_mdesc)
+                    for i in 0..va_fixed {
+                        let ad = ce.emit_expr(mut cp, args[i])
+                        let final_ad = if i < va_params.len() { ce.maybe_box(mut cp, ad, va_params[i]) } else { ad }
+                        ce.push_st(final_ad)
+                    }
+                    ce.emit_varargs_pack(mut cp, args, va_fixed, va_elem)
+                    for _ in 0..va_fixed { ce.pop_st() }
+                    if !va_is_st { ce.pop_st() }
+                    let jvm_argc = (va_fixed + 1).to_i32()
+                    let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
+                    if va_is_st {
+                        let mref = cp.add_methodref(ce.this_internal, name, va_mdesc)
+                        ce.op_u2(184, mref, ret_delta - jvm_argc)
+                    } else {
+                        let mref = cp.add_methodref(ce.this_internal, name, va_mdesc)
+                        ce.op_u2(182, mref, ret_delta - jvm_argc - 1)
+                    }
+                    return va_rdesc
+                }
                 // First peek if method is static by name & arity.
                 let dummy_descs: Vec<str> = Vec.new()
                 for _ in 0..args.len() { dummy_descs.push("I") }
@@ -1970,6 +2516,18 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                         ce.op_u2(182, mref, ret_delta - args.len().to_i32() - 1)
                     }
                     return rdesc
+                }
+                // Try static import method (e.g. `import static java.lang.Math.max;`)
+                let (sif, si_owner, si_mdesc, si_rdesc) = ce.find_static_import_method(name, arg_descs)
+                if sif {
+                    let ret_delta: i32 = if si_rdesc == "V" { 0 } else if is_wide_desc(si_rdesc) { 2 } else { 1 }
+                    let mref = if ce.is_interface_type(si_owner) {
+                        cp.add_interface_methodref(si_owner, name, si_mdesc)
+                    } else {
+                        cp.add_methodref(si_owner, name, si_mdesc)
+                    }
+                    ce.op_u2(184, mref, ret_delta - args.len().to_i32())
+                    return si_rdesc
                 }
                 return "V"
             } else {
@@ -2024,7 +2582,28 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                         let (ff, _, _) = ce.find_field(rn)
                         if !fl && !ff && ce.is_known_type_name(rn) {
                             // Static method call: ClassName.method(args)
-                            let owner = resolve_internal_name(rn, ce.pkg, ce.imports)
+                            let owner = ce.resolve_type(rn)
+                            let (va_found, va_mdesc, va_rdesc, _, va_fixed, va_elem) = ce.find_varargs_method_in(owner, name, args.len())
+                            if va_found {
+                                let va_params = parse_method_param_descs(va_mdesc)
+                                for i in 0..va_fixed {
+                                    let ad = ce.emit_expr(mut cp, args[i])
+                                    let final_ad = if i < va_params.len() { ce.maybe_box(mut cp, ad, va_params[i]) } else { ad }
+                                    ce.push_st(final_ad)
+                                }
+                                ce.emit_varargs_pack(mut cp, args, va_fixed, va_elem)
+                                for _ in 0..va_fixed { ce.pop_st() }
+                                let jvm_argc = (va_fixed + 1).to_i32()
+                                let is_iface = ce.is_interface_type(owner)
+                                let mref = if is_iface {
+                                    cp.add_interface_methodref(owner, name, va_mdesc)
+                                } else {
+                                    cp.add_methodref(owner, name, va_mdesc)
+                                }
+                                let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
+                                ce.op_u2(184, mref, ret_delta - jvm_argc)
+                                return va_rdesc
+                            }
                             let arg_descs: Vec<str> = Vec.new()
                             for i in 0..args.len() {
                                 let ad = ce.emit_expr(mut cp, args[i])
@@ -2050,6 +2629,38 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 }
                 let rdesc = ce.emit_expr(mut cp, recv[0])
                 ce.push_st(rdesc)
+                let owner_pre = if rdesc.len() > 2 && rdesc.byte(0) == 76 {
+                    rdesc[1..rdesc.len() - 1].clone()
+                } else {
+                    ce.this_internal.clone()
+                }
+                let (va_found, va_mdesc, va_rdesc, _, va_fixed, va_elem) = ce.find_varargs_method_in(owner_pre, name, args.len())
+                if va_found {
+                    let va_params = parse_method_param_descs(va_mdesc)
+                    for i in 0..va_fixed {
+                        let ad = ce.emit_expr(mut cp, args[i])
+                        let final_ad = if i < va_params.len() { ce.maybe_box(mut cp, ad, va_params[i]) } else { ad }
+                        ce.push_st(final_ad)
+                    }
+                    ce.emit_varargs_pack(mut cp, args, va_fixed, va_elem)
+                    for _ in 0..va_fixed { ce.pop_st() }
+                    ce.pop_st()
+                    let jvm_argc = (va_fixed + 1).to_i32()
+                    let ret_delta: i32 = if va_rdesc == "V" { 0 } else if is_wide_desc(va_rdesc) { 2 } else { 1 }
+                    if ce.is_interface_type(owner_pre) {
+                        let imref = cp.add_interface_methodref(owner_pre, name, va_mdesc)
+                        let count: u8 = (1 + jvm_argc).to_u8()
+                        ce.code.push(185)
+                        put_u2(mut ce.code, imref)
+                        ce.code.push(count)
+                        ce.code.push(0)
+                        ce.bump_stack(ret_delta - jvm_argc - 1)
+                    } else {
+                        let mref = cp.add_methodref(owner_pre, name, va_mdesc)
+                        ce.op_u2(182, mref, ret_delta - jvm_argc - 1)
+                    }
+                    return va_rdesc
+                }
                 let arg_descs_str = "("
                 let arg_descs: Vec<str> = Vec.new()
                 for i in 0..args.len() {
@@ -2098,12 +2709,34 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 return final_ret
             }
         },
-        Expr.InstanceOf(parts, ty) => {
+        Expr.InstanceOf(parts, ty, binding) => {
             if parts.len() == 1 {
-                let _ = ce.emit_expr(mut cp, parts[0])
-                let internal = resolve_internal_name(ty, ce.pkg, ce.imports)
+                let internal = ce.resolve_type(ty)
                 let cls_idx = cp.add_class(internal)
+                if binding == "" {
+                    let _ = ce.emit_expr(mut cp, parts[0])
+                    ce.op_u2(193, cls_idx, 0) // instanceof
+                    return "Z"
+                }
+                // Pattern variable binding: `expr instanceof Type binding`
+                let target_desc = "L${internal};"
+                let bind_slot = ce.alloc_local(binding, target_desc)
+                ce.op(1, 1) // aconst_null
+                ce.emit_store(bind_slot, target_desc)
+                let obj_d = ce.emit_expr(mut cp, parts[0])
+                ce.push_st(obj_d)
+                ce.op(89, 1) // dup
                 ce.op_u2(193, cls_idx, 0) // instanceof
+                let j_false = ce.emit_branch_placeholder(153, -1) // ifeq -> not_match
+                ce.op_u2(192, cls_idx, 0) // checkcast
+                ce.emit_store(bind_slot, target_desc)
+                ce.op(4, 1) // iconst_1
+                let j_end = ce.emit_branch_placeholder(167, 0) // goto -> end
+                ce.patch_branch(j_false, ce.pc())
+                ce.op(87, -1) // pop obj_d
+                ce.pop_st()
+                ce.op(3, 1) // iconst_0
+                ce.patch_branch_with_stack(j_end, ce.pc(), "I")
                 return "Z"
             }
             ce.op(3, 1)
@@ -2116,9 +2749,9 @@ fn CodeEmitter.emit_expr(mut ce: CodeEmitter, mut cp: ConstPool, e: Expr) -> str
                 if ty == "int" && d == "J" { ce.op(136, -1); return "I" }
                 if ty == "double" && d == "I" { ce.op(135, 1); return "D" }
                 if ty == "int" && d == "D" { ce.op(142, -1); return "I" }
-                let target_desc = type_to_desc(ty, ce.pkg, ce.imports)
+                let target_desc = ce.type_desc(ty)
                 if is_ref_desc(target_desc) {
-                    let internal = resolve_internal_name(ty, ce.pkg, ce.imports)
+                    let internal = ce.resolve_type(ty)
                     let cls_idx = cp.add_class(internal)
                     ce.op_u2(192, cls_idx, 0) // checkcast
                 }
@@ -2286,11 +2919,11 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 ce.target_ty = ty.clone()
                 let init_d = ce.emit_expr(mut cp, init_e)
                 ce.target_ty = prev_target
-                let desc = if ty == "var" { init_d } else { type_to_desc(ty, ce.pkg, ce.imports) }
+                let desc = if ty == "var" { init_d } else { ce.type_desc(ty) }
                 let slot = ce.alloc_local(name, desc)
                 ce.emit_store(slot, desc)
             } else {
-                let desc = if ty == "var" { "I" } else { type_to_desc(ty, ce.pkg, ce.imports) }
+                let desc = if ty == "var" { "I" } else { ce.type_desc(ty) }
                 let _ = ce.alloc_local(name, desc)
             }
         },
@@ -2303,36 +2936,44 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
         },
         Stmt.If(cond, then_b, else_b, line) => {
             ce.record_line(line)
+            let saved_if = ce.locals.len()
             let _ = ce.emit_expr(mut cp, cond)
             let j_else = ce.emit_branch_placeholder(153, -1) // ifeq
             let saved_then = ce.locals.len()
             ce.emit_stmts(mut cp, then_b)
             ce.truncate_locals(saved_then)
             if else_b.len() > 0 {
-                let j_end = ce.emit_branch_placeholder(167, 0) // goto
+                let has_j_end = !ce.last_op_is_terminal()
+                let j_end: u64 = if has_j_end { ce.emit_branch_placeholder(167, 0) } else { 0 }
                 ce.patch_branch(j_else, ce.pc())
                 let saved_else = ce.locals.len()
                 ce.emit_stmts(mut cp, else_b)
                 ce.truncate_locals(saved_else)
-                ce.patch_branch(j_end, ce.pc())
+                ce.truncate_locals(saved_if)
+                if has_j_end {
+                    ce.patch_branch(j_end, ce.pc())
+                }
             } else {
+                ce.truncate_locals(saved_if)
                 ce.patch_branch(j_else, ce.pc())
             }
         },
         Stmt.While(cond, body, line) => {
             ce.record_line(line)
+            let lbl = ce.pending_label.clone()
+            ce.pending_label = ""
             let loop_pc = ce.pc()
             ce.record_frame_here()
             let _ = ce.emit_expr(mut cp, cond)
             let j_exit = ce.emit_branch_placeholder(153, -1)
-            ce.loop_breaks.push(Vec.new())
-            ce.loop_continues.push(Vec.new())
+            ce.loop_breaks.push((lbl.clone(), Vec.new()))
+            ce.loop_continues.push((lbl, Vec.new()))
             let saved_b = ce.locals.len()
             ce.emit_stmts(mut cp, body)
             ce.truncate_locals(saved_b)
-            let conts: Option<Vec<u64>> = try ce.loop_continues.pop()
-            let brks: Option<Vec<u64>> = try ce.loop_breaks.pop()
-            if conts is .Some(cs) {
+            let conts: Option<(str, Vec<u64>)> = try ce.loop_continues.pop()
+            let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
+            if conts is .Some((_, cs)) {
                 for ci in 0..cs.len() {
                     ce.patch_branch_only(cs[ci], loop_pc)
                 }
@@ -2341,7 +2982,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             ce.patch_branch_only(j_back, loop_pc)
             let exit_pc = ce.pc()
             ce.patch_branch(j_exit, exit_pc)
-            if brks is .Some(bs) {
+            if brks is .Some((_, bs)) {
                 for bi in 0..bs.len() {
                     ce.patch_branch(bs[bi], exit_pc)
                 }
@@ -2349,17 +2990,19 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
         },
         Stmt.DoWhile(body, cond, line) => {
             ce.record_line(line)
+            let lbl = ce.pending_label.clone()
+            ce.pending_label = ""
             let loop_pc = ce.pc()
             ce.record_frame_here()
-            ce.loop_breaks.push(Vec.new())
-            ce.loop_continues.push(Vec.new())
+            ce.loop_breaks.push((lbl.clone(), Vec.new()))
+            ce.loop_continues.push((lbl, Vec.new()))
             let saved_b = ce.locals.len()
             ce.emit_stmts(mut cp, body)
             ce.truncate_locals(saved_b)
-            let conts: Option<Vec<u64>> = try ce.loop_continues.pop()
-            let brks: Option<Vec<u64>> = try ce.loop_breaks.pop()
+            let conts: Option<(str, Vec<u64>)> = try ce.loop_continues.pop()
+            let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
             let cond_pc = ce.pc()
-            if conts is .Some(cs) {
+            if conts is .Some((_, cs)) {
                 for ci in 0..cs.len() {
                     ce.patch_branch(cs[ci], cond_pc)
                 }
@@ -2368,7 +3011,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             let j_back = ce.emit_branch_placeholder(154, -1) // ifne
             ce.patch_branch_only(j_back, loop_pc)
             let exit_pc = ce.pc()
-            if brks is .Some(bs) {
+            if brks is .Some((_, bs)) {
                 for bi in 0..bs.len() {
                     ce.patch_branch(bs[bi], exit_pc)
                 }
@@ -2376,6 +3019,8 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
         },
         Stmt.For(init_s, has_cond, cond_e, has_upd, upd_e, body, line) => {
             ce.record_line(line)
+            let lbl = ce.pending_label.clone()
+            ce.pending_label = ""
             let saved_for = ce.locals.len()
             ce.emit_stmts(mut cp, init_s)
             let loop_pc = ce.pc()
@@ -2385,15 +3030,15 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 let _ = ce.emit_expr(mut cp, cond_e)
                 j_exit = ce.emit_branch_placeholder(153, -1)
             }
-            ce.loop_breaks.push(Vec.new())
-            ce.loop_continues.push(Vec.new())
+            ce.loop_breaks.push((lbl.clone(), Vec.new()))
+            ce.loop_continues.push((lbl, Vec.new()))
             let saved_b = ce.locals.len()
             ce.emit_stmts(mut cp, body)
             ce.truncate_locals(saved_b)
-            let conts: Option<Vec<u64>> = try ce.loop_continues.pop()
-            let brks: Option<Vec<u64>> = try ce.loop_breaks.pop()
+            let conts: Option<(str, Vec<u64>)> = try ce.loop_continues.pop()
+            let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
             let upd_pc = ce.pc()
-            if conts is .Some(cs) {
+            if conts is .Some((_, cs)) {
                 for ci in 0..cs.len() {
                     ce.patch_branch(cs[ci], upd_pc)
                 }
@@ -2411,7 +3056,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             if has_cond {
                 ce.patch_branch(j_exit, exit_pc)
             }
-            if brks is .Some(bs) {
+            if brks is .Some((_, bs)) {
                 for bi in 0..bs.len() {
                     ce.patch_branch(bs[bi], exit_pc)
                 }
@@ -2419,6 +3064,8 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
         },
         Stmt.ForEach(vname, ty, iter_e, body, line) => {
             ce.record_line(line)
+            let lbl = ce.pending_label.clone()
+            ce.pending_label = ""
             let saved_fe = ce.locals.len()
             let arr_desc = ce.emit_expr(mut cp, iter_e)
             let arr_slot = ce.alloc_local("__fe_arr", arr_desc)
@@ -2434,22 +3081,22 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             let j_exit = ce.emit_branch_placeholder(162, -2) // if_icmpge
             ce.emit_load(arr_slot, arr_desc)
             ce.emit_load(idx_slot, "I")
-            let elem_desc = type_to_desc(ty, ce.pkg, ce.imports)
+            let elem_desc = ce.type_desc(ty)
             if arr_desc == "[I" { ce.op(46, -1) }
             else if arr_desc == "[J" { ce.op(47, 0) }
             else if arr_desc == "[D" { ce.op(49, 0) }
             else { ce.op(50, -1) }
             let var_slot = ce.alloc_local(vname, elem_desc)
             ce.emit_store(var_slot, elem_desc)
-            ce.loop_breaks.push(Vec.new())
-            ce.loop_continues.push(Vec.new())
+            ce.loop_breaks.push((lbl.clone(), Vec.new()))
+            ce.loop_continues.push((lbl, Vec.new()))
             let saved_b = ce.locals.len()
             ce.emit_stmts(mut cp, body)
             ce.truncate_locals(saved_b)
-            let conts: Option<Vec<u64>> = try ce.loop_continues.pop()
-            let brks: Option<Vec<u64>> = try ce.loop_breaks.pop()
+            let conts: Option<(str, Vec<u64>)> = try ce.loop_continues.pop()
+            let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
             let upd_pc = ce.pc()
-            if conts is .Some(cs) {
+            if conts is .Some((_, cs)) {
                 for ci in 0..cs.len() {
                     ce.patch_branch(cs[ci], upd_pc)
                 }
@@ -2462,7 +3109,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             ce.truncate_locals(saved_fe)
             let exit_pc = ce.pc()
             ce.patch_branch(j_exit, exit_pc)
-            if brks is .Some(bs) {
+            if brks is .Some((_, bs)) {
                 for bi in 0..bs.len() {
                     ce.patch_branch(bs[bi], exit_pc)
                 }
@@ -2470,11 +3117,13 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
         },
         Stmt.Switch(scrut, cases, line) => {
             ce.record_line(line)
+            let lbl = ce.pending_label.clone()
+            ce.pending_label = ""
             let saved_sw = ce.locals.len()
             let sdesc = ce.emit_expr(mut cp, scrut)
             let sw_slot = ce.alloc_local("__sw_val", sdesc)
             ce.emit_store(sw_slot, sdesc)
-            ce.loop_breaks.push(Vec.new())
+            ce.loop_breaks.push((lbl, Vec.new()))
             // Emit dispatch chain: for each case, jump to its body (or next non-empty case body for fallthrough)
             let case_jumps: Vec<(u64, u64)> = Vec.new()
             let has_default = false
@@ -2534,7 +3183,7 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 }
                 ce.patch_branch(j, body_pcs[target_ci])
             }
-            let brks: Option<Vec<u64>> = try ce.loop_breaks.pop()
+            let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
             ce.truncate_locals(saved_sw)
             let exit_pc = ce.pc()
             if has_default {
@@ -2542,35 +3191,93 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             } else {
                 ce.patch_branch(j_default, exit_pc)
             }
-            if brks is .Some(bs) {
+            if brks is .Some((_, bs)) {
                 for bi in 0..bs.len() {
                     ce.patch_branch(bs[bi], exit_pc)
                 }
             }
         },
-        Stmt.Break(line) => {
+        Stmt.Labeled(lbl, inner, line) => {
             ce.record_line(line)
-            if ce.loop_breaks.len() > 0 {
-                let j = ce.emit_branch_placeholder(167, 0)
-                let top = ce.loop_breaks.len() - 1
-                ce.loop_breaks[top].push(j)
+            if inner.len() == 1 {
+                let is_loop_or_sw = match inner[0] {
+                    Stmt.While(_, _, _) => true,
+                    Stmt.DoWhile(_, _, _) => true,
+                    Stmt.For(_, _, _, _, _, _, _) => true,
+                    Stmt.ForEach(_, _, _, _, _) => true,
+                    Stmt.Switch(_, _, _) => true,
+                    _ => false,
+                }
+                if is_loop_or_sw {
+                    ce.pending_label = lbl.clone()
+                    ce.emit_stmt(mut cp, inner[0])
+                    ce.pending_label = ""
+                } else {
+                    ce.loop_breaks.push((lbl.clone(), Vec.new()))
+                    let saved = ce.locals.len()
+                    ce.emit_stmts(mut cp, inner)
+                    ce.truncate_locals(saved)
+                    let brks: Option<(str, Vec<u64>)> = try ce.loop_breaks.pop()
+                    let exit_pc = ce.pc()
+                    if brks is .Some((_, bs)) {
+                        for bi in 0..bs.len() {
+                            ce.patch_branch(bs[bi], exit_pc)
+                        }
+                    }
+                }
             }
         },
-        Stmt.Continue(line) => {
+        Stmt.Break(lbl, line) => {
+            ce.record_line(line)
+            if ce.loop_breaks.len() > 0 {
+                let target_idx: u64 = ce.loop_breaks.len() - 1
+                if lbl != "" {
+                    for i in 0..ce.loop_breaks.len() {
+                        let idx = ce.loop_breaks.len() - 1 - i
+                        if ce.loop_breaks[idx].0 == lbl {
+                            target_idx = idx
+                            break
+                        }
+                    }
+                }
+                let j = ce.emit_branch_placeholder(167, 0)
+                ce.loop_breaks[target_idx].1.push(j)
+            }
+        },
+        Stmt.Continue(lbl, line) => {
             ce.record_line(line)
             if ce.loop_continues.len() > 0 {
+                let target_idx: u64 = ce.loop_continues.len() - 1
+                if lbl != "" {
+                    for i in 0..ce.loop_continues.len() {
+                        let idx = ce.loop_continues.len() - 1 - i
+                        if ce.loop_continues[idx].0 == lbl {
+                            target_idx = idx
+                            break
+                        }
+                    }
+                }
                 let j = ce.emit_branch_placeholder(167, 0)
-                let top = ce.loop_continues.len() - 1
-                ce.loop_continues[top].push(j)
+                ce.loop_continues[target_idx].1.push(j)
             }
         },
         Stmt.Return(has_e, e, line) => {
             ce.record_line(line)
             if !has_e || ce.ret_desc == "V" {
+                for si in 0..ce.sync_locks.len() {
+                    let idx = ce.sync_locks.len() - 1 - si
+                    ce.emit_load(ce.sync_locks[idx].0, ce.sync_locks[idx].1)
+                    ce.op(195, -1) // monitorexit
+                }
                 ce.op(177, 0) // return
             } else {
                 let actual_d = ce.emit_expr(mut cp, e)
                 let _ = ce.maybe_box(mut cp, actual_d, ce.ret_desc)
+                for si in 0..ce.sync_locks.len() {
+                    let idx = ce.sync_locks.len() - 1 - si
+                    ce.emit_load(ce.sync_locks[idx].0, ce.sync_locks[idx].1)
+                    ce.op(195, -1) // monitorexit
+                }
                 if is_ref_desc(ce.ret_desc) {
                     ce.op(176, -1) // areturn
                 } else if ce.ret_desc == "J" {
@@ -2596,30 +3303,56 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
             ce.emit_stmts(mut cp, try_body)
             ce.truncate_locals(saved_try)
             let end_pc = ce.pc()
-            let j_done = ce.emit_branch_placeholder(167, 0)
+            let has_j_done = !ce.last_op_is_terminal()
+            let j_done: u64 = if has_j_done { ce.emit_branch_placeholder(167, 0) } else { 0 }
             let catch_exits: Vec<u64> = Vec.new()
             for ci in 0..catches.len() {
                 let handler_pc = ce.pc()
-                let ex_internal = resolve_internal_name(catches[ci].ex_type, ce.pkg, ce.imports)
+                let ex_internal = ce.resolve_type(catches[ci].ex_type)
                 let catch_cls = cp.add_class(ex_internal)
-                ce.record_frame_with_extra("L${ex_internal};")
+                let frame_internal = ex_internal.clone()
+                if catches[ci].extra_types.len() > 0 {
+                    let is_err = ex_internal == "java/lang/Throwable" || ex_internal.ends_with("Error")
+                    for ei in 0..catches[ci].extra_types.len() {
+                        let extra_int = ce.resolve_type(catches[ci].extra_types[ei])
+                        if extra_int == "java/lang/Throwable" || extra_int.ends_with("Error") {
+                            is_err = true
+                        }
+                    }
+                    frame_internal = if is_err { "java/lang/Throwable" } else { "java/lang/Exception" }
+                }
+                ce.record_frame_with_extra("L${frame_internal};")
                 ce.exceptions.push(ExEntry {
                     start_pc: start_pc,
                     end_pc: end_pc,
                     handler_pc: handler_pc,
                     catch_type: catch_cls,
                 })
+                for ei in 0..catches[ci].extra_types.len() {
+                    let extra_int = ce.resolve_type(catches[ci].extra_types[ei])
+                    let extra_cls = cp.add_class(extra_int)
+                    ce.exceptions.push(ExEntry {
+                        start_pc: start_pc,
+                        end_pc: end_pc,
+                        handler_pc: handler_pc,
+                        catch_type: extra_cls,
+                    })
+                }
                 let saved_c = ce.locals.len()
-                let slot = ce.alloc_local(catches[ci].var_name, "L${ex_internal};")
+                let slot = ce.alloc_local(catches[ci].var_name, "L${frame_internal};")
                 ce.bump_stack(1)
-                ce.emit_store(slot, "L${ex_internal};")
+                ce.emit_store(slot, "L${frame_internal};")
                 ce.emit_stmts(mut cp, catches[ci].body)
                 ce.truncate_locals(saved_c)
-                let j_after = ce.emit_branch_placeholder(167, 0)
-                catch_exits.push(j_after)
+                if !ce.last_op_is_terminal() {
+                    let j_after = ce.emit_branch_placeholder(167, 0)
+                    catch_exits.push(j_after)
+                }
             }
             let after_pc = ce.pc()
-            ce.patch_branch(j_done, after_pc)
+            if has_j_done {
+                ce.patch_branch(j_done, after_pc)
+            }
             for ci in 0..catch_exits.len() {
                 ce.patch_branch(catch_exits[ci], after_pc)
             }
@@ -2629,9 +3362,212 @@ fn CodeEmitter.emit_stmt(mut ce: CodeEmitter, mut cp: ConstPool, stmt: Stmt) {
                 ce.truncate_locals(saved_f)
             }
         },
-        Stmt.Synchronized(_, b, line) => {
+        Stmt.TryWithResources(resources, try_body, catches, finally_body, line) => {
             ce.record_line(line)
+            if catches.len() > 0 || finally_body.len() > 0 {
+                // Desugar extended try-with-resources into outer Try wrapping basic TryWithResources
+                let inner_stmts: Vec<Stmt> = Vec.new()
+                inner_stmts.push(Stmt.TryWithResources(resources.clone(), try_body.clone(), Vec.new(), Vec.new(), line))
+                ce.emit_stmt(mut cp, Stmt.Try(inner_stmts, catches.clone(), finally_body.clone(), line))
+                return
+            }
+            if resources.len() == 0 {
+                ce.emit_stmts(mut cp, try_body)
+                return
+            }
+            let r0 = resources[0]
+            let inner_body: Vec<Stmt> = if resources.len() > 1 {
+                let rest: Vec<TryResource> = Vec.new()
+                for ri in 1..resources.len() {
+                    rest.push(resources[ri].clone())
+                }
+                let nested: Vec<Stmt> = Vec.new()
+                nested.push(Stmt.TryWithResources(rest, try_body.clone(), Vec.new(), Vec.new(), line))
+                nested
+            } else {
+                try_body.clone()
+            }
+            let saved_twr = ce.locals.len()
+            let init_d = ce.emit_expr(mut cp, r0.init)
+            let r_desc = if r0.ty == "" || r0.ty == "var" { init_d } else { ce.type_desc(r0.ty) }
+            let r_slot = ce.alloc_local(r0.name, r_desc)
+            ce.emit_store(r_slot, r_desc)
+            let primary_slot = ce.alloc_local("__twr_primary", "Ljava/lang/Throwable;")
+            ce.op(1, 1) // aconst_null
+            ce.emit_store(primary_slot, "Ljava/lang/Throwable;")
+
+            let r_owner = if r_desc.len() > 2 && r_desc.byte(0) == 76 {
+                r_desc[1..r_desc.len() - 1].clone()
+            } else {
+                "java/lang/AutoCloseable"
+            }
+            let r_is_iface = ce.is_interface_type(r_owner)
+
+            let try_start = ce.pc()
+            let saved_body = ce.locals.len()
+            ce.emit_stmts(mut cp, inner_body)
+            ce.truncate_locals(saved_body)
+            let try_end = ce.pc()
+
+            // Normal close path (only if try body can fall through)
+            let has_j_after_all = !ce.last_op_is_terminal()
+            let j_after_all: u64 = 0
+            if has_j_after_all {
+                ce.emit_load(r_slot, r_desc)
+                let j_norm_null = ce.emit_branch_placeholder(198, -1) // ifnull
+                ce.emit_load(r_slot, r_desc)
+                if r_is_iface {
+                    let imref = cp.add_interface_methodref(r_owner, "close", "()V")
+                    ce.code.push(185) // invokeinterface
+                    put_u2(mut ce.code, imref)
+                    ce.code.push(1)
+                    ce.code.push(0)
+                    ce.bump_stack(-1)
+                } else {
+                    let mref = cp.add_methodref(r_owner, "close", "()V")
+                    ce.op_u2(182, mref, -1)
+                }
+                ce.patch_branch(j_norm_null, ce.pc())
+                j_after_all = ce.emit_branch_placeholder(167, 0) // goto after_all
+            }
+
+            // Primary exception handler
+            let catch_pc = ce.pc()
+            let thr_cls = cp.add_class("java/lang/Throwable")
+            ce.record_frame_with_extra("Ljava/lang/Throwable;")
+            ce.exceptions.push(ExEntry {
+                start_pc: try_start,
+                end_pc: try_end,
+                handler_pc: catch_pc,
+                catch_type: thr_cls,
+            })
+            ce.bump_stack(1)
+            ce.emit_store(primary_slot, "Ljava/lang/Throwable;")
+            ce.emit_load(r_slot, r_desc)
+            let j_ex_null = ce.emit_branch_placeholder(198, -1) // ifnull -> rethrow
+            let close_start = ce.pc()
+            ce.emit_load(r_slot, r_desc)
+            if r_is_iface {
+                let imref = cp.add_interface_methodref(r_owner, "close", "()V")
+                ce.code.push(185)
+                put_u2(mut ce.code, imref)
+                ce.code.push(1)
+                ce.code.push(0)
+                ce.bump_stack(-1)
+            } else {
+                let mref = cp.add_methodref(r_owner, "close", "()V")
+                ce.op_u2(182, mref, -1)
+            }
+            let close_end = ce.pc()
+            let j_rethrow = ce.emit_branch_placeholder(167, 0) // goto rethrow
+
+            // Suppressed exception handler from close()
+            let sup_pc = ce.pc()
+            ce.record_frame_with_extra("Ljava/lang/Throwable;")
+            ce.exceptions.push(ExEntry {
+                start_pc: close_start,
+                end_pc: close_end,
+                handler_pc: sup_pc,
+                catch_type: thr_cls,
+            })
+            let saved_sup = ce.locals.len()
+            let sup_slot = ce.alloc_local("__twr_sup", "Ljava/lang/Throwable;")
+            ce.bump_stack(1)
+            ce.emit_store(sup_slot, "Ljava/lang/Throwable;")
+            ce.emit_load(primary_slot, "Ljava/lang/Throwable;")
+            ce.emit_load(sup_slot, "Ljava/lang/Throwable;")
+            let add_sup = cp.add_methodref("java/lang/Throwable", "addSuppressed", "(Ljava/lang/Throwable;)V")
+            ce.op_u2(182, add_sup, -2)
+            ce.truncate_locals(saved_sup)
+
+            let rethrow_pc = ce.pc()
+            ce.patch_branch(j_ex_null, rethrow_pc)
+            ce.patch_branch(j_rethrow, rethrow_pc)
+            ce.emit_load(primary_slot, "Ljava/lang/Throwable;")
+            ce.op(191, -1) // athrow
+
+            ce.truncate_locals(saved_twr)
+            if has_j_after_all {
+                ce.patch_branch(j_after_all, ce.pc())
+            }
+        },
+        Stmt.Synchronized(lock_e, b, line) => {
+            ce.record_line(line)
+            let saved_sync = ce.locals.len()
+            let lock_d = ce.emit_expr(mut cp, lock_e)
+            let lock_slot = ce.alloc_local("__sync_lock", lock_d)
+            ce.op(89, 1) // dup
+            ce.emit_store(lock_slot, lock_d)
+            ce.op(194, -1) // monitorenter
+            ce.sync_locks.push((lock_slot, lock_d.clone()))
+            let try_start = ce.pc()
+            let saved_b = ce.locals.len()
             ce.emit_stmts(mut cp, b)
+            ce.truncate_locals(saved_b)
+            let try_end = ce.pc()
+            let _ = try ce.sync_locks.pop()
+            let has_j_done = !ce.last_op_is_terminal()
+            let j_done: u64 = 0
+            if has_j_done {
+                ce.emit_load(lock_slot, lock_d)
+                ce.op(195, -1) // monitorexit
+                j_done = ce.emit_branch_placeholder(167, 0) // goto after
+            }
+
+            let handler_pc = ce.pc()
+            ce.record_frame_with_extra("Ljava/lang/Throwable;")
+            ce.exceptions.push(ExEntry {
+                start_pc: try_start,
+                end_pc: try_end,
+                handler_pc: handler_pc,
+                catch_type: 0,
+            })
+            let saved_ex = ce.locals.len()
+            let ex_slot = ce.alloc_local("__sync_ex", "Ljava/lang/Throwable;")
+            ce.bump_stack(1)
+            ce.emit_store(ex_slot, "Ljava/lang/Throwable;")
+            ce.emit_load(lock_slot, lock_d)
+            ce.op(195, -1) // monitorexit
+            ce.emit_load(ex_slot, "Ljava/lang/Throwable;")
+            ce.op(191, -1) // athrow
+            ce.truncate_locals(saved_ex)
+
+            ce.truncate_locals(saved_sync)
+            if has_j_done {
+                ce.patch_branch(j_done, ce.pc())
+            }
+        },
+        Stmt.Assert(cond, has_msg, msg_e, line) => {
+            ce.record_line(line)
+            let saved_assert = ce.locals.len()
+            let d = "$$"
+            let ad_ref = cp.add_fieldref(ce.this_internal, "${d}assertionsDisabled", "Z")
+            ce.op_u2(178, ad_ref, 1) // getstatic $assertionsDisabled
+            let j_disabled = ce.emit_branch_placeholder(154, -1) // ifne -> ok
+            let _ = ce.emit_expr(mut cp, cond)
+            let j_ok = ce.emit_branch_placeholder(154, -1) // ifne -> ok
+            let ae_cls = cp.add_class("java/lang/AssertionError")
+            let ae_pc = ce.pc()
+            ce.op_u2(187, ae_cls, 1) // new AssertionError
+            ce.op(89, 1) // dup
+            if has_msg {
+                ce.push_st("U${ae_pc}")
+                ce.push_st("U${ae_pc}")
+                let md = ce.emit_expr(mut cp, msg_e)
+                ce.pop_st()
+                ce.pop_st()
+                let ae_arg = if is_ref_desc(md) { "Ljava/lang/Object;" } else { md }
+                let ae_init = cp.add_methodref("java/lang/AssertionError", "<init>", "(${ae_arg})V")
+                ce.op_u2(183, ae_init, if is_wide_desc(ae_arg) { -3 } else { -2 })
+            } else {
+                let ae_init = cp.add_methodref("java/lang/AssertionError", "<init>", "()V")
+                ce.op_u2(183, ae_init, -1)
+            }
+            ce.op(191, -1) // athrow
+            ce.truncate_locals(saved_assert)
+            let ok_pc = ce.pc()
+            ce.patch_branch(j_disabled, ok_pc)
+            ce.patch_branch(j_ok, ok_pc)
         },
     }
 }
@@ -2817,12 +3753,62 @@ fn collect_type_entries(units: Vec<ParsedUnit>) -> Vec<TypeEntry> {
     out
 }
 
+fn stmts_use_assert(stmts: Vec<Stmt>) -> bool {
+    for i in 0..stmts.len() {
+        let hit = match stmts[i] {
+            Stmt.Assert(_, _, _, _) => true,
+            Stmt.Block(b) => stmts_use_assert(b),
+            Stmt.If(_, t, e, _) => stmts_use_assert(t) || stmts_use_assert(e),
+            Stmt.While(_, b, _) => stmts_use_assert(b),
+            Stmt.DoWhile(b, _, _) => stmts_use_assert(b),
+            Stmt.For(_, _, _, _, _, b, _) => stmts_use_assert(b),
+            Stmt.ForEach(_, _, _, b, _) => stmts_use_assert(b),
+            Stmt.Labeled(_, b, _) => stmts_use_assert(b),
+            Stmt.Synchronized(_, b, _) => stmts_use_assert(b),
+            Stmt.Try(tb, catches, fb, _) => {
+                let r = stmts_use_assert(tb) || stmts_use_assert(fb)
+                for ci in 0..catches.len() {
+                    if stmts_use_assert(catches[ci].body) { r = true }
+                }
+                r
+            },
+            Stmt.TryWithResources(_, tb, catches, fb, _) => {
+                let r = stmts_use_assert(tb) || stmts_use_assert(fb)
+                for ci in 0..catches.len() {
+                    if stmts_use_assert(catches[ci].body) { r = true }
+                }
+                r
+            },
+            Stmt.Switch(_, cases, _) => {
+                let r = false
+                for ci in 0..cases.len() {
+                    if stmts_use_assert(cases[ci].body) { r = true }
+                }
+                r
+            },
+            _ => false,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+fn type_uses_assert(td: TypeDecl) -> bool {
+    for ci in 0..td.constructors.len() {
+        if stmts_use_assert(td.constructors[ci].body) { return true }
+    }
+    for mi in 0..td.methods.len() {
+        if stmts_use_assert(td.methods[mi].body) { return true }
+    }
+    false
+}
+
 fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, major_version: u16, header_only: bool) -> (Vec<u8>, Vec<TypeDecl>) {
     let cp = ConstPool.new()
-    let this_internal = resolve_internal_name(td.name, unit.package_name, unit.imports)
-    let super_internal = resolve_internal_name(td.super_name, unit.package_name, unit.imports)
+    let this_internal = resolve_internal_name_in(td.name, unit.package_name, unit.imports, all_types)
+    let super_internal = resolve_internal_name_in(td.super_name, unit.package_name, unit.imports, all_types)
     let enclosing_internal = if td.enclosing_type != "" {
-        resolve_internal_name(td.enclosing_type, unit.package_name, unit.imports)
+        resolve_internal_name_in(td.enclosing_type, unit.package_name, unit.imports, all_types)
     } else {
         ""
     }
@@ -2833,7 +3819,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
 
     let iface_idxs: Vec<u16> = Vec.new()
     for i in 0..td.interfaces.len() {
-        let iname = resolve_internal_name(td.interfaces[i], unit.package_name, unit.imports)
+        let iname = resolve_internal_name_in(td.interfaces[i], unit.package_name, unit.imports, all_types)
         iface_idxs.push(cp.add_class(iname))
     }
 
@@ -2882,11 +3868,22 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
             desc_idx: tf_desc,
         })
     }
-    let has_static_init = is_enum
+    let uses_assert = !header_only && type_uses_assert(td)
+    if uses_assert {
+        let d = "$$"
+        let ad_name = cp.add_utf8("${d}assertionsDisabled")
+        let ad_desc = cp.add_utf8("Z")
+        fields_out.push(EmittedField {
+            access_flags: ACC_STATIC | ACC_FINAL | 0x1000,
+            name_idx: ad_name,
+            desc_idx: ad_desc,
+        })
+    }
+    let has_static_init = is_enum || uses_assert
     for i in 0..td.fields.len() {
         let f = td.fields[i]
         let f_name = cp.add_utf8(f.name)
-        let f_desc = cp.add_utf8(type_to_desc(f.ty, unit.package_name, unit.imports))
+        let f_desc = cp.add_utf8(type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types))
         // Allow nested/anonymous classes in the same nest to read outer private fields directly
         let f_mods = if td.nested_types.len() > 0 { f.modifiers & 0xFFFD } else { f.modifiers }
         fields_out.push(EmittedField { access_flags: f_mods, name_idx: f_name, desc_idx: f_desc })
@@ -2915,7 +3912,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
                 }
             }
         }
-        let ctor_desc_s = method_desc(ctor_params, "void", unit.package_name, unit.imports)
+        let ctor_desc_s = method_desc_in(ctor_params, "void", unit.package_name, unit.imports, all_types)
         let ctor_desc = cp.add_utf8(ctor_desc_s)
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only {
@@ -3140,7 +4137,7 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         for pi in 0..c.params.len() {
             eff_params.push(c.params[pi].clone())
         }
-        let m_desc = cp.add_utf8(method_desc(eff_params, "void", unit.package_name, unit.imports))
+        let m_desc = cp.add_utf8(method_desc_in(eff_params, "void", unit.package_name, unit.imports, all_types))
         let attrs: Vec<Vec<u8>> = Vec.new()
         if !header_only && c.has_body {
             let ce = CodeEmitter.new(
@@ -3277,10 +4274,24 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
             let vfref = cp.add_fieldref(this_internal, "__VALUES", "[L${this_internal};")
             ce.op_u2(179, vfref, -1) // putstatic $VALUES
         }
+        if uses_assert {
+            ce.op_u2(19, this_cls, 1) // ldc_w ThisClass.class
+            let das_ref = cp.add_methodref("java/lang/Class", "desiredAssertionStatus", "()Z")
+            ce.op_u2(182, das_ref, 0) // invokevirtual desiredAssertionStatus()Z
+            let j_enabled = ce.emit_branch_placeholder(154, -1) // ifne -> enabled (false)
+            ce.op(4, 1) // iconst_1 (assertionsDisabled = true)
+            let j_store = ce.emit_branch_placeholder(167, 0)
+            ce.patch_branch(j_enabled, ce.pc())
+            ce.op(3, 1) // iconst_0 (assertionsDisabled = false)
+            ce.patch_branch_with_stack(j_store, ce.pc(), "I")
+            let d = "$$"
+            let ad_ref = cp.add_fieldref(this_internal, "${d}assertionsDisabled", "Z")
+            ce.op_u2(179, ad_ref, -1) // putstatic $assertionsDisabled
+        }
         for fi in 0..td.fields.len() {
             let f = td.fields[fi]
             if (f.modifiers & ACC_STATIC) != 0 && f.has_init {
-                let fdesc = type_to_desc(f.ty, unit.package_name, unit.imports)
+                let fdesc = type_to_desc_in(f.ty, unit.package_name, unit.imports, all_types)
                 let _ = ce.emit_expr(mut cp, f.init)
                 let fref = cp.add_fieldref(this_internal, f.name, fdesc)
                 ce.op_u2(179, fref, if is_wide_desc(fdesc) { -2 } else { -1 })
@@ -3301,9 +4312,9 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
     for mi in 0..td.methods.len() {
         let m = td.methods[mi]
         let m_name = cp.add_utf8(m.name)
-        let m_desc_s = method_desc(m.params, m.return_ty, unit.package_name, unit.imports)
+        let m_desc_s = method_desc_in(m.params, m.return_ty, unit.package_name, unit.imports, all_types)
         let m_desc = cp.add_utf8(m_desc_s)
-        let rdesc = type_to_desc(m.return_ty, unit.package_name, unit.imports)
+        let rdesc = type_to_desc_in(m.return_ty, unit.package_name, unit.imports, all_types)
         let attrs: Vec<Vec<u8>> = Vec.new()
         let m_flags = m.modifiers
         if is_interface {
@@ -3373,6 +4384,25 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         }
     }
 
+    // Class attributes (e.g. PermittedSubclasses for sealed types)
+    let cls_attrs: Vec<Vec<u8>> = Vec.new()
+    if td.permits.len() > 0 {
+        let ps_name = cp.add_utf8("PermittedSubclasses")
+        let ps_idxs: Vec<u16> = Vec.new()
+        for pi in 0..td.permits.len() {
+            let pint = resolve_internal_name_in(td.permits[pi], unit.package_name, unit.imports, all_types)
+            ps_idxs.push(cp.add_class(pint))
+        }
+        let ps_attr: Vec<u8> = Vec.new()
+        put_u2(mut ps_attr, ps_name)
+        put_u4(mut ps_attr, (2 + ps_idxs.len() * 2).to_u32())
+        put_u2(mut ps_attr, ps_idxs.len().to_u16())
+        for pi in 0..ps_idxs.len() {
+            put_u2(mut ps_attr, ps_idxs[pi])
+        }
+        cls_attrs.push(ps_attr)
+    }
+
     // Serialize complete .class binary
     let out: Vec<u8> = Vec.new()
     put_u4(mut out, 0xCAFEBABE)
@@ -3411,7 +4441,10 @@ fn emit_type_class(td: TypeDecl, unit: ParsedUnit, all_types: Vec<TypeEntry>, ma
         }
     }
 
-    put_u2(mut out, 0) // class attributes_count
+    put_u2(mut out, cls_attrs.len().to_u16()) // class attributes_count
+    for ci in 0..cls_attrs.len() {
+        put_bytes(mut out, cls_attrs[ci])
+    }
     (out, collected_extras)
 }
 
