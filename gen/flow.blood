@@ -28,7 +28,7 @@ fn Gen.end_gap(mut g: Gen, i: u64) {
     g.exits[i].gaps.push(p)
 }
 
-/// `[from, to)` without the gaps.
+/// `[from, to)` without the gaps. Stretches that touch are one, and one of a single byte is left out.
 fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     let at = from
@@ -41,7 +41,14 @@ fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
         i += 2
     }
     if at < to { out.push((at, to)) }
-    out
+    let kept: Vec<(u32, u32)> = []
+    for s in out {
+        let last = kept.len()
+        if last > 0 && kept[last - 1].1 == s.0 { let from = kept[last - 1].0; kept[last - 1] = (from, s.1) } else { kept.push(s) }
+    }
+    let long: Vec<(u32, u32)> = []
+    for s in kept { if s.1 - s.0 > 1u32 { long.push(s) } }
+    long
 }
 
 /// Registers `handler` for `[from, to)` without the gaps.
@@ -64,6 +71,12 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let body = a.c.tree.node(ks[res])
     if res > 0 { g.with_resource(mut q, cx, mut a, n, 0, res) } else { g.block(mut q, cx, mut a, body) }
     let end = g.m.pc()
+    if start == end && res == 0 && g.m.is_alive() {
+        // Nothing to guard.
+        g.exits.truncate(me)
+        if last != langserve.NONE { g.block(mut q, cx, mut a, a.c.tree.node(last)) }
+        return
+    }
     let out = g.after_part(mut q, cx, mut a, me, body, last, n.b)
     let body_gaps = g.exits[me].gaps.clone()
     if start == end {
@@ -88,7 +101,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         g.m.store(slot)
         g.block(mut q, cx, mut a, block)
         g.m.end_scopes(first)
-        if i == catches && last == langserve.NONE { if g.m.is_alive() { g.line(cx, n.b - 1u32) } } else {
+        if i == catches && last == langserve.NONE { if g.m.is_alive() { g.m.unhush(); g.line(cx, n.b - 1u32) } } else {
             let done = g.after_part(mut q, cx, mut a, me, block, last, n.b)
             out = g.m.merge_chains(out, done)
         }
@@ -104,8 +117,8 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let h = g.m.entry_handler(state, v)
         let s = g.m.new_local(v)
         g.m.store(s)
-        // A store of two bytes is guarded too.
-        if s > 3u32 { stop = g.m.pc() }
+        // The store is guarded too.
+        stop = g.m.pc()
         // The stretch that reaches the handler is entered once the last block is written.
         let parts = spans(start, stop, all)
         for s in parts { if s.1 != stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }

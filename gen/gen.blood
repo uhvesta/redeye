@@ -81,6 +81,9 @@ pub struct Gen {
     rec_slots: Map<u32, u32>,
     rec_calls: Vec<u32>,
     rec_try: bool,
+    /// The components of the record being written; in its canonical constructor, the slot of each by the symbol of its field.
+    comps: Vec<Comp>,
+    parts: Map<u32, u32>,
     in_init: bool,
     in_static: bool,
     in_lambda: bool,
@@ -95,7 +98,7 @@ pub fn Gen.new() -> Gen {
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false,
+        lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
 }
@@ -268,7 +271,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         i += 1
         g.class(mut q, cx, mut a, id, major, source)
     }
-    g.map_classes(mut q, cx, a, major, source)
+    g.map_classes(mut q, cx, mut a, major, source)
     g.why.is_empty()
 }
 
@@ -429,12 +432,17 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let value: Option<langserve.JAnnoValue> = .None
     let sig = if g.c.kind == langserve.K_ENUM { "()V" } else { "" }
     g.ret = langserve.JT_VOID
+    let compact = false
+    if node is .Some(n) { compact = n.f & langserve.JF_COMPACT != 0u8 }
+    // The constructor that takes the components, not written with parameters.
+    let whole = compact || node is .None && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16
+    if whole { d = canonical(mut q, g.c.r); sig = g.canonical_sig(mut q, cx, cls); if g.comp_spreads(q) { flags |= 0x0080u16 } }
     if node is .Some(n) {
-        if n.f & langserve.JF_COMPACT != 0u8 { g.no(cx, n, "compact constructor"); return }
+        if compact { for c in g.all { let x = a.c.tree.node(c); if x.a > n.a && x.b < n.b { g.no(cx, x, "class in a compact constructor"); return } } }
         ctor = n.f & langserve.JF_CTOR != 0u8
         marks = g.marks(mut q, cx, mut a, n, n.a, if ctor { langserve.AT_CONSTRUCTOR } else { langserve.AT_METHOD })
         let r = declared(q, cx, n.t)
-        d = q.jattr_method_desc(r) ?? ""
+        if !compact { d = q.jattr_method_desc(r) ?? "" }
         if d.is_empty() { g.no(cx, n, "method type not certain"); return }
         if !ctor { name = q.w.x.name(r).clone(); g.ret = erased(mut q, q.java_sig(r)) }
         g.note_params(mut q, r)
@@ -449,13 +457,14 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
             break
         } }
-        match sig_method(mut q, cx, r, ctor && g.c.kind == langserve.K_ENUM) { .Some(s) => { sig = s }, .None => { g.no(cx, n, "signature not certain"); return } }
+        if !compact { match sig_method(mut q, cx, r, ctor && g.c.kind == langserve.K_ENUM) { .Some(s) => { sig = s }, .None => { g.no(cx, n, "signature not certain"); return } } }
         if g.c.is_anno && body is .None { value = q.jattr_default(cx, mut a, node_id) ?? { g.no(cx, n, "default value not certain"); return } }
-        g.method_types(mut q, cx, mut a, n, r, mut marks)
+        if !compact { g.method_types(mut q, cx, mut a, n, r, mut marks) }
         if body is .Some(b) { g.plain_code(mut q, cx, mut a, n, a.c.tree.node(b).a, n.b) }
         if !g.why.is_empty() { return }
         for p in ps { if a.c.tree.node(p).f & langserve.JF_VARARGS != 0u8 { flags = flags | 0x0080u16 } }
     }
+    if whole { g.comp_param_types(mut q, cx, mut a, cls, node, mut marks) }
     if major >= 61u16 { flags &= 0xF7FFu16 }
     let hidden: Vec<u16> = []
     let written = d.clone()
@@ -498,8 +507,10 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             at += redeye.classfile.v_width(g.m.local_type(at))
         }
         for l in caps { g.slots.insert(l, at); at += redeye.classfile.v_width(g.m.local_type(at)) }
+        g.parts.clear()
+        if whole { for c in g.comps { g.parts.insert(c.f.sym, at); at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
-            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if kept { g.line(cx, cls.t - 1u32) } }
+            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
@@ -510,6 +521,11 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
                 for i in 0..ss.len() {
                     g.stmt(mut q, cx, mut a, ss[i])
                     if i == 0 && how == 1u8 { g.inits(mut q, cx, mut a, ks, false); state = g.open_records() }
+                }
+                if compact {
+                    if g.m.is_alive() { if node is .Some(n) { g.line(cx, n.t) }; g.comp_inits(mut q) }
+                    // javac has these also where they cannot run.
+                    for c in g.comps.clone() { let f = g.comp_field(mut q, c.f); let _ = g.w.cp.place(f) }
                 }
                 g.close_records(mut q, cx, mut a, b, state)
             }
@@ -525,10 +541,17 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
     if hidden.len() > 0 { for p in ps { hidden.push(if a.c.tree.node(p).f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 }) }; for l in caps { hidden.push(0x1010u16) }; g.param_flags(hidden) }
+    g.parts.clear()
+    if ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16 {
+        let ns: Vec<(str, u16)> = []
+        if whole { for c in g.comps { ns.push((q.w.x.name(c.f).clone(), if compact { 0x8000u16 } else { 0u16 })) } }
+        else if d == canonical(mut q, g.c.r) { for p in ps { let pn = a.c.tree.node(p); ns.push((local_name(cx, local_at(cx, pn.t)), if pn.f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 })) } }
+        if ns.len() > 0 { g.param_names(ns) }
+    }
     put_deprecated(mut g.w.methods, mut g.w.cp, marks)
     g.method_sig(sig)
     put_marks(mut g.w.methods, mut g.w.cp, marks)
-    g.param_marks(mut q, cx, mut a, ps)
+    if whole { g.comp_param_marks(mut q, cx, mut a, cls) } else { g.param_marks(mut q, cx, mut a, ps) }
     g.w.end_method()
 }
 

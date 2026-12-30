@@ -1,0 +1,282 @@
+/// Records: what the compiler makes of their components.
+namespace redeye.gen
+
+/// A component: its field, its first token and that of its name, and its accessor; `made` when that is not written.
+struct Comp { f: langserve.Ref, a: u32, t: u32, get: langserve.Ref, made: bool }
+
+/// The components of record `r`, declared in node `n` with members `ks`.
+fn Gen.comps_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, ks: Vec<u32>) -> Vec<Comp> needs { langserve.Stop } {
+    let out: Vec<Comp> = []
+    let end = body_at(cx, n.t)
+    let at = n.t.to_u64()
+    for i in r.sym.to_u64() + 1..q.w.x.files[r.file.to_u64()].file.syms.len() {
+        let y = q.w.x.files[r.file.to_u64()].file.syms[i]
+        if y.parent != r.sym || y.kind != langserve.K_FIELD || y.flags & langserve.S_STATIC != 0u16 { continue }
+        while at < end && cx.toks[at].at != y.start { at += 1 }
+        let from = at
+        while at < end && cx.toks[at].at != y.at { at += 1 }
+        if at >= end { g.no(cx, n, "record component not found"); return [] }
+        if doc_deprecated(cx, from.to_u32()) ?? true { g.no(cx, n, "documentation of a record component") }
+        let made = true
+        for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_METHOD && c.f & langserve.JF_CTOR == 0u8 && cx.toks[c.t.to_u64()].h == y.h && params_in(a, c) == 0 { made = false } }
+        out.push(Comp { f: langserve.Ref { file: r.file, sym: i.to_u32() }, a: from.to_u32(), t: at.to_u32(), get: langserve.Ref { file: r.file, sym: i.to_u32() + 1u32 }, made })
+    }
+    out
+}
+
+/// The `(` of the components of the record named at token `t`, or the `{` of another class.
+fn parts_at(cx: langserve.Cx, t: u32) -> u64 {
+    let k = t.to_u64()
+    while !is_punct(cx.toks[k], 40u32) && !is_punct(cx.toks[k], 123u32) && cx.toks[k].kind != langserve.T_EOF { k = if is_anno(cx, k) { langserve.past_ann(cx.toks, k) } else { k + 1 } }
+    k
+}
+
+/// The token after the components.
+fn past_parts(cx: langserve.Cx, t: u32) -> u64 {
+    let k = parts_at(cx, t)
+    let deep: u32 = 0u32
+    loop {
+        if cx.toks[k].kind == langserve.T_EOF { return k }
+        if is_punct(cx.toks[k], 40u32) { deep += 1u32 }
+        if is_punct(cx.toks[k], 41u32) { deep -= 1u32 }
+        k += 1
+        if deep == 0u32 { return k }
+    }
+}
+
+/// How many parameters method node `c` has.
+fn params_in(a: langserve.JAttr, c: langserve.JNode) -> u64 {
+    let k: u64 = 0
+    for i in 0..c.n.to_u64() { if a.c.tree.node(a.c.tree.kid(c, i)).k == langserve.J_PARAM { k += 1 } }
+    k
+}
+
+/// The annotations on the type of component `c`; those within it with `inside`, those among the modifiers with `mods`.
+fn Gen.comp_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, c: Comp, on: u16, inside: bool, mods: bool, mut p: Place) needs { langserve.Stop } {
+    let t = q.java_sig(c.f).clone()
+    let from = mods_end(cx, c.a)
+    if inside && has_anno(cx, from, c.t.to_u64()) { if g.walk(mut q, cx, mut a, n, from, t, [], mut p) != c.t.to_u64() { g.unplaced(cx, n) } }
+    if mods { g.on_modified(mut q, cx, mut a, n, c.a, on, t, from, mut p) }
+}
+
+/// What component `c` leaves on what is made from it: a field or itself, or a method for `AT_METHOD`.
+fn Gen.comp_marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, c: Comp, on: u16) -> Marks needs { langserve.Stop } {
+    let m = g.marks(mut q, cx, mut a, n, c.a, on)
+    let p = Place { target: [if on == langserve.AT_METHOD { TA_RETURN } else { TA_FIELD }], found: TypeMarks {} }
+    g.comp_types(mut q, cx, mut a, n, c, on, true, true, mut p)
+    m.types = p.found
+    m
+}
+
+/// What the components leave on the types of the parameters of the canonical constructor.
+fn Gen.comp_param_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ctor: Option<langserve.JNode>, mut m: Marks) needs { langserve.Stop } {
+    let p = Place { target: [TA_RETURN], found: TypeMarks {} }
+    if ctor is .Some(c) { let me = q.java_self(g.c.r); g.on_modified(mut q, cx, mut a, c, c.a, langserve.AT_CONSTRUCTOR, me, c.t.to_u64(), mut p) }
+    for inside in [false, true] {
+        for i in 0..g.comps.len() {
+            // For a compact constructor javac leaves what a type holds with the target of the field.
+            p.target = if inside && !(ctor is .None) { [TA_FIELD] } else { [TA_FORMAL, i.to_u8()] }
+            g.comp_types(mut q, cx, mut a, n, g.comps[i], langserve.AT_PARAMETER, inside, !inside, mut p)
+        }
+    }
+    m.types = p.found
+}
+
+/// The descriptor of the canonical constructor of record `r`.
+fn canonical(mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } {
+    let o = "("
+    for i in r.sym.to_u64() + 1..q.w.x.files[r.file.to_u64()].file.syms.len() {
+        let y = q.w.x.files[r.file.to_u64()].file.syms[i]
+        if y.parent != r.sym || y.kind != langserve.K_FIELD || y.flags & langserve.S_STATIC != 0u16 { continue }
+        o.push(q.jattr_method_desc(langserve.Ref { file: r.file, sym: i.to_u32() }) ?? return "")
+    }
+    o.push(")V")
+    o
+}
+
+/// The descriptor of the constructor `r` leaves out, before `ctor_desc`.
+fn unwritten(mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } { if q.w.x.sym(r).flags & langserve.S_RECORD != 0u16 { canonical(mut q, r) } else { "()V" } }
+
+/// The signature of that constructor, empty when it needs none.
+fn Gen.canonical_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode) -> str needs { langserve.Stop } {
+    let need = false
+    let o = "("
+    for c in g.comps {
+        let t = q.java_sig(c.f)
+        if is_generic(t) { need = true }
+        if !sig_of(mut q, t, mut o) { g.no(cx, n, "signature not certain") }
+    }
+    o.push(")V")
+    if need { o } else { "" }
+}
+
+/// Whether the last component is one of variable arity.
+fn Gen.comp_spreads(g: Gen, q: langserve.Q) -> bool {
+    if g.comps.len() == 0 { return false }
+    let r = g.comps[g.comps.len() - 1].f
+    q.w.x.files[r.file.to_u64()].file.str_of(q.w.x.sym(r).ty).contains("...")
+}
+
+/// The private final fields.
+fn Gen.comp_fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    for c in g.comps.clone() {
+        let ty = q.java_sig(c.f)
+        let d = q.jattr_method_desc(c.f) ?? ""
+        if d.is_empty() { g.no(cx, n, "field type not certain"); return }
+        g.note_type(mut q, ty)
+        let m = g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_FIELD)
+        let nk = g.w.cp.sym(q.w.x.name(c.f))
+        let dk = g.w.cp.sym(d)
+        g.w.begin_field(0x0012u16, nk, dk)
+        put_deprecated(mut g.w.fields, mut g.w.cp, m)
+        if is_generic(ty) {
+            let s = ""
+            if !sig_of(mut q, ty, mut s) { g.no(cx, n, "field type not certain"); return }
+            let sk = g.w.cp.sym(s)
+            g.w.fields.ref_attr(mut g.w.cp, "Signature", sk)
+        }
+        put_marks(mut g.w.fields, mut g.w.cp, m)
+        g.w.end_field()
+    }
+}
+
+/// The field of component `f`.
+fn Gen.comp_field(mut g: Gen, mut q: langserve.Q, f: langserve.Ref) -> u32 needs { langserve.Stop } { g.member(mut q, f, g.cls) }
+
+/// Gives the fields the values of the parameters, whose slots `parts` has.
+fn Gen.comp_inits(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
+    for c in g.comps.clone() {
+        g.m.load(0u32)
+        g.m.load(g.parts.lookup(c.f.sym) ?? 0u32)
+        let f = g.comp_field(mut q, c.f)
+        g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+    }
+}
+
+/// `MethodParameters` with names.
+fn Gen.param_names(mut g: Gen, ns: Vec<(str, u16)>) {
+    g.w.methods.begin_attr(mut g.w.cp, "MethodParameters")
+    g.w.methods.u1(ns.len().to_u8())
+    for n in ns { let k = g.w.cp.sym(n.0); g.w.methods.ref(k); g.w.methods.u2(n.1) }
+    g.w.methods.end_attr()
+}
+
+/// The annotations of the components as those of parameters.
+fn Gen.comp_param_marks(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let vis: Vec<Vec<redeye.classfile.AnnEntry>> = []
+    let inv: Vec<Vec<redeye.classfile.AnnEntry>> = []
+    let (some_vis, some_inv) = (false, false)
+    for c in g.comps.clone() {
+        let m = g.marks(mut q, cx, mut a, n, c.a, langserve.AT_PARAMETER)
+        if m.vis.len() > 0 { some_vis = true }
+        if m.inv.len() > 0 { some_inv = true }
+        vis.push(m.vis.clone())
+        inv.push(m.inv.clone())
+    }
+    if some_vis { g.w.methods.parameter_annotations_attr(mut g.w.cp, "RuntimeVisibleParameterAnnotations", vis) }
+    if some_inv { g.w.methods.parameter_annotations_attr(mut g.w.cp, "RuntimeInvisibleParameterAnnotations", inv) }
+}
+
+/// `toString`, `hashCode` and `equals` unless written, then the accessors.
+fn Gen.record_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
+    let me = g.c.name.clone()
+    let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
+    let had: Vec<str> = []
+    for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_METHOD { let r = declared(q, cx, c.t); had.push("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}") } }
+    let args: Vec<u32> = [g.cls]
+    let names = ""
+    for c in g.comps { if !names.is_empty() { names.push(";") }; names.push(q.w.x.name(c.f)) }
+    args.push(g.w.cp.k_string(std.bytes.of_str(names)))
+    for c in g.comps.clone() { let f = g.comp_field(mut q, c.f); args.push(g.w.cp.k_method_handle(redeye.classfile.REF_GETFIELD, f)) }
+    let b0 = g.method_const("java/lang/runtime/ObjectMethods", "bootstrap", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;")
+    let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, b0)
+    let tries: u8 = 1u8
+    for m in [("toString", "", "Ljava/lang/String;", redeye.classfile.OP_ARETURN), ("hashCode", "", "I", redeye.classfile.OP_IRETURN), ("equals", "Ljava/lang/Object;", "Z", redeye.classfile.OP_IRETURN)] {
+        let d = "(${m.1})${m.2}"
+        if had.contains("${m.0}$d") { continue }
+        g.made(0x0011u16, m.0, d, major, line)
+        g.m.load(0u32)
+        if !m.1.is_empty() { g.m.load(1u32) }
+        let b = g.w.cp.bootstrap(h, args.view_of())
+        let nk = g.w.cp.sym(m.0)
+        let dk = g.w.cp.sym("(L$me;${m.1})${m.2}")
+        let k = g.w.cp.k_invoke_dynamic(b, nk, dk)
+        g.indy = true
+        g.m.invoke_dynamic(mut g.w.cp, k)
+        g.m.emit(m.3)
+        let _ = g.seal(cx, n, mut tries)
+        g.w.end_method()
+    }
+    for c in g.comps.clone() {
+        if !c.made { continue }
+        let ty = q.java_sig(c.f)
+        let t = erased(mut q, ty)
+        g.made(0x0001u16, q.w.x.name(c.f), "()${q.jattr_method_desc(c.f) ?? ""}", major, line)
+        g.m.load(0u32)
+        let f = g.comp_field(mut q, c.f)
+        g.m.field(mut g.w.cp, redeye.classfile.OP_GETFIELD, f)
+        g.give(t)
+        let _ = g.seal(cx, n, mut tries)
+        let m = g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_METHOD)
+        put_deprecated(mut g.w.methods, mut g.w.cp, m)
+        if is_generic(ty) { let s = "()"; if !sig_of(mut q, ty, mut s) { g.no(cx, n, "signature not certain"); return }; g.method_sig(s) }
+        put_marks(mut g.w.methods, mut g.w.cp, m)
+        g.w.end_method()
+    }
+}
+
+/// The `Record` attribute.
+fn Gen.record_attr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    let all: Vec<Marks> = []
+    for c in g.comps.clone() { all.push(g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_RECORD_COMPONENT)) }
+    g.w.attrs.begin_attr(mut g.w.cp, "Record")
+    g.w.attrs.count(g.comps.len())
+    for i in 0..g.comps.len() {
+        let r = g.comps[i].f
+        let nk = g.w.cp.sym(q.w.x.name(r))
+        g.w.attrs.ref(nk)
+        let dk = g.w.cp.sym(q.jattr_method_desc(r) ?? "")
+        g.w.attrs.ref(dk)
+        g.w.attrs.begin_attrs()
+        let ty = q.java_sig(r)
+        if is_generic(ty) { let s = ""; let _ = sig_of(mut q, ty, mut s); let sk = g.w.cp.sym(s); g.w.attrs.ref_attr(mut g.w.cp, "Signature", sk) }
+        put_marks(mut g.w.attrs, mut g.w.cp, all[i])
+        g.w.attrs.end_attrs()
+    }
+    g.w.attrs.end_attr()
+}
+
+/// Moves the method just written to the end of `to`. javac generates the methods of a record in the order written, and
+/// then puts the constructors first.
+fn Gen.shelve(mut g: Gen, mut to: redeye.classfile.Blob) {
+    to.append(g.w.methods)
+    g.w.methods.clear()
+}
+
+/// The classes a sealed one permits: those in its header, or else those in this file that extend it.
+fn Gen.permitted(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref) -> Vec<langserve.Ref> needs { langserve.Stop } {
+    let out: Vec<langserve.Ref> = []
+    let end = body_at(cx, n.t)
+    let i = n.t.to_u64() + 1
+    while i < end && !(cx.toks[i].kind == langserve.T_IDENT && cx.toks[i].h == langserve.hash_str("permits")) { i += 1 }
+    if i < end {
+        while i < end {
+            let from = i + 1
+            i = from
+            while i < end && !is_punct(cx.toks[i], 44u32) { i += 1 }
+            let t = q.java_type_at(cx, from, i)
+            if t.k != langserve.TY_INST { g.no(cx, n, "permitted class not certain"); return [] }
+            out.push(t.r)
+        }
+        return out
+    }
+    for id in g.all {
+        let c = a.c.tree.node(id)
+        if c.k != langserve.J_CLASS { continue }
+        let s = declared(q, cx, c.t)
+        let (bs, sure) = q.java_bases(q.java_self(s))
+        if !sure { g.no(cx, n, "supertypes not certain"); return [] }
+        for b in bs { if same(b.r, r) { out.push(s); break } }
+    }
+    out
+}

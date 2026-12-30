@@ -26,7 +26,7 @@ fn Gen.has_member(mut g: Gen, mut q: langserve.Q, site: langserve.Ty) -> bool ne
 /// Enters the classes of the constants in constant `id`, in the order written.
 fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let ids: Vec<u32> = []
-    selects(a, id, true, mut ids)
+    selects(mut q, cx, mut a, id, true, mut ids)
     for i in ids {
         // `homes` has placed the simple names of other classes.
         if a.c.tree.node(i).k == langserve.J_NAME {
@@ -38,11 +38,20 @@ fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
 }
 
 /// The outermost `x.y` of `id`, in the order written; simple names too with `names`.
-fn selects(a: langserve.JAttr, id: u32, names: bool, mut out: Vec<u32>) {
+/// Only what decides a constant condition counts, and for `? :` the branch taken: `early` sees to the condition.
+fn selects(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, names: bool, mut out: Vec<u32>) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_FIELD || names && n.k == langserve.J_NAME { out.push(id); return }
-    if n.k == langserve.J_CAST { selects(a, a.c.tree.kid(n, n.n.to_u64() - 1), names, mut out); return }
-    for i in 0..n.n.to_u64() { selects(a, a.c.tree.kid(n, i), names, mut out) }
+    if n.k == langserve.J_CAST { selects(mut q, cx, mut a, a.c.tree.kid(n, n.n.to_u64() - 1), names, mut out); return }
+    let and = n.k == langserve.J_BIN && n.x == langserve.pk("&&")
+    if and || n.k == langserve.J_BIN && n.x == langserve.pk("||") || n.k == langserve.J_COND {
+        if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) {
+            if n.k != langserve.J_COND { selects(mut q, cx, mut a, a.c.tree.kid(n, if v == and { 1 } else { 0 }), names, mut out); return }
+            selects(mut q, cx, mut a, a.c.tree.kid(n, if v { 1 } else { 2 }), names, mut out)
+            return
+        }
+    }
+    for i in 0..n.n.to_u64() { selects(mut q, cx, mut a, a.c.tree.kid(n, i), names, mut out) }
 }
 
 /// Enters what comes first: the qualified constants of static constant fields, then what `early` finds, last first.
@@ -97,7 +106,7 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
                 if v is .Some(b) { if b != (i == 1) { continue } }
                 g.early(mut q, cx, mut a, a.c.tree.kid(n, i), mut out)
             }
-            if v is .Some(_) { selects(a, c, false, mut out) }
+            if v is .Some(_) { selects(mut q, cx, mut a, c, true, mut out) }
         }
         _ => { for k in kids(a, n) { g.early(mut q, cx, mut a, k, mut out) } }
     }
