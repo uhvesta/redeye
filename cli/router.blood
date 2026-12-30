@@ -1,0 +1,109 @@
+namespace redeye
+
+/// 4-tier fast-path compilation router:
+/// - Hottest: Pure native redeye (no APs, no plugins -> zero JVM)
+/// - Hot:     Pure native redeye + built-in native Lombok / ErrorProne transforms (zero JVM)
+/// - Hotish:  Native redeye + warm helper JVM over mmap (standard javax.annotation.processing)
+/// - Normal:  Warm helper JVM running in-process javac (exotic com.sun.tools.javac private-AST plugins)
+pub enum CompileTier {
+    Hottest
+    Hot
+    Hotish
+    Normal
+}
+
+pub fn tier_name(tier: CompileTier) -> str {
+    match tier {
+        .Hottest => "Hottest"
+        .Hot => "Hot"
+        .Hotish => "Hotish"
+        .Normal => "Normal"
+    }
+}
+
+/// Returns true if an annotation processor class name is natively supported by redeye (zero JVM).
+pub fn is_native_processor(proc: str) -> bool {
+    let p = std.text.trim(proc)
+    p == "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor"
+        || p == "lombok.core.AnnotationProcessor"
+        || p == "lombok.javac.apt.LombokProcessor"
+        || p.starts_with("lombok.")
+}
+
+/// Returns true if a `-Xplugin:...` argument is natively supported by redeye (zero JVM).
+pub fn is_native_plugin(plugin: str) -> bool {
+    let p = std.text.trim(plugin)
+    p == "ErrorProne"
+        || p.starts_with("ErrorProne ")
+        || p.starts_with("com.google.errorprone.")
+}
+
+/// Returns true if a processor-path entry is known to be a natively handled jar (e.g. lombok.jar).
+priv fn is_native_processor_jar(entry: str) -> bool {
+    let lower = entry.lower()
+    lower.contains("lombok")
+}
+
+/// Extracts the plugin name (first whitespace-delimited token) for readable diagnostics.
+priv fn plugin_short_name(plugin: str) -> str {
+    let parts = std.text.split(std.text.trim(plugin), " ")
+    if parts.len() > 0 { parts[0].clone() } else { plugin }
+}
+
+/// Routes a parsed CompileOpts to the fastest safe CompileTier and returns a human-readable reason.
+pub fn choose_tier(opts: CompileOpts) -> (CompileTier, str) {
+    // 1. Check -Xplugin: flags first. Any exotic private-AST plugin forces Normal (in-process javac).
+    let has_native_plugin = false
+    for plugin in opts.xplugins {
+        if !is_native_plugin(plugin) {
+            let name = plugin_short_name(plugin)
+            return (.Normal, "exotic javac plugin '$name' requires warm helper JVM running in-process javac")
+        }
+        has_native_plugin = true
+    }
+
+    // 2. Check annotation processing (unless disabled via -proc:none).
+    let has_native_ap = false
+    let ap_enabled = match opts.proc_mode {
+        .None => false
+        .Only => true
+        .Full => true
+    }
+
+    if ap_enabled {
+        for proc in opts.processors {
+            if !is_native_processor(proc) {
+                return (.Hotish, "annotation processor '$proc' requires warm helper JVM over mmap")
+            }
+            has_native_ap = true
+        }
+
+        // If no explicit -processor list was given, a non-empty -processorpath implies service discovery.
+        if opts.processors.len() == 0 && opts.processor_path.len() > 0 {
+            let all_native_jars = true
+            for entry in opts.processor_path {
+                if !is_native_processor_jar(entry) {
+                    all_native_jars = false
+                }
+            }
+            if !all_native_jars {
+                return (.Hotish, "processor path requires standard javax.annotation.processing in warm helper JVM over mmap")
+            }
+            has_native_ap = true
+        }
+    }
+
+    // 3. Native Lombok and/or native ErrorProne transforms -> Hot (zero JVM).
+    if has_native_ap && has_native_plugin {
+        return (.Hot, "pure native redeye with built-in Lombok + ErrorProne transforms (zero JVM)")
+    }
+    if has_native_ap {
+        return (.Hot, "pure native redeye with built-in native Lombok transform (zero JVM)")
+    }
+    if has_native_plugin {
+        return (.Hot, "pure native redeye with built-in native ErrorProne checks (zero JVM)")
+    }
+
+    // 4. No APs, no plugins -> Hottest (zero JVM).
+    (.Hottest, "pure native redeye fast path: no annotation processors or plugins (zero JVM)")
+}
