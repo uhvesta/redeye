@@ -1,0 +1,410 @@
+namespace redeye.worker
+
+// ---------------------------------------------------------------------------
+// Fast deterministic 64-bit hash for Bazel input digests or raw file bytes
+// ---------------------------------------------------------------------------
+
+pub fn hash_bytes(data: Vec<u8>) -> u64 {
+    // FNV-1a 64-bit with final avalanche mix
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xFF51AFD7ED558CCDu64)
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xC4CEB9FE1A85EC53u64)
+    h = h ^ (h >> 33u64)
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Data structures for intra-target AST/signature-incremental caching
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_TARGETS: u64 = 64
+pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024 // 256 MB
+
+pub struct EmittedClass {
+    pub name: str
+    pub bytecode: Vec<u8>
+}
+
+pub struct FileEntry {
+    pub path: str
+    pub digest_hash: u64
+    pub abi_hash: u64
+    pub exported_symbols: Vec<str>
+    pub refs: Vec<str>
+    pub emitted_classes: Vec<EmittedClass>
+    pub bytecode_bytes: u64
+}
+
+fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+fn clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in src {
+        out.push(s.clone())
+    }
+    out
+}
+
+fn clone_classes(src: Vec<EmittedClass>) -> Vec<EmittedClass> {
+    let out: Vec<EmittedClass> = Vec.new()
+    for c in src {
+        out.push(EmittedClass {
+            name: c.name.clone(),
+            bytecode: clone_bytes(c.bytecode),
+        })
+    }
+    out
+}
+
+pub fn make_file_entry(
+    path: str,
+    digest_hash: u64,
+    abi_hash: u64,
+    exported_symbols: Vec<str>,
+    refs: Vec<str>,
+    emitted_classes: Vec<EmittedClass>,
+) -> FileEntry {
+    let total: u64 = 0
+    for c in emitted_classes {
+        total += c.bytecode.len()
+    }
+    FileEntry {
+        path: path.clone(),
+        digest_hash: digest_hash,
+        abi_hash: abi_hash,
+        exported_symbols: clone_strs(exported_symbols),
+        refs: clone_strs(refs),
+        emitted_classes: clone_classes(emitted_classes),
+        bytecode_bytes: total,
+    }
+}
+
+pub struct ParsedAbi {
+    pub path: str
+    pub abi_hash: u64
+    pub exported_symbols: Vec<str>
+}
+
+pub struct TargetState {
+    pub label: str
+    pub files: Map<str, FileEntry>
+    pub rev_deps: Map<str, Vec<str>>
+    pub total_bytes: u64
+    pub last_access: u64
+}
+
+pub struct RebuildPlan {
+    pub unchanged_files: Vec<str>
+    pub changed_files: Vec<str>
+    pub removed_files: Vec<str>
+    pub affected_files: Vec<str>
+}
+
+pub struct TargetCache {
+    pub targets: Map<str, TargetState>
+    pub max_targets: u64
+    pub max_bytes: u64
+    pub total_bytes: u64
+    pub clock: u64
+}
+
+fn rebuild_rev_deps(files: Map<str, FileEntry>) -> Map<str, Vec<str>> {
+    let rev: Map<str, Vec<str>> = Map.new()
+    files.for_each { path, entry =>
+        for sym in entry.refs {
+            try {
+                let existing = rev.get(sym)?
+                let list = clone_strs(existing)
+                list.push(path.clone())
+                rev.insert(sym.clone(), list)
+            } catch {
+                std.NotFound { .. } => {
+                    let list: Vec<str> = Vec.new()
+                    list.push(path.clone())
+                    rev.insert(sym.clone(), list)
+                },
+            }
+        }
+    }
+    rev
+}
+
+fn compute_target_bytes(files: Map<str, FileEntry>) -> u64 {
+    let total: u64 = 0
+    files.for_each { _, entry =>
+        total += entry.bytecode_bytes
+    }
+    total
+}
+
+pub fn TargetCache.new() -> TargetCache {
+    TargetCache.with_limits(DEFAULT_MAX_TARGETS, DEFAULT_MAX_BYTES)
+}
+
+pub fn TargetCache.with_limits(max_targets: u64, max_bytes: u64) -> TargetCache {
+    TargetCache {
+        targets: Map.new(),
+        max_targets: max_targets,
+        max_bytes: max_bytes,
+        total_bytes: 0,
+        clock: 0,
+    }
+}
+
+pub fn TargetCache.target_count(c: TargetCache) -> u64 {
+    c.targets.len()
+}
+
+/// Compare incoming `(path, digest_hash)` pairs against cached `TargetState`.
+/// Returns unchanged, changed, and removed files. `affected_files` is initially
+/// empty and populated by `compute_affected` after re-parsing changed files' ABIs.
+pub fn TargetCache.plan_rebuild(mut c: TargetCache, label: str, inputs: Vec<(str, u64)>) -> RebuildPlan {
+    c.clock += 1
+    let now = c.clock
+
+    let unchanged: Vec<str> = Vec.new()
+    let changed: Vec<str> = Vec.new()
+    let removed: Vec<str> = Vec.new()
+
+    match c.targets.remove(label) {
+        .Some(st) => {
+            let state = st
+            state.last_access = now
+            let seen: Set<str> = Set.new()
+            for (path, digest) in inputs {
+                seen.insert(path.clone())
+                try {
+                    let entry = state.files.get(path)?
+                    if entry.digest_hash == digest {
+                        unchanged.push(path.clone())
+                    } else {
+                        changed.push(path.clone())
+                    }
+                } catch {
+                    std.NotFound { .. } => {
+                        changed.push(path.clone())
+                    },
+                }
+            }
+            state.files.for_each { cached_path, _ =>
+                if !seen.contains(cached_path) {
+                    removed.push(cached_path.clone())
+                }
+            }
+            c.targets.insert(label.clone(), state)
+        },
+        .None => {
+            for (path, _) in inputs {
+                changed.push(path.clone())
+            }
+        },
+    }
+
+    RebuildPlan {
+        unchanged_files: unchanged,
+        changed_files: changed,
+        removed_files: removed,
+        affected_files: Vec.new(),
+    }
+}
+
+/// Given newly parsed ABIs for `plan.changed_files`, determine which unchanged
+/// files in `label` must be recompiled because they reference a symbol whose
+/// defining file changed its `abi_hash` (or was removed).
+/// Body-only edits (`abi_hash` unchanged) produce 0 affected files.
+pub fn TargetCache.compute_affected(c: TargetCache, label: str, plan: RebuildPlan, parsed: Vec<ParsedAbi>) -> Vec<str> {
+    let affected: Vec<str> = Vec.new()
+    try {
+        let state = c.targets.get(label)?
+
+        let skip: Set<str> = Set.new()
+        for p in plan.changed_files {
+            skip.insert(p.clone())
+        }
+        for p in plan.removed_files {
+            skip.insert(p.clone())
+        }
+
+        let dirty_symbols: Set<str> = Set.new()
+
+        // Symbols from removed files are dirty
+        for rem_path in plan.removed_files {
+            try {
+                let entry = state.files.get(rem_path)?
+                for sym in entry.exported_symbols {
+                    dirty_symbols.insert(sym.clone())
+                }
+            } catch {
+                std.NotFound { .. } => {},
+            }
+        }
+
+        // Symbols from changed files whose abi_hash changed (or new files)
+        for p in parsed {
+            try {
+                let old_entry = state.files.get(p.path)?
+                if old_entry.abi_hash != p.abi_hash {
+                    for sym in old_entry.exported_symbols {
+                        dirty_symbols.insert(sym.clone())
+                    }
+                    for sym in p.exported_symbols {
+                        dirty_symbols.insert(sym.clone())
+                    }
+                }
+            } catch {
+                std.NotFound { .. } => {
+                    for sym in p.exported_symbols {
+                        dirty_symbols.insert(sym.clone())
+                    }
+                },
+            }
+        }
+
+        let affected_set: Set<str> = Set.new()
+        dirty_symbols.for_each { sym =>
+            try {
+                let dependents = state.rev_deps.get(sym)?
+                for dep_path in dependents {
+                    if !skip.contains(dep_path) && !affected_set.contains(dep_path) {
+                        affected_set.insert(dep_path.clone())
+                        affected.push(dep_path.clone())
+                    }
+                }
+            } catch {
+                std.NotFound { .. } => {},
+            }
+        }
+    } catch {
+        std.NotFound { .. } => {},
+    }
+    affected
+}
+
+/// Collect cached `.class` blobs for all files in `label` that were neither
+/// recompiled nor removed.
+pub fn TargetCache.reused_classes(c: TargetCache, label: str, recompiled: Vec<str>, removed: Vec<str>) -> Vec<EmittedClass> {
+    let out: Vec<EmittedClass> = Vec.new()
+    try {
+        let state = c.targets.get(label)?
+        let skip: Set<str> = Set.new()
+        for p in recompiled {
+            skip.insert(p.clone())
+        }
+        for p in removed {
+            skip.insert(p.clone())
+        }
+        state.files.for_each { path, entry =>
+            if !skip.contains(path) {
+                for cls in entry.emitted_classes {
+                    out.push(EmittedClass {
+                        name: cls.name.clone(),
+                        bytecode: clone_bytes(cls.bytecode),
+                    })
+                }
+            }
+        }
+    } catch {
+        std.NotFound { .. } => {},
+    }
+    out
+}
+
+/// Commit newly compiled files and prune removed files for `label`, updating
+/// reverse dependencies, byte accounting, and enforcing bounded LRU eviction.
+pub fn TargetCache.commit_build(mut c: TargetCache, label: str, move updated_files: Vec<FileEntry>, removed_files: Vec<str>) {
+    c.clock += 1
+    let now = c.clock
+
+    let old_bytes: u64 = try {
+        let s = c.targets.get(label)?
+        s.total_bytes
+    } catch {
+        std.NotFound { .. } => 0,
+    }
+    if c.total_bytes >= old_bytes {
+        c.total_bytes -= old_bytes
+    } else {
+        c.total_bytes = 0
+    }
+
+    let files = match c.targets.remove(label) {
+        .Some(s) => s.files,
+        .None => Map.new(),
+    }
+
+    for rem in removed_files {
+        let _ = files.remove(rem)
+    }
+
+    for entry in updated_files {
+        let key = entry.path.clone()
+        let owned = FileEntry {
+            path: entry.path.clone(),
+            digest_hash: entry.digest_hash,
+            abi_hash: entry.abi_hash,
+            exported_symbols: clone_strs(entry.exported_symbols),
+            refs: clone_strs(entry.refs),
+            emitted_classes: clone_classes(entry.emitted_classes),
+            bytecode_bytes: entry.bytecode_bytes,
+        }
+        files.insert(key, owned)
+    }
+
+    let rev_deps = rebuild_rev_deps(files)
+    let new_bytes = compute_target_bytes(files)
+    c.total_bytes += new_bytes
+
+    let state = TargetState {
+        label: label.clone(),
+        files: files,
+        rev_deps: rev_deps,
+        total_bytes: new_bytes,
+        last_access: now,
+    }
+    c.targets.insert(label.clone(), state)
+    c.evict_if_needed(label)
+}
+
+fn TargetCache.evict_if_needed(mut c: TargetCache, keep_label: str) {
+    while c.targets.len() > c.max_targets || c.total_bytes > c.max_bytes {
+        let victim: Option<str> = .None
+        let oldest: u64 = 0
+        let found = false
+        c.targets.for_each { lbl, st =>
+            if lbl != keep_label {
+                if !found || st.last_access < oldest {
+                    oldest = st.last_access
+                    victim = .Some(lbl.clone())
+                    found = true
+                }
+            }
+        }
+        match victim {
+            .Some(v) => {
+                match c.targets.remove(v) {
+                    .Some(removed) => {
+                        if c.total_bytes >= removed.total_bytes {
+                            c.total_bytes -= removed.total_bytes
+                        } else {
+                            c.total_bytes = 0
+                        }
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+}

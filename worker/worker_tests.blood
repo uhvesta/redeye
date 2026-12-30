@@ -1,0 +1,330 @@
+namespace redeye.worker
+
+fn make_bytes(a: u8, b: u8, c: u8, d: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v
+}
+
+test "varint and delimited framing" {
+    let buf: Vec<u8> = Vec.new()
+    encode_varint_u64(mut buf, 0u64)
+    encode_varint_u64(mut buf, 127u64)
+    encode_varint_u64(mut buf, 128u64)
+    encode_varint_u64(mut buf, 300u64)
+    encode_varint_u64(mut buf, 16384u64)
+
+    let (v0, p0) = decode_varint_u64(buf, 0).get()?
+    assert(v0 == 0u64)
+    let (v1, p1) = decode_varint_u64(buf, p0).get()?
+    assert(v1 == 127u64)
+    let (v2, p2) = decode_varint_u64(buf, p1).get()?
+    assert(v2 == 128u64)
+    let (v3, p3) = decode_varint_u64(buf, p2).get()?
+    assert(v3 == 300u64)
+    let (v4, p4) = decode_varint_u64(buf, p3).get()?
+    assert(v4 == 16384u64)
+    assert(p4 == buf.len())
+
+    // Length-delimited framing of two back-to-back payloads
+    let f1 = write_delimited(make_bytes(1, 2, 3, 4))
+    let f2 = write_delimited(make_bytes(9, 8, 7, 6))
+    let stream: Vec<u8> = Vec.new()
+    for b in f1 { stream.push(b) }
+    for b in f2 { stream.push(b) }
+
+    let (m1, next1) = read_delimited(stream, 0).get()?
+    assert(m1.len() == 4)
+    assert(m1[0] == 1 && m1[3] == 4)
+    let (m2, next2) = read_delimited(stream, next1).get()?
+    assert(m2.len() == 4)
+    assert(m2[0] == 9 && m2[3] == 6)
+    assert(next2 == stream.len())
+}
+
+test "work request response multiplex roundtrip" {
+    let args1: Vec<str> = Vec.new()
+    args1.push("--output")
+    args1.push("bazel-out/libfoo.jar")
+    args1.push("--sources")
+    args1.push("src/Foo.java")
+
+    let inputs1: Vec<WorkerInput> = Vec.new()
+    inputs1.push(WorkerInput {
+        path: "src/Foo.java",
+        digest: make_bytes(0xDE, 0xAD, 0xBE, 0xEF),
+    })
+    inputs1.push(WorkerInput {
+        path: "deps/guava.jar",
+        digest: make_bytes(0xCA, 0xFE, 0xBA, 0xBE),
+    })
+
+    let req1 = WorkRequest {
+        arguments: args1,
+        inputs: inputs1,
+        request_id: 42,
+        cancel: false,
+        verbosity: 2,
+        sandbox_dir: "sandbox/worker-1",
+    }
+
+    let req2 = WorkRequest {
+        arguments: Vec.new(),
+        inputs: Vec.new(),
+        request_id: 43,
+        cancel: true,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+
+    // Multiplex both requests into one delimited stream
+    let f1 = encode_work_request_delimited(req1)
+    let f2 = encode_work_request_delimited(req2)
+    let stream: Vec<u8> = Vec.new()
+    for b in f1 { stream.push(b) }
+    for b in f2 { stream.push(b) }
+
+    let (d1, pos1) = decode_work_request_delimited(stream, 0).get()?
+    assert(d1.request_id == 42)
+    assert(!d1.cancel)
+    assert(d1.verbosity == 2)
+    assert(d1.sandbox_dir == "sandbox/worker-1")
+    assert(d1.arguments.len() == 4)
+    assert(d1.arguments[0] == "--output")
+    assert(d1.arguments[3] == "src/Foo.java")
+    assert(d1.inputs.len() == 2)
+    assert(d1.inputs[0].path == "src/Foo.java")
+    assert(d1.inputs[0].digest.len() == 4)
+    assert(d1.inputs[0].digest[0] == 0xDE && d1.inputs[0].digest[3] == 0xEF)
+    assert(d1.inputs[1].path == "deps/guava.jar")
+
+    let (d2, pos2) = decode_work_request_delimited(stream, pos1).get()?
+    assert(d2.request_id == 43)
+    assert(d2.cancel)
+    assert(d2.arguments.len() == 0)
+    assert(d2.inputs.len() == 0)
+    assert(pos2 == stream.len())
+
+    // WorkResponse round-trip (normal + cancelled)
+    let resp1 = WorkResponse {
+        exit_code: 0,
+        output: "compiled 12 files in 4ms",
+        request_id: 42,
+        was_cancelled: false,
+    }
+    let resp2 = WorkResponse {
+        exit_code: 1,
+        output: "cancelled by bazel",
+        request_id: 43,
+        was_cancelled: true,
+    }
+
+    let r1 = encode_work_response_delimited(resp1)
+    let r2 = encode_work_response_delimited(resp2)
+    let rstream: Vec<u8> = Vec.new()
+    for b in r1 { rstream.push(b) }
+    for b in r2 { rstream.push(b) }
+
+    let (dr1, rpos1) = decode_work_response_delimited(rstream, 0).get()?
+    assert(dr1.exit_code == 0)
+    assert(dr1.output == "compiled 12 files in 4ms")
+    assert(dr1.request_id == 42)
+    assert(!dr1.was_cancelled)
+
+    let (dr2, rpos2) = decode_work_response_delimited(rstream, rpos1).get()?
+    assert(dr2.exit_code == 1)
+    assert(dr2.output == "cancelled by bazel")
+    assert(dr2.request_id == 43)
+    assert(dr2.was_cancelled)
+    assert(rpos2 == rstream.len())
+}
+
+test "jdeps proto encode and decode" {
+    let deps: Vec<JdepsDep> = Vec.new()
+    deps.push(JdepsDep { path: "bazel-out/libcore.jar", kind: JDEPS_EXPLICIT })
+    deps.push(JdepsDep { path: "bazel-out/libtransitive.jar", kind: JDEPS_IMPLICIT })
+    deps.push(JdepsDep { path: "bazel-out/libunused.jar", kind: JDEPS_UNUSED })
+
+    let model = JdepsModel {
+        rule_label: "//java/com/example:app",
+        deps: deps,
+        success: true,
+    }
+
+    let wire = encode_jdeps(model)
+    assert(wire.len() > 0)
+    // First byte must be field 1, wire type 2 (length-delimited Dependency): (1 << 3) | 2 = 0x0A
+    assert(wire[0] == 0x0Au8)
+
+    let decoded = decode_jdeps(wire).get()?
+    assert(decoded.rule_label == "//java/com/example:app")
+    assert(decoded.success)
+    assert(decoded.deps.len() == 3)
+    assert(decoded.deps[0].path == "bazel-out/libcore.jar")
+    assert(decoded.deps[0].kind == JDEPS_EXPLICIT)
+    assert(decoded.deps[1].path == "bazel-out/libtransitive.jar")
+    assert(decoded.deps[1].kind == JDEPS_IMPLICIT)
+    assert(decoded.deps[2].path == "bazel-out/libunused.jar")
+    assert(decoded.deps[2].kind == JDEPS_UNUSED)
+}
+
+fn make_50_file_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < 50 {
+        names.push("src/File_${i}.java")
+        i += 1
+    }
+    names
+}
+
+test "target cache 50 file incremental builds" {
+    let label = "//java/com/example:big_lib"
+    let cache = TargetCache.new()
+    let names = make_50_file_names()
+
+    // 1. Initial build: 50 files -> all 50 must be compiled
+    let inputs: Vec<(str, u64)> = Vec.new()
+    let i: u64 = 0
+    while i < 50 {
+        inputs.push((names[i].clone(), (1000 + i)))
+        i += 1
+    }
+
+    let plan0 = cache.plan_rebuild(label, inputs)
+    assert(plan0.changed_files.len() == 50)
+    assert(plan0.unchanged_files.len() == 0)
+    assert(plan0.removed_files.len() == 0)
+
+    // Commit 50 files. Files 1, 2, 3 reference symbol "com.example.File0" exported by File_0.
+    let entries: Vec<FileEntry> = Vec.new()
+    i = 0
+    while i < 50 {
+        let exported: Vec<str> = Vec.new()
+        exported.push("com.example.File${i}")
+        let refs: Vec<str> = Vec.new()
+        if i == 1 || i == 2 || i == 3 {
+            refs.push("com.example.File0")
+        }
+        let classes: Vec<EmittedClass> = Vec.new()
+        classes.push(EmittedClass {
+            name: "com/example/File${i}.class",
+            bytecode: make_bytes(0xCA, 0xFE, 0xBA, i.to_u8()),
+        })
+        entries.push(make_file_entry(
+            names[i],
+            (1000 + i),
+            (2000 + i),
+            exported,
+            refs,
+            classes,
+        ))
+        i += 1
+    }
+    cache.commit_build(label, move entries, Vec.new())
+
+    // 2. 1-file body-only edit on File_0 (digest changes, abi_hash unchanged!)
+    //    -> 1 file recompiled, 0 affected, 49 cached .class blobs reused!
+    let inputs_body: Vec<(str, u64)> = Vec.new()
+    i = 0
+    while i < 50 {
+        let digest = if i == 0 { 99999u64 } else { (1000 + i) }
+        inputs_body.push((names[i].clone(), digest))
+        i += 1
+    }
+    let plan1 = cache.plan_rebuild(label, inputs_body)
+    assert(plan1.changed_files.len() == 1)
+    assert(plan1.changed_files[0] == names[0])
+    assert(plan1.unchanged_files.len() == 49)
+    assert(plan1.removed_files.len() == 0)
+
+    let parsed_body: Vec<ParsedAbi> = Vec.new()
+    let exp0: Vec<str> = Vec.new()
+    exp0.push("com.example.File0")
+    parsed_body.push(ParsedAbi {
+        path: names[0].clone(),
+        abi_hash: 2000u64, // unchanged ABI!
+        exported_symbols: exp0,
+    })
+    let affected1 = cache.compute_affected(label, plan1, parsed_body)
+    assert(affected1.len() == 0)
+
+    let reused1 = cache.reused_classes(label, plan1.changed_files, plan1.removed_files)
+    assert(reused1.len() == 49)
+
+    // 3. 1-file signature edit on File_0 (abi_hash changes!) referenced by Files 1, 2, 3
+    //    -> 4 files recompiled (File_0 + 3 affected), 46 cached .class blobs reused!
+    let parsed_sig: Vec<ParsedAbi> = Vec.new()
+    let exp0_sig: Vec<str> = Vec.new()
+    exp0_sig.push("com.example.File0")
+    parsed_sig.push(ParsedAbi {
+        path: names[0].clone(),
+        abi_hash: 77777u64, // signature changed!
+        exported_symbols: exp0_sig,
+    })
+    let affected2 = cache.compute_affected(label, plan1, parsed_sig)
+    assert(affected2.len() == 3)
+
+    let recompiled2: Vec<str> = Vec.new()
+    for p in plan1.changed_files { recompiled2.push(p.clone()) }
+    for p in affected2 { recompiled2.push(p.clone()) }
+    assert(recompiled2.len() == 4)
+
+    let reused2 = cache.reused_classes(label, recompiled2, plan1.removed_files)
+    assert(reused2.len() == 46)
+
+    // 4. Delete File_49 -> stale .class entry pruned cleanly
+    let inputs_del: Vec<(str, u64)> = Vec.new()
+    i = 0
+    while i < 49 {
+        inputs_del.push((names[i].clone(), (1000 + i)))
+        i += 1
+    }
+    let plan3 = cache.plan_rebuild(label, inputs_del)
+    assert(plan3.removed_files.len() == 1)
+    assert(plan3.removed_files[0] == names[49])
+    assert(plan3.unchanged_files.len() == 49)
+
+    cache.commit_build(label, move Vec.new(), plan3.removed_files)
+    let reused3 = cache.reused_classes(label, Vec.new(), Vec.new())
+    assert(reused3.len() == 49)
+    for cls in reused3 {
+        assert(cls.name != "com/example/File49.class")
+    }
+}
+
+test "target cache lru eviction" {
+    // Limit to max 2 targets and 16 bytes
+    let cache = TargetCache.with_limits(2, 16)
+
+    let e1: Vec<FileEntry> = Vec.new()
+    let c1: Vec<EmittedClass> = Vec.new()
+    c1.push(EmittedClass { name: "A.class", bytecode: make_bytes(1, 2, 3, 4) })
+    e1.push(make_file_entry("A.java", 1u64, 1u64, Vec.new(), Vec.new(), c1))
+    cache.commit_build("//t:1", move e1, Vec.new())
+
+    let e2: Vec<FileEntry> = Vec.new()
+    let c2: Vec<EmittedClass> = Vec.new()
+    c2.push(EmittedClass { name: "B.class", bytecode: make_bytes(5, 6, 7, 8) })
+    e2.push(make_file_entry("B.java", 2u64, 2u64, Vec.new(), Vec.new(), c2))
+    cache.commit_build("//t:2", move e2, Vec.new())
+
+    assert(cache.target_count() == 2)
+    assert(cache.total_bytes == 8)
+
+    // Adding a 3rd target should evict the least-recently-used target ("//t:1")
+    let e3: Vec<FileEntry> = Vec.new()
+    let c3: Vec<EmittedClass> = Vec.new()
+    c3.push(EmittedClass { name: "C.class", bytecode: make_bytes(9, 10, 11, 12) })
+    e3.push(make_file_entry("C.java", 3u64, 3u64, Vec.new(), Vec.new(), c3))
+    cache.commit_build("//t:3", move e3, Vec.new())
+
+    assert(cache.target_count() == 2)
+    assert(cache.total_bytes == 8)
+    assert(cache.reused_classes("//t:1", Vec.new(), Vec.new()).len() == 0)
+    assert(cache.reused_classes("//t:2", Vec.new(), Vec.new()).len() == 1)
+    assert(cache.reused_classes("//t:3", Vec.new(), Vec.new()).len() == 1)
+}
