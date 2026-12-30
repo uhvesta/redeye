@@ -1,0 +1,419 @@
+namespace redeye.ir
+
+// ============================================================================
+// Comprehensive Pure Cached Native Tests for redeye.ir
+// ============================================================================
+
+fn find_method(cls: JClass, name: str) -> Option<JMethod> {
+    for m in cls.methods {
+        if m.name == name {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+fn find_field(cls: JClass, name: str) -> Option<JField> {
+    for f in cls.fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+fn has_diag(diags: Vec<IrDiag>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "jtype descriptors, generic signatures, and erasure" {
+    assert(jtype_desc(JType.Void) == "V")
+    assert(jtype_desc(JType.Bool) == "Z")
+    assert(jtype_desc(JType.Int) == "I")
+    assert(jtype_desc(JType.Long) == "J")
+    assert(jtype_desc(JType.Double) == "D")
+    assert(jtype_desc(jref("java/lang/String")) == "Ljava/lang/String;")
+    assert(jtype_desc(JType.Array { elem: JType.Int }) == "[I")
+    assert(jtype_desc(JType.TypeVar { name: "T" }) == "Ljava/lang/Object;")
+
+    let list_str = jref_generic("java/util/List", [jref("java/lang/String")])
+    assert(jtype_desc(list_str) == "Ljava/util/List;")
+    assert(jtype_sig(list_str) == "Ljava/util/List<Ljava/lang/String;>;")
+
+    let map_tv = jref_generic("java/util/Map", [jref("java/lang/String"), JType.TypeVar { name: "V" }])
+    assert(jtype_sig(map_tv) == "Ljava/util/Map<Ljava/lang/String;TV;>;")
+    assert(jtype_sig(jtype_erased(map_tv)) == "Ljava/util/Map;")
+    assert(jtype_desc(jtype_erased(JType.TypeVar { name: "T" })) == "Ljava/lang/Object;")
+
+    let msig = jmethod_sig(["T"], [JType.TypeVar { name: "T" }], list_str)
+    assert(msig == "<T:Ljava/lang/Object;>(TT;)Ljava/util/List<Ljava/lang/String;>;")
+}
+
+test "compile-time constant expression folding (JLS 15.29)" {
+    let env = env_put(empty_const_env(), "BASE", JConst.CInt(10))
+
+    // (10 + 5) * 3 == 45
+    let e1 = JExpr.BinOp {
+        op: JBinOp.Mul,
+        lhs: JExpr.BinOp {
+            op: JBinOp.Add,
+            lhs: JExpr.Var { name: "BASE", ty: JType.Int },
+            rhs: JExpr.Lit { val: JConst.CInt(5) },
+            ty: JType.Int,
+        },
+        rhs: JExpr.Lit { val: JConst.CInt(3) },
+        ty: JType.Int,
+    }
+    match eval_const(e1, env) {
+        .Some(JConst.CInt(v)) => assert(v == 45),
+        _ => assert(false),
+    }
+
+    // Shift + bitwise: (1 << 4) | 3 == 19
+    let e2 = JExpr.BinOp {
+        op: JBinOp.BitOr,
+        lhs: JExpr.BinOp {
+            op: JBinOp.Shl,
+            lhs: JExpr.Lit { val: JConst.CInt(1) },
+            rhs: JExpr.Lit { val: JConst.CInt(4) },
+            ty: JType.Int,
+        },
+        rhs: JExpr.Lit { val: JConst.CInt(3) },
+        ty: JType.Int,
+    }
+    match eval_const(e2, env) {
+        .Some(JConst.CInt(v)) => assert(v == 19),
+        _ => assert(false),
+    }
+
+    // Ternary + String concat
+    let e3 = JExpr.Ternary {
+        cond: JExpr.BinOp { op: JBinOp.Gt, lhs: JExpr.Var { name: "BASE", ty: JType.Int }, rhs: JExpr.Lit { val: JConst.CInt(5) }, ty: JType.Bool },
+        then_expr: JExpr.BinOp { op: JBinOp.Add, lhs: JExpr.Lit { val: JConst.CStr("v=") }, rhs: JExpr.Var { name: "BASE", ty: JType.Int }, ty: jref("java/lang/String") },
+        else_expr: JExpr.Lit { val: JConst.CStr("small") },
+        ty: jref("java/lang/String"),
+    }
+    match eval_const(e3, env) {
+        .Some(JConst.CStr(s)) => assert(s == "v=10"),
+        _ => assert(false),
+    }
+
+    // Class-level static final propagation
+    let cls = make_class(ClassKind.Class, MOD_PUBLIC, "com/example/Consts")
+    let f1 = make_field("A", JType.Int, MOD_PUBLIC | MOD_STATIC | MOD_FINAL)
+    f1.init = .Some(JExpr.Lit { val: JConst.CInt(7) })
+    let f2 = make_field("B", JType.Int, MOD_PUBLIC | MOD_STATIC | MOD_FINAL)
+    f2.init = .Some(JExpr.BinOp { op: JBinOp.Mul, lhs: JExpr.Var { name: "A", ty: JType.Int }, rhs: JExpr.Lit { val: JConst.CInt(6) }, ty: JType.Int })
+    cls.fields = [f1, f2]
+
+    let folded = fold_class_constants(cls)
+    match find_field(folded, "B") {
+        .Some(fb) => match fb.const_value {
+            .Some(JConst.CInt(v)) => assert(v == 42),
+            _ => assert(false),
+        },
+        .None => assert(false),
+    }
+}
+
+test "enum desugaring generates Enum superclass, $$VALUES, values(), valueOf(), and <clinit>" {
+    let cls = make_class(ClassKind.Enum, MOD_PUBLIC, "com/example/Color")
+    cls.enum_constants = [
+        JEnumConst { name: "RED", args: [] },
+        JEnumConst { name: "GREEN", args: [] },
+        JEnumConst { name: "BLUE", args: [] },
+    ]
+    let d = desugar_class(cls)
+    assert(d.super_name == "java/lang/Enum")
+    assert(has_mod(d.modifiers, MOD_ENUM | MOD_FINAL))
+    assert(find_field(d, "RED").is_some())
+    assert(find_field(d, "GREEN").is_some())
+    assert(find_field(d, "BLUE").is_some())
+    assert(find_field(d, "$$VALUES").is_some())
+    assert(find_method(d, "<init>").is_some())
+    assert(find_method(d, "values").is_some())
+    assert(find_method(d, "valueOf").is_some())
+    assert(find_method(d, "<clinit>").is_some())
+}
+
+test "record desugaring generates Record superclass, fields, accessors, and ObjectMethods indy" {
+    let cls = make_class(ClassKind.Record, MOD_PUBLIC, "com/example/Point")
+    cls.record_components = [
+        JRecordComp { name: "x", ty: JType.Int, annotations: [] },
+        JRecordComp { name: "y", ty: JType.Int, annotations: [] },
+    ]
+    let d = desugar_class(cls)
+    assert(d.super_name == "java/lang/Record")
+    assert(has_mod(d.modifiers, MOD_FINAL))
+    assert(find_field(d, "x").is_some())
+    assert(find_field(d, "y").is_some())
+    assert(find_method(d, "<init>").is_some())
+    assert(find_method(d, "x").is_some())
+    assert(find_method(d, "y").is_some())
+    assert(find_method(d, "equals").is_some())
+    assert(find_method(d, "hashCode").is_some())
+    assert(find_method(d, "toString").is_some())
+
+    match find_method(d, "toString") {
+        .Some(m) => match m.body {
+            .Some(stmts) => match stmts[0] {
+                JStmt.Return { value: .Some(JExpr.InvokeDynamic { name, bsm_owner, bsm_name, .. }) } => {
+                    assert(name == "toString")
+                    assert(bsm_owner == "java/lang/runtime/ObjectMethods")
+                    assert(bsm_name == "bootstrap")
+                },
+                _ => assert(false),
+            },
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+}
+
+test "lambda and method ref desugaring to synthetic lambda$$ method + LambdaMetafactory indy" {
+    let cls = make_class(ClassKind.Class, MOD_PUBLIC, "com/example/Lambdas")
+    let lam = JExpr.Lambda {
+        params: [jparam("x", JType.Int)],
+        body: [JStmt.Return { value: .Some(JExpr.BinOp { op: JBinOp.Add, lhs: JExpr.Var { name: "x", ty: JType.Int }, rhs: JExpr.Var { name: "base", ty: JType.Int }, ty: JType.Int }) }],
+        sam_owner: "java/util/function/IntUnaryOperator",
+        sam_name: "applyAsInt",
+        sam_desc: "(I)I",
+        instantiated_desc: "(I)I",
+        captures: [jparam("base", JType.Int)],
+        is_serializable: false,
+    }
+    let mref = JExpr.MethodRef {
+        target: .None,
+        owner: "java/lang/String",
+        name: "valueOf",
+        desc: "(I)Ljava/lang/String;",
+        sam_owner: "java/util/function/IntFunction",
+        sam_name: "apply",
+        sam_desc: "(I)Ljava/lang/Object;",
+        is_static: true,
+    }
+    cls.methods = [
+        make_method("demo", MOD_PUBLIC, [jparam("base", JType.Int)], JType.Void, .Some([
+            JStmt.ExprStmt { expr: lam },
+            JStmt.ExprStmt { expr: mref },
+        ])),
+    ]
+
+    let d = desugar_class(cls)
+    assert(find_method(d, "lambda$$demo$$0").is_some())
+    match find_method(d, "demo") {
+        .Some(m) => match m.body {
+            .Some(stmts) => {
+                match stmts[0] {
+                    JStmt.ExprStmt { expr: JExpr.InvokeDynamic { name, bsm_owner, bsm_name, args, .. } } => {
+                        assert(name == "applyAsInt")
+                        assert(bsm_owner == "java/lang/invoke/LambdaMetafactory")
+                        assert(bsm_name == "metafactory")
+                        assert(args.len() == 1)
+                    },
+                    _ => assert(false),
+                }
+                match stmts[1] {
+                    JStmt.ExprStmt { expr: JExpr.InvokeDynamic { name, bsm_owner, .. } } => {
+                        assert(name == "apply")
+                        assert(bsm_owner == "java/lang/invoke/LambdaMetafactory")
+                    },
+                    _ => assert(false),
+                }
+            },
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+}
+
+test "try-with-resources, enhanced-for, string concat, boxing, varargs, and assert desugaring" {
+    let cls = make_class(ClassKind.Class, MOD_PUBLIC, "com/example/Sugar")
+    let res = JResource {
+        name: "in",
+        ty: jref("java/io/InputStream"),
+        init: JExpr.New { class_name: "java/io/ByteArrayInputStream", ctor_desc: "()V", args: [] },
+    }
+    let twr = JStmt.TryWithResources {
+        resources: [res],
+        body: [JStmt.Empty],
+        catches: [],
+        finally_body: .None,
+    }
+    let efor_arr = JStmt.EnhancedFor {
+        var_name: "x",
+        var_ty: JType.Int,
+        iterable: JExpr.Var { name: "nums", ty: JType.Array { elem: JType.Int } },
+        iterable_ty: JType.Array { elem: JType.Int },
+        body: JStmt.Empty,
+    }
+    let efor_list = JStmt.EnhancedFor {
+        var_name: "s",
+        var_ty: jref("java/lang/String"),
+        iterable: JExpr.Var { name: "items", ty: jref("java/util/List") },
+        iterable_ty: jref("java/util/List"),
+        body: JStmt.Empty,
+    }
+    let concat_e = JExpr.BinOp {
+        op: JBinOp.Add,
+        lhs: JExpr.Lit { val: JConst.CStr("n=") },
+        rhs: JExpr.Var { name: "n", ty: JType.Int },
+        ty: jref("java/lang/String"),
+    }
+    let box_e = JExpr.Box { expr: JExpr.Var { name: "n", ty: JType.Int }, prim_ty: JType.Int }
+    let unbox_e = JExpr.Unbox { expr: JExpr.Var { name: "bi", ty: jref("java/lang/Integer") }, prim_ty: JType.Int }
+    let assert_s = JStmt.Assert { cond: JExpr.Lit { val: JConst.CBool(true) }, msg: .None }
+
+    cls.methods = [
+        make_method("run", MOD_PUBLIC, [], JType.Void, .Some([
+            twr,
+            efor_arr,
+            efor_list,
+            JStmt.ExprStmt { expr: concat_e },
+            JStmt.ExprStmt { expr: box_e },
+            JStmt.ExprStmt { expr: unbox_e },
+            assert_s,
+        ])),
+    ]
+
+    let d = desugar_class(cls)
+    assert(find_field(d, "$$assertionsDisabled").is_some())
+    match find_method(d, "run") {
+        .Some(m) => match m.body {
+            .Some(stmts) => {
+                match stmts[0] {
+                    JStmt.Block { stmts: bs } => assert(bs.len() == 2),
+                    _ => assert(false),
+                }
+                match stmts[1] {
+                    JStmt.For { .. } => {},
+                    _ => assert(false),
+                }
+                match stmts[2] {
+                    JStmt.Block { stmts: bs } => assert(bs.len() == 2),
+                    _ => assert(false),
+                }
+                match stmts[3] {
+                    JStmt.ExprStmt { expr: JExpr.InvokeDynamic { bsm_owner, bsm_name, .. } } => {
+                        assert(bsm_owner == "java/lang/invoke/StringConcatFactory")
+                        assert(bsm_name == "makeConcatWithConstants")
+                    },
+                    _ => assert(false),
+                }
+                match stmts[4] {
+                    JStmt.ExprStmt { expr: JExpr.Call { owner, name, .. } } => {
+                        assert(owner == "java/lang/Integer")
+                        assert(name == "valueOf")
+                    },
+                    _ => assert(false),
+                }
+                match stmts[5] {
+                    JStmt.ExprStmt { expr: JExpr.Call { owner, name, .. } } => {
+                        assert(owner == "java/lang/Integer")
+                        assert(name == "intValue")
+                    },
+                    _ => assert(false),
+                }
+                match stmts[6] {
+                    JStmt.If { .. } => {},
+                    _ => assert(false),
+                }
+            },
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+}
+
+test "native Lombok transforms (@Data, @Builder, @Slf4j)" {
+    let cls = make_class(ClassKind.Class, MOD_PUBLIC, "com/example/User")
+    cls.annotations = [jann("Data"), jann("Builder"), jann("Slf4j")]
+    cls.fields = [
+        make_field("id", JType.Long, MOD_PRIVATE | MOD_FINAL),
+        make_field("name", jref("java/lang/String"), MOD_PRIVATE),
+        make_field("active", JType.Bool, MOD_PRIVATE),
+    ]
+
+    let out = apply_lombok(cls)
+    assert(find_field(out, "log").is_some())
+    assert(find_method(out, "getId").is_some())
+    assert(find_method(out, "getName").is_some())
+    assert(find_method(out, "setName").is_some())
+    assert(find_method(out, "isActive").is_some())
+    assert(find_method(out, "setActive").is_some())
+    assert(find_method(out, "setId").is_none())
+    assert(find_method(out, "toString").is_some())
+    assert(find_method(out, "equals").is_some())
+    assert(find_method(out, "hashCode").is_some())
+    assert(find_method(out, "<init>").is_some())
+    assert(find_method(out, "builder").is_some())
+    assert(out.inner_classes.len() == 1)
+    let bcls = out.inner_classes[0]
+    assert(bcls.name == "com/example/User$$Builder")
+    assert(find_method(bcls, "id").is_some())
+    assert(find_method(bcls, "name").is_some())
+    assert(find_method(bcls, "build").is_some())
+}
+
+test "native ErrorProne and NullAway static checks (zero JVM)" {
+    let cls = make_class(ClassKind.Class, MOD_PUBLIC, "com/example/Buggy")
+
+    let eq_m = make_method(
+        "equals",
+        MOD_PUBLIC,
+        [jparam("o", jref("java/lang/Object"))],
+        JType.Bool,
+        .Some([JStmt.Return { value: .Some(JExpr.Lit { val: JConst.CBool(false) }) }]),
+    )
+
+    let nullable_p = jparam("maybe", jref("java/lang/String"))
+    nullable_p.annotations = [jann("Nullable")]
+
+    let body: Vec<JStmt> = [
+        JStmt.LocalVar { name: "dead", ty: JType.Int, init: .Some(JExpr.Lit { val: JConst.CInt(1) }), is_final: false, annotations: [] },
+        JStmt.ExprStmt { expr: JExpr.BinOp {
+            op: JBinOp.Eq,
+            lhs: JExpr.Var { name: "a", ty: jref("java/lang/Integer") },
+            rhs: JExpr.Var { name: "b", ty: jref("java/lang/Integer") },
+            ty: JType.Bool,
+        } },
+        JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(JExpr.Var { name: "s", ty: jref("java/lang/String") }),
+            owner: "java/lang/String",
+            name: "split",
+            desc: "(Ljava/lang/String;)[Ljava/lang/String;",
+            args: [JExpr.Lit { val: JConst.CStr(",") }],
+            ret_ty: JType.Array { elem: jref("java/lang/String") },
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } },
+        JStmt.ExprStmt { expr: JExpr.Call {
+            target: .Some(JExpr.Var { name: "maybe", ty: jref("java/lang/String") }),
+            owner: "java/lang/String",
+            name: "length",
+            desc: "()I",
+            args: [],
+            ret_ty: JType.Int,
+            is_interface: false,
+            is_varargs: false,
+            varargs_elem_ty: .None,
+        } },
+        JStmt.Return { value: .Some(JExpr.Var { name: "maybe", ty: jref("java/lang/String") }) },
+    ]
+    let bad_m = make_method("bad", MOD_PUBLIC, [nullable_p], jref("java/lang/String"), .Some(body))
+    cls.methods = [eq_m, bad_m]
+
+    let diags = run_native_checks(cls)
+    assert(has_diag(diags, "EqualsHashCode"))
+    assert(has_diag(diags, "MissingOverride"))
+    assert(has_diag(diags, "UnusedVariable"))
+    assert(has_diag(diags, "BoxedPrimitiveEquality"))
+    assert(has_diag(diags, "StringSplitter"))
+    assert(has_diag(diags, "NullAway"))
+}
