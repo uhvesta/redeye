@@ -1,0 +1,106 @@
+namespace redeye
+
+struct Seen { shape: Shape, uses: Vec<u32> }
+
+fn seen(text: str) -> Seen {
+    let a = langserve.JAttr.open(0u32, std.bytes.of_str(text))
+    Seen { shape: shape_of(a.d, a.c.tree), uses: a.d.f.uses.clone() }
+}
+
+/// The first of `files`, which `|` separates, becomes `new`: the numbers of the others that have to be compiled again, or `all`, or `none` where
+/// nobody else can notice.
+fn hit(files: str, new: str) -> str {
+    let all: Vec<Seen> = []
+    for f in files.split("|") { all.push(seen(f)) }
+    let next = seen(new)
+    if next.shape.broken { return "broken" }
+    let r = Reach.new()
+    r.edit(all[0].shape, next.shape)
+    if r.none() { return "none" }
+    let shapes: Vec<view Shape> = []
+    let uses: Vec<[u32]> = []
+    for i in 0..all.len() {
+        let s: view Shape = if i == 0u64 { next.shape } else { all[i].shape }
+        shapes.push(s)
+        uses.push(if i == 0u64 { next.uses.view_of() } else { all[i].uses.view_of() })
+    }
+    let out = ""
+    if r.files(shapes, uses) is .Some(v) { for i in v { if i > 0u64 { out.push("$i") } } } else { return "all" }
+    out
+}
+
+test "an edit within bodies reaches no other file" {
+    let a = "package p; class A { private int x = 1; int f(int a) { return a; } static { f0(); } A() { x = 2; } static void f0() {} }"
+    let b = "package p; class B { int g(A a) { return a.f(1); } }"
+    assert hit("$a|$b", a.replace("return a;", "int b = a; return b + 1;")) == "none"
+    assert hit("$a|$b", a.replace("x = 1", "x = 7").replace("f0(); }", "f0(); f0(); }").replace("x = 2;", "")) == "none"
+    assert hit("$a|$b", "\n// note\n$a") == "none"
+}
+
+test "an edit of a member reaches those who name it and can have its class" {
+    let a = "package p; class A { int f(int a) { return a; } int g() { return 1; } }"
+    let b = "package p; class B { int h(A a) { return a.f(1); } A make() { return new A(); } }"
+    let c = "package p; class C { int k(B b) { return b.make().f(2); } }"
+    let d = "package p; class D { int f() { return 1; } int q() { return f(); } }"
+    let e = "package p; class E { int k(A a) { return a.g(); } }"
+    assert hit("$a|$b|$c|$d|$e", a.replace("int f(int a)", "long f(int a)")) == "12"
+    // An overload that was not there.
+    assert hit("$a|$b|$c|$d|$e", a.replace("int g()", "int f(short a) { return a; } int g()")) == "12"
+}
+
+test "subclasses are reached without naming the member" {
+    let a = "package p; class A { public int f() { return 1; } }"
+    let b = "package p; class B extends A implements I { }"
+    let c = "package p; interface I { int f(); }"
+    let d = "package p; class D extends B { }"
+    let e = "package p; class E { Object o = new B() { }; Object n = new Object(); }"
+    let f = "package p; class F { B b; }"
+    assert hit("$a|$b|$c|$d|$e|$f", a.replace("int f", "Integer f")) == "134"
+    assert hit("$a|$b|$c|$d|$e|$f", a.replace("{ public", "{ private int z() { return 1; } public")) == ""
+}
+
+test "constants are followed through constants" {
+    let a = "package p; class A { static final int X = 1; }"
+    let b = "package p; class B { static final int Y = A.X + 1; }"
+    let c = "package p; class C { int z = B.Y; }"
+    let d = "package p; class D { B b; A a; }"
+    assert hit("$a|$b|$c|$d", a.replace("= 1", "= 2")) == "12"
+    let loose = a.replace("final ", "")
+    assert hit("$loose|$b|$c|$d", a.replace("final ", "").replace("= 1", "= 2")) == "none"
+}
+
+test "what is used without a name reaches as far as its type" {
+    let a = "package p; interface A { void run(); }"
+    let b = "package p; class B { static void go(A a) { } }"
+    let c = "package p; class C { void f() { B.go(() -> { }); } }"
+    let d = "package p; class D { int x; }"
+    assert hit("$a|$b|$c|$d", a.replace("run()", "run(int a)")) == "12"
+    let i = "package p; class I { java.util.Iterator<String> iterator() { return null; } }"
+    let h = "package p; class H { static I all() { return null; } }"
+    let u = "package p; class U { void f() { for (Object s : H.all()) { } } }"
+    assert hit("$i|$h|$u|$d", i.replace("<String>", "<Integer>")) == "12"
+}
+
+test "types: heads, constants of enums, components, sealed ones" {
+    let u = "package p; class U { A a; }"
+    let v = "package p; class V { int x; }"
+    let a = "package p; enum A { P(1), Q(2); A(int i) { } }"
+    assert hit("$a|$u|$v", a.replace("Q(2)", "Q(3)")) == "none"
+    assert hit("$a|$u|$v", a.replace("Q(2)", "Q(2), R(3)")) == "1"
+    let r = "package p; record A(int x) { }"
+    assert hit("$r|$u|$v", r.replace("int x", "long x")) == "1"
+    let s = "package p; sealed interface A { } final class B implements A { }"
+    assert hit("$s|$u|$v", s.replace("final class", "non-sealed class")) == "1"
+    assert hit("$a|$u|$v", "$a class New { }") == "all"
+    assert hit("$a|$u|$v", a.replace("package p", "package q")) == "all"
+}
+
+test "names that an import or a nested type brings" {
+    let a = "package p; import x.L; class A { L f() { return null; } int g() { M m = null; return 1; } }"
+    let u = "package p; class U { Object o(A a) { return a.f(); } int g(A a) { return a.g(); } }"
+    let w = "package p; class W extends A { V v; }"
+    assert hit("$a|$u|$w", a.replace("x.L", "y.L")) == "12"
+    assert hit("$a|$u|$w", a.replace("import x.L;", "import x.L; import y.M;")) == "none"
+    assert hit("$a|$u|$w", a.replace("import x.L;", "import x.*;")) == "12"
+    assert hit("$a|$u|$w", a.replace("int g()", "static class V { } int g()")) == "2"
+}

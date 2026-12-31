@@ -677,13 +677,13 @@ priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { s
 }
 
 pub struct WorkerLoopState {
-    pub typed: TypedJdk
+    pub typed: TypedKeep
     pub detected_java_home: Option<str>
 }
 
 pub fn WorkerLoopState.new() -> WorkerLoopState {
     WorkerLoopState {
-        typed: TypedJdk.new(),
+        typed: TypedKeep.new(),
         detected_java_home: .None,
     }
 }
@@ -737,7 +737,7 @@ priv fn compile_worker_via_helper(
         }
         return redeye.worker.WorkResponse {
             exit_code: rc,
-            output: diag,
+            output: if opts.verbose { "[redeye] tier=Normal reason=${fallback_reason}\n$diag" } else { diag },
             request_id: req.request_id,
             was_cancelled: false,
         }
@@ -888,21 +888,29 @@ priv fn handle_work_request_fs(
     }
 
     if state.detected_java_home is .None { state.detected_java_home = redeye.ap.detect_java_home() }
+    let (before, opened) = (state.typed.stats, state.typed.jars_opened())
     let refused = match state.detected_java_home {
         .None => "no JDK"
-        .Some(java_home) => match compile_request(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}") {
+        .Some(java_home) => match compile_request(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}", input_digests(req.inputs)) {
             .Refused(why) => why
             .Done(classes, by_javac, said) => {
                 let failed = write_worker_outputs(opts, req, target_key, classes)
                 let output = match failed {
                     .Err(msg) => "redeye: $msg\n"
-                    .Ok(_) => if opts.verbose { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()}\n$said" } else { said.clone() }
+                    .Ok(_) => if opts.verbose { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$said" } else { said.clone() }
                 }
                 return redeye.worker.WorkResponse { exit_code: if failed is .Err(_) { 1 } else { 0 }, output, request_id: req.request_id, was_cancelled: false }
             }
         }
     }
     compile_worker_via_helper(opts, req, target_key, refused)
+}
+
+/// The digests that Bazel sends along, as they are: bytes to compare.
+fn input_digests(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, Vec<u8>> {
+    let out: Map<str, Vec<u8>> = Map.new()
+    for i in inputs { if i.digest.len() > 0 { out.insert(i.path.clone(), i.digest.clone()) } }
+    out
 }
 
 priv fn write_worker_outputs(opts: CompileOpts, req: redeye.worker.WorkRequest, target_key: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
