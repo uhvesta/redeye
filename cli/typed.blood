@@ -18,6 +18,8 @@ pub struct TypedPart {
     pub with: Vec<str>
     /// The first of the files left and its reason.
     pub why: str
+    /// Every file left with its reason.
+    pub whys: Vec<str>
 }
 
 /// The platform classes of one JDK and release, kept between the requests of a worker.
@@ -78,8 +80,12 @@ fn typed_files_refused(opts: CompileOpts, dir: str, units: Vec<java_frontend.Jav
 
 /// Why the options need javac, if they do.
 pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
+    // The output is that of the javac of JDK 22 and later. Those of 17 to 20 write string concatenations differently for the
+    // same release, and 21 has not been compared.
+    if jdk_version < 22u16 { return .Some("the javac of JDK $jdk_version has not been matched yet") }
     if opts.module_path.len() > 0 { return .Some("module path") }
     if opts.proc_mode is .Only { return .Some("-proc:only") }
+    if opts.xplugins.len() > 0 { return .Some("compiler plugin") }
     // `-s` says where processors put sources. None run here, and javac does not ask for the directory then.
     if opts.werror { return .Some("-Werror") }
     // Turning warnings off changes nothing here; turning them on needs somebody who prints them.
@@ -96,12 +102,92 @@ pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str>
     let source = opts.source_ver ?? opts.release ?? jdk_version
     if source > (opts.target_ver ?? opts.release ?? jdk_version) { return .Some("-target is older than -source") }
     if !compared(source) { return .Some("-source $source has not been compared with javac yet") }
-    // Until JDK 23 javac runs every processor it finds on the class path.
-    if jdk_version < 23u16 && opts.classpath.len() > 0 && !(opts.proc_mode is .None) { return .Some("annotation processors may be on the class path") }
     let release = opts.release ?? opts.target_ver ?? jdk_version
     if release > jdk_version { return .Some("release $release is newer than the JDK") }
     if !compared(release) { return .Some("release $release has not been compared with javac yet") }
     .None
+}
+
+/// Whether javac looks for annotation processors. Since JDK 23 it does only when an option asks for them.
+pub fn processors_run(opts: CompileOpts, jdk_version: u16) -> bool {
+    if opts.proc_mode is .None { return false }
+    jdk_version < 23u16 || opts.proc_full || opts.processors.len() > 0 || opts.processor_path.len() > 0 || opts.proc_mode is .Only
+}
+
+/// The file that names the annotation processors of a jar.
+const PROCESSORS: str = "META-INF/services/javax.annotation.processing.Processor"
+
+/// The jars of Lombok whose output the rules of `unlombok` have been compared with, by BLAKE3: 1.18.38.
+const LOMBOKS: [str; 1] = ["b5424f3a0db86b8a3be183b955193a05423bd3bf0df6def25f2b1488750f7213"]
+
+/// The processors that javac would find, as far as they are known.
+pub struct Processing {
+    pub lombok: bool = false
+    /// The annotations that the others claim, which do nothing where none of these is.
+    pub claims: Vec<str> = []
+    /// Why javac has to run, when a processor is not known or a jar cannot be read.
+    pub why: str = ""
+}
+
+/// What runs with the processor path `path` and `-processor` names `named`, for sources of level `source`. `lombok` is told by
+/// the digest of its jar, since its output is only known for the versions that were compared.
+pub fn processing(path: Vec<str>, named: Vec<str>, source: u16) -> Processing needs { std.sys.Fs } {
+    let out = Processing {}
+    let met: Set<str> = Set.new()
+    for p in path {
+        if !(std.sys.Fs.exists(p) ?? true) { continue }
+        let holds = langserve.zip_read(p, PROCESSORS) ?? { out.why = "$p cannot be read"; return out }
+        let names: Vec<str> = if holds is .Some(b) { services(std.text.from_utf8_lossy(b)) } else { [] }
+        if named.len() > 0 {
+            names = []
+            for n in named { if !met.contains(n) && (langserve.zip_holds(p, "${n.replace(".", "/")}.class") ?? false) { names.push(n.clone()) } }
+        }
+        let ours = false
+        for n in names {
+            if met.contains(n) { continue }
+            met.insert(n.clone())
+            if n.starts_with("lombok.launch.AnnotationProcessorHider$$") {
+                if !ours {
+                    let sum = hex(std.hash.blake3(std.sys.Fs.read(p) ?? { out.why = "$p cannot be read"; return out }))
+                    for x in LOMBOKS { if x == sum { ours = true } }
+                }
+                if !ours { out.why = "another version of Lombok: $p"; return out }
+                if n.ends_with("$$AnnotationProcessor") { out.lombok = true }
+                continue
+            }
+            match claims_of(p, n, source) { .Ok(c) => { for x in c { out.claims.push(x.clone()) } }, .Err(e) => { out.why = e.clone(); return out } }
+        }
+    }
+    for n in named { if !met.contains(n) { out.why = "annotation processor $n is not found" } }
+    out
+}
+
+fn hex(d: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..d.len() { out.push_byte(digits.byte((d[i] >> 4u8).to_u64())); out.push_byte(digits.byte((d[i] & 15u8).to_u64())) }
+    out
+}
+
+/// Whether a `lombok.config` says nothing that changes what Lombok makes.
+pub fn plain_config(text: str) -> bool {
+    for l in text.lines() {
+        let t = l.trim().replace(" ", "").replace("\t", "")
+        if t == "" || t.starts_with("#") || t == "config.stopBubbling=true" || t == "lombok.addLombokGeneratedAnnotation=true" { continue }
+        return false
+    }
+    true
+}
+
+/// The `lombok.config` above file `path` that these rules do not follow.
+fn config_above(path: str, mut seen: Map<str, str>) -> str needs { std.sys.Fs } {
+    let dir = parent_dir_of(path)
+    if seen.lookup(dir) is .Some(s) { return s }
+    let at = "$dir/lombok.config"
+    let bad = ""
+    if (std.sys.Fs.exists(at) ?? true) && !plain_config(std.sys.Fs.read_text(at) ?? "?") { bad = at } else if dir != "" { bad = config_above(dir, mut seen) }
+    seen.insert(dir, bad.clone())
+    bad
 }
 
 /// The feature version of the JDK, from the text of its `release` file.
@@ -115,6 +201,16 @@ pub fn jdk_feature_version(text: str) -> Option<u16> {
         if n > 0u32 && n < 1000u32 { return .Some(n.to_u16()) }
     }
     .None
+}
+
+/// What is known of a unit beside its text: the parts that Lombok wrote, why its classes have to come from javac, and why
+/// members may be missing in the text.
+pub struct UnitNote {
+    pub written: Vec<redeye.gen.Written>
+    pub left: str
+    pub blur: str
+    /// Its classes go through `after_lombok`.
+    pub after: bool = false
 }
 
 /// What the options ask of a compilation. `library` is the release whose classes the sources see, 0 for those of the JDK itself.
@@ -141,7 +237,7 @@ pub fn typed_build(opts: CompileOpts, jdk_version: u16) -> TypedBuild {
 }
 
 /// Compiles all of `units`, or refuses. `opts` has passed `typed_options_refused`; the paths of `classpath` are resolved.
-pub fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, expand: Expand, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
     for u in units { if u.path.ends_with("module-info.java") { return .Refused("module-info.java") } }
     let key = "${build.library} $java_home"
     if warm.key != key {
@@ -151,25 +247,78 @@ pub fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, unit
         }
     }
     let jdk = std.mem.replace(mut warm.jdk, .None) ?? { warm.key = ""; return .Refused("no JDK") }
-    let out = compile_with(jdk, build, units, classpath)
+    let out = compile_with(jdk, build, units, expand, classpath)
     warm.jdk = .Some(jdk)
     out
 }
 
-fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
-    let s = java_frontend.JavaSession.open_with(jdk, units, classpath)
-    for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR { return .Refused("${d.path}:${d.line}: ${d.message}") } }
+/// What Lombok has to do with a compilation.
+pub struct Expand {
+    /// It runs; otherwise its annotations are like any others.
+    pub lombok: bool
+    /// What processors claim that are on the path beside it.
+    pub claims: Vec<str>
+    /// `-nowarn`
+    pub quiet: bool
+    /// The absolute directory that the paths of the units start from.
+    pub cwd: str
+}
+
+/// Writes what Lombok makes into the units of `s` that say `lombok`, as the index has it: neither text nor tokens of the others
+/// are looked at.
+fn expand_units(mut s: java_frontend.JavaSession, expand: Expand) -> Vec<UnitNote> needs { std.sys.Fs, std.tasks.Tasks } {
+    let notes: Vec<UnitNote> = Vec.with_capacity(s.units.len())
+    let todo: Vec<(u64, str)> = []
+    for i in 0..s.units.len() {
+        notes.push(UnitNote { written: [], left: "", blur: "" })
+        if expand.lombok && s.mentions(i, "lombok") { todo.push((i, s.units[i].source.clone())) }
+        else if s.mentions(i, "UtilityClass") { let t = without_utility_class(s.units[i].source); s.replace(i, t) }
+    }
+    if todo.len() == 0 { return notes }
+    let quiet = expand.quiet
+    let made = std.tasks.par_map_dynamic(todo.view_of(), 1, { t => unlombok(t.1, quiet) })
+    let configs: Map<str, str> = Map.new()
+    for k in 0..made.len() {
+        let i = todo[k].0
+        let u = made[k]
+        let written: Vec<redeye.gen.Written> = []
+        for x in u.spans { written.push(redeye.gen.Written { at: x.0, len: x.1, line: x.2, close: u.closes.contains(x.0) }) }
+        let left = u.left.clone()
+        let blur = u.blur.clone()
+        let p = at_dir(expand.cwd, s.units[i].path)
+        let config = config_above(p, mut configs)
+        if config == "" { let real = std.sys.Fs.resolve(p) ?? p.clone(); config = config_above(real, mut configs) }
+        if config != "" { left = config.clone(); blur = config }
+        if u.text != todo[k].1 { s.replace(i, u.text) }
+        notes[i] = UnitNote { written, left, blur, after: u.text.contains("sneakyThrow") }
+    }
+    notes
+}
+
+fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, expand: Expand, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = java_frontend.JavaSession.indexed(jdk, units, classpath, false)
+    let claimed = claimed_in(s, expand.claims, classpath)
+    if claimed != "" { return .Refused("an annotation processor may run: $claimed") }
+    let notes = expand_units(mut s, expand)
+    s.check(jdk)
+    let away = to_javac(s.ws.w, units, notes)
+    let away_at: Map<str, u64> = Map.new()
+    for i in 0..units.len() { if away[i] != "" { away_at.insert(units[i].path.clone(), i) } }
+    for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR && !away_at.contains(d.path) { return .Refused("${d.path}:${d.line}: ${d.message}") } }
     let jobs: Vec<Job> = Vec.with_capacity(units.len())
-    for u in units {
+    let whys: Vec<str> = []
+    let left: Vec<u32> = []
+    for i in 0..units.len() {
+        let u = s.units[i]
         let fid = s.ws.w.x.find(u.path) ?? return .Refused("${u.path}: not indexed")
-        jobs.push(Job { fid, at: jobs.len(), src: std.bytes.of_str(u.source), name: last_part(u.path) })
+        if away[i] != "" { left.push(fid); whys.push("${u.path}: ${away[i]}"); continue }
+        jobs.push(Job { fid, at: i, src: std.bytes.of_str(u.source), name: last_part(u.path), written: notes[i].written.clone(), after: notes[i].after })
     }
     let done: Vec<Vec<(str, Vec<u8>)>> = Vec.with_capacity(units.len())
     for _ in units { done.push([]) }
     // A file may ask for classes that are not loaded yet; it is then compiled again.
     let round = 0u32
-    let why = ""
-    let left: Vec<u32> = []
+    let why = if whys.len() > 0 { whys[0].clone() } else { "" }
     while jobs.len() > 0 {
         s.ws.w.closed = round == 16u32
         let made = typed_files(s.ws.w, jobs, build)
@@ -179,9 +328,11 @@ fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_front
             let j = jobs[i]
             if made[i].wants.len() > 0 && round < 16u32 {
                 for x in made[i].wants { wants.push(x.clone()) }
-                again.push(Job { fid: j.fid, at: j.at, src: j.src.clone(), name: j.name.clone() })
+                again.push(Job { fid: j.fid, at: j.at, src: j.src.clone(), name: j.name.clone(), written: j.written.clone(), after: j.after })
             } else if made[i].why != "" {
-                if why == "" { why = "${units[j.at].path}: ${made[i].why}" }
+                let line = "${units[j.at].path}: ${made[i].why}"
+                if why == "" { why = line.clone() }
+                whys.push(line)
                 left.push(j.fid)
             } else {
                 done[j.at] = std.mem.take(mut made[i].classes)
@@ -204,7 +355,7 @@ fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_front
     if left.len() == units.len() { return .Refused(why) }
     let with: Vec<u32> = []
     for f in left { for u in above(s.ws.w, f) { if !left.contains(u) && !with.contains(u) { with.push(u) } } }
-    let part = TypedPart { classes: all, left: [], with: [], why }
+    let part = TypedPart { classes: all, left: [], with: [], why, whys }
     for f in left { part.left.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
     for f in with { part.with.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
     .Partly(part)
@@ -217,11 +368,49 @@ fn above(w: langserve.World, fid: u32) -> Vec<u32> {
     }
 }
 
+/// For each unit why javac has to compile it, empty when it need not: a rule says so, or it can come to a class whose members
+/// are not all known, through any chain of classes that name each other.
+fn to_javac(w: langserve.World, units: Vec<java_frontend.JavaUnit>, notes: Vec<UnitNote>) -> Vec<str> {
+    let out: Vec<str> = []
+    let todo: Vec<u64> = []
+    for i in 0..notes.len() { out.push(notes[i].left.clone()); if notes[i].blur != "" { todo.push(i) } }
+    if todo.len() == 0 { return out }
+    // Which units name the classes of each.
+    let of: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..units.len() {
+        let fid = w.x.find(units[i].path) ?? continue
+        for y in w.x.files[fid.to_u64()].file.syms { if langserve.is_type_kind(y.kind) { let l = of.lookup(y.h) ?? []; if !l.contains(i) { l.push(i) }; of.insert(y.h, l) } }
+    }
+    let named: Vec<Vec<u64>> = []
+    for _ in units { named.push([]) }
+    for i in 0..units.len() {
+        let fid = w.x.find(units[i].path) ?? continue
+        for h in w.x.files[fid.to_u64()].file.uses { if of.lookup(h) is .Some(l) { for k in l { if k != i { named[k].push(i) } } } }
+    }
+    let at: u64 = 0
+    let been: Set<u64> = Set.new()
+    let from: Vec<u64> = []
+    for i in todo { been.insert(i); from.push(i) }
+    while at < todo.len() {
+        for k in named[todo[at]] {
+            if been.contains(k) { continue }
+            been.insert(k)
+            if out[k] == "" { out[k] = "may use a member that Lombok makes in ${units[from[at]].path} (${notes[from[at]].blur})" }
+            todo.push(k)
+            from.push(from[at])
+        }
+        at += 1
+    }
+    out
+}
+
 struct Job {
     fid: u32
     at: u64
     src: Vec<u8>
     name: str
+    written: Vec<redeye.gen.Written>
+    after: bool
 }
 
 fn last_part(path: str) -> str {
@@ -230,7 +419,7 @@ fn last_part(path: str) -> str {
 }
 
 fn typed_files(w: langserve.World, jobs: Vec<Job>, build: TypedBuild) -> Vec<TypedFile> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(jobs.view_of(), 1, { j => typed_file(w, j.fid, j.src, build, j.name) })
+    std.tasks.par_map_dynamic(jobs.view_of(), 1, { j => typed_file(w, j.fid, j.src, build, j.name, j.written, j.after) })
 }
 
 struct TypedFile {
@@ -239,19 +428,23 @@ struct TypedFile {
     wants: Vec<langserve.Want>
 }
 
-fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, build: TypedBuild, name: str) -> TypedFile {
+fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, build: TypedBuild, name: str, written: Vec<redeye.gen.Written>, after: bool) -> TypedFile {
     provide { langserve.Never } {
         let q = langserve.Q.new(w)
         let a = langserve.JAttr.open(fid, src.clone())
         let d = langserve.Doc.open(fid, .Java, src.clone())
         let g = redeye.gen.Gen.new()
         g.opts = build.gen.clone()
-        let ok = g.file(mut q, d.cx(), mut a, build.major, name)
+        let ok = g.file(mut q, d.cx(), mut a, build.major, name, written)
         let classes: Vec<(str, Vec<u8>)> = []
-        if ok { for c in g.out { classes.push((c.name.clone(), c.bytes.clone())) } }
+        let why = if ok { "" } else if g.why.is_empty() { "refused" } else { g.why.clone() }
+        if ok { for c in g.out {
+            if !after { classes.push((c.name.clone(), c.bytes.clone())); continue }
+            match after_lombok(c.bytes) { .Ok(b) => classes.push((c.name.clone(), b)), .Err(e) => why = e }
+        } }
         let wants: Vec<langserve.Want> = []
         for x in q.want { wants.push(x.clone()) }
-        TypedFile { why: if ok { "" } else if g.why.is_empty() { "refused" } else { g.why.clone() }, classes, wants }
+        TypedFile { why, classes, wants }
     }
 }
 
@@ -261,19 +454,35 @@ pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: s
     let version = jdk_feature_version(text) ?? return .Refused("the version of the JDK is not known")
     if typed_options_refused(opts, version) is .Some(why) { return .Refused(why) }
     if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
+    let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
+    for c in opts.classpath { classpath.push(at_dir(dir, c)) }
+    let path: Vec<str> = []
+    for p in opts.processor_path { path.push(at_dir(dir, p)) }
+    let plugin = plugins_in(if path.len() > 0 { path } else { classpath })
+    if plugin != "" { return .Refused(plugin) }
+    let lombok = false
+    let claims: Vec<str> = []
+    if processors_run(opts, version) {
+        let found = processing(if path.len() > 0 { path } else { classpath }, opts.processors, opts.source_ver ?? opts.release ?? version)
+        if found.why != "" { return .Refused(found.why) }
+        // javac 21 and 22 say so when they find processors that nobody asked for.
+        if (found.lombok || found.claims.len() > 0) && version < 23u16 && !opts.proc_full && opts.processors.len() == 0 && opts.processor_path.len() == 0 { return .Refused("processors on the class path without an option") }
+        lombok = found.lombok
+        claims = found.claims
+        // javac asks for the directory of `-s` when processors run.
+        if opts.source_out_dir is .Some(d) { if !(std.sys.Fs.exists(at_dir(dir, d)) ?? false) { return .Refused("-s names no directory") } }
+        if lombok { for f in opts.extra_flags { if f.starts_with("-XDcompilePolicy") { return .Refused("$f with Lombok") } } }
+    }
     let units: Vec<java_frontend.JavaUnit> = Vec.with_capacity(opts.sources.len())
     let seen: Set<str> = Set.new()
     for p in opts.sources {
         if seen.contains(p) { return .Refused("$p is given twice") }
         seen.insert(p.clone())
         let source = std.sys.Fs.read_text(at_dir(dir, p)) ?? return .Refused("$p cannot be read as UTF-8")
-        if source.contains("lombok") { return .Refused("$p: Lombok annotation") }
         units.push(java_frontend.JavaUnit { path: p.clone(), source })
     }
     if typed_files_refused(opts, dir, units) is .Some(why) { return .Refused(why) }
-    let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
-    for c in opts.classpath { classpath.push(at_dir(dir, c)) }
-    compile_typed(mut warm, java_home, typed_build(opts, version), units, classpath)
+    compile_typed(mut warm, java_home, typed_build(opts, version), units, Expand { lombok, claims, quiet: opts.nowarn, cwd: std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "." }, classpath)
 }
 
 fn at_dir(dir: str, path: str) -> str {
@@ -318,6 +527,7 @@ pub fn compile_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, di
         .Refused(why) => return .Refused(why)
         .Partly(p) => p
     }
+    if opts.verbose { for w in part.whys { std.sys.Stdio.eprintln("[redeye] javac compiles $w") } }
     let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let tmp = join_path(root, "redeye-${std.sys.Process.pid()}-$tag")
     let out = "$tmp/out"

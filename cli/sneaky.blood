@@ -1,0 +1,639 @@
+/// The step that Lombok does after javac: calls of `lombok.Lombok.sneakyThrow` go, and the class is written anew, with a pool in
+/// the order in which its parts are met. The rules come from comparing classes before and after that step, which
+/// `-Dlombok.disablePostCompiler=true` leaves out.
+namespace redeye
+
+fn b2(b: Vec<u8>, p: u64) -> u64 { (b[p].to_u64() << 8) | b[p + 1].to_u64() }
+fn b4(b: Vec<u8>, p: u64) -> u64 { (b2(b, p) << 16) | b2(b, p + 2) }
+/// A signed offset of two or four bytes, added to `at`.
+fn hop2(b: Vec<u8>, p: u64, at: u64) -> u64 { (at + b2(b, p) + (if b[p] >= 128u8 { 0xFFFF_FFFF_0000 } else { 0 })) & 0xFFFF_FFFF }
+fn hop4(b: Vec<u8>, p: u64, at: u64) -> u64 { (at + b4(b, p)) & 0xFFFF_FFFF }
+fn w2(mut o: Vec<u8>, v: u64) { o.push(((v >> 8) & 255).to_u8()); o.push((v & 255).to_u8()) }
+fn w4(mut o: Vec<u8>, v: u64) { w2(mut o, (v >> 16) & 0xFFFF); w2(mut o, v & 0xFFFF) }
+fn part(b: Vec<u8>, p: u64, q: u64) -> Vec<u8> { let v: Vec<u8> = Vec.with_capacity(q - p); for i in p..q { v.push(b[i]) }; v }
+fn add(mut o: Vec<u8>, b: Vec<u8>) { for x in b { o.push(x) } }
+
+struct Attr { name: str, body: Vec<u8> }
+
+struct Anew {
+    c: Vec<u8>
+    /// Where the entries of the old pool are, and the end of it.
+    at: Vec<u64>
+    end: u64
+    pool: Vec<u8>
+    n: u64
+    has: Map<str, u64>
+    /// The bootstrap methods as they were, by offset in `boots`, and as they are now.
+    boots: Vec<u8>
+    old: Vec<u64>
+    new: Vec<Vec<u8>>
+    why: str
+}
+
+/// `c` after that step, or why these rules do not cover it.
+pub fn after_lombok(c: Vec<u8>) -> Result<Vec<u8>, str> {
+    let r = Anew { c: c.clone(), at: [0], end: 10, pool: [], n: 1, has: Map.new(), boots: [], old: [], new: [], why: "" }
+    r.read_pool()
+    if !r.calls_it() { return .Ok(c.clone()) }
+    let out = r.run()
+    if r.n > 65535 || r.why != "" { .Err(if r.why == "" { "constant pool" } else { r.why.clone() }) } else { .Ok(out) }
+}
+
+fn Anew.no(mut r: Anew, why: str) { if r.why == "" { r.why = "@SneakyThrows with $why" } }
+
+fn Anew.read_pool(mut r: Anew) {
+    let n = b2(r.c, 8)
+    while r.at.len() < n {
+        r.at.push(r.end)
+        let t = r.c[r.end]
+        if t == 5u8 || t == 6u8 { r.at.push(0) }
+        r.end += if t == 1u8 { 3 + b2(r.c, r.end + 1) } else if t == 7u8 || t == 8u8 || t == 16u8 { 3 } else if t == 5u8 || t == 6u8 { 9 } else if t == 15u8 { 4 } else { 5 }
+    }
+}
+
+/// The text of a UTF-8 entry.
+fn Anew.utf(r: Anew, i: u64) -> Vec<u8> { let p = r.at[i]; part(r.c, p + 3, p + 3 + b2(r.c, p + 1)) }
+fn Anew.a(r: Anew, i: u64) -> u64 { b2(r.c, r.at[i] + 1) }
+fn Anew.b(r: Anew, i: u64) -> u64 { b2(r.c, r.at[i] + 3) }
+fn Anew.txt(r: Anew, i: u64) -> str { std.text.from_utf8(r.utf(i)) ?? "?" }
+
+fn Anew.calls_it(r: Anew) -> bool {
+    for i in 1..r.at.len() { if r.at[i] != 0 && r.c[r.at[i]] == 10u8 && r.is_it(i) { return true } }
+    false
+}
+
+fn Anew.is_it(r: Anew, i: u64) -> bool { r.txt(r.a(r.a(i))) == "lombok/Lombok" && r.txt(r.a(r.b(i))) == "sneakyThrow" }
+
+fn Anew.put(mut r: Anew, e: Vec<u8>) -> u64 {
+    let k = hex(e.view_of())
+    if r.has.lookup(k) is .Some(i) { return i }
+    let i = r.n
+    r.has.insert(k, i)
+    r.n += if e[0] == 5u8 || e[0] == 6u8 { 2 } else { 1 }
+    add(mut r.pool, e)
+    i
+}
+
+fn Anew.text(mut r: Anew, t: Vec<u8>) -> u64 {
+    let e: Vec<u8> = [1u8]
+    w2(mut e, t.len())
+    add(mut e, t)
+    r.put(e)
+}
+
+fn Anew.said(mut r: Anew, s: str) -> u64 { let v: Vec<u8> = []; for x in std.bytes.of_str(s) { v.push(x) }; r.text(v) }
+
+/// The UTF-8 entry `i` of the old pool in the new one.
+fn Anew.u(mut r: Anew, i: u64) -> u64 { let t = r.utf(i); r.text(t) }
+
+fn Anew.pair(mut r: Anew, tag: u8, a: u64, b: u64) -> u64 {
+    let e: Vec<u8> = [tag]
+    w2(mut e, a)
+    w2(mut e, b)
+    r.put(e)
+}
+
+fn Anew.kind(mut r: Anew, i: u64) -> u64 { let (n, d) = (r.a(i), r.b(i)); let x = r.u(n); let y = r.u(d); r.pair(12u8, x, y) }
+
+/// Entry `i` of the old pool in the new one, after what it names.
+fn Anew.k(mut r: Anew, i: u64) -> u64 {
+    let p = r.at[i]
+    let t = r.c[p]
+    if t == 1u8 { return r.u(i) }
+    if t == 7u8 || t == 8u8 || t == 16u8 {
+        let n = r.a(i)
+        let x = r.u(n)
+        let e: Vec<u8> = [t]
+        w2(mut e, x)
+        return r.put(e)
+    }
+    if t == 3u8 || t == 4u8 { let e = part(r.c, p, p + 5); return r.put(e) }
+    if t == 5u8 || t == 6u8 { let e = part(r.c, p, p + 9); return r.put(e) }
+    if t == 15u8 {
+        let m = b2(r.c, p + 2)
+        let x = r.k(m)
+        let e: Vec<u8> = [15u8, r.c[p + 1]]
+        w2(mut e, x)
+        return r.put(e)
+    }
+    let (a, b) = (r.a(i), r.b(i))
+    if t == 17u8 || t == 18u8 {
+        let q = r.old[a]
+        let e: Vec<u8> = []
+        let n = b2(r.boots, q + 2)
+        for j in 0..n { let v = b2(r.boots, q + 4 + 2 * j); let x = r.k(v); w2(mut e, x) }
+        let h = b2(r.boots, q)
+        let x = r.k(h)
+        let m: Vec<u8> = []
+        w2(mut m, x)
+        w2(mut m, n)
+        add(mut m, e)
+        let at = r.new.len()
+        for j in 0..r.new.len() { if r.new[j] == m { at = j } }
+        if at == r.new.len() { r.new.push(m) }
+        let y = r.kind(b)
+        return r.pair(t, at, y)
+    }
+    let x = r.k(a)
+    let y = r.kind(b)
+    r.pair(t, x, y)
+}
+
+/// The attributes at `p`, and where they end.
+fn Anew.attrs(mut r: Anew, p0: u64, known: str, mut out: Vec<Attr>) -> u64 {
+    let p = p0 + 2
+    for _ in 0..b2(r.c, p0) {
+        let name = r.txt(b2(r.c, p))
+        let n = b4(r.c, p + 2)
+        if !known.contains(" $name ") { r.no("attribute $name") }
+        out.push(Attr { name, body: part(r.c, p + 6, p + 6 + n) })
+        p += 6 + n
+    }
+    p
+}
+
+fn Anew.value(mut r: Anew, b: Vec<u8>, p: u64, mut o: Vec<u8>) -> u64 {
+    let t = b[p]
+    o.push(t)
+    if t == 64u8 { return r.anno(b, p + 1, mut o) }
+    let n = b2(b, p + 1)
+    if t == 91u8 {
+        w2(mut o, n)
+        let q = p + 3
+        for _ in 0..n { q = r.value(b, q, mut o) }
+        return q
+    }
+    let x = r.k(n)
+    w2(mut o, x)
+    if t != 101u8 { return p + 3 }
+    let y = r.k(b2(b, p + 3))
+    w2(mut o, y)
+    p + 5
+}
+
+fn Anew.anno(mut r: Anew, b: Vec<u8>, p: u64, mut o: Vec<u8>) -> u64 {
+    let x = r.k(b2(b, p))
+    w2(mut o, x)
+    let n = b2(b, p + 2)
+    w2(mut o, n)
+    let q = p + 4
+    for _ in 0..n { let k = r.k(b2(b, q)); w2(mut o, k); q = r.value(b, q + 2, mut o) }
+    q
+}
+
+fn Anew.annos(mut r: Anew, b: Vec<u8>, p: u64, typed: bool, mut o: Vec<u8>) -> u64 {
+    let n = b2(b, p)
+    w2(mut o, n)
+    let q = p + 2
+    for _ in 0..n {
+        if typed {
+            let t = b[q]
+            let e = q + 1 + (if t <= 1u8 || t == 0x16u8 { 1 } else if t >= 0x13u8 && t <= 0x15u8 { 0 } else { 2 })
+            if t > 0x17u8 { r.no("type annotation in code"); return q }
+            e += 1 + 2 * b[e].to_u64()
+            for i in q..e { o.push(b[i]) }
+            q = e
+        }
+        q = r.anno(b, q, mut o)
+    }
+    q
+}
+
+/// Attributes that are a list of entries of the pool, from `p` on.
+fn Anew.refs(mut r: Anew, b: Vec<u8>, p: u64, mut o: Vec<u8>) { let i = p; while i < b.len() { let v = b2(b, i); if v == 0 { w2(mut o, 0) } else { let x = r.k(v); w2(mut o, x) }; i += 2 } }
+
+const VISITS: [str; 14] = ["Signature", "SourceFile", "NestHost", "EnclosingMethod", "ConstantValue", "Exceptions", "MethodParameters", "AnnotationDefault", "RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations", "RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations", "RuntimeVisibleParameterAnnotations", "RuntimeInvisibleParameterAnnotations"]
+
+/// The attributes in `VISITS`, met in that order; `Signature` is skipped when `signed`.
+fn Anew.meet(mut r: Anew, mut as: Vec<Attr>, signed: bool) {
+    for v in VISITS {
+        for i in 0..as.len() {
+            if as[i].name != v || signed && v == "Signature" { continue }
+            let b = as[i].body.clone()
+            let o: Vec<u8> = []
+            match v {
+                "Signature" | "SourceFile" | "NestHost" | "ConstantValue" => r.refs(b, 0, mut o)
+                "Exceptions" => { w2(mut o, b2(b, 0)); r.refs(b, 2, mut o) }
+                "EnclosingMethod" => {
+                    let x = r.k(b2(b, 0))
+                    w2(mut o, x)
+                    let m = b2(b, 2)
+                    if m == 0 { w2(mut o, 0) } else { let y = r.kind(m); w2(mut o, y) }
+                }
+                "MethodParameters" => {
+                    o.push(b[0])
+                    for j in 0..b[0].to_u64() { let n = b2(b, 1 + 4 * j); if n == 0 { w2(mut o, 0) } else { let x = r.k(n); w2(mut o, x) }; w2(mut o, b2(b, 3 + 4 * j)) }
+                }
+                "AnnotationDefault" => { let _ = r.value(b, 0, mut o) }
+                "RuntimeVisibleParameterAnnotations" | "RuntimeInvisibleParameterAnnotations" => {
+                    o.push(b[0])
+                    let p: u64 = 1
+                    for _ in 0..b[0].to_u64() { p = r.annos(b, p, false, mut o) }
+                }
+                _ => { let _ = r.annos(b, 0, v.contains("TypeAnnotations"), mut o) }
+            }
+            as[i].body = o
+        }
+    }
+}
+
+/// Writes the attributes that are there in the order of `names`.
+fn Anew.write(mut r: Anew, as: Vec<Attr>, names: str, mut o: Vec<u8>) {
+    w2(mut o, as.len())
+    for n in std.text.split(names, " ") {
+        for a in as {
+            if a.name != n { continue }
+            let x = r.said(n)
+            w2(mut o, x)
+            if n == "Code" { r.write_code(a.body, mut o) } else { w4(mut o, a.body.len()); add(mut o, a.body) }
+        }
+    }
+}
+
+/// A finished `Code` holds the length of its fixed part, that of the frames and that of the lines, then these parts.
+fn Anew.write_code(mut r: Anew, b: Vec<u8>, mut o: Vec<u8>) {
+    let (n, f, l) = (b4(b, 0), b4(b, 4), b4(b, 8))
+    w4(mut o, n + 2 + (if f > 0 { 6 + f } else { 0 }) + (if l > 0 { 6 + l } else { 0 }))
+    for i in 12..12 + n { o.push(b[i]) }
+    w2(mut o, (if f > 0 { 1 } else { 0 }) + (if l > 0 { 1 } else { 0 }))
+    if f > 0 { let x = r.said("StackMapTable"); w2(mut o, x); w4(mut o, f); for i in 12 + n..12 + n + f { o.push(b[i]) } }
+    if l > 0 { let x = r.said("LineNumberTable"); w2(mut o, x); w4(mut o, l); for i in 12 + n + f..12 + n + f + l { o.push(b[i]) } }
+}
+
+const ON_ALL: str = "Signature Deprecated RuntimeVisibleAnnotations RuntimeInvisibleAnnotations RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations"
+
+fn Anew.run(mut r: Anew) -> Vec<u8> {
+    let p = r.end + 6
+    let faces = b2(r.c, p)
+    p += 2 + 2 * faces
+    // The attributes of the class are behind its members but met before them.
+    let q = p
+    for _ in 0..2 {
+        let n = b2(r.c, q)
+        q += 2
+        for _ in 0..n { let m = b2(r.c, q + 6); q += 8; for _ in 0..m { q += 6 + b4(r.c, q + 2) } }
+    }
+    let as: Vec<Attr> = []
+    let _ = r.attrs(q, " InnerClasses EnclosingMethod SourceFile BootstrapMethods NestHost NestMembers PermittedSubclasses $ON_ALL ", mut as)
+    let mine: Vec<Attr> = []
+    for a in as { if a.name == "BootstrapMethods" { r.boots = a.body.clone() } else { mine.push(Attr { name: a.name.clone(), body: a.body.clone() }) } }
+    if r.boots.len() > 0 { let b: u64 = 2; for _ in 0..b2(r.boots, 0) { r.old.push(b); b += 4 + 2 * b2(r.boots, b + 2) } }
+    let out: Vec<u8> = []
+    w2(mut out, b2(r.c, r.end))
+    let me = r.k(b2(r.c, r.end + 2))
+    w2(mut out, me)
+    for i in 0..mine.len() { if mine[i].name == "Signature" { let x = r.k(b2(mine[i].body, 0)); mine[i].body.clear(); let o: Vec<u8> = []; w2(mut o, x); mine[i].body = o } }
+    let sup = r.k(b2(r.c, r.end + 4))
+    w2(mut out, sup)
+    w2(mut out, faces)
+    for i in 0..faces { let x = r.k(b2(r.c, r.end + 8 + 2 * i)); w2(mut out, x) }
+    r.meet(mut mine, true)
+    for name in ["NestMembers", "PermittedSubclasses", "InnerClasses"] {
+        for i in 0..mine.len() {
+            if mine[i].name != name { continue }
+            let b = mine[i].body.clone()
+            let o: Vec<u8> = []
+            let n = b2(b, 0)
+            w2(mut o, n)
+            if name != "InnerClasses" { r.refs(b, 2, mut o) } else {
+                for j in 0..n {
+                    for t in 0..3 { let v = b2(b, 2 + 8 * j + 2 * t); if v == 0 { w2(mut o, 0) } else { let x = r.k(v); w2(mut o, x) } }
+                    w2(mut o, b2(b, 8 + 8 * j))
+                }
+            }
+            mine[i].body = o
+        }
+    }
+    let heads: Vec<Vec<u8>> = []
+    let lists: Vec<Vec<Attr>> = []
+    let counts: Vec<u64> = []
+    for g in 0..2 {
+        let n = b2(r.c, p)
+        counts.push(n)
+        p += 2
+        for _ in 0..n {
+            let h: Vec<u8> = []
+            w2(mut h, b2(r.c, p))
+            let x = r.k(b2(r.c, p + 2))
+            w2(mut h, x)
+            let y = r.k(b2(r.c, p + 4))
+            w2(mut h, y)
+            let desc = r.txt(b2(r.c, p + 4))
+            let fixed = b2(r.c, p) & 8 != 0
+            let l: Vec<Attr> = []
+            p = r.attrs(p + 6, if g == 0 { " ConstantValue $ON_ALL " } else { " Code Exceptions $ON_ALL RuntimeVisibleParameterAnnotations RuntimeInvisibleParameterAnnotations AnnotationDefault MethodParameters " }, mut l)
+            r.meet(mut l, false)
+            for i in 0..l.len() { if l[i].name == "Code" { let b = l[i].body.clone(); l[i].body = r.code(b, desc, fixed) } }
+            heads.push(h)
+            lists.push(l)
+        }
+    }
+    if r.why != "" { return [] }
+    let i: u64 = 0
+    for g in 0..2 {
+        w2(mut out, counts[g])
+        for _ in 0..counts[g] {
+            add(mut out, heads[i])
+            r.write(lists[i], if g == 0 { "ConstantValue $ON_ALL" } else { "Code Exceptions $ON_ALL RuntimeVisibleParameterAnnotations RuntimeInvisibleParameterAnnotations AnnotationDefault MethodParameters" }, mut out)
+            i += 1
+        }
+    }
+    if r.new.len() > 0 {
+        let b: Vec<u8> = []
+        w2(mut b, r.new.len())
+        for m in r.new { add(mut b, m) }
+        mine.push(Attr { name: "BootstrapMethods", body: b })
+    }
+    r.write(mine, "InnerClasses EnclosingMethod Signature SourceFile Deprecated RuntimeVisibleAnnotations RuntimeInvisibleAnnotations RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations BootstrapMethods NestHost NestMembers PermittedSubclasses", mut out)
+    let all = part(r.c, 0, 8)
+    w2(mut all, r.n)
+    add(mut all, r.pool)
+    add(mut all, out)
+    all
+}
+
+/// The slots of the parameters of a descriptor, and those of its result.
+fn slots(d: str) -> (i64, i64) {
+    let (i, n): (u64, i64) = (1, 0)
+    if !d.starts_with("(") { return (0, 0) }
+    while d.byte(i) != 41u8 {
+        let w: i64 = if d.byte(i) == 74u8 || d.byte(i) == 68u8 { 2 } else { 1 }
+        while d.byte(i) == 91u8 { i += 1 }
+        if d.byte(i) == 76u8 { while d.byte(i) != 59u8 { i += 1 } }
+        i += 1
+        n += w
+    }
+    let r = d.byte(i + 1)
+    (n, if r == 86u8 { 0 } else if r == 74u8 || r == 68u8 { 2 } else { 1 })
+}
+
+/// How far each instruction moves the top of the stack, as a letter from `a` for -4.
+const MOVES: str = "effffffffggfffggffffgfgfgfffffggggffffggggffffdededddddcdcdddddccccddddccccddddbababbbbdcfffggg"
+
+fn moves(o: u8) -> i64 {
+    if o <= 94u8 { return MOVES.byte(o.to_u64()).to_i64() - 101 }
+    // Arithmetic comes in fours of int, long, float and double.
+    if o == 95u8 { return 0 }
+    if o >= 96u8 && o <= 115u8 { return if (o - 96u8) % 2u8 == 0u8 { -1 } else { -2 } }
+    if o >= 116u8 && o <= 119u8 || o == 132u8 { return 0 }
+    if o >= 120u8 && o <= 125u8 { return -1 }
+    if o >= 126u8 && o <= 131u8 { return if o % 2u8 == 0u8 { -1 } else { -2 } }
+    match o {
+        133u8 | 135u8 | 140u8 | 141u8 | 168u8 | 187u8 => 1
+        136u8 | 137u8 | 142u8 | 144u8 | 149u8 | 150u8 | 170u8 | 171u8 | 172u8 | 174u8 | 176u8 | 191u8 | 194u8 | 195u8 | 198u8 | 199u8 => -1
+        148u8 | 151u8 | 152u8 => -3
+        173u8 | 175u8 => -2
+        _ => if o >= 153u8 && o <= 158u8 { -1 } else if o >= 159u8 && o <= 166u8 { -2 } else { 0 }
+    }
+}
+
+fn is_jump(o: u8) -> bool { o >= 153u8 && o <= 167u8 || o == 198u8 || o == 199u8 }
+
+/// An instruction: where it was, its length then, its operand in the new pool, and how it moves the stack.
+struct Insn { pc: u64, len: u64, op: u8, k: u64, up: i64, gone: bool }
+
+fn Anew.code(mut r: Anew, b: Vec<u8>, desc: str, fixed: bool) -> Vec<u8> {
+    if desc == "?" { r.no("a name beyond Unicode's first plane"); return [] }
+    let ln = b4(b, 4)
+    let p = 8 + ln
+    let caught: Vec<(u64, u64, u64, u64)> = []
+    let n = b2(b, p)
+    p += 2
+    for _ in 0..n {
+        let t = b2(b, p + 6)
+        let x = if t == 0 { 0 } else { r.k(t) }
+        caught.push((b2(b, p), b2(b, p + 2), b2(b, p + 4), x))
+        p += 8
+    }
+    let (frames, lines): (Vec<u8>, Vec<u8>) = ([], [])
+    let m = b2(b, p)
+    p += 2
+    for _ in 0..m {
+        let (name, l) = (r.txt(b2(b, p)), b4(b, p + 2))
+        if name == "StackMapTable" { frames = part(b, p + 6, p + 6 + l) } else if name == "LineNumberTable" { lines = part(b, p + 6, p + 6 + l) } else { r.no("attribute $name"); return [] }
+        p += 6 + l
+    }
+    // Where each frame starts in the table, by its instruction.
+    let marks: Map<u64, u64> = Map.new()
+    let order: Vec<(u64, u64)> = []
+    if frames.len() > 0 {
+        let (q, off): (u64, u64) = (2, 0)
+        for i in 0..b2(frames, 0) {
+            let (step, end) = frame_size(frames, q)
+            off += step + (if i == 0 { 0 } else { 1 })
+            marks.insert(off, q)
+            order.push((off, q))
+            q = end
+        }
+    }
+    // The instructions, and where they come to be.
+    let ins: Vec<Insn> = []
+    let index: Vec<u64> = Vec.with_capacity(ln + 1)
+    let pos: Vec<u64> = Vec.with_capacity(ln + 1)
+    for _ in 0..ln + 1 { index.push(0); pos.push(0) }
+    let types: Map<u64, Vec<u64>> = Map.new()
+    let (pc, out): (u64, u64) = (0, 0)
+    while pc < ln {
+        let at = 8 + pc
+        let o = b[at]
+        index[pc] = ins.len()
+        pos[pc] = out
+        if marks.lookup(pc) is .Some(q) { let v = r.frame_types(frames, q); types.insert(q, v) }
+        let x = Insn { pc, len: insn_len(b, at, pc), op: o, k: 0, up: moves(o), gone: false }
+        let w = x.len
+        if o == 196u8 { x.up = moves(b[at + 1]) }
+        else if o == 200u8 || o == 201u8 { r.no("a long jump"); return [] }
+        else if o == 170u8 || o == 171u8 { w = x.len - (3 - pc % 4) + (3 - out % 4) }
+        else if o >= 18u8 && o <= 20u8 {
+            let i = if o == 18u8 { b[at + 1].to_u64() } else { b2(b, at + 1) }
+            x.k = r.k(i)
+            if o != 20u8 { x.op = if x.k < 256 { 18u8 } else { 19u8 }; w = if x.k < 256 { 2 } else { 3 } }
+            x.up = if o == 20u8 { 2 } else { 1 }
+        } else if o >= 178u8 && o <= 187u8 || o == 189u8 || o == 192u8 || o == 193u8 || o == 197u8 {
+            let i = b2(b, at + 1)
+            if o == 184u8 && r.is_it(i) { x.gone = true; if b[at + 3] != 191u8 { r.no("a call that nobody throws") }; w = 0; x.up = 0 } else { x.k = r.k(i) }
+            if o <= 186u8 && !x.gone {
+                let d = r.txt(r.b(r.b(i)))
+                if d == "?" { r.no("a name beyond Unicode's first plane") }
+                if o < 182u8 {
+                    let z: i64 = if d == "J" || d == "D" { 2 } else { 1 }
+                    x.up = if o == 178u8 { z } else if o == 179u8 { -z } else if o == 180u8 { z - 1 } else { -z - 1 }
+                } else { let (ps, res) = slots(d); x.up = res - ps - (if o == 184u8 || o == 186u8 { 0 } else { 1 }) }
+            }
+            if o == 197u8 { x.up = 1 - b[at + 3].to_i64() }
+        }
+        pc += x.len
+        out += w
+        ins.push(x)
+    }
+    pos[ln] = out
+    if out > 32767 { r.no("a long method"); return [] }
+    let code: Vec<u8> = []
+    for x in ins {
+        if x.gone { continue }
+        let at = 8 + x.pc
+        let o = b[at]
+        if o == 170u8 || o == 171u8 {
+            let h = code.len()
+            code.push(o)
+            while code.len() % 4 != 0 { code.push(0u8) }
+            let q = 8 + ((x.pc + 4) & 0xFFFF_FFFC)
+            w4(mut code, pos[hop4(b, q, x.pc)] - h)
+            let e = at + x.len
+            q += 4
+            if o == 170u8 { for i in q..q + 8 { code.push(b[i]) }; q += 8; while q < e { w4(mut code, pos[hop4(b, q, x.pc)] - h); q += 4 } }
+            else { for i in q..q + 4 { code.push(b[i]) }; q += 4; while q < e { for i in q..q + 4 { code.push(b[i]) }; w4(mut code, pos[hop4(b, q + 4, x.pc)] - h); q += 8 } }
+        } else if x.k != 0 {
+            code.push(x.op)
+            if x.op == 18u8 { code.push(x.k.to_u8()) } else { w2(mut code, x.k); if x.len > 3 && o != 18u8 { for i in at + 3..at + x.len { code.push(b[i]) } } }
+        } else if is_jump(o) {
+            code.push(o)
+            w2(mut code, (0x10000 + pos[hop2(b, at + 1, x.pc)] - code.len() + 1) & 0xFFFF)
+        } else { for i in at..at + x.len { code.push(b[i]) } }
+    }
+    if code.len() != out { r.no("code of another length"); return [] }
+    // The greatest depth of the stack over all paths, and the last local used.
+    let deep: i64 = 0
+    let been: Set<u64> = Set.new()
+    let todo: Vec<(u64, i64)> = [(0, 0)]
+    for c in caught { todo.push((c.2, 1)) }
+    while todo.len() > 0 {
+        let (at0, d) = todo.pop() ?? (0, 0)
+        let i = index[at0]
+        while i < ins.len() && !been.contains(i) {
+            been.insert(i)
+            let (o, at) = (ins[i].op, 8 + ins[i].pc)
+            if d > deep { deep = d }
+            d += ins[i].up
+            if d > deep { deep = d }
+            if is_jump(o) { todo.push((hop2(b, at + 1, ins[i].pc), d)) }
+            if o == 170u8 || o == 171u8 {
+                let q = 8 + ((ins[i].pc + 4) & 0xFFFF_FFFC)
+                todo.push((hop4(b, q, ins[i].pc), d))
+                let e = at + ins[i].len
+                q += 12
+                while q < e { todo.push((hop4(b, q, ins[i].pc), d)); q += if o == 170u8 { 4 } else { 8 } }
+            }
+            if o == 167u8 || o == 170u8 || o == 171u8 || o == 191u8 || o >= 172u8 && o <= 177u8 { break }
+            i += 1
+        }
+    }
+    let locals = slots(desc).0 + (if fixed { 0 } else { 1 })
+    for x in ins {
+        let at = 8 + x.pc
+        let o = b[at]
+        let v: i64 = -1
+        let wide = false
+        if o >= 21u8 && o <= 25u8 || o >= 54u8 && o <= 58u8 { v = b[at + 1].to_i64(); wide = o == 22u8 || o == 24u8 || o == 55u8 || o == 57u8 }
+        else if o >= 26u8 && o <= 45u8 { v = ((o - 26u8) % 4u8).to_i64(); let g = (o - 26u8) / 4u8; wide = g == 1u8 || g == 3u8 }
+        else if o >= 59u8 && o <= 78u8 { v = ((o - 59u8) % 4u8).to_i64(); let g = (o - 59u8) / 4u8; wide = g == 1u8 || g == 3u8 }
+        else if o == 196u8 && b[at + 1] != 132u8 { v = b2(b, at + 2).to_i64(); let g = b[at + 1]; wide = g == 22u8 || g == 24u8 || g == 55u8 || g == 57u8 }
+        if v >= 0 { let e = v + (if wide { 2 } else { 1 }); if e > locals { locals = e } }
+    }
+    let head: Vec<u8> = []
+    w2(mut head, deep.to_u64())
+    w2(mut head, locals.to_u64())
+    w4(mut head, out)
+    add(mut head, code)
+    w2(mut head, caught.len())
+    for c in caught { w2(mut head, pos[c.0]); w2(mut head, pos[c.1]); w2(mut head, pos[c.2]); w2(mut head, c.3) }
+    let f: Vec<u8> = []
+    if order.len() > 0 {
+        w2(mut f, order.len())
+        let last: u64 = 0
+        for i in 0..order.len() {
+            let here = pos[order[i].0]
+            let ts = types.lookup(order[i].1) ?? []
+            write_frame(frames, order[i].1, here - last - (if i == 0 { 0 } else { 1 }), ts, pos, mut f)
+            last = here
+        }
+    }
+    let l: Vec<u8> = []
+    if lines.len() > 0 {
+        let rows: Vec<(u64, u64)> = []
+        for i in 0..b2(lines, 0) { rows.push((b2(lines, 2 + 4 * i), i)) }
+        rows.sort()
+        w2(mut l, rows.len())
+        for x in rows { w2(mut l, pos[x.0]); w2(mut l, b2(lines, 4 + 4 * x.1)) }
+    }
+    let all: Vec<u8> = []
+    w4(mut all, head.len())
+    w4(mut all, f.len())
+    w4(mut all, l.len())
+    add(mut all, head)
+    add(mut all, f)
+    add(mut all, l)
+    all
+}
+
+fn insn_len(b: Vec<u8>, at: u64, pc: u64) -> u64 {
+    let o = b[at]
+    if o == 170u8 || o == 171u8 {
+        let q = (pc + 4) & 0xFFFF_FFFC
+        let s = at - pc
+        if o == 170u8 { return q + 12 + 4 * (((b4(b, s + q + 8) + 0x1_0000_0000 - b4(b, s + q + 4)) & 0xFFFF_FFFF) + 1) - pc }
+        return q + 8 + 8 * b4(b, s + q + 4) - pc
+    }
+    if o == 196u8 { return if b[at + 1] == 132u8 { 6 } else { 4 } }
+    if o == 16u8 || o == 18u8 || o == 188u8 || o >= 21u8 && o <= 25u8 || o >= 54u8 && o <= 58u8 || o == 169u8 { return 2 }
+    if o == 185u8 || o == 186u8 || o == 200u8 || o == 201u8 { return 5 }
+    if o == 197u8 { return 4 }
+    if o == 17u8 || o == 19u8 || o == 20u8 || o == 132u8 || o >= 153u8 && o <= 168u8 || o >= 178u8 && o <= 184u8 || o == 187u8 || o == 189u8 || o == 192u8 || o == 193u8 || o == 198u8 || o == 199u8 { return 3 }
+    1
+}
+
+/// The step of a frame, and where the next one starts.
+fn frame_size(f: Vec<u8>, q: u64) -> (u64, u64) {
+    let t = f[q]
+    if t < 64u8 { return (t.to_u64(), q + 1) }
+    if t < 128u8 { return ((t - 64u8).to_u64(), past_types(f, q + 1, 1)) }
+    let step = b2(f, q + 1)
+    if t == 247u8 { return (step, past_types(f, q + 3, 1)) }
+    if t < 252u8 { return (step, q + 3) }
+    if t < 255u8 { return (step, past_types(f, q + 3, (t - 251u8).to_u64())) }
+    let e = past_types(f, q + 5, b2(f, q + 3))
+    (step, past_types(f, e + 2, b2(f, e)))
+}
+
+fn past_types(f: Vec<u8>, q0: u64, n: u64) -> u64 {
+    let q = q0
+    for _ in 0..n { q += if f[q] == 7u8 || f[q] == 8u8 { 3 } else { 1 } }
+    q
+}
+
+/// Where the types of a frame start, in one or two lists with their lengths.
+fn type_lists(f: Vec<u8>, q: u64) -> Vec<(u64, u64)> {
+    let t = f[q]
+    if t < 64u8 || t >= 248u8 && t <= 251u8 { return [] }
+    if t < 128u8 { return [(q + 1, 1)] }
+    if t == 247u8 { return [(q + 3, 1)] }
+    if t < 255u8 { return [(q + 3, (t - 251u8).to_u64())] }
+    let e = past_types(f, q + 5, b2(f, q + 3))
+    [(q + 5, b2(f, q + 3)), (e + 2, b2(f, e))]
+}
+
+/// The classes in a frame, in the new pool.
+fn Anew.frame_types(mut r: Anew, f: Vec<u8>, q: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for l in type_lists(f, q) {
+        let p = l.0
+        for _ in 0..l.1 { if f[p] == 7u8 { let x = r.k(b2(f, p + 1)); v.push(x) }; p += if f[p] == 7u8 || f[p] == 8u8 { 3 } else { 1 } }
+    }
+    v
+}
+
+fn write_frame(f: Vec<u8>, q: u64, step: u64, ts: Vec<u64>, pos: Vec<u64>, mut o: Vec<u8>) {
+    let t = f[q]
+    if t < 64u8 || t == 251u8 { if step < 64 { o.push(step.to_u8()) } else { o.push(251u8); w2(mut o, step) } }
+    else if t < 128u8 || t == 247u8 { if step < 64 { o.push((64 + step).to_u8()) } else { o.push(247u8); w2(mut o, step) } }
+    else { o.push(t); w2(mut o, step) }
+    let i: u64 = 0
+    for l in type_lists(f, q) {
+        if t == 255u8 { w2(mut o, l.1) }
+        let p = l.0
+        for _ in 0..l.1 {
+            o.push(f[p])
+            if f[p] == 7u8 { w2(mut o, ts[i]); i += 1; p += 3 } else if f[p] == 8u8 { w2(mut o, pos[b2(f, p + 1)]); p += 3 } else { p += 1 }
+        }
+    }
+}

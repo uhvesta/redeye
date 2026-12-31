@@ -371,7 +371,7 @@ fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str>
     match opts.proc_mode {
         .None => jargs.push("-proc:none")
         .Only => jargs.push("-proc:only")
-        .Full => {}
+        .Full => if opts.proc_full { jargs.push("-proc:full") }
     }
     if opts.processors.len() > 0 {
         jargs.push("-processor")
@@ -540,32 +540,33 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         return 2
     }
 
-    match tier {
-        .Hottest => {
-            let refused = match redeye.ap.detect_java_home() {
-                .None => "no JDK"
-                .Some(java_home) => {
-                    let warm = TypedJdk.new()
-                    match compile_request(mut warm, opts, java_home, "", "0") {
-                        .Done(classes, by_javac, said) => {
-                            if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {
-                                std.sys.Stdio.eprintln("[redeye] tier=Hottest+Normal native=${opts.sources.len() - by_javac} javac=$by_javac")
-                            }
-                            if said.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(said) }
-                            if write_typed_classes(opts, classes) is .Err(msg) {
-                                std.sys.Stdio.eprintln("redeye: $msg")
-                                return 1
-                            }
-                            if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
-                            return 0
+    if native_first(opts, tier) {
+        let refused = match redeye.ap.detect_java_home() {
+            .None => "no JDK"
+            .Some(java_home) => {
+                let warm = TypedJdk.new()
+                match compile_request(mut warm, opts, java_home, "", "0") {
+                    .Done(classes, by_javac, said) => {
+                        if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {
+                            std.sys.Stdio.eprintln("[redeye] tier=Hottest+Normal native=${opts.sources.len() - by_javac} javac=$by_javac")
                         }
-                        .Refused(why) => why
+                        if said.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(said) }
+                        if write_typed_classes(opts, classes) is .Err(msg) {
+                            std.sys.Stdio.eprintln("redeye: $msg")
+                            return 1
+                        }
+                        if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
+                        return 0
                     }
+                    .Refused(why) => why
                 }
             }
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $refused") }
-            compile_via_helper(opts, .Normal)
         }
+        if opts.verbose { std.sys.Stdio.eprintln("[redeye] ${tier_name(tier)} -> Normal: $refused") }
+        if tier is .Hottest { return compile_via_helper(opts, .Normal) }
+    }
+    match tier {
+        .Hottest => compile_via_helper(opts, .Normal)
         .Hot => {
             // The native checks are only a part of what Lombok and ErrorProne do, so javac compiles the target.
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hot -> Normal: Lombok and ErrorProne run in javac") }
