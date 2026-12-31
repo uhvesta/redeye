@@ -1,0 +1,146 @@
+/// `module-info.java`: the class file of a module declaration (JLS 7.7, JVMS 4.7.25).
+namespace redeye.gen
+
+/// The dotted name from token `i` on, which is moved behind it.
+fn Gen.dotted(g: Gen, cx: langserve.Cx, mut i: u64, sep: str) -> str {
+    let s = g.text(cx, i)
+    i += 1
+    while is_punct(cx.toks[i], P_DOT) { s.push(sep); s.push(g.text(cx, i + 1)); i += 2 }
+    s
+}
+
+/// The class named from token `i` on.
+fn Gen.service(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, mut i: u64, mut used: Vec<u32>) -> u32 needs { langserve.Stop } {
+    let from = i
+    let _ = g.dotted(cx, mut i, ".")
+    let t = q.java_type_at(cx, from, i)
+    if t.k != langserve.TY_INST || q.jattr_binary(t.r).is_empty() { g.no(cx, n, "class of a module not certain"); return 0u32 }
+    g.note_type(mut q, t)
+    let k = g.w.cp.k_class(q.jattr_binary(t.r))
+    used.push(k)
+    k
+}
+
+/// `to a.b, c.d`, or nothing.
+fn Gen.targets(mut g: Gen, cx: langserve.Cx, mut i: u64, mut o: redeye.classfile.Blob) {
+    let ks: Vec<u32> = []
+    if cx.toks[i].h == langserve.hash_str("to") {
+        loop {
+            i += 1
+            let k = g.w.cp.sym(g.dotted(cx, mut i, "."))
+            ks.push(g.w.cp.k_module(k))
+            if !is_punct(cx.toks[i], 44u32) { break }
+        }
+    }
+    o.u2(ks.len().to_u16())
+    for k in ks { o.ref(k) }
+}
+
+/// One required module; false when it is not among those of the options.
+fn Gen.requires(mut g: Gen, mut o: redeye.classfile.Blob, name: str, flags: u16) -> bool {
+    for m in g.opts.modules {
+        if m.0 != name { continue }
+        let nk = g.w.cp.sym(name)
+        o.ref(g.w.cp.k_module(nk))
+        o.u2(flags)
+        if m.1.is_empty() { o.u2(0u16) } else { o.ref(g.w.cp.sym(m.1)) }
+        return true
+    }
+    false
+}
+
+/// Whether the file declares a module; its class file is then in `out`, or it is refused.
+fn Gen.module_info(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
+    if source != "module-info.java" { return false }
+    let n = a.c.tree.node(a.c.tree.root)
+    let i: u64 = 0
+    while cx.toks[i].h == langserve.hash_str("import") { while !is_punct(cx.toks[i], 59u32) { i += 1 }; i += 1 }
+    let marks = g.marks(mut q, cx, mut a, n, i.to_u32(), langserve.AT_MODULE)
+    i = mods_end(cx, i.to_u32())
+    let open = cx.toks[i].h == langserve.hash_str("open")
+    if open { i += 1 }
+    if cx.toks[i].h != langserve.hash_str("module") || g.all.len() > 0 { g.no(cx, n, "module declaration") }
+    if !g.why.is_empty() { return true }
+    i += 1
+    g.mentioned.clear()
+    g.indy = false
+    g.cls = g.w.begin(major, 0x8000u16, "module-info", "")
+    if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
+    put_marks(mut g.w.attrs, mut g.w.cp, marks)
+    let name = g.w.cp.sym(g.dotted(cx, mut i, "."))
+    i += 1
+    let (needs_, exports, opens, uses, gives) = (redeye.classfile.Blob.new(), redeye.classfile.Blob.new(), redeye.classfile.Blob.new(), redeye.classfile.Blob.new(), redeye.classfile.Blob.new())
+    let (n_needs, n_exports, n_opens, n_uses, n_gives) = (0u16, 0u16, 0u16, 0u16, 0u16)
+    let used: Vec<u32> = []
+    let base = false
+    while !is_punct(cx.toks[i], 125u32) && cx.toks[i].kind != langserve.T_EOF {
+        let h = cx.toks[i].h
+        i += 1
+        if h == langserve.hash_str("requires") {
+            let flags: u16 = 0u16
+            while !is_punct(cx.toks[i + 1], P_DOT) && !is_punct(cx.toks[i + 1], 59u32) {
+                flags |= if cx.toks[i].h == langserve.hash_str("transitive") { 0x0020u16 } else if cx.toks[i].h == langserve.hash_str("static") { 0x0040u16 } else { g.no(cx, n, "module declaration"); return true }
+                i += 1
+            }
+            let m = g.dotted(cx, mut i, ".")
+            if m == "java.base" { base = true }
+            if !g.requires(mut needs_, m, flags) { g.no(cx, n, "version of module $m not known"); return true }
+            n_needs += 1u16
+        } else if h == langserve.hash_str("exports") || h == langserve.hash_str("opens") {
+            let p = g.w.cp.sym(g.dotted(cx, mut i, "/"))
+            let k = g.w.cp.k_package(p)
+            if h == langserve.hash_str("opens") { opens.ref(k); opens.u2(0u16); g.targets(cx, mut i, mut opens); n_opens += 1u16 }
+            else { exports.ref(k); exports.u2(0u16); g.targets(cx, mut i, mut exports); n_exports += 1u16 }
+        } else if h == langserve.hash_str("uses") {
+            uses.ref(g.service(mut q, cx, n, mut i, mut used))
+            n_uses += 1u16
+        } else if h == langserve.hash_str("provides") {
+            gives.ref(g.service(mut q, cx, n, mut i, mut used))
+            let ks: Vec<u32> = []
+            loop {
+                i += 1
+                ks.push(g.service(mut q, cx, n, mut i, mut used))
+                if !is_punct(cx.toks[i], 44u32) { break }
+            }
+            gives.u2(ks.len().to_u16())
+            for k in ks { gives.ref(k) }
+            n_gives += 1u16
+        } else { g.no(cx, n, "module declaration") }
+        if g.why.is_empty() && !is_punct(cx.toks[i], 59u32) { g.no(cx, n, "module declaration") }
+        if !g.why.is_empty() { return true }
+        i += 1
+    }
+    let first = redeye.classfile.Blob.new()
+    if !base {
+        if !g.requires(mut first, "java.base", 0x8000u16) { g.no(cx, n, "version of module java.base not known"); return true }
+        n_needs += 1u16
+    }
+    g.w.attrs.begin_attr(mut g.w.cp, "Module")
+    g.w.attrs.ref(g.w.cp.k_module(name))
+    g.w.attrs.u2(if open { 0x0020u16 } else { 0u16 })
+    g.w.attrs.u2(0u16)
+    g.w.attrs.u2(n_needs)
+    g.w.attrs.append(first)
+    g.w.attrs.append(needs_)
+    g.w.attrs.u2(n_exports)
+    g.w.attrs.append(exports)
+    g.w.attrs.u2(n_opens)
+    g.w.attrs.append(opens)
+    g.w.attrs.u2(n_uses)
+    g.w.attrs.append(uses)
+    g.w.attrs.u2(n_gives)
+    g.w.attrs.append(gives)
+    g.w.attrs.end_attr()
+    g.w.seal()
+    let rows: Vec<langserve.Ref> = []
+    let from: u64 = 2
+    g.row_attrs(mut q, g.w.attrs.bytes.clone().view_of(), mut from, 0xFFFFu16, mut rows)
+    for k in used { g.row_class(mut q, k, mut rows) }
+    if !g.why.is_empty() { return true }
+    g.inner_rows(mut q, cx, a, rows)
+    match g.w.finish() {
+        .Ok(bytes) => g.out.push(ClassOut { name: "module-info", bytes }),
+        .Err(e) => g.no(cx, n, "class file limits"),
+    }
+    true
+}

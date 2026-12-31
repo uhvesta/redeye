@@ -43,7 +43,7 @@ fn Gen.ctor_desc(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let o = "("
     if g.inner(q, r) { let h = q.jt.inst(holder(q, r), 0, 0); o.push(desc(mut q, h)) }
     o.push(d[1..d.len() - 2])
-    for l in g.caps_of(mut q, cx, mut a, r) { let t = g.local_type(mut q, cx, l); o.push(desc(mut q, t)) }
+    for l in g.caps_of(mut q, cx, mut a, r) { let t = g.local_type(mut q, cx, mut a, l); o.push(desc(mut q, t)) }
     o.push(")V")
     o
 }
@@ -119,7 +119,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         bases = [b]
     }
     if !sure { g.no(cx, n, "supertypes not certain"); return }
-    if !anon { g.class_types(mut q, cx, mut a, n, r, bases, mut marks) }
+    if !anon { g.class_types(mut q, cx, mut a, n, r, bases, mut marks) } else if !of_enum { let b = bases[0].clone(); g.anon_types(mut q, cx, mut a, n, maker, b, mut marks) }
     let sup = if kind == langserve.K_ENUM { "java/lang/Enum" } else if is_record { "java/lang/Record" } else { "java/lang/Object" }
     let sup_r = NOWHERE
     let ifs: Vec<str> = []
@@ -162,6 +162,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     g.this_ref = r
     g.indy = false
     g.cls = g.w.begin(major, access, me, sup)
+    g.this_sig(mut q, cx, n)
     g.heads.clear()
     let sk = g.w.cp.k_class(sup)
     g.heads.push(sk)
@@ -203,7 +204,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if checks && kind != langserve.K_ENUM { let nk = g.w.cp.sym(OFF); let dk = g.w.cp.sym("Z"); g.w.begin_field(0x1018u16, nk, dk); g.w.end_field() }
     for l in g.caps_of(mut q, cx, mut a, r) {
         let nk = g.w.cp.sym("val$$${local_name(cx, l)}")
-        let t = g.local_type(mut q, cx, l)
+        let t = g.local_type(mut q, cx, mut a, l)
         let dk = g.w.cp.sym(desc(mut q, t))
         g.w.begin_field(0x1010u16, nk, dk)
         g.w.end_field()
@@ -260,8 +261,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if has_clinit { g.clinit(mut q, cx, mut a, n, ks, major) }
     if !g.why.is_empty() { return }
     if generic { let s = g.w.cp.sym(sig); g.w.attrs.ref_attr(mut g.w.cp, "Signature", s) }
-    let src = g.w.cp.sym(source)
-    g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
+    if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
     put_deprecated(mut g.w.attrs, mut g.w.cp, marks)
     put_marks(mut g.w.attrs, mut g.w.cp, marks)
     if g.spot_of(r) != 0u8 {
@@ -339,7 +339,7 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         }
     }
     if !is_map(r) && q.w.x.sym(r).flags & langserve.S_RECORD != 0u16 { g.record_attr(mut q, cx, mut a, n) }
-    if major >= 61u16 && permits.len() > 0 {
+    if (if g.opts.level != 0u16 { g.opts.level } else { major }) >= 61u16 && permits.len() > 0 {
         let ps: Vec<u32> = []
         for p in permits { if holder(q, p).sym != langserve.NONE { g.mentioned.insert(q.jattr_binary(p), p) }; ps.push(g.w.cp.k_class(q.jattr_binary(p))) }
         g.w.attrs.refs_attr(mut g.w.cp, "PermittedSubclasses", ps.view_of())
@@ -394,6 +394,7 @@ fn Gen.made(mut g: Gen, access: u16, name: str, d: str, major: u16, line: u32) {
     let dk = g.w.cp.sym(d)
     g.w.begin_method(access, nk, dk)
     g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: access & 0x0008u16 != 0u16, owner: g.cls, desc: dk, major })
+    if access & 0x0008u16 == 0u16 { g.show_this() }
     g.m.line(line)
 }
 
@@ -423,13 +424,14 @@ fn Gen.enum_values(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, major: u16)
     let _ = g.seal(cx, n, mut tries)
     g.w.end_method()
     g.made(0x0009u16 | fp, "valueOf", "(Ljava/lang/String;)L$me;", major, line)
+    g.show(0u32, "name", "Ljava/lang/String;", 0u32)
     g.m.ldc(mut g.w.cp, g.cls)
     g.m.load(0u32)
     g.static_("java/lang/Enum", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
     g.m.checkcast(mut g.w.cp, g.cls)
     g.m.emit(redeye.classfile.OP_ARETURN)
     let _ = g.seal(cx, n, mut tries)
-    g.param_flags([0x8000u16])
+    g.param_list([("name", 0x8000u16)])
     g.w.end_method()
 }
 
@@ -682,6 +684,7 @@ fn Gen.finish(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserv
 /// Whether a superclass of `r` has a bridge to `m` with descriptor `d`; `made` asks for those there are when `r` gets its own.
 fn Gen.bridged(g: Gen, mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, d: str, made: bool) -> bool needs { langserve.Stop } {
     let y = q.w.x.sym(m)
+    let name = q.w.x.name(m).clone()
     let c = r
     loop {
         let up = NOWHERE
@@ -689,6 +692,12 @@ fn Gen.bridged(g: Gen, mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, d
         for b in bs { if !is_iface(q, b.r) { up = b.r } }
         if up.sym == langserve.NONE { return false }
         c = up
+        // A header jar leaves bridges out, and javac goes by what is there.
+        if q.w.class_facts.get_view(c.file) is .Some(t) {
+            for h in t.hidden_of(c.sym) { if h.0 == name && t.desc(h.1) == d { return true } }
+            if c.file == m.file && c.sym == y.parent { return false }
+            continue
+        }
         let late = made && c.file == r.file && (g.ends.lookup(c.sym) ?? 0u32) > (g.ends.lookup(r.sym) ?? 0u32)
         if !late {
             let all: Vec<langserve.Ref> = []
@@ -761,7 +770,14 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     if ps.len() > 0 {
         let fs: Vec<u16> = []
         for j in 0..ps.len() { fs.push(if node == langserve.NONE && finals[j] || node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
-        g.param_flags(fs)
+        let names: Vec<str> = []
+        if g.opts.params {
+            if node == langserve.NONE { names = g.names_of(mut q, r, ps.len()) ?? { g.no(cx, n, "parameter names not certain"); return } }
+            else { for j in 0..ps.len() { let pn = param_of(cx, a, a.c.tree.kid(a.c.tree.node(node), j), 0u16); names.push(pn.0.clone()) } }
+        }
+        let ns: Vec<(str, u16)> = []
+        for j in 0..ps.len() { ns.push((if g.opts.params { names[j].clone() } else { "" }, fs[j])) }
+        g.param_list(ns)
     }
     g.bridge_marks(mut q, cx, mut a, n, r)
     g.w.end_method()

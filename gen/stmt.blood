@@ -1,10 +1,12 @@
 namespace redeye.gen
 
 /// Reserves a slot for the variable named at token `t`.
-fn Gen.declare(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: u32, ty: u32) -> u32 needs { langserve.Stop } {
+fn Gen.declare(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, t: u32, ty: u32) -> u32 needs { langserve.Stop } {
     let v = g.vtype(mut q, ty)
     let s = g.m.new_local(v)
-    g.slots.insert(local_at(cx, t), s)
+    let l = local_at(cx, t)
+    g.slots.insert(l, s)
+    g.show_local(mut q, cx, mut a, l, s, false)
     s
 }
 
@@ -43,17 +45,17 @@ fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
                 let v = a.c.tree.node(ks[i])
                 let l = local_at(cx, v.t)
                 if l == langserve.NONE { g.no(cx, v, "variable not found"); return }
-                let ty = q.local_ty(cx, l)
+                let ty = q.jattr_local(cx, mut a, l)
                 let t = erased(mut q, ty)
                 if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, v, "variable type not certain"); return }
                 // A constant is written where it is used. In a lambda the variable is there too.
-                if !g.in_lambda && n.f & langserve.JF_FINAL != 0u8 && v.n > 0u32 && (!is_ref(t) || desc(mut q, t) == "Ljava/lang/String;") {
+                if !g.in_lambda && !g.opts.vars && n.f & langserve.JF_FINAL != 0u8 && v.n > 0u32 && (!is_ref(t) || desc(mut q, t) == "Ljava/lang/String;") {
                     let k = q.jattr_const(cx, mut a, a.c.tree.kid(v, 0))
                     if k is .Unknown { g.no(cx, v, "constant not certain"); return }
                     if !(k is .None) { continue }
                 }
-                let s = g.declare(mut q, cx, v.t, t)
-                if ks.len() == 2 { g.mark_local(mut q, cx, mut a, n, local_mods(cx, n.a), v.t, s) }
+                let s = g.declare(mut q, cx, mut a, v.t, t)
+                if ks.len() == 2 { g.mark_local(mut q, cx, mut a, n, local_mods(cx, n.a), v.t, s, TA_LOCAL) }
                 if v.n == 0u32 { continue }
                 g.line(cx, v.a)
                 g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
@@ -160,7 +162,10 @@ fn Gen.jump_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         let hit = if want == 0u32 { w == X_LOOP || is_break && w == X_SWITCH } else { g.exits[i].label == want }
         if !hit { continue }
         if ran.len() > 0 { g.line(cx, n.a) }
+        let at = g.m.here()
         let j = g.m.branch(redeye.classfile.OP_GOTO)
+        // The line of a `break` that needs no jump of its own is that of what comes next without one.
+        if is_break && j != 0u32 && g.m.here() == at { g.line(cx, n.a) }
         let had = if is_break { g.exits[i].brk } else { g.exits[i].cont }
         let all = g.m.merge_chains(had, j)
         if is_break { g.exits[i].brk = all } else { g.exits[i].cont = all }

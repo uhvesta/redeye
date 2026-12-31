@@ -92,13 +92,13 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let kinds: Vec<u32> = []
         for j in 0..cs.len() - 1 { let t = g.type_of(mut q, cx, mut a, cs[j]); if !g.why.is_empty() { return }; kinds.push(g.w.cp.k_class(g.cname(mut q, t))) }
         let l = local_at(cx, c.t)
-        let vt = erased(mut q, q.local_ty(cx, l))
+        let vt = erased(mut q, q.jattr_local(cx, mut a, l))
         if vt == langserve.JT_UNK { g.no(cx, c, "exception type not certain"); return }
         let v = g.vtype(mut q, vt)
         g.line(cx, c.a)
         let h = g.m.entry_handler(state, v)
         for s in spans(start, end, body_gaps, false) { for k in kinds { g.m.add_catch(mut g.w.cp, s.0, s.1, h, k) } }
-        let slot = g.declare(mut q, cx, c.t, vt)
+        let slot = g.declare(mut q, cx, mut a, c.t, vt)
         g.m.store(slot)
         g.block(mut q, cx, mut a, block)
         g.m.end_scopes(first)
@@ -177,11 +177,12 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
         let v = a.c.tree.node(a.c.tree.kid(r, 1))
         let l = local_at(cx, v.t)
         if l == langserve.NONE || v.n == 0u32 { g.no(cx, r, "resource"); return }
-        t = erased(mut q, q.local_ty(cx, l))
+        t = erased(mut q, q.jattr_local(cx, mut a, l))
         if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, r, "variable type not certain"); return }
         let e = a.c.tree.kid(v, 0)
         sure = a.c.tree.node(e).k == langserve.J_NEW
-        slot = g.declare(mut q, cx, v.t, t)
+        slot = g.declare(mut q, cx, mut a, v.t, t)
+        g.mark_local(mut q, cx, mut a, r, local_mods(cx, r.a), v.t, slot, TA_RESOURCE)
         g.line(cx, v.a)
         g.expr(mut q, cx, mut a, e, t)
     } else {
@@ -190,6 +191,7 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
         g.line(cx, r.a)
         g.expr(mut q, cx, mut a, ks[i], t)
         slot = g.m.new_local(g.vtype(mut q, t))
+        g.secret(cx, r, slot, "", "")
     }
     if !g.why.is_empty() { return }
     g.m.store(slot)
@@ -215,6 +217,7 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     let h = g.m.entry_handler(state, v)
     g.guard(start, end, gaps, h, kind)
     let s = g.m.new_local(v)
+    g.secret(cx, n, s, "t$$", "Ljava/lang/Throwable;")
     g.m.store(s)
     let none: u32 = 0u32
     if !sure { g.m.load(slot); none = g.m.branch(redeye.classfile.OP_IFNULL) }
@@ -226,6 +229,7 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     let h2 = g.m.entry_handler(held, v)
     g.m.add_catch(mut g.w.cp, from, to, h2, kind)
     let second = g.m.new_local(v)
+    g.secret(cx, n, second, "x2", "Ljava/lang/Throwable;")
     g.m.store(second)
     g.m.load(s)
     g.m.load(second)
@@ -233,9 +237,11 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     let k = g.w.cp.k_method(o, nk, dk)
     g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, k)
     let all = g.m.merge_chains(none, past)
+    g.m.end_scopes(second)
     g.m.land_here(all)
     g.m.load(s)
     g.m.emit(redeye.classfile.OP_ATHROW)
+    g.m.end_scopes(s)
     g.m.end_scopes(first)
     g.m.land_here(out)
     if out != 0u32 { let _ = g.m.entry_point() }
@@ -291,7 +297,7 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     let ks = kids(a, n)
     let first = g.m.next_local()
     let p = a.c.tree.node(ks[0])
-    let vt = erased(mut q, q.local_ty(cx, local_at(cx, p.t)))
+    let vt = erased(mut q, q.jattr_local(cx, mut a, local_at(cx, p.t)))
     let t = g.type_of(mut q, cx, mut a, ks[1])
     if vt == langserve.JT_UNK { g.no(cx, n, "variable type not certain") }
     if !g.why.is_empty() { return }
@@ -304,13 +310,17 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if is_array {
         elem_t = q.jt.nodes[t.to_u64()].list
         src = g.m.new_local(g.vtype(mut q, t))
+        let sd = desc(mut q, t)
+        g.secret(cx, n, src, "arr$$", sd)
         g.m.store(src)
         g.line(cx, from)
         len = g.m.new_local(redeye.classfile.V_INT)
+        g.secret(cx, n, len, "len$$", "I")
         g.m.load(src)
         g.m.emit(redeye.classfile.OP_ARRAYLENGTH)
         g.m.store(len)
         at = g.m.new_local(redeye.classfile.V_INT)
+        g.secret(cx, n, at, "i$$", "I")
         g.m.push_int(mut g.w.cp, 0i32)
         g.m.store(at)
     } else {
@@ -336,6 +346,7 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         g.line(cx, from)
         if iface { g.interface_call(cn, "iterator", d) } else { g.virtual_(cn, "iterator", d) }
         src = g.m.new_local(g.w.cp.v_class("java/util/Iterator"))
+        g.secret(cx, n, src, "i$$", "Ljava/util/Iterator;")
         g.m.store(src)
     }
     let head = g.m.entry_point()
@@ -362,12 +373,12 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if is_array && is_ref(vt) {
         // An element may be more than its erasure says.
         let e = q.jattr_ty(cx, mut a, ks[1]).arg(0)
-        let l = q.local_ty(cx, local_at(cx, p.t))
+        let l = q.jattr_local(cx, mut a, local_at(cx, p.t))
         plain = e.k == langserve.TY_VAR && q.java_goes(l, e) == langserve.FITS
     }
     if !plain { g.coerce(mut q, cx, n, elem_t, vt) }
-    let v = g.declare(mut q, cx, p.t, vt)
-    if p.k == langserve.J_PARAM { g.mark_local(mut q, cx, mut a, n, p.a, p.t, v) }
+    let v = g.declare(mut q, cx, mut a, p.t, vt)
+    if p.k == langserve.J_PARAM { g.mark_local(mut q, cx, mut a, n, p.a, p.t, v, TA_LOCAL) }
     g.m.store(v)
     g.body(mut q, cx, mut a, ks[2])
     let b = a.c.tree.node(ks[2])
