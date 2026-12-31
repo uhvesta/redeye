@@ -81,6 +81,12 @@ pub struct Gen {
     up: Vec<u32>,
     /// Every class of the file as nodes, in the order written, and by symbol.
     all: Vec<u32>,
+    /// The class and the one around it, for each of `all`.
+    all_of: Vec<(u32, u32)>,
+    /// The symbol whose name starts at an offset.
+    names: Map<u32, u32>,
+    /// The method declaration whose name starts at an offset.
+    methods_at: Map<u32, u32>,
     decl: Map<u32, u32>,
     /// `L_BARE` or `L_INNER` for local and anonymous classes.
     spot: Map<u32, u8>,
@@ -115,7 +121,7 @@ pub fn Gen.new() -> Gen {
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
 }
@@ -297,7 +303,7 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserv
             if (mods & 0x0008u16 != 0u16) != statics { continue }
             for i in 1..vs.len() {
                 let v = a.c.tree.node(vs[i])
-                if v.n == 0u32 || statics && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(declared(q, cx, v.t)) is .None) { continue }
+                if v.n == 0u32 || statics && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None) { continue }
                 t = line_at(g.lines, cx.toks[(if statics { v.a } else { c.a }).to_u64()].at)
             }
         }
@@ -327,15 +333,8 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 fn mods_private(q: langserve.Q, r: langserve.Ref) -> bool { q.w.x.sym(r).flags & langserve.S_PRIVATE != 0u16 }
 
 /// The symbol declared by the name at token `t`.
-fn declared(q: langserve.Q, cx: langserve.Cx, t: u32) -> langserve.Ref {
-    let at = cx.toks[t.to_u64()].at
-    let f = q.w.x.files[cx.file.to_u64()].file
-    // Mostly in the order of the source.
-    let (lo, hi) = (0u64, f.syms.len())
-    while lo < hi { let mid = (lo + hi) / 2; if f.syms[mid].at < at { lo = mid + 1 } else { hi = mid } }
-    if lo < f.syms.len() && f.syms[lo].at == at && (lo == 0 || f.syms[lo - 1].at != at) { return langserve.Ref { file: cx.file, sym: lo.to_u32() } }
-    for i in 0..f.syms.len() { if f.syms[i].at == at { return langserve.Ref { file: cx.file, sym: i.to_u32() } } }
-    langserve.Ref { file: langserve.NONE, sym: langserve.NONE }
+fn Gen.declared(g: Gen, cx: langserve.Cx, t: u32) -> langserve.Ref {
+    if g.names.lookup(cx.toks[t.to_u64()].at) is .Some(i) { langserve.Ref { file: cx.file, sym: i } } else { langserve.Ref { file: langserve.NONE, sym: langserve.NONE } }
 }
 
 /// Writes the fields of a declaration; true when one needs `<clinit>`.
@@ -347,7 +346,7 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let clinit = false
     for i in 1..ks.len() {
         let v = a.c.tree.node(ks[i])
-        let r = declared(q, cx, v.t)
+        let r = g.declared(cx, v.t)
         let at = holder(q, r)
         let raw = q.java_sig(r).clone()
         let ty = placed(mut q, cx, at, raw) ?? { g.no(cx, v, "arguments of an outer class"); return false }
@@ -414,7 +413,7 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         for i in 1..vs.len() {
             let v = a.c.tree.node(vs[i])
             if v.n == 0u32 { continue }
-            let r = declared(q, cx, v.t)
+            let r = g.declared(cx, v.t)
             if is_static && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(r) is .None) { continue }
             let t = erased(mut q, q.java_sig(r))
             g.line(cx, if is_static { v.a } else { c.a })
@@ -499,7 +498,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if compact { for c in g.all { let x = a.c.tree.node(c); if x.a > n.a && x.b < n.b { g.no(cx, x, "class in a compact constructor"); return } } }
         ctor = n.f & langserve.JF_CTOR != 0u8
         marks = g.marks(mut q, cx, mut a, n, n.a, if ctor { langserve.AT_CONSTRUCTOR } else { langserve.AT_METHOD })
-        let r = declared(q, cx, n.t)
+        let r = g.declared(cx, n.t)
         if !compact { d = q.jattr_method_desc(r) ?? "" }
         if d.is_empty() { g.no(cx, n, "method type not certain"); return }
         if !ctor { name = q.w.x.name(r).clone(); g.ret = erased(mut q, q.java_sig(r)) }
@@ -524,7 +523,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     }
     if whole { g.comp_param_types(mut q, cx, mut a, cls, node, mut marks) }
     flags = if major >= 61u16 { flags & 0xF7FFu16 } else if g.c.strict && flags & 0x0400u16 == 0u16 { flags | 0x0800u16 } else { flags }
-    if node is .Some(n) { if ctor && major < 55u16 && g.opened.contains(declared(q, cx, n.t).sym) { flags &= 0xFFFDu16 } }
+    if node is .Some(n) { if ctor && major < 55u16 && g.opened.contains(g.declared(cx, n.t).sym) { flags &= 0xFFFDu16 } }
     g.spot_id = if node_id == langserve.NONE { g.decl.lookup(g.c.r.sym) ?? 0u32 } else { node_id }
     let hidden: Vec<u16> = []
     let written = d.clone()
