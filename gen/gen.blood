@@ -90,7 +90,7 @@ pub struct Gen {
     around: u32,
     /// Nested classes that can be in the class file, by binary name.
     mentioned: Map<str, langserve.Ref>,
-    lines: Vec<u32>,
+    lines: Lines,
     file_id: u32,
     /// The node around each.
     up: Vec<u32>,
@@ -153,7 +153,7 @@ pub fn Gen.new() -> Gen {
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), joined: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        lines: Lines { at: [0u32], no: [1u32], ours: [true] }, file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), joined: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, outer_slot: langserve.NONE, why: "", why_at: 0u32, out: [],
     }
 }
@@ -161,6 +161,38 @@ pub fn Gen.new() -> Gen {
 /// Keeps the first reason why this file cannot be compiled here.
 fn Gen.no(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, why: str) {
     if g.why.is_empty() { g.why = why.clone(); g.why_at = cx.toks[n.a.to_u64()].at }
+}
+
+/// Text that something else wrote into a source: where it starts, its length, and the line it counts as.
+/// Its last brace has that line, too, when `close` is set.
+pub struct Written { pub at: u32, pub len: u32, pub line: u32, pub close: bool = false }
+
+/// The offsets from which on the line is another one, and that line.
+struct Lines { at: Vec<u32>, no: Vec<u32>, ours: Vec<bool> }
+
+/// The lines of `src`; `written` is in order and without line ends.
+fn lines_of(src: [u8], written: Vec<Written>) -> Lines {
+    let starts = line_starts(src)
+    let l = Lines { at: Vec.with_capacity(starts.len()), no: Vec.with_capacity(starts.len()), ours: Vec.with_capacity(starts.len()) }
+    let (n, w) = (0u32, 0u64)
+    for s in starts {
+        while w < written.len() && written[w].at < s { l.add(written[w], n); w += 1 }
+        n += 1u32
+        l.at.push(s)
+        l.no.push(n)
+        l.ours.push(true)
+    }
+    while w < written.len() { l.add(written[w], n); w += 1 }
+    l
+}
+
+fn Lines.add(mut l: Lines, w: Written, n: u32) {
+    l.at.push(w.at)
+    l.no.push(w.line)
+    l.ours.push(w.close)
+    l.at.push(w.at + w.len)
+    l.no.push(n)
+    l.ours.push(true)
 }
 
 /// Where each line starts; `\r\n`, `\n` and `\r` end one.
@@ -172,13 +204,15 @@ fn line_starts(src: [u8]) -> Vec<u32> {
     v
 }
 
-fn line_at(lines: Vec<u32>, at: u32) -> u32 {
-    let (lo, hi): (u64, u64) = (0, lines.len())
+fn line_at(lines: Lines, at: u32) -> u32 { lines.no[line_index(lines, at)] }
+
+fn line_index(lines: Lines, at: u32) -> u64 {
+    let (lo, hi): (u64, u64) = (0, lines.at.len())
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
-        if lines[mid] <= at { lo = mid } else { hi = mid }
+        if lines.at[mid] <= at { lo = mid } else { hi = mid }
     }
-    (lo + 1).to_u32()
+    lo
 }
 
 fn Gen.line(mut g: Gen, cx: langserve.Cx, tok: u32) {
@@ -286,9 +320,10 @@ fn written_mods(cx: langserve.Cx, a: u32, b: u32) -> u16 {
     f
 }
 
-/// Compiles every class of a file into `g.out`. False when it refuses; `g.why` says why.
-pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
-    g.lines = line_starts(cx.src)
+/// Compiles every class of a file into `g.out`. False when it refuses; `g.why` says why. `written` are parts of the text on
+/// lines of their own, in order.
+pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str, written: Vec<Written> = []) -> bool needs { langserve.Stop } {
+    g.lines = lines_of(cx.src, written)
     g.why = ""
     g.outer_known = false
     g.hops.clear()
@@ -685,13 +720,15 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         }
         for l in caps { g.slots.insert(l, at); at += redeye.classfile.v_width(g.m.local_type(at)) }
         g.parts.clear()
+        let kept = false
         if whole { for c in g.comps.clone() { g.parts.insert(c.f.sym, at); if g.opts.vars { let ty = q.java_sig(c.f).clone(); let cs = g.var_sig(mut q, cx, ty, cx.toks[c.t.to_u64()].at); g.show(at, q.w.x.name(c.f), q.jattr_method_desc(c.f) ?? "", cs) }; at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
             .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } else if g.ran { g.trail_line(mut q, cx, mut a) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
-                if how == 0u8 { g.line(cx, cls.t - 1u32); if node is .Some(n) { g.line(cx, bn.a) }; g.keep(mut q, cx, mut a); g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false) }
+                let before = g.m.pc()
+                if how == 0u8 { g.line(cx, cls.t - 1u32); if node is .Some(n) { g.line(cx, bn.a) }; g.keep(mut q, cx, mut a); kept = g.m.pc() > before; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false) }
                 if how == 1u8 { g.line(cx, bn.a); g.keep(mut q, cx, mut a) }
                 let ss = kids(a, bn)
                 let state = if how == 1u8 { 0u32 } else { g.open_records() }
@@ -710,7 +747,8 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if !g.why.is_empty() { return }
         if g.m.is_alive() {
             if g.ret != langserve.JT_VOID { g.no(cx, cls, "missing return"); return }
-            if body is .Some(b) { g.line(cx, a.c.tree.node(b).b - 1u32) }
+            // The end of a body that nobody typed has no line, unless fields for what is around the class are set in it.
+            if body is .Some(b) { let e = a.c.tree.node(b).b - 1u32; if kept || g.lines.ours[line_index(g.lines, cx.toks[e.to_u64()].at)] { g.line(cx, e) } }
             g.m.emit(redeye.classfile.OP_RETURN)
         }
         if g.seal(cx, cls, mut tries) { break }
