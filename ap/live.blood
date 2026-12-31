@@ -158,6 +158,107 @@ pub fn parse_port_file(content: str) -> Option<u16> {
     .Some(val.to_u16())
 }
 
+pub struct JvmCandidate {
+    pub path: str
+    pub name: str
+    pub has_javac: bool
+    pub has_release: bool
+}
+
+/// Parses the Java feature version from a JVM directory name such as
+/// `java-21-openjdk-amd64` (21), `java-1.21.0-openjdk-amd64` (21),
+/// `java-1.8.0-openjdk-amd64` (8), `jdk-24` (24), or `default-java` (0).
+pub fn parse_jvm_dir_version(name: str) -> u32 {
+    let bs = std.bytes.of_str(name)
+    let i: u64 = 0
+    while i < bs.len() && (bs[i] < 48 || bs[i] > 57) {
+        i += 1
+    }
+    if i >= bs.len() {
+        return 0
+    }
+    let n: u32 = 0
+    while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+        if n < 1000 {
+            n = n * 10 + (bs[i] - 48).to_u32()
+        }
+        i += 1
+    }
+    // Handle legacy `1.X` naming (e.g. `java-1.8.0-openjdk-amd64`, `java-1.21.0-openjdk-amd64`).
+    if n == 1 && i + 1 < bs.len() && bs[i] == 46 && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+        i += 1
+        let m: u32 = 0
+        while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+            if m < 1000 {
+                m = m * 10 + (bs[i] - 48).to_u32()
+            }
+            i += 1
+        }
+        n = m
+    }
+    if n >= 8 && n <= 99 { n } else { 0 }
+}
+
+priv fn jvm_candidate_score(c: JvmCandidate) -> (u32, u32, u32) {
+    let rel_score: u32 = if c.has_release { 1 } else { 0 }
+    let ver = parse_jvm_dir_version(c.name)
+    let ver_rank: u32 = if ver == 24 {
+        10000
+    } else if ver > 0 {
+        1000 + ver
+    } else if c.name == "default-java" {
+        500
+    } else {
+        100
+    }
+    let canonical: u32 = if !c.name.contains("-1.") { 1 } else { 0 }
+    (rel_score, ver_rank, canonical)
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i += 1
+    }
+    ab.len() < bb.len()
+}
+
+priv fn score_better(a: (u32, u32, u32), a_path: str, b: (u32, u32, u32), b_path: str) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 > b.2 }
+    str_lt(a_path, b_path)
+}
+
+/// Selects the best JDK home from a list of discovered `/usr/lib/jvm/*` candidates.
+/// Requires `bin/javac`, strongly prefers directories that also have a `release` file,
+/// and prefers JDK 24, then the newest JDK version, then `default-java`.
+pub fn select_best_jvm_candidate(candidates: Vec<JvmCandidate>) -> Option<str> {
+    let best_path: Option<str> = .None
+    let best_score: (u32, u32, u32) = (0, 0, 0)
+    for c in candidates {
+        if !c.has_javac { continue }
+        let sc = jvm_candidate_score(c)
+        match best_path {
+            .None => {
+                best_path = .Some(c.path.clone())
+                best_score = sc
+            }
+            .Some(bp) => {
+                if score_better(sc, c.path, best_score, bp) {
+                    best_path = .Some(c.path.clone())
+                    best_score = sc
+                }
+            }
+        }
+    }
+    best_path
+}
+
 // ============================================================================
 // Host-Effectful Warm Helper JVM Lifecycle & In-Process javac Client
 // ============================================================================
@@ -178,11 +279,36 @@ priv fn has_javac_in(java_home: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(javac_path) ?? false
 }
 
+priv fn has_release_in(java_home: str) -> bool needs { std.sys.Fs } {
+    if java_home.len() == 0 {
+        return false
+    }
+    let release_path = path_join(java_home, "release")
+    std.sys.Fs.exists(release_path) ?? false
+}
+
 priv fn find_local_jdk_home(home_dir: str) -> Option<str> needs { std.sys.Fs } {
     let base = path_join(home_dir, ".local-jdks")
-    let versions: Vec<str> = ["jdk24", "jdk23", "jdk22", "jdk21", "jdk20", "jdk19", "jdk18", "jdk17"]
+    let versions: Vec<str> = [
+        "jdk24", "jdk-24",
+        "jdk25", "jdk-25",
+        "jdk23", "jdk-23",
+        "jdk22", "jdk-22",
+        "jdk21", "jdk-21",
+        "jdk20", "jdk-20",
+        "jdk19", "jdk-19",
+        "jdk18", "jdk-18",
+        "jdk17", "jdk-17",
+    ]
     for ver in versions {
         let vdir = path_join(base, ver)
+        let direct_mac = path_join(vdir, "Contents/Home")
+        if has_javac_in(direct_mac) {
+            return .Some(direct_mac)
+        }
+        if has_javac_in(vdir) {
+            return .Some(vdir)
+        }
         let entries = std.sys.Fs.list(vdir) ?? continue
         for e in entries {
             let sub = path_join(vdir, e.name)
@@ -198,8 +324,28 @@ priv fn find_local_jdk_home(home_dir: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+priv fn find_linux_jvm_home() -> Option<str> needs { std.sys.Fs } {
+    let jvm_dir = "/usr/lib/jvm"
+    let entries = std.sys.Fs.list(jvm_dir) ?? return .None
+    let candidates: Vec<JvmCandidate> = Vec.new()
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let cand = path_join(jvm_dir, e.name)
+        let has_javac = has_javac_in(cand)
+        if !has_javac { continue }
+        let has_release = has_release_in(cand)
+        candidates.push(JvmCandidate {
+            path: cand,
+            name: e.name.clone(),
+            has_javac: true,
+            has_release: has_release,
+        })
+    }
+    select_best_jvm_candidate(candidates)
+}
+
 /// Detects a usable `JAVA_HOME` containing `bin/javac` and `bin/java`.
-/// Precedence: `JAVA_HOME` env -> `~/.local-jdks/jdk*` -> `/usr/libexec/java_home` -> `/usr`.
+/// Precedence: `JAVA_HOME` env -> `~/.local-jdks/jdk*` -> `/usr/libexec/java_home` (macOS) -> `/usr/lib/jvm/*` (Linux) -> `/usr`.
 pub fn detect_java_home() -> Option<str> needs { std.sys.Host } {
     if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
         let trimmed = std.text.trim(jh)
@@ -228,6 +374,10 @@ pub fn detect_java_home() -> Option<str> needs { std.sys.Host } {
         if found_mac is .Some(jh) {
             return .Some(jh)
         }
+    }
+    // Linux /usr/lib/jvm/* (Ubuntu/Debian/Fedora/Adoptium packages)
+    if find_linux_jvm_home() is .Some(jh) {
+        return .Some(jh)
     }
     if has_javac_in("/usr") {
         return .Some("/usr")
