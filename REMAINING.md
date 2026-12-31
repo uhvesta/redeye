@@ -16,6 +16,8 @@ State of 2026-12-31, when work stopped. `identical` means the class file is byte
 
 **185 open source repositories**, annotation processing off, each at its own release, JDK 24:
 
+Previous machine (macOS arm64, 29,184 files):
+
 | | Repositories | Identical |
 |---|---:|---:|
 | all native (Hottest) | 140 | 139 |
@@ -25,12 +27,32 @@ State of 2026-12-31, when work stopped. `identical` means the class file is byte
 26,948 of 29,184 files (92%) were compiled natively. One class file differs in each of termux-app, pkl and spotbugs.
 12 of the 13 go to javac because of Lombok, mockito because of one method the checker is not certain of.
 
-**Google Dialogflow** (732 files): 2,320 classes identical, 9.4 s of CPU. A slightly earlier build took 8.6 s where a
-cold javac took 27.4 s and a warm one 9.9 s: about 3x less CPU than cold, only a little less than warm.
+Current machine baseline (Linux x86-64, JDK 24.0.2, 1,518 Maven JARs, 34,874 files — +5,690 more files compiled):
 
-**Suites of this repository**: `oracle.py` 30/30. `parity.py`, command line, releases 17 and 21: 614 results, of which
-347 agree natively, 256 were handed to javac (they prove nothing) and 11 are wrong: six programs that javac rejects are accepted.
-Other releases and worker mode were not run on this build.
+| | Repositories | Identical |
+|---|---:|---:|
+| all native (Hottest) | 126 | 122 |
+| native, javac for the files refused | 40 | 32 |
+| all by javac (Normal) | 18 | not evidence about redeye |
+| crash (`rc=101`) | 1 (`vavr`) | 0 (433 classes missing) |
+
+30,846 of 34,874 files (88.4%) were compiled natively; 4,028 went to javac. 0 extra classes. 18 native classes differ across
+12 repos: the 3 known (`termux-app` 1, `pkl` 1, `spotbugs` 1) plus 9 on newly-compilable files (`Hystrix` 2, `canal` 1,
+`commons-configuration` 1, `jvm-sandbox` 1, `lettuce` 5, `log4j2` 1, `netty` 1, `resilience4j` 1, `undertow` 2), plus
+`vavr` crashing with `bounds_check` in `langserve.Index.sym` (`index 4294967295`).
+
+**Google Dialogflow** (732 files): 2,320 classes identical, 9.4 s of CPU (macOS arm64; not yet re-measured on Linux). A
+slightly earlier build took 8.6 s where a cold javac took 27.4 s and a warm one 9.9 s: about 3x less CPU than cold, only
+a little less than warm.
+
+**Suites of this repository (Linux x86-64)**:
+- `blood test`: 133/133 pass (`redeye.gen` second run `executed=0`; 7 host/FS tests re-run on stock Blood 0.0.25).
+- `oracle.py` (JDK 24): 30/30 PASS.
+- `parity.py` (JDK 25 reference, 0 unverified), releases 17 and 21, CLI **and** worker: 614 results each, 347 agree
+  natively, 256 fallback (prove nothing), 11 false-accept (the 6 known invalid programs).
+- `parity.py`, releases 8–25, CLI **and** worker: 5,526 results each; releases 8–16 are 100% fallback (307/307 each);
+  1,577 agree natively, 3,899 fallback, 50 false-accept (the same 6 cases), 0 crash/false-reject/bad-bytecode/wrong-output.
+  Exact instructions 10,672/10,690; exact line numbers 10,672/10,690.
 
 **From earlier builds, to be repeated**: 635 Bazel targets with 0 of 1,866 classes different; 19 upstream JUnit suites,
 72,363 tests, no difference from javac, with some files compiled by javac.
@@ -42,8 +64,10 @@ Other releases and worker mode were not run on this build.
 1. Wrong code: a conditional whose branch uses its own pattern variable, and `ON ? i : f` with a constant condition and
    mixed numeric types (`wip/conditionals`).
 2. Wrong code: joined cases of pattern switches (`wip/switches`).
-3. The class that differs in termux-app, in pkl (a missing or extra `checkcast`) and in spotbugs; three cases around
-   extension of generic types. Partly in langserve `work/java-typed-fixes-4`.
+3. Crash in `vavr` (`rc=101`, `langserve.Index.sym` bounds_check on `NONE`). The class that differs in termux-app, in
+   pkl (a missing or extra `checkcast`) and in spotbugs; three cases around extension of generic types; plus the 9 newly
+   exposed differing repos on the wider Linux classpath (`Hystrix`, `canal`, `commons-configuration`, `jvm-sandbox`,
+   `lettuce`, `log4j2`, `netty`, `resilience4j`, `undertow`). Partly in langserve `work/java-typed-fixes-4`.
 4. Google SDK cases 01, 04, 08 (classes differ) and 14 (valid code refused since the last speed change); in `wip/harness`.
 5. Invalid programs accepted: `FallThroughPattern`, `ArrayDimMissing`, `KeywordAsName`, `TryAlone`, `UnclosedComment`,
    `VarargsNotLast` in `tools/parity_cases`; an ambiguous method reference and a pattern in `do … while` (fuzzer).
@@ -89,7 +113,13 @@ Other releases and worker mode were not run on this build.
 
 These have no branch and mostly no test, so their size is unknown.
 
-1. Other platforms. Everything was measured on macOS on Apple Silicon. Linux comes first, for Bazel and CI; then Windows.
+1. Other platforms. Linux x86-64 baseline now measured (see section 2). Platform bugs/issues found on Linux so far:
+   - `MAX_ARG_STRLEN` (128 KiB per single argv element): long `-cp` must be passed via `@argfile` (fixed in `tools/corpus/corpus.py`).
+   - `/var/empty` does not exist on Ubuntu (fixed in `tools/corpus/corpus.py` by using `$REDEYE_WORK/empty`).
+   - `tools/parity.py` `StubHelper` wrote `--serve` port to the trailing `<pid>` arg instead of `<port_file>`, causing a 3s timeout per fallback (fixed).
+   - `ap/live.blood` `detect_java_home()` checks `JAVA_HOME`, `~/.local-jdks`, `/usr/libexec/java_home`, and `/usr` — does not scan `/usr/lib/jvm/*` when `JAVA_HOME` is unset.
+   - `-implicit:none` is not forwarded to javac in Normal fallback (exposed when GWT source-bearing jars were on `-cp`).
+   - Windows not yet tested.
 2. The compiler API: tools that call javac inside a JVM (`javax.tools`, `JavacTask`, `-Xplugin`) and not as a command.
    Decide which of them redeye serves, and how.
 3. Real annotation processing. The 185 repositories were compared with it turned off, so they say nothing about Dagger,
@@ -99,8 +129,8 @@ These have no branch and mostly no test, so their size is unknown.
    memory on very large targets.
 6. Shipping: release binaries, CI that runs the checks of section 4, and a switch that sends everything to javac when
    redeye gets something wrong.
-7. The comparison setup. The scripts are in `wip/harness`, but the checkouts and the reference output of javac were in
-   temporary folders. Make them again with a script that anyone can run, with the revision of each repository fixed.
+7. The comparison setup. Parameterized `tools/corpus/corpus.py` (`sync`, `cp`, `ref`, `rd`) and `tools/corpus/results.tsv`
+   are now in place; `pq.sh` and `gcj/` still need porting from `wip/harness`.
 8. The `wip/*` branches need a review before use: what is in them is known only from their names and commit messages.
 
 ### G. Tidying
