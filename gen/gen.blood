@@ -38,6 +38,13 @@ pub struct Gen {
     loose: bool,
     /// The primitive type both arms of the conditional about to be written are turned into; JT_UNK when it is its own.
     arm: u32,
+    /// The line of the last field given a value so far, over the classes of one top-level class: where an unwritten constructor
+    /// returns that ends with an initialiser block.
+    trail: u32,
+    /// `trail` as each class finds it. The classes inside one come before it.
+    trails: Map<u32, u32>,
+    /// Whether the initialisers of the constructor at hand end with a block.
+    ends_block: bool,
     /// What a call of a signature polymorphic method about to be written returns; JT_UNK for `Object`.
     poly: u32,
     ret: u32,
@@ -94,7 +101,7 @@ pub struct Gen {
 
 pub fn Gen.new() -> Gen {
     Gen {
-        w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, poly: langserve.JT_UNK,
+        w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 1u32, trails: Map.new(), ends_block: false, poly: langserve.JT_UNK,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
@@ -240,6 +247,8 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     for n in a.c.tree.nodes { if n.k == langserve.J_PAT || n.k == langserve.J_RECPAT { g.has_pats = true } }
     g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE)
     if !g.why.is_empty() { return false }
+    g.trails.clear()
+    for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 1u32; g.find_trails(mut q, cx, a, k, mut t) }
     if !g.classes(mut q, cx, mut a, major, source) { return false }
     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
     let idle = false
@@ -252,6 +261,27 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if !idle || major < 62u16 { return true }
     g.outer_known = true
     g.classes(mut q, cx, mut a, major, source)
+}
+
+fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32, mut t: u32) needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    for k in kids(a, n) { g.find_trails(mut q, cx, a, k, mut t) }
+    if n.k != langserve.J_CLASS && n.k != langserve.J_BODY { return }
+    g.trails.insert(id, t)
+    for statics in [false, true] {
+        for k in kids(a, n) {
+            let c = a.c.tree.node(k)
+            if c.k != langserve.J_FIELDS { continue }
+            let vs = kids(a, c)
+            let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
+            if (mods & 0x0008u16 != 0u16) != statics { continue }
+            for i in 1..vs.len() {
+                let v = a.c.tree.node(vs[i])
+                if v.n == 0u32 || statics && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(declared(q, cx, v.t)) is .None) { continue }
+                t = line_at(g.lines, cx.toks[(if statics { v.a } else { c.a }).to_u64()].at)
+            }
+        }
+    }
 }
 
 fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
@@ -269,6 +299,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     while i < g.todo.len() && g.why.is_empty() {
         let id = g.todo[i]
         i += 1
+        g.trail = g.trails.lookup(id) ?? 1u32
         g.class(mut q, cx, mut a, id, major, source)
     }
     g.map_classes(mut q, cx, mut a, major, source)
@@ -281,6 +312,10 @@ fn mods_private(q: langserve.Q, r: langserve.Ref) -> bool { q.w.x.sym(r).flags &
 fn declared(q: langserve.Q, cx: langserve.Cx, t: u32) -> langserve.Ref {
     let at = cx.toks[t.to_u64()].at
     let f = q.w.x.files[cx.file.to_u64()].file
+    // Mostly in the order of the source.
+    let (lo, hi) = (0u64, f.syms.len())
+    while lo < hi { let mid = (lo + hi) / 2; if f.syms[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    if lo < f.syms.len() && f.syms[lo].at == at && (lo == 0 || f.syms[lo - 1].at != at) { return langserve.Ref { file: cx.file, sym: lo.to_u32() } }
     for i in 0..f.syms.len() { if f.syms[i].at == at { return langserve.Ref { file: cx.file, sym: i.to_u32() } } }
     langserve.Ref { file: langserve.NONE, sym: langserve.NONE }
 }
@@ -342,12 +377,13 @@ fn Gen.konst(mut g: Gen, c: langserve.JConst) -> Option<u32> {
 /// Runs the field initialisers and initialiser blocks, in the order written.
 fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>, is_static: bool) needs { langserve.Stop } {
     let ran = false
+    if !is_static { g.ends_block = false }
     // The token whose line `<clinit>` returns on.
     let last = langserve.NONE
     g.in_init = !is_static
     for k in ks {
         let c = a.c.tree.node(k)
-        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if !is_static { g.ends_block = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
@@ -365,6 +401,8 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let t = erased(mut q, q.java_sig(r))
             g.line(cx, if is_static { v.a } else { c.a })
             if is_static { last = v.a }
+            g.ends_block = false
+            g.trail = line_at(g.lines, cx.toks[(if is_static { v.a } else { c.a }).to_u64()].at)
             ran = true
             if !is_static { g.m.load(0u32) }
             g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
@@ -510,7 +548,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.parts.clear()
         if whole { for c in g.comps { g.parts.insert(c.f.sym, at); at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
-            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } }
+            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; if kept || asserts(a, ks) { g.trail = line_at(g.lines, cx.toks[cls.t.to_u64() - 1].at) }; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if g.ends_block { g.m.line(g.trail) } else if kept { g.line(cx, cls.t - 1u32) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }

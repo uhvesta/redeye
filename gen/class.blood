@@ -652,6 +652,25 @@ fn bridged(mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, d: str) -> bo
     }
 }
 
+/// Which of the `count` parameters of `r` are written `final`, in whatever file it is. Class files do not tell.
+fn final_params(q: langserve.Q, r: langserve.Ref, count: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(count, false)
+    let src: Vec<u8> = []
+    src.push_bytes(q.w.x.files[r.file.to_u64()].file.bytes(q.w.x.sym(r).params))
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let (depth, i) = (if src.len() > 0 && src[0] == '(' { -1i32 } else { 0i32 }, 0u64)
+    for t in toks {
+        if t.kind == langserve.T_IDENT && t.h == langserve.hash_str("final") && depth == 0 && i < count { out[i] = true }
+        if t.kind != langserve.T_PUNCT { continue }
+        for at in t.at..t.end {
+            let c = src[at.to_u64()]
+            if c == '(' || c == '<' || c == '{' || c == '[' { depth += 1 } else if c == ')' || c == '>' || c == '}' || c == ']' { depth -= 1 } else if c == ',' && depth == 0 { i += 1 }
+        }
+    }
+    out
+}
+
 /// One bridge with the erasure of `s` that calls `r`: written here in node `at`, or inherited when that is `NONE`.
 fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, s: langserve.Ref, node: u32, major: u16, line: u32) needs { langserve.Stop } {
     let y = q.w.x.sym(r)
@@ -683,10 +702,10 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let fails: Vec<u32> = []
     for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
-    if ps.len() > 0 && node == langserve.NONE { g.no(cx, n, "inherited parameter flags"); return }
+    let finals = if node == langserve.NONE { final_params(q, r, ps.len()) } else { [] }
     if ps.len() > 0 {
         let fs: Vec<u16> = []
-        for j in 0..ps.len() { fs.push(if node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
+        for j in 0..ps.len() { fs.push(if node == langserve.NONE && finals[j] || node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
         g.param_flags(fs)
     }
     g.bridge_marks(mut q, cx, mut a, n, r)
