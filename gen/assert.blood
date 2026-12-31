@@ -3,27 +3,22 @@ namespace redeye.gen
 
 const OFF: str = "$$assertionsDisabled"
 
-/// Whether the members `ks` of a class have an `assert` of their own that can fail, as far as constants tell, where it can be reached.
+/// Whether the members `ks` of a class have an `assert` of their own that can fail.
 fn asserts(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) -> bool needs { langserve.Stop } {
-    for k in ks { if a.c.tree.node(k).k != langserve.J_CLASS && has_assert(a, k) && asserts_in(mut q, cx, mut a, k) { return true } }
+    for k in ks { if a.c.tree.node(k).k != langserve.J_CLASS && has_assert(mut q, cx, mut a, k) { return true } }
     false
 }
 
-fn has_assert(a: langserve.JAttr, id: u32) -> bool {
+fn has_assert(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
     let n = a.c.tree.node(id)
+    if n.k == langserve.J_ASSERT && settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { return !v }
     if n.k == langserve.J_ASSERT { return true }
     if n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
-    for i in 0..n.n.to_u64() { if has_assert(a, a.c.tree.kid(n, i)) { return true } }
-    false
-}
-
-fn asserts_in(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
-    let n = a.c.tree.node(id)
-    if n.k == langserve.J_CLASS || n.k == langserve.J_BODY || !has_assert(a, id) { return false }
-    if n.k == langserve.J_ASSERT { if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { return !v }; return true }
-    let only: u64 = 0
-    if n.k == langserve.J_IF || n.k == langserve.J_COND { if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { only = if v { 1 } else { 2 } } }
-    for i in 0..n.n.to_u64() { if (only == 0 || i == only) && asserts_in(mut q, cx, mut a, a.c.tree.kid(n, i)) { return true } }
+    if n.k == langserve.J_IF {
+        // The branch that is never taken is not looked at.
+        if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { return if v { has_assert(mut q, cx, mut a, a.c.tree.kid(n, 1)) } else { n.n > 2u32 && has_assert(mut q, cx, mut a, a.c.tree.kid(n, 2)) } }
+    }
+    for i in 0..n.n.to_u64() { if has_assert(mut q, cx, mut a, a.c.tree.kid(n, i)) { return true } }
     false
 }
 
@@ -58,6 +53,7 @@ fn Gen.assert_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     let yes = g.jump_true(c)
     g.m.land_here(c.f)
     let k = g.w.cp.k_class("java/lang/AssertionError")
+    g.line(cx, n.a)
     g.m.new_object(mut g.w.cp, k)
     g.m.emit(redeye.classfile.OP_DUP)
     let d = "()V"

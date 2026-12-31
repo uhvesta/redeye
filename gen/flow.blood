@@ -28,8 +28,8 @@ fn Gen.end_gap(mut g: Gen, i: u64) {
     g.exits[i].gaps.push(p)
 }
 
-/// `[from, to)` without the gaps. Stretches that touch are one, and one of a single byte is left out.
-fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
+/// `[from, to)` without the gaps. Stretches that touch are one, and for `any` exception one of a single byte is left out.
+fn spans(from: u32, to: u32, gaps: Vec<u32>, any: bool) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     let at = from
     let i: u64 = 0
@@ -46,6 +46,7 @@ fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
         let last = kept.len()
         if last > 0 && kept[last - 1].1 == s.0 { let from = kept[last - 1].0; kept[last - 1] = (from, s.1) } else { kept.push(s) }
     }
+    if !any { return kept }
     let long: Vec<(u32, u32)> = []
     for s in kept { if s.1 - s.0 > 1u32 { long.push(s) } }
     long
@@ -53,7 +54,7 @@ fn spans(from: u32, to: u32, gaps: Vec<u32>) -> Vec<(u32, u32)> {
 
 /// Registers `handler` for `[from, to)` without the gaps.
 fn Gen.guard(mut g: Gen, from: u32, to: u32, gaps: Vec<u32>, handler: u32, kind: u32) {
-    for s in spans(from, to, gaps) { g.m.add_catch(mut g.w.cp, s.0, s.1, handler, kind) }
+    for s in spans(from, to, gaps, kind == 0u32) { g.m.add_catch(mut g.w.cp, s.0, s.1, handler, kind) }
 }
 
 fn Gen.throwable(mut g: Gen) -> u32 { g.w.cp.v_class("java/lang/Throwable") }
@@ -62,7 +63,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let ks = kids(a, n)
     let (res, catches) = ((n.x >> 16).to_u64(), (n.x & 0xFFFFu32).to_u64())
     if res > 0 && catches == 0 && n.f & langserve.JF_BODY == 0u8 { g.with_resource(mut q, cx, mut a, n, 0, res); return }
-    let last = if n.f & langserve.JF_BODY != 0u8 && a.c.tree.node(ks[ks.len() - 1]).n > 0u32 { ks[ks.len() - 1] } else { langserve.NONE }
+    let last = if n.f & langserve.JF_BODY != 0u8 && (catches > 0 || a.c.tree.node(ks[ks.len() - 1]).n > 0u32) { ks[ks.len() - 1] } else { langserve.NONE }
     let first = g.m.next_local()
     let start = g.m.pc()
     let state = g.m.save_state()
@@ -96,12 +97,12 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let v = g.vtype(mut q, vt)
         g.line(cx, c.a)
         let h = g.m.entry_handler(state, v)
-        for s in spans(start, end, body_gaps) { for k in kinds { g.m.add_catch(mut g.w.cp, s.0, s.1, h, k) } }
+        for s in spans(start, end, body_gaps, false) { for k in kinds { g.m.add_catch(mut g.w.cp, s.0, s.1, h, k) } }
         let slot = g.declare(mut q, cx, c.t, vt)
         g.m.store(slot)
         g.block(mut q, cx, mut a, block)
         g.m.end_scopes(first)
-        if i == catches && last == langserve.NONE { if g.m.is_alive() { g.m.unhush(); g.line(cx, n.b - 1u32) } } else {
+        if i == catches && last == langserve.NONE { if g.m.is_alive() { g.line(cx, n.b - 1u32) } } else {
             let done = g.after_part(mut q, cx, mut a, me, block, last, n.b)
             out = g.m.merge_chains(out, done)
         }
@@ -120,7 +121,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         // The store is guarded too.
         stop = g.m.pc()
         // The stretch that reaches the handler is entered once the last block is written.
-        let parts = spans(start, stop, all)
+        let parts = spans(start, stop, all, true)
         for s in parts { if s.1 != stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
         g.block(mut q, cx, mut a, ln)
         for s in parts { if s.1 == stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
@@ -237,6 +238,7 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     g.m.emit(redeye.classfile.OP_ATHROW)
     g.m.end_scopes(first)
     g.m.land_here(out)
+    if out != 0u32 { let _ = g.m.entry_point() }
 }
 
 fn Gen.sync_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
@@ -293,7 +295,8 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     let t = g.type_of(mut q, cx, mut a, ks[1])
     if vt == langserve.JT_UNK { g.no(cx, n, "variable type not certain") }
     if !g.why.is_empty() { return }
-    g.line(cx, n.a)
+    let from = g.head_spot(mut q, cx, mut a, ks[1], t)
+    g.line(cx, from)
     let is_array = t > langserve.JT_NULL && q.jt.nodes[t.to_u64()].k == langserve.JK_ARRAY
     let elem_t = vt
     let (src, len, at): (u32, u32, u32) = (0u32, 0u32, 0u32)
@@ -302,6 +305,7 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         elem_t = q.jt.nodes[t.to_u64()].list
         src = g.m.new_local(g.vtype(mut q, t))
         g.m.store(src)
+        g.line(cx, from)
         len = g.m.new_local(redeye.classfile.V_INT)
         g.m.load(src)
         g.m.emit(redeye.classfile.OP_ARRAYLENGTH)
@@ -329,6 +333,7 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
             let hit = q.java_method(full, langserve.hash_str("iterator"), 0u32, langserve.JArgs {})
             if hit.r.sym != langserve.NONE { d = q.jattr_method_desc(hit.r) ?? d }
         }
+        g.line(cx, from)
         if iface { g.interface_call(cn, "iterator", d) } else { g.virtual_(cn, "iterator", d) }
         src = g.m.new_local(g.w.cp.v_class("java/util/Iterator"))
         g.m.store(src)
@@ -353,17 +358,27 @@ fn Gen.for_each(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         let cn = g.cname(mut q, elem_t)
         if cn != "java/lang/Object" { let k = g.w.cp.k_class(cn); g.m.checkcast(mut g.w.cp, k) }
     }
-    g.coerce(mut q, cx, n, elem_t, vt)
+    let plain = false
+    if is_array && is_ref(vt) {
+        // An element may be more than its erasure says.
+        let e = q.jattr_ty(cx, mut a, ks[1]).arg(0)
+        let l = q.local_ty(cx, local_at(cx, p.t))
+        plain = e.k == langserve.TY_VAR && q.java_goes(l, e) == langserve.FITS
+    }
+    if !plain { g.coerce(mut q, cx, n, elem_t, vt) }
     let v = g.declare(mut q, cx, p.t, vt)
+    if p.k == langserve.J_PARAM { g.mark_local(mut q, cx, mut a, n, p.a, p.t, v) }
     g.m.store(v)
     g.body(mut q, cx, mut a, ks[2])
     let b = a.c.tree.node(ks[2])
-    if g.m.is_alive() && !is_array && b.k == langserve.J_BLOCK { g.line(cx, b.b - 1u32) }
+    let guards = b.k == langserve.J_TRY || b.k == langserve.J_SYNC
+    let end = if b.k == langserve.J_BLOCK || b.k == langserve.J_SWITCH { b.b - 1u32 } else { b.a }
+    if g.m.is_alive() && !is_array && !guards { g.line(cx, end) }
     g.m.end_scopes(v)
     g.m.exclude_locals(g.exits[top].cont, v)
     g.m.land_here(g.exits[top].cont)
     if g.m.is_alive() {
-        if is_array { g.line(cx, n.a); g.m.iinc(mut g.w.cp, at, 1i32) } else if b.k == langserve.J_BLOCK { g.line(cx, b.b - 1u32) }
+        if is_array { g.line(cx, from); g.m.iinc(mut g.w.cp, at, 1i32) } else if !guards { g.line(cx, end) }
     }
     let back = g.m.branch(redeye.classfile.OP_GOTO)
     g.m.jump_back(back, head)

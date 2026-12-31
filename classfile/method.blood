@@ -178,14 +178,18 @@ pub struct MethodBuilder {
     /// The code so far runs on into the next instruction.
     priv alive: bool,
     priv frame_due: bool,
+    /// The types at a due frame before waiting jumps were met.
+    priv own: u32,
     priv fat: bool,
     priv is_init: bool,
     /// Line to record at the next instruction, or 0.
     priv line_due: u32,
+    /// `line_due` was given by `idle_line`.
+    priv idle: bool,
     /// Jumps that land on the next instruction.
     priv waiting: u32,
-    /// Where `hush` was called.
-    priv hushed: u32,
+    /// The line a goto that comes next has, which `hush` set. `NOWHERE` leaves it to `line`.
+    priv held: u32,
     /// The last pc handed out or jumped to. Code before it is final.
     priv fixed: u32,
     /// The last pc a forward jump was resolved to.
@@ -230,11 +234,13 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         attn: true,
         alive: false,
         frame_due: false,
+        own: NOWHERE,
         fat: false,
         is_init: false,
         line_due: 0u32,
+        idle: false,
         waiting: 0u32,
-        hushed: NOWHERE,
+        held: NOWHERE,
         fixed: NOWHERE,
         landed: NOWHERE,
         stack: Vec.with_capacity(64),
@@ -275,7 +281,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.is_init = shape.is_init
     m.line_due = 0u32
     m.waiting = 0u32
-    m.fixed = NOWHERE; m.hushed = NOWHERE
+    m.fixed = NOWHERE; m.held = NOWHERE
     m.landed = NOWHERE
     m.stack.clear()
     m.depth = 0u32
@@ -334,7 +340,7 @@ pub fn MethodBuilder.fault(m: MethodBuilder) -> Option<AsmError> {
 }
 
 @inline
-priv fn MethodBuilder.here(m: MethodBuilder) -> u32 {
+pub fn MethodBuilder.here(m: MethodBuilder) -> u32 {
     m.code.len().to_u32()
 }
 
@@ -404,9 +410,15 @@ pub fn MethodBuilder.pc(mut m: MethodBuilder) -> u32 {
 pub fn MethodBuilder.line(mut m: MethodBuilder, line: u32) {
     if line != 0u32 {
         m.line_due = line
+        m.idle = false
         m.attn = true
     }
 }
+
+/// Marks the line just given as one that the end of a `switch` takes back.
+pub fn MethodBuilder.idle_line(mut m: MethodBuilder) { m.idle = true }
+
+pub fn MethodBuilder.drop_idle_line(mut m: MethodBuilder) { if m.idle { m.line_due = 0u32; m.idle = false } }
 
 /// Starts the due line at the current pc even if no instruction follows.
 pub fn MethodBuilder.mark_line(mut m: MethodBuilder) {
@@ -419,10 +431,10 @@ pub fn MethodBuilder.mark_line(mut m: MethodBuilder) {
 /// The last line given for a pc counts, and a line that goes on has one entry.
 priv fn MethodBuilder.record_line(mut m: MethodBuilder, number: u32) {
     let pc = m.here()
-    if pc > 0xFFFFu32 {
+    if pc > 0xFFFFu32 || number > 0xFFFFu32 {
         return
     }
-    let line = number & 0xFFFFu32
+    let line = number
     let n = m.lines.len()
     while n > 0 && (m.lines[n - 1] >> 16u32) >= pc {
         n = n - 1
@@ -450,7 +462,8 @@ pub fn MethodBuilder.new_named_local(mut m: MethodBuilder, v: u32, name: u32, de
         m.push_slot(Variable { declared: V_TOP, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
     }
     let next = m.locals.len().to_u32()
-    if next > m.max_locals {
+    // One that is only declared in dead code takes no room.
+    if next > m.max_locals && m.is_alive() {
         m.max_locals = next
         if next > 0xFFFFu32 {
             m.fail(.TooManyLocals)
@@ -489,17 +502,19 @@ pub fn MethodBuilder.next_local(m: MethodBuilder) -> u32 {
     m.locals.len().to_u32()
 }
 
+/// Whether a variable in slot `first` or up has a value.
+pub fn MethodBuilder.holds(m: MethodBuilder, first: u32) -> bool {
+    for s in first.to_u64()..m.seen.len() { if m.seen[s] != V_TOP { return true } }
+    false
+}
+
 /// Ends the scope of the variables in slots `first` and up.
 pub fn MethodBuilder.end_scopes(mut m: MethodBuilder, first: u32) {
     let from = first.to_u64()
     if from >= m.locals.len() {
         return
     }
-    let any = false
-    for s in from..m.seen.len() {
-        any = any || m.seen[s] != V_TOP
-    }
-    if any {
+    if m.holds(first) {
         // The end of a value's range is a boundary for javac: a goto before it stays, also when it
         // only leads here, and jumps that wait land here.
         let _ = m.pc()
@@ -776,6 +791,7 @@ priv fn family(v: u32) -> u32 {
 @inline
 priv fn MethodBuilder.local_insn(mut m: MethodBuilder, op: u8, op0: u8, v: u32, slot: u32) {
     let f = family(v)
+    if slot + v_width(v) > m.max_locals { m.max_locals = slot + v_width(v) }
     if slot < 4u32 {
         m.code.push_byte((op0.to_u32() + f * 4u32 + slot).to_u8())
     } else if slot < 256u32 {
@@ -1366,14 +1382,16 @@ pub fn MethodBuilder.branch(mut m: MethodBuilder, op: u8) -> u32 {
 }
 
 priv fn MethodBuilder.branch_goto(mut m: MethodBuilder) -> u32 {
+    // The line of a goto that is left out is gone.
     if !m.is_alive() {
+        m.line_due = 0u32
         return 0u32
     }
     // The types behind the landing hold for all jumps that go on from it.
     let snap = m.snapshot()
     let chain = m.waiting
     if chain != 0u32 {
-        if m.hushed == m.here() { m.line_due = 0u32 }
+        if m.held != NOWHERE { m.line_due = m.held; m.held = NOWHERE }
         let j = chain
         while true {
             m.jumps[j.to_u64()].snap = snap
@@ -1383,7 +1401,10 @@ priv fn MethodBuilder.branch_goto(mut m: MethodBuilder) -> u32 {
             }
         }
         if m.alive {
+            let due = m.frame_due
             let _ = m.prepare_goto()
+            // The jumps never land here, so the frame is that of the code before.
+            if due && m.own != NOWHERE { let f = m.frames.len() - 1; m.frames[f].snap = m.own }
         }
         m.waiting = 0u32
     } else if m.attn {
@@ -1392,7 +1413,7 @@ priv fn MethodBuilder.branch_goto(mut m: MethodBuilder) -> u32 {
     if m.alive {
         let own = m.goto_insn(snap)
         chain = m.merge_chains(chain, own)
-    }
+    } else { m.line_due = 0u32 }
     m.leave()
     chain
 }
@@ -1436,6 +1457,7 @@ pub fn MethodBuilder.land_here(mut m: MethodBuilder, chain: u32) {
     if chain == 0u32 {
         return
     }
+    if m.waiting == 0u32 { m.own = if m.alive && m.frame_due { m.snapshot() } else { NOWHERE } }
     let j = chain
     let last = NOWHERE
     while true {
@@ -1457,11 +1479,9 @@ pub fn MethodBuilder.land_here(mut m: MethodBuilder, chain: u32) {
     m.attn = true
 }
 
-/// No line starts at a goto that comes next: javac has none when the end of an `if` without `else` runs into one.
-pub fn MethodBuilder.hush(mut m: MethodBuilder) { m.hushed = m.here() }
-
-/// Takes `hush` back: a line given from here on counts.
-pub fn MethodBuilder.unhush(mut m: MethodBuilder) { m.hushed = NOWHERE }
+/// Lines given from here on do not count for a goto that comes next: so javac has it at the end of an `if` without
+/// `else`, as long as its jump waits.
+pub fn MethodBuilder.hush(mut m: MethodBuilder) { if m.waiting != 0u32 { m.held = m.line_due } }
 
 /// Whether the next instruction starts a line.
 pub fn MethodBuilder.line_waits(m: MethodBuilder) -> bool { m.line_due != 0u32 }
@@ -1546,6 +1566,7 @@ priv fn MethodBuilder.settle(mut m: MethodBuilder) {
         }
     }
     m.waiting = 0u32
+    m.held = NOWHERE
     m.alive = true
     if !alone {
         m.frame_due = true

@@ -6,7 +6,18 @@ namespace redeye
 
 pub enum TypedOutcome {
     Classes(Vec<(str, Vec<u8>)>)
+    /// Everything but the classes of some files.
+    Partly(TypedPart)
     Refused(str)
+}
+
+pub struct TypedPart {
+    pub classes: Vec<(str, Vec<u8>)>
+    /// The files that javac has to compile, and those it needs as sources to compile them as it would with all.
+    pub left: Vec<str>
+    pub with: Vec<str>
+    /// The first of the files left and its reason.
+    pub why: str
 }
 
 /// The platform classes of one JDK and release, kept between the requests of a worker.
@@ -86,24 +97,25 @@ fn compile_with(jdk: java_frontend.Jdk, release: u16, units: Vec<java_frontend.J
     for _ in units { done.push([]) }
     // A file may ask for classes that are not loaded yet; it is then compiled again.
     let round = 0u32
+    let why = ""
+    let left: Vec<u32> = []
     while jobs.len() > 0 {
         s.ws.w.closed = round == 16u32
         let made = typed_files(s.ws.w, jobs, release + 44u16)
         let again: Vec<Job> = []
         let wants: Vec<langserve.Want> = []
-        let refused = ""
         for i in 0..made.len() {
             let j = jobs[i]
             if made[i].wants.len() > 0 && round < 16u32 {
                 for x in made[i].wants { wants.push(x.clone()) }
                 again.push(Job { fid: j.fid, at: j.at, src: j.src.clone(), name: j.name.clone() })
             } else if made[i].why != "" {
-                if refused == "" { refused = "${units[j.at].path}: ${made[i].why}" }
+                if why == "" { why = "${units[j.at].path}: ${made[i].why}" }
+                left.push(j.fid)
             } else {
                 done[j.at] = std.mem.take(mut made[i].classes)
             }
         }
-        if refused != "" { return .Refused(refused) }
         // With nothing left to load the last round answers without asking.
         if again.len() > 0 && s.ws.load_classes(jdk.layer, wants, mut s.read) == 0 { round = 16u32 } else { round += 1u32 }
         jobs = again
@@ -117,7 +129,21 @@ fn compile_with(jdk: java_frontend.Jdk, release: u16, units: Vec<java_frontend.J
             all.push(("${c.0}.class", c.1.clone()))
         }
     }
-    .Classes(all)
+    if left.len() == 0 { return .Classes(all) }
+    if left.len() == units.len() { return .Refused(why) }
+    let with: Vec<u32> = []
+    for f in left { for u in above(s.ws.w, f) { if !left.contains(u) && !with.contains(u) { with.push(u) } } }
+    let part = TypedPart { classes: all, left: [], with: [], why }
+    for f in left { part.left.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
+    for f in with { part.with.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
+    .Partly(part)
+}
+
+fn above(w: langserve.World, fid: u32) -> Vec<u32> {
+    provide { langserve.Never } {
+        let q = langserve.Q.new(w)
+        redeye.gen.files_above(mut q, fid)
+    }
 }
 
 struct Job {
@@ -202,4 +228,43 @@ pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> 
     }
     for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
     .Ok(())
+}
+
+/// What a native compile came to, with javac's help where it was partial.
+pub enum Compiled {
+    /// The classes, how many files javac compiled, and what it said.
+    Done(Vec<(str, Vec<u8>)>, u64, str)
+    Refused(str)
+}
+
+/// Compiles the request; javac gets only the files that the native compiler refuses, with the other classes in a jar
+/// on its class path. A failure of javac is not reported from such a part: the caller then gives it everything.
+pub fn compile_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, dir: str, tag: str) -> Compiled needs { std.sys.Host, std.tasks.Tasks } {
+    let part = match compile_typed_request(mut warm, opts, java_home, dir) {
+        .Classes(c) => return .Done(c, 0u64, "")
+        .Refused(why) => return .Refused(why)
+        .Partly(p) => p
+    }
+    let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = join_path(root, "redeye-${std.sys.Process.pid()}-$tag")
+    let out = "$tmp/out"
+    std.sys.Fs.make_dir_all(out) ?? { return .Refused("no temporary directory") }
+    let jar = "$tmp/native.jar"
+    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) { return .Refused(e) }
+    let some = opts.clone()
+    some.sources = part.left.clone()
+    for p in part.with { some.sources.push(p.clone()) }
+    some.classpath = [jar]
+    for c in opts.classpath { some.classpath.push(c.clone()) }
+    let cwd = std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "."
+    let (rc, said) = redeye.ap.compile_via_helper_jvm(java_home, build_javac_args_for_helper(some, out), cwd)
+    let theirs: Vec<(str, Vec<u8>)> = []
+    if rc == 0 { collect_class_files(out, "", mut theirs) }
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    if rc != 0 { return .Refused(part.why) }
+    let all = part.classes
+    let ours: Set<str> = Set.new()
+    for c in all { ours.insert(c.0.clone()) }
+    for c in theirs { if !ours.contains(c.0) { all.push((c.0.clone(), c.1.clone())) } }
+    .Done(all, part.left.len(), said)
 }
