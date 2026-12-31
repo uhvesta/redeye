@@ -1,0 +1,292 @@
+/// Pure unit tests for `cli/lint.blood`: javac lint flag selection, warning/note/`-Werror`
+/// formatting parity, and module-path / multi-module option planning and validation.
+namespace redeye
+
+priv fn lint_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn must_lint_ask(args: Vec<str>) -> LintAsk {
+    match lint_ask(lint_parse(args)) {
+        .Ok(a) => a
+        .Err(_) => {
+            assert false
+            LintAsk { on: 0u64, max: 100u64, werror: false }
+        }
+    }
+}
+
+priv fn make_warning(key: u8, at: u32, msg: str) -> langserve.JLint {
+    langserve.JLint { key, at, msg }
+}
+
+priv fn make_lint_file(out: Vec<langserve.JLint>, notes: u64, steps: Vec<langserve.JLintStep>) -> langserve.JLintFile {
+    langserve.JLintFile { out, notes, classes: [], steps, unsure: "" }
+}
+
+test "lint_ask matches javac 24 defaults, mandatory flags, and refusals" {
+    let def = must_lint_ask(["A.java"])
+    assert def.max == 100u64 && !def.werror
+    assert def.on & langserve.jl_bit(langserve.JL_DEP_ANN) != 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_STRICTFP) != 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_SYNCHRONIZATION) != 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_REMOVAL) != 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_INEXACT) != 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_DEPRECATION) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_UNCHECKED) == 0u64
+
+    let nw = must_lint_ask(["-nowarn", "A.java"])
+    assert nw.on == 0u64
+
+    let none = must_lint_ask(["-Xlint:none", "A.java"])
+    assert none.on == 0u64
+
+    // -Xlint:none and -nowarn still allow mandatory categories to be turned on.
+    let none_dep = must_lint_ask(["-Xlint:none", "-Xlint:deprecation", "A.java"])
+    assert none_dep.on == langserve.jl_bit(langserve.JL_DEPRECATION)
+    let nw_dep = must_lint_ask(["-nowarn", "-Xlint:deprecation", "A.java"])
+    assert nw_dep.on == langserve.jl_bit(langserve.JL_DEPRECATION)
+    let none_raw = must_lint_ask(["-Xlint:none", "-Xlint:rawtypes", "A.java"])
+    assert none_raw.on == 0u64
+    let dep_none = must_lint_ask(["-Xlint:deprecation", "-Xlint:none", "A.java"])
+    assert dep_none.on == langserve.jl_bit(langserve.JL_DEPRECATION)
+
+    // Positive mandatory flag wins over negative flag.
+    let dep_neg = must_lint_ask(["-Xlint:deprecation", "-Xlint:-deprecation", "A.java"])
+    assert dep_neg.on & langserve.jl_bit(langserve.JL_DEPRECATION) != 0u64
+
+    let minus_rem = must_lint_ask(["-Xlint:-removal", "-Xlint:-options", "A.java"])
+    assert minus_rem.on & langserve.jl_bit(langserve.JL_REMOVAL) == 0u64
+    assert minus_rem.on & langserve.jl_bit(langserve.JL_DEP_ANN) != 0u64
+
+    let full = must_lint_ask(["-deprecation", "-Xlint:unchecked,rawtypes", "-Xmaxwarns", "5", "-Werror", "A.java"])
+    assert full.max == 5u64 && full.werror
+    assert full.on & langserve.jl_bit(langserve.JL_DEPRECATION) != 0u64
+    assert full.on & langserve.jl_bit(langserve.JL_UNCHECKED) != 0u64
+    assert full.on & langserve.jl_bit(langserve.JL_RAWTYPES) != 0u64
+
+    // Unsupported, conflicting, unknown, and invalid warning options defer to javac.
+    assert lint_ask(lint_parse(["-Xlint:all", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:options", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:serial", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:bogus", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:all", "-Xlint:none", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xmaxwarns", "0", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xmaxwarns", "abc", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xmaxwarns"])) is .Err(_)
+}
+
+test "lint_text formats caret, continuation lines, tabs, and UTF-16 columns" {
+    let src = "\tString s = \"😀\"; int x = A.f;\n"
+    let bytes = std.bytes.of_str(src)
+    let at: u32 = (bytes.len() - 3u64).to_u32() // points at 'f'
+    let f = LintSource {
+        path: "B.java",
+        src: bytes,
+        found: make_lint_file(
+            [make_warning(langserve.JL_DEPRECATION, at, "f in A has been deprecated\n  detail line")],
+            0u64,
+            [],
+        ),
+    }
+    let ask = LintAsk { on: langserve.jl_bit(langserve.JL_DEPRECATION), max: 100u64, werror: false }
+    let order = langserve.JLintOrder { all: [(0u32, 0u32)], first: 1u64, before: Set.new() }
+    let said = lint_text(ask, [f], order)
+    assert !said.failed
+    // Leading tab preserved, 4-byte emoji occupies 2 UTF-16 columns, caret under 'f'.
+    let expected = "B.java:1: warning: [deprecation] f in A has been deprecated\n\tString s = \"😀\"; int x = A.f;\n\t                           ^\n  detail line\n1 warning\n"
+    assert said.text == expected
+}
+
+test "lint_text handles -Xmaxwarns clipping, Notes, and -Werror placement" {
+    let b_src = std.bytes.of_str("class B { int x = A.f; void m(java.util.List r) { r.add(1); } }\n")
+    let c_src = std.bytes.of_str("class C { int y = A.f; }\n")
+    let b = LintSource {
+        path: "B.java",
+        src: b_src,
+        found: make_lint_file(
+            [make_warning(langserve.JL_DEPRECATION, 20u32, "f in A has been deprecated")],
+            langserve.jl_bit(langserve.JL_UNCHECKED),
+            [],
+        ),
+    }
+    let c = LintSource {
+        path: "C.java",
+        src: c_src,
+        found: make_lint_file(
+            [make_warning(langserve.JL_DEPRECATION, 20u32, "f in A has been deprecated")],
+            0u64,
+            [],
+        ),
+    }
+
+    // -Werror inserts error immediately after first class's warning (o.first == 1).
+    let werr_ask = LintAsk { on: langserve.jl_bit(langserve.JL_DEPRECATION), max: 100u64, werror: true }
+    let werr_order = langserve.JLintOrder { all: [(0u32, 0u32), (1u32, 0u32)], first: 1u64, before: Set.new() }
+    let werr = lint_text(werr_ask, [b.clone(), c.clone()], werr_order)
+    assert werr.failed
+    let exp_werr = "B.java:1: warning: [deprecation] f in A has been deprecated\nclass B { int x = A.f; void m(java.util.List r) { r.add(1); } }\n                    ^\nerror: warnings found and -Werror specified\nC.java:1: warning: [deprecation] f in A has been deprecated\nclass C { int y = A.f; }\n                    ^\nNote: B.java uses unchecked or unsafe operations.\nNote: Recompile with -Xlint:unchecked for details.\n1 error\n2 warnings\n"
+    assert werr.text == exp_werr
+
+    // -Xmaxwarns 1 clips C.java's deprecation warning into a Note (no "Recompile with").
+    let clip_ask = LintAsk { on: langserve.jl_bit(langserve.JL_DEPRECATION), max: 1u64, werror: false }
+    let clip_order = langserve.JLintOrder { all: [(0u32, 0u32), (1u32, 0u32)], first: 1u64, before: Set.new() }
+    let clip = lint_text(clip_ask, [b.clone(), c.clone()], clip_order)
+    assert !clip.failed
+    assert clip.text.contains("Note: C.java uses or overrides a deprecated API.\n")
+    assert !clip.text.contains("Recompile with -Xlint:deprecation")
+    assert clip.text.contains("Note: B.java uses unchecked or unsafe operations.\nNote: Recompile with -Xlint:unchecked for details.\n")
+    assert clip.text.ends_with("1 warning\n")
+
+    // -Xmaxwarns 1 clipping a second warning in the same file says "has additional".
+    let e_src = std.bytes.of_str("class E { int x = A.f; int y = A.f; }\n")
+    let e = LintSource {
+        path: "E.java",
+        src: e_src,
+        found: make_lint_file(
+            [
+                make_warning(langserve.JL_DEPRECATION, 20u32, "f in A has been deprecated"),
+                make_warning(langserve.JL_DEPRECATION, 33u32, "f in A has been deprecated"),
+            ],
+            0u64,
+            [],
+        ),
+    }
+    let e_order = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+    let e_said = lint_text(clip_ask, [e], e_order)
+    assert e_said.text.contains("Note: E.java has additional uses or overrides of a deprecated API.\n")
+
+    // Non-noted warning clipped prints the total summary line.
+    let s1 = LintSource {
+        path: "S.java",
+        src: std.bytes.of_str("strictfp class S { }\nstrictfp class T { }\n"),
+        found: make_lint_file(
+            [
+                make_warning(langserve.JL_STRICTFP, 0u32, "strictfp not required"),
+                make_warning(langserve.JL_STRICTFP, 21u32, "strictfp not required"),
+            ],
+            0u64,
+            [],
+        ),
+    }
+    let s_ask = LintAsk { on: langserve.jl_bit(langserve.JL_STRICTFP), max: 1u64, werror: false }
+    let s_order = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+    let s_said = lint_text(s_ask, [s1], s_order)
+    assert s_said.text.contains("only showing the first 1 warnings, of 2 total; use -Xmaxwarns if you would like to see more\n")
+
+    // -Werror with -Xlint:none does not fail when only Note bits are set.
+    let n_src = LintSource {
+        path: "N.java",
+        src: std.bytes.of_str("class N {}\n"),
+        found: make_lint_file([], langserve.jl_bit(langserve.JL_DEPRECATION), []),
+    }
+    let n_ask = LintAsk { on: 0u64, max: 100u64, werror: true }
+    let n_order = langserve.JLintOrder {}
+    let n_said = lint_text(n_ask, [n_src], n_order)
+    assert !n_said.failed
+    assert n_said.text == "Note: N.java uses or overrides a deprecated API.\nNote: Recompile with -Xlint:deprecation for details.\n"
+}
+
+test "lint_order_unsure guards multiple files with import-level warnings" {
+    let f1 = make_lint_file([], 0u64, [langserve.JLintStep { what: 0u8, i: 0u32 }])
+    let f2 = make_lint_file([], 0u64, [langserve.JLintStep { what: 1u8, i: 0u32 }])
+    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f2)]) == ""
+    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f1)]) != ""
+}
+
+test "extract_module_plan, module_option_fatal, and module_opts_from_plan" {
+    let opts = lint_parse([
+        "-p", "mods",
+        "--add-modules", "m1,m2",
+        "--add-exports=java.base/sun.misc=ALL-UNNAMED,m1",
+        "--add-reads", "m1=m2",
+        "--limit-modules", "java.base,m1",
+        "--module-source-path", "src",
+        "-m", "m1",
+        "-d", "out",
+    ])
+    assert has_module_source_mode(opts)
+    let p = extract_module_plan(opts)
+    assert p.error == ""
+    assert p.path == ["mods"]
+    assert p.add_modules == ["m1", "m2"]
+    assert p.add_exports == ["java.base/sun.misc=ALL-UNNAMED,m1"]
+    assert p.add_reads == ["m1=m2"]
+    assert p.limit_modules == .Some(["java.base", "m1"])
+    assert p.module_source_path == ["src"]
+    assert p.only_modules == .Some(["m1"])
+    assert module_option_fatal(opts, p, 24u16) is .None
+
+    let m = match module_opts_from_plan(opts, p, "out") {
+        .Ok(x) => x
+        .Err(e) => {
+            assert e == ""
+            langserve.ModuleOpts {}
+        }
+    }
+    assert m.path == ["mods"] && m.output == "out"
+    assert m.exports == [("java.base", "sun.misc", ["ALL-UNNAMED", "m1"])]
+    assert m.reads == [("m1", ["m2"])]
+
+    // --add-exports with --release is refused to javac.
+    let rel_opts = lint_parse(["--release", "21", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert module_opts_from_plan(rel_opts, extract_module_plan(rel_opts), "out") is .Err(_)
+
+    // Validation errors match javac 24 wording.
+    let bad_exp = lint_parse(["--add-exports", "foo", "A.java"])
+    assert module_option_fatal(bad_exp, extract_module_plan(bad_exp), 24u16) == .Some("error: bad value for --add-exports option: 'foo'\n$MOD_USAGE")
+    let bad_reads = lint_parse(["--add-reads", "foo", "A.java"])
+    assert module_option_fatal(bad_reads, extract_module_plan(bad_reads), 24u16) == .Some("error: bad value for --add-reads option: 'foo'\n$MOD_USAGE")
+    let dup_patch = lint_parse(["--patch-module", "a=x", "--patch-module", "a=y", "A.java"])
+    assert module_option_fatal(dup_patch, extract_module_plan(dup_patch), 24u16) == .Some("error: --patch-module specified more than once for module a\n$MOD_USAGE")
+    let msp_no_d = lint_parse(["--module-source-path", "src", "-m", "m1"])
+    assert module_option_fatal(msp_no_d, extract_module_plan(msp_no_d), 24u16) == .Some("error: class output directory must be specified if -m option is used\n")
+    let m_no_msp = lint_parse(["-d", "out", "-m", "m1"])
+    assert module_option_fatal(m_no_msp, extract_module_plan(m_no_msp), 24u16) == .Some("error: module source path must be specified if -m option is used\n")
+    let both_sp = lint_parse(["--source-path", "s", "--module-source-path", "ms", "-m", "m1", "-d", "out"])
+    assert module_option_fatal(both_sp, extract_module_plan(both_sp), 24u16) == .Some("error: cannot specify both --source-path and --module-source-path\n")
+    let mod8 = lint_parse(["-target", "8", "-source", "8", "-p", "mods", "A.java"])
+    assert module_option_fatal(mod8, extract_module_plan(mod8), 24u16) == .Some("error: option --module-path not allowed with target 8\n")
+
+    // typed_options_refused accepts supported lint and module flags natively.
+    assert typed_options_refused(lint_parse(["--release", "17", "-Werror", "-Xlint:deprecation,unchecked,rawtypes", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(lint_parse(["-p", "mods", "--add-modules", "ALL-MODULE-PATH", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "--add-reads", "m1=ALL-UNNAMED", "-d", "out", "A.java"]), 24u16) is .None
+    // --module-version deferred until merged with fix/3c3-options gen/module.blood.
+    assert typed_options_refused(lint_parse(["--module-version", "1.0", "-d", "out", "module-info.java"]), 24u16) is .Some(_)
+}
+
+test "module_plain_version, module_source_expand, and module_class_refs" {
+    assert module_plain_version(.None) == ""
+    assert module_plain_version(.Some("1.2.3")) == "1.2.3"
+    assert module_plain_version(.Some("1.0-alpha")) == "1.0-alpha"
+    assert module_plain_version(.Some("bad")) == "?"
+    assert module_plain_version(.Some("1.")) == "?"
+    assert module_plain_version(.Some("1-a-b")) == "?"
+
+    assert module_source_spec_ok("src")
+    assert module_source_spec_ok("src/*/main/java")
+    assert !module_source_spec_ok("src/*/*/java")
+    assert !module_source_spec_ok("a=src")
+    assert !module_source_spec_ok("src/{a,b}")
+    assert module_source_expand("src", "com.example.app") == .Some("src/com.example.app")
+    assert module_source_expand("src/*/main/java", "com.example.app") == .Some("src/com.example.app/main/java")
+    assert module_source_expand("src/*/*/java", "a") is .None
+
+    // Minimal valid classfile header with 2 CP entries:
+    // #1: Utf8 "[Ljava/lang/String;" (19 bytes), #2: Class -> #1.
+    let bytes: Vec<u8> = [
+        0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 65u8,
+        0u8, 3u8, // constant_pool_count = 3 (entries 1, 2)
+        1u8, 0u8, 19u8,
+        91u8, 76u8, 106u8, 97u8, 118u8, 97u8, 47u8, 108u8, 97u8, 110u8, 103u8, 47u8, 83u8, 116u8, 114u8, 105u8, 110u8, 103u8, 59u8,
+        7u8, 0u8, 1u8,
+    ]
+    assert module_class_refs(bytes) == ["java/lang/String"]
+    assert module_class_refs([0xCAu8, 0xFEu8]) == []
+}
