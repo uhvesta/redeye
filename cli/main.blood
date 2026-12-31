@@ -349,7 +349,8 @@ fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str>
     }
     if opts.classpath.len() > 0 {
         jargs.push("-cp")
-        jargs.push(join_with_sep(opts.classpath, ":"))
+        // The helper finds out the order in which the jars of a directory stand.
+        jargs.push(if opts.star_given != "" { "\u{1}${opts.star_given}" } else { join_with_sep(opts.classpath, ":") })
     }
     if opts.module_path.len() > 0 {
         jargs.push("--module-path")
@@ -365,7 +366,7 @@ fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str>
         }
         if opts.target_ver is .Some(t) {
             jargs.push("-target")
-            jargs.push("${t}")
+            jargs.push(if opts.target_text == "" { "${t}" } else { opts.target_text.clone() })
         }
     }
     match opts.proc_mode {
@@ -436,7 +437,8 @@ priv fn compile_via_helper(
     }
 
     let jargs = build_javac_args_for_helper(opts, work_out_dir)
-    let (rc, diag) = redeye.ap.compile_via_helper_jvm(java_home, jargs, cwd)
+    let (rc, said) = redeye.ap.compile_via_helper_jvm(java_home, jargs, cwd)
+    let diag = as_given(said, cwd, jargs)
     if diag.len() > 0 {
         let _ = try std.sys.Stdio.write_err_bytes(diag)
     }
@@ -499,7 +501,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         say(USAGE)
         return 0
     }
-    let expanded = match expand_argfiles_fs(args, 0) {
+    let stars = star_args(args)
+    let expanded = match expand_argfiles_fs(stars.args, 0) {
         .Ok(v) => v
         .Err(msg) => {
             std.sys.Stdio.eprintln("redeye: $msg")
@@ -513,6 +516,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
             return 2
         }
     }
+    opts.note_stars(stars)
     if opts.show_version {
         say("redeye $VERSION\n")
         return 0
@@ -535,7 +539,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         }
         return run_worker_stdio().to_u8()
     }
-    if opts.sources.len() == 0 {
+    if opts.sources.len() == 0 && !names_modules(opts) {
         std.sys.Stdio.eprintln("redeye: no source files")
         return 2
     }
@@ -560,6 +564,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
                             return 0
                         }
                         .Refused(why) => why
+                        .Fatal(text) => { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)); return 2 }
                     }
                 }
             }

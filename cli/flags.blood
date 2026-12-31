@@ -15,10 +15,17 @@ pub enum DebugInfo {
 
 pub struct CompileOpts {
     pub classpath: Vec<str>
+    /// Whether there was an option for it, though perhaps an empty one.
+    pub classpath_given: bool
+    /// The class path as it was given when jars took the place of a `/*` in it, and those jars.
+    pub star_given: str = ""
+    pub star_jars: Vec<str> = []
     pub module_path: Vec<str>
     pub release: Option<u16>
     pub source_ver: Option<u16>
     pub target_ver: Option<u16>
+    /// As it was written.
+    pub target_text: str
     pub output_dir: Option<str>
     pub source_out_dir: Option<str>
     pub proc_mode: ProcMode
@@ -46,10 +53,12 @@ pub struct CompileOpts {
 pub fn default_opts() -> CompileOpts {
     CompileOpts {
         classpath: [],
+        classpath_given: false,
         module_path: [],
         release: .None,
         source_ver: .None,
         target_ver: .None,
+        target_text: "",
         output_dir: .None,
         source_out_dir: .None,
         proc_mode: .Full,
@@ -128,6 +137,12 @@ priv fn push_path_entries(mut dst: Vec<str>, raw: str) {
         let p = std.text.trim(part)
         if p.len() > 0 { dst.push(p) }
     }
+}
+
+/// The last class path given counts. An empty entry is the working directory.
+fn CompileOpts.set_classpath(mut o: CompileOpts, raw: str) {
+    o.classpath = path_list(raw, true)
+    o.classpath_given = true
 }
 
 /// Splits a comma-separated list (e.g. -processor A,B) and appends non-empty entries.
@@ -269,7 +284,7 @@ pub fn takes_value(a: str) -> bool {
         "-encoding", "-sourcepath", "--source-path", "-bootclasspath", "--boot-class-path", "-extdirs", "-endorseddirs", "-h", "-m",
         "-profile", "-Xmaxerrs", "-Xmaxwarns", "-Xstdout", "--system", "--module", "--module-version", "--module-source-path",
         "--upgrade-module-path", "--processor-module-path", "--patch-module", "--add-modules", "--limit-modules", "--add-exports",
-        "--add-reads", "--default-module-for-created-files",
+        "--add-reads", "--add-opens", "--default-module-for-created-files",
         "--target_label", "--rule_label", "--rule_kind", "--strict_java_deps", "--reduce_classpath_mode", "--output_manifest_proto",
         "--native_header_output", "--generated_sources_output",
     ] { if o == a { return true } }
@@ -286,16 +301,16 @@ pub fn parse_flags(args: Vec<str>) -> Result<CompileOpts, str> {
 
         if a == "-cp" || a == "-classpath" || a == "--class-path" {
             if i >= args.len() { return .Err("$a requires a value") }
-            push_path_entries(mut opts.classpath, args[i])
+            opts.set_classpath(args[i])
             i += 1
         } else if a.starts_with("--class-path=") {
-            push_path_entries(mut opts.classpath, a[13..a.len()])
+            opts.set_classpath(a[13..a.len()].clone())
         } else if a == "-p" || a == "--module-path" {
             if i >= args.len() { return .Err("$a requires a value") }
-            push_path_entries(mut opts.module_path, args[i])
+            opts.module_path = path_list(args[i], false)
             i += 1
         } else if a.starts_with("--module-path=") {
-            push_path_entries(mut opts.module_path, a[14..a.len()])
+            opts.module_path = path_list(a[14..a.len()].clone(), false)
         } else if a == "--release" {
             if i >= args.len() { return .Err("--release requires a value") }
             let raw = args[i].clone()
@@ -346,6 +361,7 @@ pub fn parse_flags(args: Vec<str>) -> Result<CompileOpts, str> {
                 return .Err("unsupported -target version: $raw")
             }
             opts.target_ver = .Some(v)
+            opts.target_text = raw.clone()
         } else if a.starts_with("--target=") {
             let raw = a[9..a.len()]
             let v = match parse_java_version(raw) {
@@ -356,6 +372,7 @@ pub fn parse_flags(args: Vec<str>) -> Result<CompileOpts, str> {
                 return .Err("unsupported --target version: $raw")
             }
             opts.target_ver = .Some(v)
+            opts.target_text = raw.clone()
         } else if a == "-d" {
             if i >= args.len() { return .Err("-d requires a directory") }
             opts.output_dir = .Some(args[i].clone())

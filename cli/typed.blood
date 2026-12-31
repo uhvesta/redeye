@@ -5,14 +5,19 @@
 namespace redeye
 
 pub enum TypedOutcome {
-    Classes(Vec<(str, Vec<u8>)>)
+    /// The second list is what `TypedPart.files` is; then what javac says of the options.
+    Classes(Vec<(str, Vec<u8>)>, Vec<(str, Vec<u8>)>, str)
     /// Everything but the classes of some files.
     Partly(TypedPart)
     Refused(str)
+    /// The options alone are an error: what javac says then, with exit code 2.
+    Fatal(str)
 }
 
 pub struct TypedPart {
     pub classes: Vec<(str, Vec<u8>)>
+    /// Files to write besides, with their paths: headers, and classes that go beside their sources.
+    pub files: Vec<(str, Vec<u8>)>
     /// The files that javac has to compile, and those it needs as sources to compile them as it would with all.
     pub left: Vec<str>
     pub with: Vec<str>
@@ -32,59 +37,26 @@ pub fn TypedJdk.new() -> TypedJdk { TypedJdk { key: "", jdk: .None } }
 fn compared(release: u16) -> bool { release >= 17u16 && release <= 25u16 }
 
 /// Whether a program without errors is compiled the same with option `a` and its value: it is about messages, or asks for
-/// what the native compiler does anyway. `-sourcepath` and `-h` depend on the files; `typed_files_refused` looks at those.
+/// what the native compiler does anyway.
 fn harmless(a: str, value: Option<str>) -> bool {
     if a == "-encoding" {
         let v = std.text.ascii_lower_str(value ?? "")
         return v == "utf-8" || v == "utf8"
     }
-    if a == "-Xmaxerrs" || a == "-Xmaxwarns" || a == "-sourcepath" || a == "--source-path" || a == "-h" { return value is .Some(_) }
-    a == "-XDskipDuplicateBridges=true" || a == "-XDcompilePolicy=simple" || a == "--should-stop=ifError=FLOW" || a == "-implicit:none" || a == "-implicit:class" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
-}
-
-/// The value of the last `-sourcepath` or `-h`.
-fn extra_value(opts: CompileOpts, names: Vec<str>) -> Option<str> {
-    let out: Option<str> = .None
-    let i: u64 = 0u64
-    while i + 1u64 < opts.extra_flags.len() {
-        if names.contains(opts.extra_flags[i]) { out = .Some(opts.extra_flags[i + 1u64].clone()); i += 1u64 }
-        i += 1u64
-    }
-    out
-}
-
-/// Why the files need javac because of an option, if they do. javac also compiles sources of the source path that nobody
-/// named, so each of them has to be among the sources; and it writes headers for native methods.
-fn typed_files_refused(opts: CompileOpts, dir: str, units: Vec<java_frontend.JavaUnit>) -> Option<str> needs { std.sys.Fs } {
-    if extra_value(opts, ["-h"]) is .Some(_) {
-        for u in units { if u.source.contains("native") || u.source.contains("Native") { return .Some("-h with native methods") } }
-    }
-    let path = extra_value(opts, ["-sourcepath", "--source-path"]) ?? return .None
-    let named: Set<str> = Set.new()
-    for u in units { named.insert(std.sys.Fs.resolve(at_dir(dir, u.path)) ?? return .Some("-sourcepath")) }
-    let todo: Vec<str> = []
-    for p in path.split(":") { if p != "" && (std.sys.Fs.exists(at_dir(dir, p)) ?? true) { todo.push(std.sys.Fs.resolve(at_dir(dir, p)) ?? return .Some("-sourcepath")) } }
-    while todo.len() > 0u64 {
-        let d = todo.pop() ?? ""
-        for e in std.sys.Fs.list(d) ?? return .Some("-sourcepath") {
-            let at = "$d/${e.name}"
-            if e.name.ends_with(".java") { if !named.contains(at) { return .Some("sources of -sourcepath that are not given") } }
-            else if e.kind is .Dir { if !e.name.contains(".") { todo.push(at) } }
-            else if e.kind is .Symlink { return .Some("links below -sourcepath") }
-        }
-    }
-    .None
+    if a == "-Xmaxerrs" || a == "-Xmaxwarns" { return value is .Some(_) }
+    a == "-XDskipDuplicateBridges=true" || a == "-XDcompilePolicy=simple" || a == "--should-stop=ifError=FLOW" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
 }
 
 /// Why the options need javac, if they do.
 pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
-    if opts.module_path.len() > 0 { return .Some("module path") }
     if opts.proc_mode is .Only { return .Some("-proc:only") }
     // `-s` says where processors put sources. None run here, and javac does not ask for the directory then.
     if opts.werror { return .Some("-Werror") }
     // Turning warnings off changes nothing here; turning them on needs somebody who prints them.
     for x in opts.xlint { if x != "none" && !x.starts_with("-") { return .Some("-Xlint:$x") } }
-    let extra = filter_javac_extra_flags(opts.extra_flags)
+    let paths = path_opts(filter_javac_extra_flags(opts.extra_flags))
+    if paths_refused(opts, paths) is .Some(why) { return .Some(why) }
+    let extra = paths.rest
     let i: u64 = 0u64
     while i < extra.len() {
         let next: Option<str> = if takes_value(extra[i]) && i + 1u64 < extra.len() { Option.Some(extra[i + 1u64].clone()) } else { Option.None }
@@ -141,38 +113,122 @@ pub fn typed_build(opts: CompileOpts, jdk_version: u16) -> TypedBuild {
 }
 
 /// Compiles all of `units`, or refuses. `opts` has passed `typed_options_refused`; the paths of `classpath` are resolved.
-pub fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
-    for u in units { if u.path.ends_with("module-info.java") { return .Refused("module-info.java") } }
-    let key = "${build.library} $java_home"
-    if warm.key != key {
-        match java_frontend.Jdk.open(java_home, build.library) {
-            .Ok(j) => { warm.jdk = .Some(j); warm.key = key }
-            .Err(e) => return .Refused(e)
-        }
+/// `own`: the classes of the JDK itself count, not those that it has of the release.
+fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, places0: langserve.JavaPlaces, p0: OutputPlan) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let (places, p) = (places0.clone(), p0.clone())
+    let decl: Option<langserve.ModuleDecl> = .None
+    for u in units {
+        if last_part(u.path) != "module-info.java" { continue }
+        if decl is .Some(_) { return .Refused("more than one module-info.java") }
+        decl = .Some(langserve.ModuleDecl.read(std.bytes.of_str(u.source).view_of()))
+        p.module_file = u.path.clone()
     }
+    if p.modules.patch != "" {
+        if decl is .Some(_) { return .Refused("--patch-module with a module-info.java") }
+        if places.output != "" && is_there(join_path(places.output, "module-info.class")) { return .Refused("the output directory has a module") }
+    }
+    if module_elsewhere(units, places, decl is .Some(_) || p.modules.patch != "") is .Some(why) { return .Refused(why) }
+    if open_jdk(mut warm, java_home, build.library, []) is .Some(e) { return .Refused(e) }
+    // The unnamed module takes from the module path only what an option names, so a path alone changes nothing.
+    if decl is .Some(_) || !p.modules.is_empty() {
+        let j = std.mem.replace(mut warm.jdk, .None) ?? return .Refused("no JDK")
+        let g = langserve.resolve_modules(j.layer, p.modules, decl)
+        warm.jdk = .Some(j)
+        if g.refused != "" { return .Refused(g.refused) }
+        if g.more.len() > 0 { if open_jdk(mut warm, java_home, build.library, g.more) is .Some(e) { return .Refused(e) } }
+        if g.incubating.len() > 0 {
+            if g.incubating.len() > 1 || p.said != "" || p.linted { return .Refused("messages about incubating modules") }
+            if !p.nowarn { p.said = "warning: using incubating module(s): ${g.incubating[0]}\n1 warning\n" }
+        }
+        p.versions = g.versions.clone()
+        if p.version != "" { p.versions.push(("", p.version.clone())) }
+        places.graph = .Some(g)
+        places.output = p.modules.output.clone()
+    }
+    p.decl = decl
     let jdk = std.mem.replace(mut warm.jdk, .None) ?? { warm.key = ""; return .Refused("no JDK") }
-    let out = compile_with(jdk, build, units, classpath)
+    let out = compile_with(jdk, build, units, places, p)
     warm.jdk = .Some(jdk)
     out
 }
 
-fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
-    let s = java_frontend.JavaSession.open_with(jdk, units, classpath)
-    for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR { return .Refused("${d.path}:${d.line}: ${d.message}") } }
-    let jobs: Vec<Job> = Vec.with_capacity(units.len())
-    for u in units {
-        let fid = s.ws.w.x.find(u.path) ?? return .Refused("${u.path}: not indexed")
-        jobs.push(Job { fid, at: jobs.len(), src: std.bytes.of_str(u.source), name: last_part(u.path) })
+/// A module declaration that is not named but makes the sources a module all the same, or sources where a module may not have them.
+fn module_elsewhere(units: Vec<java_frontend.JavaUnit>, places: langserve.JavaPlaces, named: bool) -> Option<str> needs { std.sys.Fs } {
+    if !named {
+        if places.output != "" && is_there(join_path(places.output, "module-info.class")) { return .Some("the output directory has a module") }
+        if places.sourcepath is .Some(ss) { for s in ss { if is_there(join_path(s, "module-info.java")) { return .Some("the source path has a module") } } }
+        return .None
     }
-    let done: Vec<Vec<(str, Vec<u8>)>> = Vec.with_capacity(units.len())
-    for _ in units { done.push([]) }
+    let ss = places.sourcepath ?? return .None
+    for u in units {
+        let ok = false
+        for s in ss { if u.path.starts_with(if s.ends_with("/") { s.clone() } else { "$s/" }) { ok = true; break } }
+        if !ok { return .Some("${u.path} is not on the source path") }
+    }
+    .None
+}
+
+fn is_there(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) ?? false }
+
+/// Opens the JDK if another one is open. What is wrong with it, or nothing.
+fn open_jdk(mut warm: TypedJdk, java_home: str, library: u32, more: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let key = "$library $java_home"
+    for m in more { key.push(" $m") }
+    if warm.key == key { return .None }
+    match java_frontend.Jdk.open(java_home, library, more) {
+        .Ok(j) => { warm.jdk = .Some(j); warm.key = key; .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Where the results go and what else is asked for.
+struct OutputPlan {
+    /// Classes go beside their sources.
+    beside: bool
+    implicit: bool
+    header_dir: Option<str>
+    said: str
+    nowarn: bool
+    /// Whether there is an option -Xlint.
+    linted: bool
+    modules: langserve.ModuleOpts
+    /// The module that is compiled: its file, its declaration, and the versions of those it requires.
+    module_file: str = ""
+    decl: Option<langserve.ModuleDecl> = .None
+    versions: Vec<(str, str)> = []
+    /// Its own version, of --module-version.
+    version: str = ""
+}
+
+fn compile_with(jdk: java_frontend.Jdk, build0: TypedBuild, units: Vec<java_frontend.JavaUnit>, places: langserve.JavaPlaces, plan: OutputPlan) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let modular = places.graph is .Some(_)
+    let s = java_frontend.JavaSession.open_at(jdk, units, places)
+    if modular {
+        let why = s.check_module(jdk, plan.decl.clone(), plan.module_file)
+        if why != "" { return .Refused(why) }
+    }
+    let jobs: Vec<Job> = Vec.with_capacity(units.len())
+    let done: Vec<TypedFile> = Vec.with_capacity(units.len())
     // A file may ask for classes that are not loaded yet; it is then compiled again.
     let round = 0u32
+    let build = build0.clone()
+    build.gen.modules = plan.versions.clone()
     let why = ""
     let left: Vec<u32> = []
-    while jobs.len() > 0 {
+    loop {
+        // What is asked for may be sources, which are then compiled too.
+        for i in done.len()..s.units.len() {
+            done.push(TypedFile { why: "", classes: [], headers: [], wants: [] })
+            if i >= units.len() && !plan.implicit { continue }
+            let u = s.units[i]
+            let fid = s.ws.w.x.find(u.path) ?? return .Refused("${u.path}: not indexed")
+            jobs.push(Job { fid, at: i, src: std.bytes.of_str(u.source), name: last_part(u.path) })
+        }
+        if s.odd() != "" { return .Refused(s.odd()) }
+        for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR { return .Refused("${d.path}:${d.line}: ${d.message}") } }
+        if jobs.len() == 0 { break }
         s.ws.w.closed = round == 16u32
-        let made = typed_files(s.ws.w, jobs, build)
+        let made = typed_files(s.ws.w, jobs, build, plan.header_dir is .Some(_))
         let again: Vec<Job> = []
         let wants: Vec<langserve.Want> = []
         for i in 0..made.len() {
@@ -181,30 +237,37 @@ fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_front
                 for x in made[i].wants { wants.push(x.clone()) }
                 again.push(Job { fid: j.fid, at: j.at, src: j.src.clone(), name: j.name.clone() })
             } else if made[i].why != "" {
-                if why == "" { why = "${units[j.at].path}: ${made[i].why}" }
+                if why == "" { why = "${s.units[j.at].path}: ${made[i].why}" }
                 left.push(j.fid)
             } else {
-                done[j.at] = std.mem.take(mut made[i].classes)
+                done[j.at].classes = std.mem.take(mut made[i].classes)
+                done[j.at].headers = std.mem.take(mut made[i].headers)
             }
         }
         // With nothing left to load the last round answers without asking.
-        if again.len() > 0 && s.ws.load_classes(jdk.layer, wants, mut s.read) == 0 { round = 16u32 } else { round += 1u32 }
+        if again.len() > 0 && !s.load_more(jdk, wants) { round = 16u32 } else { round += 1u32 }
         jobs = again
     }
+    if modular {
+        // A class that the sources may not name can still be the type of an expression, but nothing can be asked of it.
+        for d in done { for c in d.classes { for n in class_refs(c.1) { if s.hides(n) { return .Refused("class $n is not visible") } } } }
+    }
     let all: Vec<(str, Vec<u8>)> = []
+    let files: Vec<(str, Vec<u8>)> = []
     let seen: Set<str> = Set.new()
-    for f in done {
-        for c in f {
+    for i in 0..done.len() {
+        for c in done[i].classes {
             if seen.contains(c.0) { return .Refused("class ${c.0} is made twice") }
             seen.insert(c.0.clone())
-            all.push(("${c.0}.class", c.1.clone()))
+            if plan.beside { files.push((join_path(parent_dir_of(s.units[i].path), "${last_part(c.0)}.class"), c.1.clone())) } else { all.push(("${c.0}.class", c.1.clone())) }
         }
+        for h in done[i].headers { files.push((join_path(plan.header_dir ?? "", h.0), h.1.clone())) }
     }
-    if left.len() == 0 { return .Classes(all) }
-    if left.len() == units.len() { return .Refused(why) }
+    if left.len() == 0 { return .Classes(all, files, plan.said.clone()) }
+    if left.len() == s.units.len() || s.units.len() != units.len() || modular || plan.beside || plan.header_dir is .Some(_) { return .Refused(why) }
     let with: Vec<u32> = []
     for f in left { for u in above(s.ws.w, f) { if !left.contains(u) && !with.contains(u) { with.push(u) } } }
-    let part = TypedPart { classes: all, left: [], with: [], why }
+    let part = TypedPart { classes: all, files, left: [], with: [], why }
     for f in left { part.left.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
     for f in with { part.with.push(s.ws.w.x.files[f.to_u64()].path.clone()) }
     .Partly(part)
@@ -229,17 +292,18 @@ fn last_part(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-fn typed_files(w: langserve.World, jobs: Vec<Job>, build: TypedBuild) -> Vec<TypedFile> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(jobs.view_of(), 1, { j => typed_file(w, j.fid, j.src, build, j.name) })
+fn typed_files(w: langserve.World, jobs: Vec<Job>, build: TypedBuild, headers: bool) -> Vec<TypedFile> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(jobs.view_of(), 1, { j => typed_file(w, j.fid, j.src, build, j.name, headers) })
 }
 
 struct TypedFile {
     why: str
     classes: Vec<(str, Vec<u8>)>
+    headers: Vec<(str, Vec<u8>)>
     wants: Vec<langserve.Want>
 }
 
-fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, build: TypedBuild, name: str) -> TypedFile {
+fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, build: TypedBuild, name: str, headers: bool) -> TypedFile {
     provide { langserve.Never } {
         let q = langserve.Q.new(w)
         let a = langserve.JAttr.open(fid, src.clone())
@@ -249,35 +313,123 @@ fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, build: TypedBuild, nam
         let ok = g.file(mut q, d.cx(), mut a, build.major, name)
         let classes: Vec<(str, Vec<u8>)> = []
         if ok { for c in g.out { classes.push((c.name.clone(), c.bytes.clone())) } }
+        let hs: Vec<(str, Vec<u8>)> = []
+        if ok && headers {
+            if g.headers(mut q, d.cx(), mut a) is .Some(xs) { for h in xs { hs.push((h.name.clone(), h.bytes.clone())) } } else { ok = false; g.why = "native header not certain" }
+        }
         let wants: Vec<langserve.Want> = []
         for x in q.want { wants.push(x.clone()) }
-        TypedFile { why: if ok { "" } else if g.why.is_empty() { "refused" } else { g.why.clone() }, classes, wants }
+        TypedFile { headers: hs, why: if ok { "" } else if g.why.is_empty() { "refused" } else { g.why.clone() }, classes, wants }
     }
 }
 
 /// Compiles the request with the native compiler, or says why javac has to. Relative paths start at `dir` if it is given.
-pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, dir: str) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, dir: str) -> TypedOutcome needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let text = std.sys.Fs.read_text("$java_home/release") ?? return .Refused("the JDK has no release file")
     let version = jdk_feature_version(text) ?? return .Refused("the version of the JDK is not known")
+    let paths = path_opts(filter_javac_extra_flags(opts.extra_flags))
+    let said = options_said(opts, paths, version) ?? return .Refused("messages about the options")
+    if said.fatal { return .Fatal(said.text) }
     if typed_options_refused(opts, version) is .Some(why) { return .Refused(why) }
-    if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
+    if said.warnings > 0 { said.text.push(if said.warnings == 1 { "1 warning\n" } else { "${said.warnings} warnings\n" }) }
     let units: Vec<java_frontend.JavaUnit> = Vec.with_capacity(opts.sources.len())
     let seen: Set<str> = Set.new()
     for p in opts.sources {
         if seen.contains(p) { return .Refused("$p is given twice") }
         seen.insert(p.clone())
+        // The names of the files are kept as they were given, and found below `dir`.
         let source = std.sys.Fs.read_text(at_dir(dir, p)) ?? return .Refused("$p cannot be read as UTF-8")
         if source.contains("lombok") { return .Refused("$p: Lombok annotation") }
         units.push(java_frontend.JavaUnit { path: p.clone(), source })
     }
-    if typed_files_refused(opts, dir, units) is .Some(why) { return .Refused(why) }
-    let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
-    for c in opts.classpath { classpath.push(at_dir(dir, c)) }
-    compile_typed(mut warm, java_home, typed_build(opts, version), units, classpath)
+    let places = langserve.JavaPlaces { classpath: [], prefer_source: paths.prefer_source }
+    for c in user_class_path(opts) { places.classpath.push(at_dir(dir, c)) }
+    for c in opts.star_jars { places.unordered.insert(at_dir(dir, c)) }
+    if paths.sourcepath is .Some(ps) {
+        let at: Vec<str> = []
+        for x in ps { at.push(at_dir(dir, x)) }
+        places.sourcepath = .Some(at)
+    }
+    let out_dir = if opts.output_dir is .Some(d) { at_dir(dir, d) } else { "" }
+    if out_dir != "" { if (try std.sys.Fs.stat(out_dir)).ok() is .Some(st) { if !(st.kind is .Dir) { return .Fatal("error: not a directory: ${opts.output_dir ?? ""}\n") } } }
+    places.output = out_dir.clone()
+    let modules = match module_opts(opts, paths, out_dir) { .Ok(m) => m, .Err(e) => return .Refused(e) }
+    for i in 0..modules.path.len() {
+        modules.path[i] = at_dir(dir, modules.path[i])
+        let p = modules.path[i]
+        if !p.ends_with(".jar") && !p.ends_with(".jmod") { if (try std.sys.Fs.stat(p)).ok() is .Some(st) { if st.kind is .File { return .Refused("$p on the module path") } } }
+    }
+    // One that java.lang.module.ModuleDescriptor.Version does not take is an error: only plain ones are certain.
+    for i in 0..modules.patch_dirs.len() { modules.patch_dirs[i] = at_dir(dir, modules.patch_dirs[i]) }
+    places.patch = modules.patch_dirs.clone()
+    let own_version = plain_version(paths)
+    if own_version == "?" { return .Refused("--module-version") }
+    let headers: Option<str> = .None
+    if paths.header_dir is .Some(h) { headers = .Some(at_dir(dir, h)); if (try std.sys.Fs.stat(at_dir(dir, h))).ok() is .Some(st) { if !(st.kind is .Dir) { return .Fatal("error: not a directory: $h\n") } } }
+    let plan = OutputPlan { beside: opts.output_dir is .None && opts.output_jar is .None && opts.ijar_path is .None, implicit: paths.implicit, header_dir: headers, said: said.text, nowarn: opts.nowarn, linted: opts.xlint.len() > 0, modules, version: own_version }
+    if plan.beside && dir != "" { return .Refused("no output directory") }
+    // The classes of another JDK, or of this one: --system only says where they are.
+    let home = java_home.clone()
+    if paths.system is .Some(at) { home = at_dir(dir, at); if !is_there("$home/release") { return .Refused("--system $at") } }
+    compile_typed(mut warm, home, typed_build(opts, version), units, places, plan)
+}
+
+/// The value of --module-version, "" without one, "?" for one that `java.lang.module.ModuleDescriptor.Version` may not take.
+/// It has to begin with a digit; behind one `-` stands what comes before the release.
+fn plain_version(p: PathOpts) -> str {
+    let v = p.version.clone() ?? return ""
+    if v == "" || v.byte(0) < '0' || v.byte(0) > '9' { return "?" }
+    let dashes: u64 = 0
+    let gap = false
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        let sep = c == '.' || c == '-'
+        if c == '-' { dashes += 1 }
+        if sep && gap || !sep && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { return "?" }
+        gap = sep
+    }
+    if gap || dashes > 1 { "?" } else { v }
+}
+
+/// The class path of the options, of the environment, or the working directory.
+fn user_class_path(opts: CompileOpts) -> Vec<str> needs { std.sys.Env } {
+    if opts.classpath.len() > 0 { return opts.classpath.clone() }
+    let v = if opts.classpath_given { "" } else { std.sys.Env.var("CLASSPATH") ?? "" }
+    if v == "" { return ["."] }
+    path_list(v, true)
 }
 
 fn at_dir(dir: str, path: str) -> str {
     if dir == "" || path.starts_with("/") { path.clone() } else if dir.ends_with("/") { "$dir$path" } else { "$dir/$path" }
+}
+
+fn u2_at(b: Vec<u8>, i: u64) -> u64 { (b[i].to_u64() << 8) | b[i + 1].to_u64() }
+
+/// The classes that a class file names, those in descriptors left out.
+fn class_refs(b: Vec<u8>) -> Vec<str> {
+    let n = u2_at(b, 8)
+    let at: Vec<u64> = Vec.filled(n, 0)
+    let names: Vec<u64> = []
+    let i: u64 = 10
+    let k: u64 = 1
+    while k < n {
+        at[k] = i
+        let t = b[i]
+        let size: u64 = match t { 1 => 3 + u2_at(b, i + 1), 5 => 9, 6 => 9, 7 => 3, 8 => 3, 15 => 4, 16 => 3, 19 => 3, 20 => 3, _ => 5 }
+        if t == 7u8 { names.push(u2_at(b, i + 1)) }
+        if t == 5u8 || t == 6u8 { k += 1 }
+        k += 1
+        i += size
+    }
+    let out: Vec<str> = []
+    for x in names {
+        let a = at[x]
+        let s = std.text.from_utf8_lossy(b[a + 3..a + 3 + u2_at(b, a + 1)])
+        while s.starts_with("[") { s = s[1..s.len()].clone() }
+        if s.ends_with(";") { s = s[1..s.len() - 1].clone() }
+        if s.contains("/") { out.push(s) }
+    }
+    out
 }
 
 /// A jar of the class files, or of what other targets need of them.
@@ -303,20 +455,35 @@ pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> 
     .Ok(())
 }
 
+/// The helper gets every path made absolute, since a JVM cannot change its directory. Its messages then name the files
+/// as the arguments did, unless one of those had the directory in it.
+pub fn as_given(said: str, cwd: str, args: Vec<str>) -> str {
+    if said == "" || cwd == "" || cwd == "/" { return said.clone() }
+    let at = "$cwd/"
+    for a in args { if a.contains(at) { return said.clone() } }
+    said.replace(at, "")
+}
+
 /// What a native compile came to, with javac's help where it was partial.
 pub enum Compiled {
     /// The classes, how many files javac compiled, and what it said.
     Done(Vec<(str, Vec<u8>)>, u64, str)
     Refused(str)
+    /// The options are wrong: exit code 2 with this text.
+    Fatal(str)
 }
 
 /// Compiles the request; javac gets only the files that the native compiler refuses, with the other classes in a jar
 /// on its class path. A failure of javac is not reported from such a part: the caller then gives it everything.
 pub fn compile_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, dir: str, tag: str) -> Compiled needs { std.sys.Host, std.tasks.Tasks } {
     let part = match compile_typed_request(mut warm, opts, java_home, dir) {
-        .Classes(c) => return .Done(c, 0u64, "")
+        .Classes(c, files, said) => {
+            for f in files { if write_file_ensuring_parent(f.0, f.1) is .Err(e) { return .Refused(e) } }
+            return .Done(c, 0u64, said)
+        }
         .Refused(why) => return .Refused(why)
-        .Partly(p) => p
+        .Fatal(text) => return .Fatal(text)
+        .Partly(p) => { if opts.star_given != "" { return .Refused(p.why.clone()) }; p }
     }
     let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let tmp = join_path(root, "redeye-${std.sys.Process.pid()}-$tag")
@@ -328,9 +495,10 @@ pub fn compile_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, di
     some.sources = part.left.clone()
     for p in part.with { some.sources.push(p.clone()) }
     some.classpath = [jar]
-    for c in opts.classpath { some.classpath.push(c.clone()) }
+    for c in user_class_path(opts) { some.classpath.push(c) }
     let cwd = std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "."
-    let (rc, said) = redeye.ap.compile_via_helper_jvm(java_home, build_javac_args_for_helper(some, out), cwd)
+    let (rc, said0) = redeye.ap.compile_via_helper_jvm(java_home, build_javac_args_for_helper(some, out), cwd)
+    let said = as_given(said0, cwd, some.sources)
     let theirs: Vec<(str, Vec<u8>)> = []
     if rc == 0 { collect_class_files(out, "", mut theirs) }
     let _ = try std.sys.Fs.remove_tree(tmp)

@@ -1,0 +1,68 @@
+/// The options about where code comes from: how they are read, and what javac says of them.
+namespace redeye
+
+fn said(args: Vec<str>) -> str {
+    let o = must_parse(args)
+    let s = options_said(o, path_opts(o.extra_flags), 24u16) ?? return "not certain"
+    if s.fatal { "2: ${s.text}" } else { s.text }
+}
+
+test "values of the path options stand in the same argument or in the next" {
+    let p = path_opts(["-sourcepath", "a::b", "--add-exports=m/p=ALL-UNNAMED", "-Xprefer:source", "-implicit:none", "-h", "inc", "-Xdiags:verbose"])
+    assert p.sourcepath == .Some(["a", "b"])
+    assert p.add_exports == ["m/p=ALL-UNNAMED"]
+    assert p.prefer_source && !p.implicit
+    assert p.header_dir == .Some("inc")
+    assert p.rest == ["-Xdiags:verbose"]
+    assert p.error == ""
+}
+
+test "wrong values of the path options are what javac says" {
+    assert path_opts(["--add-reads", "foo"]).error == "error: bad value for --add-reads option: 'foo'\n$USAGE_2"
+    assert path_opts(["--patch-module", "a=x", "--patch-module", "a=y"]).error == "error: --patch-module specified more than once for module a\n$USAGE_2"
+    assert path_opts(["-sourcepath"]).error == "error: --source-path requires an argument\n$USAGE_2"
+}
+
+test "options that --release excludes" {
+    assert said(["--release", "17", "--system", "x", "-source", "17", "A.java"]) == "2: error: option --source cannot be used together with --release\nerror: option --system cannot be used together with --release\n$USAGE_2"
+    assert said(["--release", "17", "A.java"]) == ""
+}
+
+test "the warning about a missing location of system modules" {
+    let w = "warning: [options] location of system modules is not set in conjunction with -source 17\n  not setting the location of system modules may lead to class files that cannot run on JDK 17\n    --release 17 is recommended instead of -source 17 -target 17 because it sets the location of system modules automatically\n"
+    assert said(["-source", "17", "-target", "17", "A.java"]) == w
+    assert said(["-source", "17", "-target", "17", "-nowarn", "A.java"]) == ""
+    assert said(["-source", "17", "-target", "17", "-Xlint:-options", "A.java"]) == ""
+    assert said(["-source", "24", "A.java"]) == ""
+}
+
+test "options about modules" {
+    let o = must_parse(["-p", "mods", "--add-exports", "java.base/sun.misc=ALL-UNNAMED,m", "--limit-modules", "a,b", "A.java"])
+    let m = match module_opts(o, path_opts(o.extra_flags), "out") { .Ok(x) => x, .Err(e) => { assert e == ""; return } }
+    assert m.path == ["mods"] && m.output == "out"
+    assert m.exports == [("java.base", "sun.misc", ["ALL-UNNAMED", "m"])]
+    assert m.limit == .Some(["a", "b"])
+}
+
+test "names in modules" {
+    assert is_dotted("a.b1._c") && !is_dotted("a..b") && !is_dotted("1a") && !is_dotted("")
+}
+
+test "messages of the helper name files as the arguments did" {
+    assert as_given("/w/x/s/A.java:1: error: e\n  /w/x/s/B.java\n", "/w/x", ["s/A.java"]) == "s/A.java:1: error: e\n  s/B.java\n"
+    assert as_given("/w/x/s/A.java:1: error: e\n", "/w/x", ["/w/x/s/A.java"]) == "/w/x/s/A.java:1: error: e\n"
+}
+
+test "an option that names modules needs no source file" {
+    let o = must_parse(["-d", "o", "--module-source-path", "s", "-m", "a.m"])
+    assert names_modules(o)
+    let p = must_parse(["-d", "o", "A.java"])
+    assert !names_modules(p)
+}
+
+test "a star in a class path stands for the jars of a directory" {
+    let s = star_args_pure(["-d", "*", "-cp", "a:lib/*:none/*:*", "M.java"], |d: str| if d == "lib/" { ["x.jar", "y.JAR"] } else if d == "." { ["z.jar"] } else { [] })
+    assert s.args == ["-d", "*", "-cp", "a:lib/x.jar:lib/y.JAR:none/*:z.jar", "M.java"]
+    assert s.given == "a:lib/*:none/*:*"
+    assert s.jars == ["lib/x.jar", "lib/y.JAR", "z.jar"]
+}

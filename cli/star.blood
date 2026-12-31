@@ -1,0 +1,71 @@
+/// Class path entries that end in `/*`: every jar of that directory. The launcher of javac puts the jars in place of the
+/// entry, so this counts in the arguments and in CLASSPATH, and not in an argument file or in another path.
+namespace redeye
+
+/// The arguments with the jars in place, and the class path as it was given when there was something to replace.
+pub struct StarArgs { pub args: Vec<str>, pub given: str = "", pub path: str = "", pub jars: Vec<str> = [] }
+
+/// `jars_in` tells the names of the jars of a directory.
+pub fn star_args_pure(args: Vec<str>, jars_in: fn(str) -> Vec<str>) -> StarArgs {
+    let out = StarArgs { args: args.clone() }
+    for i in 0..args.len() {
+        let joined = args[i].starts_with("--class-path=")
+        let raw = if joined { args[i][13..args[i].len()].clone() } else if i > 0 && (args[i - 1] == "-cp" || args[i - 1] == "-classpath" || args[i - 1] == "--class-path") { args[i].clone() } else { continue }
+        if !raw.contains("*") { continue }
+        let (path, jars) = star_path(raw, jars_in)
+        if jars.len() == 0 { continue }
+        out.args[i] = if joined { "--class-path=$path" } else { path.clone() }
+        out.given = raw
+        out.path = path
+        out.jars = jars
+    }
+    out
+}
+
+/// The class path `raw` with the jars in place, and those jars. An entry without any stays as it is.
+pub fn star_path(raw: str, jars_in: fn(str) -> Vec<str>) -> (str, Vec<str>) {
+    let all: Vec<str> = []
+    let jars: Vec<str> = []
+    for e in std.text.split(raw, ":") {
+        let star = e == "*" || e.ends_with("/*")
+        let names: Vec<str> = if star { jars_in(if e == "*" { "." } else { e[0..e.len() - 1].clone() }) } else { [] }
+        if names.len() == 0 { all.push(e.clone()); continue }
+        for n in names {
+            let p = if e == "*" { n.clone() } else { "${e[0..e.len() - 1]}$n" }
+            all.push(p.clone())
+            jars.push(p)
+        }
+    }
+    (join_with_sep(all, ":"), jars)
+}
+
+/// The jars in directory `dir`, by name. The launcher takes them in the order of the directory, which this does not know.
+fn jar_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".jar") || e.name.ends_with(".JAR") { out.push(e.name.clone()) } }
+    out
+}
+
+/// The arguments of the command with every `/*` of a class path replaced.
+pub fn star_args(args: Vec<str>) -> StarArgs needs { std.sys.Fs } {
+    let any = false
+    for a in args { if a.contains("*") { any = true; break } }
+    if !any { return StarArgs { args: args.clone() } }
+    let found: Map<str, Vec<str>> = Map.new()
+    for a in args { for e in std.text.split(a, ":") {
+        let x = if e.starts_with("--class-path=") { e[13..e.len()].clone() } else { e.clone() }
+        if x == "*" { found.insert(".", jar_names(".")) } else if x.ends_with("/*") { let d = x[0..x.len() - 1].clone(); found.insert(d.clone(), jar_names(d)) }
+    } }
+    star_args_pure(args, |d: str| found.lookup_str(d) ?? [])
+}
+
+/// Notes in `o` what the class path was, and takes CLASSPATH where no option gives one.
+pub fn CompileOpts.note_stars(mut o: CompileOpts, s: StarArgs) needs { std.sys.Fs, std.sys.Env } {
+    if s.given != "" && o.classpath == path_list(s.path, true) { o.star_given = s.given.clone(); o.star_jars = s.jars.clone() }
+    if o.classpath_given || o.classpath.len() > 0 { return }
+    let v = std.sys.Env.var("CLASSPATH") ?? return
+    if v == "" { return }
+    let t = star_args(["-cp", v.clone()])
+    o.set_classpath(t.args[1])
+    if t.given != "" { o.star_given = t.given; o.star_jars = t.jars }
+}
