@@ -1,0 +1,23 @@
+class CondConstNumeric {
+    static final boolean ON = true;
+    static final boolean OFF = false;
+
+    static double f(int i, float f) { return ON ? i : f; }
+    static double fFalse(int i, float f) { return OFF ? f : i; }
+    static double fParen(int i, float f) { return (ON ? i : f); }
+    static double fCast(int i, float f) { return (double) (ON ? i : f); }
+    static double fNested(boolean z, int i, float f) { return ON ? (z ? i : f) : 0.0f; }
+    static double fVar(boolean z, int i, float f) { return z ? i : f; }
+
+    public static void main(String[] args) {
+        int big = 2000000007;
+        System.out.println(f(big, 1.0f));
+        System.out.println(fFalse(big, 1.0f));
+        System.out.println(fParen(big, 1.0f));
+        System.out.println(fCast(big, 1.0f));
+        System.out.println(fNested(true, big, 1.0f));
+        System.out.println(fNested(false, big, 1.0f));
+        System.out.println(fVar(true, big, 1.0f));
+        System.out.println(fVar(false, big, 1.0f));
+    }
+}
