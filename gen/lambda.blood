@@ -10,6 +10,7 @@ fn Gen.find_lambdas(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     g.lams.clear()
     g.lam_at.clear()
     g.lam_out.clear()
+    if !g.has_lambdas { return }
     let counts: Map<str, u32> = Map.new()
     for k in ks {
         let c = a.c.tree.node(k)
@@ -41,7 +42,7 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     }
     let was = g.ref_name.clone()
     if made { g.ref_name = "" }
-    for k in kids(a, n) { g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
+    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
     g.ref_name = was
     if !made || !g.why.is_empty() { return }
     let caps: Vec<u32> = []
@@ -152,7 +153,7 @@ fn Gen.uses_this(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     if n.k == langserve.J_NEW && n.f & langserve.JF_RECV == 0u8 && n.f & langserve.JF_BODY == 0u8 { let c = q.jattr_call(cx, mut a, id); if c.k != langserve.JM_NONE && g.inner(q, c.site.r) { return true } }
     if n.k == langserve.J_MREF { let r = q.jattr_mref(cx, mut a, id); if r.k == langserve.JR_CTOR && g.inner(q, r.site.r) { return true } }
-    for k in kids(a, n) { if g.uses_this(mut q, cx, mut a, k) { return true } }
+    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); if g.uses_this(mut q, cx, mut a, k) { return true } }
     false
 }
 
@@ -288,12 +289,12 @@ fn Gen.mref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         o
     } else { q.jattr_method_desc(r.r) ?? "" }
     if d.is_empty() { g.no(cx, n, "method reference not certain"); return langserve.JT_VOID }
-    let o = if made || r.k == langserve.JR_CTOR { g.w.cp.k_class(g.cname(mut q, st)) } else { let h = erased(mut q, inst(home_of(q, r.r))); g.w.cp.k_class(g.cname(mut q, h)) }
+    let o = if made || r.k == langserve.JR_CTOR { g.class_k(mut q, st) } else { let h = erased(mut q, inst(home_of(q, r.r))); g.class_k(mut q, h) }
     if !made && r.k != langserve.JR_CTOR {
-        if iface && home_of(q, r.r) == q.java_lang("Object").r { o = g.w.cp.k_class(g.cname(mut q, st)) } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
+        if iface && home_of(q, r.r) == q.java_lang("Object").r { o = g.class_k(mut q, st) } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
     }
-    if !made { g.note_member(mut q, r.r) }
-    let nk = g.w.cp.sym(if r.k == langserve.JR_CTOR { "<init>" } else if made { if cx.toks[n.t.to_u64()].h == langserve.hash_str("values") { "values" } else { "valueOf" } } else { q.w.x.name(r.r) })
+    if !made { let _ = g.note_member(mut q, r.r) }
+    let nk = g.w.cp.sym(if r.k == langserve.JR_CTOR { "<init>" } else if made { if cx.toks[n.t.to_u64()].h == W_VALUES { "values" } else { "valueOf" } } else { q.w.x.name(r.r) })
     let dk = g.w.cp.sym(d)
     let k = if iface { g.interface_method(mut q, id, r.r, o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
     let own = y.flags & langserve.S_PRIVATE != 0u16 && g.w.major_version() < 59u16
@@ -411,7 +412,7 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     let i: u64 = 0
     if r.k == langserve.JR_CTOR {
-        let k = g.w.cp.k_class(g.cname(mut q, st))
+        let k = g.class_k(mut q, st)
         g.m.new_object(mut g.w.cp, k)
         g.m.emit(redeye.classfile.OP_DUP)
         if g.inner(q, r.site.r) { let ht = q.jt.inst(holder(q, r.site.r), 0, 0); if !g.outer_of(mut q, cx, n, r.site.r, ht) { return } }
@@ -463,7 +464,7 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let sn = q.jt.nodes[st.to_u64()]
         let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
         let clone = r.r.sym == langserve.NONE || sn.k == langserve.JK_ARRAY && q.w.x.name(r.r) == "clone"
-        let o = if clone { g.w.cp.k_class(g.cname(mut q, st)) } else { g.owner(mut q, r.site, r.r) }
+        let o = if clone { g.class_k(mut q, st) } else { g.owner(mut q, r.site, r.r) }
         let nk = g.w.cp.sym(if clone { "clone" } else { q.w.x.name(r.r) })
         let dk = g.w.cp.sym(if clone { "()Ljava/lang/Object;" } else { q.jattr_method_desc(r.r) ?? "" })
         let k = if iface { g.interface_method(mut q, id, r.r, o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
