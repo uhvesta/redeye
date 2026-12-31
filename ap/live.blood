@@ -122,13 +122,10 @@ pub fn helper_cache_dir(cache_root: str, pool_key: str) -> str {
     }
 }
 
-/// Computes the port file path for a warm helper JVM daemon in `cache_dir`.
-pub fn helper_port_file(cache_dir: str) -> str {
-    if cache_dir.ends_with("/") {
-        "${cache_dir}helper.port"
-    } else {
-        "${cache_dir}/helper.port"
-    }
+/// The port file of the helper JVM that process `pid` of redeye starts. No other process uses that JVM.
+pub fn helper_port_file(cache_dir: str, pid: u64) -> str {
+    let slash = if cache_dir.ends_with("/") { "" } else { "/" }
+    "${cache_dir}${slash}helper-${pid}.port"
 }
 
 /// Computes a stable hex content hash of `RedeyeHelper.java` source to detect updates.
@@ -249,13 +246,14 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
         std.sys.Env.var("XDG_CACHE_HOME"),
         std.sys.Env.var("HOME"),
     )
-    let cache_dir = helper_cache_dir(cache_root, pool_key)
+    let src = redeye_helper_java_source()
+    let expected_hash = helper_source_hash(src)
+    // Each version of the helper has its own directory, so that two versions of redeye do not overwrite each other's.
+    let cache_dir = path_join(helper_cache_dir(cache_root, pool_key), expected_hash)
     let java_file = path_join(cache_dir, "RedeyeHelper.java")
     let class_file = path_join(cache_dir, "RedeyeHelper.class")
     let hash_file = path_join(cache_dir, "RedeyeHelper.sha")
 
-    let src = redeye_helper_java_source()
-    let expected_hash = helper_source_hash(src)
     let existing_hash = std.text.trim(std.sys.Fs.read_text(hash_file) ?? "")
     let class_exists = std.sys.Fs.exists(class_file) ?? false
 
@@ -288,8 +286,6 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
             return .Err("javac terminated abnormally while compiling RedeyeHelper.java")
         }
     }
-    // Remove any stale port file when helper bytecode is updated so a fresh daemon is spawned.
-    let _ = try std.sys.Fs.remove(helper_port_file(cache_dir))
     std.sys.Fs.write(hash_file, std.bytes.of_str(expected_hash)) ?? {
         return .Err("could not write helper hash marker: ${hash_file}")
     }
@@ -365,6 +361,7 @@ priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str)
     std.sys.arg(mut cmd, "RedeyeHelper")
     std.sys.arg(mut cmd, "--serve")
     std.sys.arg(mut cmd, port_file)
+    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
 
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
@@ -433,14 +430,14 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
 /// invoking `ToolProvider.getSystemJavaCompiler().run(...)` in-process (supports both
 /// standard `javax.annotation.processing` and full `javac` fallback).
 ///
-/// Reuses an already-running warm helper JVM daemon when available (~50-100ms), spawns one
-/// on demand (with 15s idle GC and 180s idle exit), and falls back to `--one-shot` if needed.
+/// The JVM belongs to this process of redeye: it starts when it is first needed, serves every later request and ends with
+/// the process, as javac's own does. Falls back to `--one-shot` if it cannot be reached.
 pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
     let (cache_dir, _) = match ensure_helper_compiled(java_home) {
         .Ok(pair) => pair
         .Err(msg) => return (2, msg)
     }
-    let port_file = helper_port_file(cache_dir)
+    let port_file = helper_port_file(cache_dir, std.sys.Process.pid().to_u64())
     let payload = encode_javac_request(cwd, args)
 
     // 1. Try existing warm helper JVM daemon first.
