@@ -14,14 +14,15 @@ fn Gen.block(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     g.hoisted = false
     for s in kids(a, n) { g.stmt(mut q, cx, mut a, s) }
     g.hoisted = was
-    // What follows the end of a block with variables is on its last line.
-    if g.m.is_alive() && g.m.next_local() > first { g.line(cx, n.b - 1u32) }
+    // What follows the end of a block whose variables have values is on its last line.
+    if g.m.is_alive() && g.m.holds(first) { g.line(cx, n.b - 1u32) }
     g.m.end_scopes(first)
 }
 
 /// A statement that is the whole body of another: its variables end with it.
 fn Gen.body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let first = g.m.next_local()
+    if a.c.tree.node(id).k == langserve.J_EMPTY { g.line(cx, a.c.tree.node(id).a) }
     g.stmt(mut q, cx, mut a, id)
     g.m.end_scopes(first)
 }
@@ -34,7 +35,7 @@ fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     g.label = 0u32
     let ks = kids(a, n)
     match n.k {
-        langserve.J_EMPTY => g.line(cx, n.a)
+        langserve.J_EMPTY => {}
         langserve.J_CLASS => {}
         langserve.J_BLOCK => g.block(mut q, cx, mut a, n)
         langserve.J_LOCAL => {
@@ -45,13 +46,14 @@ fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
                 let ty = q.local_ty(cx, l)
                 let t = erased(mut q, ty)
                 if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, v, "variable type not certain"); return }
-                // A constant is written where it is used.
-                if n.f & langserve.JF_FINAL != 0u8 && v.n > 0u32 && (!is_ref(t) || desc(mut q, t) == "Ljava/lang/String;") {
+                // A constant is written where it is used. In a lambda the variable is there too.
+                if !g.in_lambda && n.f & langserve.JF_FINAL != 0u8 && v.n > 0u32 && (!is_ref(t) || desc(mut q, t) == "Ljava/lang/String;") {
                     let k = q.jattr_const(cx, mut a, a.c.tree.kid(v, 0))
                     if k is .Unknown { g.no(cx, v, "constant not certain"); return }
                     if !(k is .None) { continue }
                 }
                 let s = g.declare(mut q, cx, v.t, t)
+                if ks.len() == 2 { g.mark_local(mut q, cx, mut a, n, local_mods(cx, n.a), v.t, s) }
                 if v.n == 0u32 { continue }
                 g.line(cx, v.a)
                 g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
@@ -60,8 +62,8 @@ fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         }
         langserve.J_EXPR => { g.line(cx, n.a); if a.c.tree.node(ks[0]).k == langserve.J_CALL { g.poly = langserve.JT_VOID }; g.effect(mut q, cx, mut a, ks[0]) }
         langserve.J_IF => {
-            g.line(cx, n.a)
-            let c = g.cond(mut q, cx, mut a, ks[0])
+            if chosen(mut q, cx, mut a, ks[0]) is .None { g.line(cx, n.a) }
+            let c = g.choice(mut q, cx, mut a, ks[0])
             let no = g.jump_false(c)
             let out: u32 = 0u32
             if !c.never() {
@@ -72,13 +74,14 @@ fn Gen.stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
             if no != 0u32 {
                 let on = g.m.is_alive()
                 g.m.land_here(no)
-                if ks.len() > 2 { g.body(mut q, cx, mut a, ks[2]) } else if !on { g.line(cx, n.a) } else if !g.m.line_waits() { g.m.hush() }
+                if ks.len() > 2 { g.body(mut q, cx, mut a, ks[2]) } else if !on { g.line(cx, n.a); g.m.idle_line() } else { g.m.hush() }
             }
             g.m.land_here(out)
         }
         langserve.J_WHILE => g.loop_(mut q, cx, mut a, .Some(ks[0]), [], ks[1], true, label)
         langserve.J_DO => g.loop_(mut q, cx, mut a, .Some(ks[1]), [], ks[0], false, label)
         langserve.J_FOR => {
+            g.line(cx, n.a)
             let first = g.m.next_local()
             for s in kids(a, a.c.tree.node(ks[0])) { g.stmt(mut q, cx, mut a, s) }
             let c: Option<u32> = if a.c.tree.node(ks[1]).k == langserve.J_EMPTY { .None } else { .Some(ks[1]) }
@@ -168,9 +171,9 @@ fn Gen.jump_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
 }
 
 /// The token whose line the test of a loop is on: the `(` before it, or in a `for` that of the expression.
-fn loop_spot(cx: langserve.Cx, a: langserve.JAttr, e: u32) -> u32 {
+fn Gen.loop_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, e: u32) -> u32 needs { langserve.Stop } {
     let at = a.c.tree.node(e).a
-    if cx.toks[at.to_u64() - 1].h == 40u32 { at - 1u32 } else { spot(a, e) }
+    if cx.toks[at.to_u64() - 1].h == 40u32 { at - 1u32 } else { g.whole_spot(mut q, cx, mut a, e, langserve.JT_BOOL) }
 }
 
 /// Every loop. `test_first` is false for `do`.
@@ -181,7 +184,7 @@ fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let top = g.exits.len() - 1
     if test_first {
         let r = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
-        if c is .Some(e) { g.line(cx, loop_spot(cx, a, e)); r = g.cond(mut q, cx, mut a, e) }
+        if c is .Some(e) { { let at = g.loop_spot(mut q, cx, mut a, e); g.line(cx, at) }; r = g.cond(mut q, cx, mut a, e) }
         let no = g.jump_false(r)
         g.m.land_here(r.t)
         g.body(mut q, cx, mut a, body)
@@ -201,7 +204,7 @@ fn Gen.loop_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         g.m.land_here(g.exits[top].cont)
         if g.m.is_alive() {
             if c is .Some(e) {
-                g.line(cx, loop_spot(cx, a, e))
+                { let at = g.loop_spot(mut q, cx, mut a, e); g.line(cx, at) }
                 let r = g.cond(mut q, cx, mut a, e)
                 let yes = g.jump_true(r)
                 g.m.jump_back(yes, head)

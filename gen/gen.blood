@@ -38,13 +38,16 @@ pub struct Gen {
     loose: bool,
     /// The primitive type both arms of the conditional about to be written are turned into; JT_UNK when it is its own.
     arm: u32,
-    /// The line of the last field given a value so far, over the classes of one top-level class: where an unwritten constructor
-    /// returns that ends with an initialiser block.
+    /// Where an unwritten constructor with initialisers returns: the line of the last field of the class that is given a
+    /// value, or what is left from the other classes in the same top-level class; 0 when no field was.
+    /// Annotations on types in the code at hand, and whether that is a field initialiser of an instance.
+    tas: Vec<CodeMark>,
+    at_init: bool,
     trail: u32,
     /// `trail` as each class finds it. The classes inside one come before it.
     trails: Map<u32, u32>,
-    /// Whether the initialisers of the constructor at hand end with a block.
-    ends_block: bool,
+    /// Whether the constructor at hand has initialisers.
+    ran: bool,
     /// What a call of a signature polymorphic method about to be written returns; JT_UNK for `Object`.
     poly: u32,
     ret: u32,
@@ -88,6 +91,12 @@ pub struct Gen {
     /// The method declaration whose name starts at an offset.
     methods_at: Map<u32, u32>,
     decl: Map<u32, u32>,
+    /// When javac has made the bridges of a class of the file.
+    ends: Map<u32, u32>,
+    ended: u32,
+    /// The call whose value is dropped, and the last such call of each `VarHandle` method and descriptor.
+    dropped: u32,
+    drops: Map<str, u32>,
     /// `L_BARE` or `L_INNER` for local and anonymous classes.
     spot: Map<u32, u8>,
     caps: Map<u32, Vec<u32>>,
@@ -117,11 +126,11 @@ pub struct Gen {
 
 pub fn Gen.new() -> Gen {
     Gen {
-        w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 1u32, trails: Map.new(), ends_block: false, poly: langserve.JT_UNK,
+        w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], at_init: false, trails: Map.new(), ran: false, poly: langserve.JT_UNK,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
 }
@@ -271,7 +280,7 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE)
     if !g.why.is_empty() { return false }
     g.trails.clear()
-    for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 1u32; g.find_trails(mut q, cx, a, k, mut t) }
+    for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 0u32; g.find_trails(mut q, cx, mut a, k, mut t) }
     if !g.classes(mut q, cx, mut a, major, source) { return false }
     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
     let idle = false
@@ -289,10 +298,13 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.classes(mut q, cx, mut a, major, source)
 }
 
-fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32, mut t: u32) needs { langserve.Stop } {
+fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut t: u32) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    for k in kids(a, n) { g.find_trails(mut q, cx, a, k, mut t) }
-    if n.k != langserve.J_CLASS && n.k != langserve.J_BODY { return }
+    let ks = kids(a, n)
+    if n.k != langserve.J_CLASS && n.k != langserve.J_BODY { for k in ks { g.find_trails(mut q, cx, mut a, k, mut t) }; return }
+    for k in ks { g.find_trails(mut q, cx, mut a, k, mut t) }
+    // The field that says whether asserts are off is the first initialiser, on the line of the class.
+    if asserts(mut q, cx, mut a, ks) { t = line_at(g.lines, cx.toks[(if n.k == langserve.J_BODY { n.a } else { n.t - 1u32 }).to_u64()].at) }
     g.trails.insert(id, t)
     for statics in [false, true] {
         for k in kids(a, n) {
@@ -310,6 +322,34 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserv
     }
 }
 
+/// Starts the line `trail` is about. Without one it is that of the last null check, the classes inside a class first.
+fn Gen.trail_line(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) needs { langserve.Stop } {
+    let t = g.trail
+    if t == 0u32 {
+        let at = langserve.NONE
+        let top = g.decl.lookup(top_of(q, g.c.r).sym) ?? a.c.tree.root
+        g.last_check(mut q, cx, mut a, top, true, mut at)
+        g.last_check(mut q, cx, mut a, top, false, mut at)
+        t = if at == langserve.NONE { 1u32 } else { line_at(g.lines, cx.toks[at.to_u64()].at) }
+    }
+    g.m.line(t)
+}
+
+/// Finds the last null check that code in `id` has, or in the classes inside it with `classes`.
+fn Gen.last_check(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, classes: bool, mut at: u32) needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let ks = kids(a, n)
+    for k in ks {
+        let kn = a.c.tree.node(k)
+        if kn.k == langserve.J_CLASS || kn.k == langserve.J_BODY {
+            if classes { g.last_check(mut q, cx, mut a, k, true, mut at); g.last_check(mut q, cx, mut a, k, false, mut at) }
+        } else { g.last_check(mut q, cx, mut a, k, classes, mut at) }
+    }
+    if classes { return }
+    if n.k == langserve.J_MREF && q.jattr_mref(cx, mut a, id).k == langserve.JR_BOUND && g.needs_check(mut q, cx, mut a, ks[0]) { at = spot(a, ks[0]) }
+    if n.k == langserve.J_NEW && n.f & langserve.JF_RECV != 0u8 && g.needs_check(mut q, cx, mut a, ks[1]) { at = spot(a, ks[1]) }
+}
+
 fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
     g.out.clear()
     g.todo.clear()
@@ -318,12 +358,13 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         if n.k != langserve.J_CLASS && n.k != langserve.J_EMPTY { g.no(cx, n, "top-level declaration") }
     }
     for k in g.all { g.todo.push(k) }
+    for i in 0..g.all_of.len() { g.finish(mut q, langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }) }
     g.package_info(mut q, cx, mut a, major, source)
     let i: u64 = 0
     while i < g.todo.len() && g.why.is_empty() {
         let id = g.todo[i]
         i += 1
-        g.trail = g.trails.lookup(id) ?? 1u32
+        g.trail = g.trails.lookup(id) ?? 0u32
         g.class(mut q, cx, mut a, id, major, source)
     }
     g.map_classes(mut q, cx, mut a, major, source)
@@ -391,38 +432,41 @@ fn Gen.konst(mut g: Gen, c: langserve.JConst) -> Option<u32> {
     }
 }
 
+/// Whether field `v`, declared static with `mods`, is a constant without code.
+fn Gen.fixed(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, v: langserve.JNode, mods: u16) -> bool needs { langserve.Stop } {
+    mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None)
+}
+
 /// Runs the field initialisers and initialiser blocks, in the order written.
 fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>, is_static: bool) needs { langserve.Stop } {
-    let ran = false
-    if !is_static { g.ends_block = false }
+    if !is_static { g.ran = false }
     // The token whose line `<clinit>` returns on.
     let last = langserve.NONE
     g.in_init = !is_static
     for k in ks {
         let c = a.c.tree.node(k)
-        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if !is_static { g.ends_block = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if !is_static { g.ran = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
         if g.c.kind == langserve.K_INTERFACE { mods |= 0x0019u16 }
         if (mods & 0x0008u16 != 0u16) != is_static {
-            // javac moves the line on for these too.
-            if !is_static && ran { for i in 1..vs.len() { let v = a.c.tree.node(vs[i]); if v.n > 0u32 { g.line(cx, v.a) } } }
+            if !is_static { for i in 1..vs.len() { let v = a.c.tree.node(vs[i]); if v.n > 0u32 && !g.fixed(mut q, cx, v, mods) { g.trail = line_at(g.lines, cx.toks[v.a.to_u64()].at) } } }
             continue
         }
         for i in 1..vs.len() {
             let v = a.c.tree.node(vs[i])
             if v.n == 0u32 { continue }
             let r = g.declared(cx, v.t)
-            if is_static && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(r) is .None) { continue }
+            if is_static && g.fixed(mut q, cx, v, mods) { continue }
             let t = erased(mut q, q.java_sig(r))
             g.line(cx, if is_static { v.a } else { c.a })
             if is_static { last = v.a }
-            g.ends_block = false
-            g.trail = line_at(g.lines, cx.toks[(if is_static { v.a } else { c.a }).to_u64()].at)
-            ran = true
+            if !is_static { g.trail = line_at(g.lines, cx.toks[c.a.to_u64()].at); g.ran = true }
             if !is_static { g.m.load(0u32) }
+            g.at_init = !is_static
             g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
+            g.at_init = false
             let f = g.member(mut q, r, g.cls)
             g.m.field(mut g.w.cp, if is_static { redeye.classfile.OP_PUTSTATIC } else { redeye.classfile.OP_PUTFIELD }, f)
         }
@@ -460,13 +504,38 @@ fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     else if g.c.sup_r.sym != langserve.NONE {
         let c = g.plain_ctor(mut q, cx, n, g.c.sup_r)
         if g.inner(q, g.c.sup_r) { let h = q.jt.inst(holder(q, g.c.sup_r), 0, 0); if !g.outer_above(mut q, cx, n, h) { return } }
+        let (w, e) = silent_ctor(mut q, g.c.sup_r) ?? { g.no(cx, n, "constructor of the superclass not certain"); return }
+        if e != langserve.JT_VOID { g.m.push_int(mut g.w.cp, 0i32); g.array_op(mut q, e) }
         g.push_caps(mut q, cx, mut a, n, g.c.sup_r)
-        d = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, d)
+        d = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
         d = g.ctor_hop(mut q, cx, g.spot_id, g.c.sup_r, c, d)
     }
     let sup = g.c.sup.clone()
     let k = g.method_const(sup, "<init>", d)
     g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, k)
+}
+
+/// The descriptor of the constructor of `r` that takes no arguments, and the element type of its array of variable
+/// arity, `void` when it has none.
+fn silent_ctor(mut q: langserve.Q, r: langserve.Ref) -> Option<(str, u32)> needs { langserve.Stop } {
+    let found: Option<(str, u32)> = .None
+    let any = false
+    let f = r.file.to_u64()
+    for i in 0..q.w.x.files[f].file.syms.len() {
+        let y = q.w.x.files[f].file.syms[i]
+        if y.parent != r.sym || y.kind != langserve.K_CTOR { continue }
+        any = true
+        if y.pmax == 0u8 { return .Some(("()V", langserve.JT_VOID)) }
+        if y.pmin != 0u8 || y.pmax != 255u8 { continue }
+        if !(found is .None) { return .None }
+        let c = langserve.Ref { file: r.file, sym: i.to_u32() }
+        let ps = q.java_params_of(c)
+        if ps.len() != 1 { return .None }
+        let t = erased(mut q, ps[0])
+        if t <= langserve.JT_NULL || q.jt.nodes[t.to_u64()].k != langserve.JK_ARRAY { return .None }
+        found = .Some((q.jattr_method_desc(c) ?? return .None, q.jt.nodes[t.to_u64()].list))
+    }
+    if any { found } else { .Some(("()V", langserve.JT_VOID)) }
 }
 
 /// Like `outer_this`, but not `this` itself, which does not exist yet.
@@ -569,7 +638,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.parts.clear()
         if whole { for c in g.comps { g.parts.insert(c.f.sym, at); at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
-            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; if kept || asserts(mut q, cx, mut a, ks) { g.trail = line_at(g.lines, cx.toks[cls.t.to_u64() - 1].at) }; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if g.ends_block { g.m.line(g.trail) } else if kept { g.line(cx, cls.t - 1u32) } }
+            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } else if g.ran { g.trail_line(mut q, cx, mut a) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
@@ -620,9 +689,14 @@ fn Gen.method_sig(mut g: Gen, sig: str) {
 
 /// Finishes the code; false to generate it again with wide jumps, or when it is refused.
 fn Gen.seal(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, mut tries: u8) -> bool {
-    match g.m.finish(mut g.w.cp, mut g.w.methods, redeye.classfile.DebugTables {}) {
-        .Ok(_) => true,
+    match g.m.finish_open(mut g.w.cp, mut g.w.methods, redeye.classfile.DebugTables {}) {
+        .Ok(_) => {
+            if g.tas.len() > 0 { g.put_code_marks(); g.tas.clear() }
+            g.m.close_code(mut g.w.methods)
+            true
+        }
         .Err(e) => {
+            g.tas.clear()
             if e.fault is .NeedsWideJumps && tries == 0u8 { tries = 1u8 } else { g.no(cx, n, "assembler fault at pc ${e.pc}") }
             false
         }
