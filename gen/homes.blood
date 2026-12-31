@@ -2,12 +2,12 @@
 /// constant pool. javac enters some of these before anything else.
 namespace redeye.gen
 
-/// Enters the class of the constant field `id` names; `false` when it names none.
-fn Gen.home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+/// Enters the class of the constant field `id` names. An instance field of the class itself counts only among what comes `first`.
+fn Gen.home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, first: bool) needs { langserve.Stop } {
     let r = q.jattr_name(cx, mut a, id)
     if r.k != langserve.JN_FIELD { return }
     if a.c.tree.node(id).k == langserve.J_NAME && g.has_member(mut q, r.site) {
-        if q.w.x.sym(r.r).flags & langserve.S_STATIC == 0u16 { return }
+        if !first && q.w.x.sym(r.r).flags & langserve.S_STATIC == 0u16 { return }
         let up = erased(mut q, langserve.Ty { k: langserve.TY_INST, r: langserve.Ref { file: r.r.file, sym: q.w.x.sym(r.r).parent } })
         let k = g.w.cp.k_class(g.cname(mut q, up))
         let _ = g.w.cp.place(k)
@@ -33,7 +33,18 @@ fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
             let r = q.jattr_name(cx, mut a, i)
             if r.k != langserve.JN_FIELD || !g.has_member(mut q, r.site) { continue }
         }
-        g.home(mut q, cx, mut a, i)
+        g.home(mut q, cx, mut a, i, false)
+    }
+}
+
+/// The same for a part of a condition that decides nothing: only this class, when `id` names a constant of its own.
+fn Gen.own_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
+    let ids: Vec<u32> = []
+    selects(mut q, cx, mut a, id, true, mut ids)
+    for i in ids {
+        if a.c.tree.node(i).k != langserve.J_NAME { continue }
+        let r = q.jattr_name(cx, mut a, i)
+        if r.k == langserve.JN_FIELD && g.has_member(mut q, r.site) { g.home(mut q, cx, mut a, i, false) }
     }
 }
 
@@ -72,7 +83,7 @@ fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let ids: Vec<u32> = []
     for k in ks { g.early(mut q, cx, mut a, k, mut ids) }
     let i = ids.len()
-    while i > 0 { i -= 1; g.home(mut q, cx, mut a, ids[i]) }
+    while i > 0 { i -= 1; g.home(mut q, cx, mut a, ids[i], true) }
 }
 
 /// What condition `id` always is, also when it is no constant expression, as `true || x` is not.
@@ -98,6 +109,17 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             if r.k != langserve.JN_FIELD { return }
             if !g.has_member(mut q, r.site) { out.push(id) }
         }
+        langserve.J_FIELD => {
+            let of = a.c.tree.node(a.c.tree.kid(n, 0))
+            if of.k == langserve.J_THIS && of.n == 0u32 { return }
+            // A constant field out of reach; what it is a field of is not looked at.
+            if !(q.jattr_const(cx, mut a, id) is .None) { return }
+            let r = q.jattr_name(cx, mut a, id)
+            if r.k == langserve.JN_FIELD && !(q.jattr_field_const(r.r) is .None) && q.w.x.sym(r.r).flags & langserve.S_STATIC == 0u16 {
+                if g.host(mut q, cx, a, n, r.r, r.site, .None) is .Some(_) { out.push(id); return }
+            }
+            g.early(mut q, cx, mut a, a.c.tree.kid(n, 0), mut out)
+        }
         langserve.J_IF | langserve.J_COND => {
             let c = a.c.tree.kid(n, 0)
             g.early(mut q, cx, mut a, c, mut out)
@@ -106,7 +128,12 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
                 if v is .Some(b) { if b != (i == 1) { continue } }
                 g.early(mut q, cx, mut a, a.c.tree.kid(n, i), mut out)
             }
-            if v is .Some(_) { selects(mut q, cx, mut a, c, false, mut out) }
+            if v is .Some(_) {
+                // The simple names that are no members are in already.
+                let all: Vec<u32> = []
+                selects(mut q, cx, mut a, c, true, mut all)
+                for s in all { if a.c.tree.node(s).k != langserve.J_NAME { out.push(s); continue }; let r = q.jattr_name(cx, mut a, s); if r.k == langserve.JN_FIELD && g.has_member(mut q, r.site) { out.push(s) } }
+            }
         }
         _ => { for k in kids(a, n) { g.early(mut q, cx, mut a, k, mut out) } }
     }

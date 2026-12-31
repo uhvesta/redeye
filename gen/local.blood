@@ -199,7 +199,7 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let dk = g.w.cp.sym(d)
     let spread = false
     if c.k == langserve.JM_CTOR && !iface { if q.w.x.sym(c.r).pmax == 255u8 { spread = true } }
-    g.w.begin_method((if is_enum { 0x0002u16 } else { 0u16 }) | (if spread { 0x0080u16 } else { 0u16 }), nk, dk)
+    g.w.begin_method((if is_enum && major >= 55u16 { 0x0002u16 } else { 0u16 }) | (if spread { 0x0080u16 } else { 0u16 }) | (if g.c.strict { 0x0800u16 } else { 0u16 }), nk, dk)
     g.in_ctor = g.c.outer != 0u32
     g.in_static = false
     g.ret = langserve.JT_VOID
@@ -231,14 +231,15 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
             for t in ps { g.m.load(first); first += redeye.classfile.v_width(g.m.local_type(first)) }
             g.push_caps(mut q, cx, mut a, p, g.c.sup_r)
             let w = if c.k == langserve.JM_DEFAULT_CTOR { "()V" } else { q.jattr_method_desc(c.r) ?? "" }
-            g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
+            let full = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
+            g.ctor_hop(mut q, cx, id, g.c.sup_r, if c.k == langserve.JM_DEFAULT_CTOR { g.c.sup_r } else { c.r }, full)
         }
         let sup = g.c.sup.clone()
         let k = g.method_const(sup, "<init>", full)
         g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, k)
-        if kept || asserts(a, ks) { g.trail = line_at(g.lines, cx.toks[cls.a.to_u64()].at) }
+        if kept || asserts(mut q, cx, mut a, ks) { g.trail = line_at(g.lines, cx.toks[cls.a.to_u64()].at) }
         g.inits(mut q, cx, mut a, ks, false)
-        if g.ends_block { g.m.line(g.trail) } else if kept { g.line(cx, cls.a) }
+        if g.ends_block { if kept { g.line(cx, cls.a) } else { g.m.line(g.trail) } } else if kept { g.line(cx, cls.a) }
         if g.m.is_alive() { g.m.emit(redeye.classfile.OP_RETURN) }
         if !g.why.is_empty() || g.seal(cx, cls, mut tries) { break }
         if !g.why.is_empty() { return }
@@ -285,4 +286,35 @@ fn Gen.keep(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let dk = g.w.cp.sym(desc(mut q, g.c.outer))
     let f = g.w.cp.k_field(g.cls, nk, dk)
     g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+}
+
+/// Whether the method around `id`, up to its class, is written `strictfp`.
+fn Gen.strict_code(g: Gen, cx: langserve.Cx, a: langserve.JAttr, id: u32) -> bool {
+    let at = g.up[id.to_u64()]
+    loop {
+        let n = a.c.tree.node(at)
+        if n.k == langserve.J_CLASS || n.k == langserve.J_BODY || n.k == langserve.J_UNIT { return false }
+        if n.k == langserve.J_METHOD { return written_mods(cx, n.a, n.t) & 0x0800u16 != 0u16 }
+        at = g.up[at.to_u64()]
+    }
+}
+
+/// Whether the class at node `id` is `strictfp`: it is written so, or what is around it is. That does not hold for a class in
+/// the value of a field or of an enum constant.
+fn Gen.strict_at(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, id: u32) -> bool {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_CLASS && written_mods(cx, n.a, n.t) & 0x0800u16 != 0u16 { return true }
+    if g.strict_code(cx, a, id) { return true }
+    let at = g.up[id.to_u64()]
+    let kept = false
+    loop {
+        let u = a.c.tree.node(at)
+        if u.k == langserve.J_UNIT { return false }
+        if u.k == langserve.J_FIELDS || u.k == langserve.J_ECONST { kept = true }
+        if u.k == langserve.J_CLASS || u.k == langserve.J_BODY { break }
+        at = g.up[at.to_u64()]
+    }
+    let strict = g.strict_at(cx, a, at)
+    if strict && kept && n.k == langserve.J_CLASS { g.no(cx, n, "strictfp around a local class") }
+    strict && !kept
 }

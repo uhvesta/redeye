@@ -1,0 +1,363 @@
+/// Members a class may not touch itself although the source does: private ones of its neighbours before Java 11, and at any
+/// release protected ones that a class around it inherits from another package. The class that may has a static `access$NNN`
+/// for each, and a private constructor gets a twin with one more parameter.
+///
+/// The file is compiled twice: at first the uses are only noted, by node. Then they are numbered in the order in which javac
+/// comes across them, which is that of the source and not the one in which code is written.
+namespace redeye.gen
+
+/// One way a member is used from elsewhere.
+struct Hop {
+    /// The class that has the method.
+    host: u32,
+    /// The member; of an unwritten constructor, its class.
+    r: langserve.Ref,
+    code: u32,
+    /// For an operator, the type of the right side; else 0.
+    arg: u32 = 0u32,
+    /// The type after which the member is called, when it is through `X.super`.
+    sup: langserve.Ty = langserve.Ty {}, is_sup: bool = false,
+    name: str = "",
+    /// It shares its number with no other.
+    fresh: bool = false,
+}
+
+const H_READ: u32 = 0u32
+const H_WRITE: u32 = 2u32
+/// `++x`; the other steps follow by twos.
+const H_STEP: u32 = 4u32
+const H_OP: u32 = 12u32
+const H_SHIFT: u32 = 60u32
+const H_JOIN: u32 = 84u32
+/// Shifts by a `long`.
+const H_LONG: u32 = 86u32
+const H_CTOR: u32 = 1000u32
+
+fn is_private(q: langserve.Q, r: langserve.Ref) -> bool { q.w.x.sym(r).flags & langserve.S_PRIVATE != 0u16 }
+
+/// The class that must reach member `r` of an object of type `site` for the one being written, which itself is no answer.
+/// `up` is the X of `X.super`.
+fn Gen.host(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, site: langserve.Ty, up: Option<langserve.Ref>) -> Option<u32> needs { langserve.Stop } {
+    let y = q.w.x.sym(r)
+    if up is .Some(x) {
+        return if q.w.x.sym(x).kind == langserve.K_INTERFACE || x.file == g.c.r.file && x.sym == g.c.r.sym { .None } else { .Some(x.sym) }
+    }
+    if y.flags & langserve.S_PRIVATE != 0u16 { return if g.w.major_version() < 55u16 && y.parent != g.c.r.sym { .Some(y.parent) } else { .None } }
+    let home = langserve.Ref { file: r.file, sym: y.parent }
+    if y.flags & langserve.S_PROTECTED == 0u16 || g.same_package(q, home) { return .None }
+    if (n.k == langserve.J_FIELD || n.k == langserve.J_MREF || n.k == langserve.J_CALL && n.f & langserve.JF_RECV != 0u8) && a.c.tree.node(a.c.tree.kid(n, 0)).k == langserve.J_SUPER { return .None }
+    let is_static = y.flags & langserve.S_STATIC != 0u16
+    let st = erased(mut q, site)
+    // Arrays have a `clone` for all.
+    if q.jt.nodes[st.to_u64()].k == langserve.JK_ARRAY { return .None }
+    let at = g.c.r
+    while at.sym != langserve.NONE {
+        let me = q.jt.inst(at, 0, 0)
+        if q.java_is_sub(at, home) && (is_static || q.java_goes_j(me, st) == 1u8) { return if at.sym == g.c.r.sym { .None } else { .Some(at.sym) } }
+        at = holder(q, at)
+    }
+    g.no(cx, n, "protected member not certain")
+    .None
+}
+
+/// The class X when what is left of the dot in `n` is `X.super`.
+fn super_of(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) -> Option<langserve.Ref> needs { langserve.Stop } {
+    if n.k != langserve.J_FIELD && n.k != langserve.J_MREF && !(n.k == langserve.J_CALL && n.f & langserve.JF_RECV != 0u8) { return .None }
+    let s = a.c.tree.node(a.c.tree.kid(n, 0))
+    if s.k != langserve.J_SUPER || s.n == 0u32 { return .None }
+    let t = q.jattr_ty(cx, mut a, a.c.tree.kid(s, 0))
+    .Some(t.r)
+}
+
+/// Notes at node `id` that `h` is used. In the second round, its name.
+fn Gen.hop(mut g: Gen, cx: langserve.Cx, id: u32, h: Hop) -> str {
+    let at = g.hop_at.lookup(id) ?? []
+    for i in at { if g.hops[i.to_u64()].code == h.code { return g.hops[i.to_u64()].name.clone() } }
+    if g.hops_known { g.why = "access method not foreseen"; g.why_at = cx.toks[0].at; return "" }
+    at.push(g.hops.len().to_u32())
+    g.hop_at.insert(id, at)
+    g.hops.push(h.clone())
+    ""
+}
+
+/// Numbers the uses under node `id`. Each member has one number in a top-level class, but for the protected ones and those
+/// after `X.super`: they get another at each use.
+fn Gen.number(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32, mut nums: Map<u32, u32>, mut next: u32) {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_CLASS { g.hop_mark.insert(id, g.hop_order.len()) }
+    let first = n.k == langserve.J_METHOD || n.k == langserve.J_CLASS || n.k == langserve.J_BODY
+    if first { g.number_at(mut q, id, mut nums, mut next) }
+    let ks = kids(a, n)
+    let recv = n.f & langserve.JF_RECV != 0u8
+    if n.k == langserve.J_CALL && recv {
+        for i in 1..ks.len() { g.number(mut q, cx, a, ks[i], mut nums, mut next) }
+        g.number(mut q, cx, a, ks[0], mut nums, mut next)
+    } else if n.k == langserve.J_NEW && recv {
+        for i in 2..ks.len() { g.number(mut q, cx, a, ks[i], mut nums, mut next) }
+        g.number_at(mut q, id, mut nums, mut next)
+        let from = next
+        g.number(mut q, cx, a, ks[1], mut nums, mut next)
+        if from != next && n.f & langserve.JF_BODY != 0u8 { g.no(cx, n, "access method before an anonymous class") }
+        return
+    } else { for k in ks { g.number(mut q, cx, a, k, mut nums, mut next) } }
+    if !first { g.number_at(mut q, id, mut nums, mut next) }
+}
+
+fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32>, mut next: u32) {
+    for i in g.hop_at.lookup(id) ?? [] {
+        let h = g.hops[i.to_u64()].clone()
+        let fresh = h.is_sup || h.code != H_CTOR && !is_private(q, h.r)
+        let num = if fresh { next } else { nums.lookup(h.r.sym) ?? next }
+        g.hops[i.to_u64()].fresh = fresh
+        if num == next { next += 1u32; if !fresh { nums.insert(h.r.sym, num) } }
+        let code = h.code + if h.is_sup { 1u32 } else { 0u32 }
+        g.hops[i.to_u64()].name = if h.code == H_CTOR { "<init>" } else if code < 10u32 { "access$$${num}0$code" } else { "access$$$num$code" }
+        let seen = false
+        for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } }
+        if !seen { g.hop_order.push(i) }
+    }
+}
+
+fn Gen.number_all(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr) {
+    g.hop_order.clear()
+    for k in kids(a, a.c.tree.node(a.c.tree.root)) {
+        let nums: Map<u32, u32> = Map.new()
+        let next: u32 = 0u32
+        g.number(mut q, cx, a, k, mut nums, mut next)
+    }
+    for i in g.hop_at.keys() { for j in g.hop_at.lookup(i) ?? [] { if g.hops[j.to_u64()].name.is_empty() && g.why.is_empty() { g.why = "access method without a number" } } }
+    g.hops_known = true
+}
+
+/// The class whose only use is the type of the extra parameter; an anonymous class of that name serves as well.
+fn Gen.marker(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } {
+    let top = top_of(q, r)
+    let name = "${q.jattr_binary(top)}$$1"
+    for s in g.decl.keys() { if q.jattr_binary(langserve.Ref { file: g.file_id, sym: s }) == name { return name } }
+    if !g.marked.contains(top.sym) { g.marked.insert(top.sym, true) }
+    name
+}
+
+/// The descriptor that reaches constructor `r` of class `c` from here (`r` is `c` when none is written), `full` being its
+/// own. What the twin takes besides is pushed.
+fn Gen.ctor_hop(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, id: u32, c: langserve.Ref, r: langserve.Ref, full: str) -> str needs { langserve.Stop } {
+    if g.w.major_version() >= 55u16 || c.sym == g.c.r.sym && c.file == g.c.r.file || c.file != g.file_id { return full.clone() }
+    if !is_private(q, r) && q.w.x.sym(c).kind != langserve.K_ENUM { return full.clone() }
+    if g.spot_of(c) != 0u8 { if !g.opened.contains(r.sym) { g.opened.insert(r.sym, true) }; return full.clone() }
+    let _ = g.hop(cx, id, Hop { host: c.sym, r, code: H_CTOR })
+    g.m.emit(redeye.classfile.OP_ACONST_NULL)
+    twin(full, g.marker(mut q, c))
+}
+
+fn twin(full: str, marker: str) -> str { "${full[0..full.len() - 2]}L$marker;)V" }
+
+/// The constructor without arguments of class `c`, or `c` when none is written.
+fn Gen.plain_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, c: langserve.Ref) -> langserve.Ref needs { langserve.Stop } {
+    let any = false
+    for i in 0..q.w.x.files[c.file.to_u64()].file.syms.len() {
+        let y = q.w.x.files[c.file.to_u64()].file.syms[i]
+        if y.parent != c.sym || y.kind != langserve.K_CTOR { continue }
+        any = true
+        let r = langserve.Ref { file: c.file, sym: i.to_u32() }
+        if q.java_params_of(r).len() == 0 { return r }
+    }
+    if any { g.no(cx, n, "implicit call of a constructor with parameters") }
+    c
+}
+
+fn Gen.hop_desc(mut g: Gen, mut q: langserve.Q, h: Hop) -> str needs { langserve.Stop } {
+    let d = q.jattr_method_desc(h.r) ?? ""
+    let o = "("
+    if q.w.x.sym(h.r).flags & langserve.S_STATIC == 0u16 { o.push("L${q.jattr_binary(langserve.Ref { file: g.file_id, sym: h.host })};") }
+    if langserve.is_callable(q.w.x.sym(h.r).kind) { o.push(d[1..d.len()]); return o }
+    if h.code == H_WRITE { o.push(d) } else if h.code == H_JOIN { o.push("Ljava/lang/Object;") } else if h.code >= H_OP { o.push(desc(mut q, h.arg)) }
+    o.push(")$d")
+    o
+}
+
+/// Calls the method that does `h`; its operands are on the stack.
+fn Gen.hop_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32, h: Hop) needs { langserve.Stop } {
+    let d = g.hop_desc(mut q, h)
+    let host = langserve.Ref { file: g.file_id, sym: h.host }
+    let name = g.hop(cx, id, h)
+    if !g.why.is_empty() { return }
+    g.note_member(mut q, h.r)
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_FIELD { g.line(cx, n.t - 1u32) } else if n.k == langserve.J_NAME { g.line(cx, n.t) }
+    let own = q.jattr_binary(host)
+    if q.w.x.sym(host).kind == langserve.K_INTERFACE {
+        let (ok, nk, dk) = (g.w.cp.k_class(own), g.w.cp.sym(name), g.w.cp.sym(d))
+        let k = g.w.cp.k_interface_method(ok, nk, dk)
+        g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESTATIC, k)
+    } else { g.static_(own, name, d) }
+}
+
+/// The type in which a binary operator with code `code` computes.
+fn hop_type(code: u32) -> u32 {
+    let i = (code - if code >= H_LONG { H_LONG } else { H_OP }) / 2u32
+    if code >= H_SHIFT { return if i % 2u32 == 0u32 { langserve.JT_INT } else { langserve.JT_LONG } }
+    let k = i % 4u32
+    if k == 0u32 { langserve.JT_INT } else if k == 1u32 { langserve.JT_LONG } else if k == 2u32 { langserve.JT_FLOAT } else { langserve.JT_DOUBLE }
+}
+
+/// `n`, an update of field `r` of primitive type `t` or a string joined to one, as a hop; the right side is written.
+fn Gen.hop_update(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, h0: Hop, t: u32) -> Hop needs { langserve.Stop } {
+    let h = h0.clone()
+    if n.k != langserve.J_ASSIGN { h.code = H_STEP + if n.k == langserve.J_POST { 4u32 } else { 0u32 } + if n.x == 43u32 { 0u32 } else { 2u32 }; return h }
+    let rhs = a.c.tree.kid(n, 1)
+    let rt = g.type_of(mut q, cx, mut a, rhs)
+    if is_ref(t) {
+        h.code = H_JOIN
+        if n.x != 43u32 { g.no(cx, n, "compound assignment to an object"); return h }
+        if is_ref(rt) { g.expr(mut q, cx, mut a, rhs, rt); return h }
+        g.expr(mut q, cx, mut a, rhs, rt)
+        let p = desc(mut q, if rt == langserve.JT_BYTE || rt == langserve.JT_SHORT { langserve.JT_INT } else { rt })
+        g.static_("java/lang/String", "valueOf", "($p)Ljava/lang/String;")
+        return h
+    }
+    let shift = n.x == langserve.JO_SHL || n.x == langserve.JO_SHR || n.x == langserve.JO_USHR
+    rt = unboxed(mut q, rt)
+    if !is_ref(rt) && (rt == langserve.JT_BOOL) != (t == langserve.JT_BOOL) || is_ref(rt) { g.no(cx, n, "compound assignment to an object"); return h }
+    let by = promoted(rt, langserve.JT_INT)
+    let p = if t == langserve.JT_BOOL { langserve.JT_INT } else if shift { promoted(t, langserve.JT_INT) } else { promoted(t, rt) }
+    let base: u32 = if n.x == 43u32 { 0u32 } else if n.x == 45u32 { 8u32 } else if n.x == 42u32 { 16u32 } else if n.x == 47u32 { 24u32 } else if n.x == 37u32 { 32u32 }
+        else if n.x == langserve.JO_SHL { 48u32 } else if n.x == langserve.JO_SHR { 52u32 } else if n.x == langserve.JO_USHR { 56u32 } else if n.x == 38u32 { 60u32 } else if n.x == 124u32 { 64u32 } else if n.x == 94u32 { 68u32 } else { g.no(cx, n, "operator ${n.x}"); 0u32 }
+    h.code = H_OP + base + fam(p).to_u32() * 2u32
+    h.arg = if shift { langserve.JT_INT } else { p }
+    if shift && by == langserve.JT_LONG { h.code = H_LONG + (h.code - H_SHIFT); h.arg = by }
+    g.expr(mut q, cx, mut a, rhs, if t == langserve.JT_BOOL { t } else { h.arg })
+    h
+}
+
+/// Whether the uses at `i` and `j` of the order are of one member with one number.
+fn Gen.same_member(g: Gen, i: u64, j: u64) -> bool {
+    let (x, y) = (g.hops[g.hop_order[i].to_u64()].clone(), g.hops[g.hop_order[j].to_u64()].clone())
+    i == j || x.host == y.host && x.r.sym == y.r.sym && x.r.file == y.r.file && !x.fresh && !y.fresh
+}
+
+/// Writes the methods and constructors that others need of the class. javac generates the code for the last member first, but
+/// puts them after the other methods in the order in which they were needed, which is the order of the result.
+fn Gen.hop_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, line: u32, major: u16) -> Vec<redeye.classfile.Blob> needs { langserve.Stop } {
+    let out: Vec<redeye.classfile.Blob> = []
+    if !g.hops_known { return out }
+    let kept = redeye.classfile.Blob.new()
+    g.shelve(mut kept)
+    // The first use of each member.
+    let firsts: Vec<u64> = []
+    for i in 0..g.hop_order.len() {
+        out.push(redeye.classfile.Blob.new())
+        let seen = false
+        for j in firsts { if g.same_member(j, i) { seen = true } }
+        if !seen && g.hops[g.hop_order[i].to_u64()].host == g.c.r.sym { firsts.push(i) }
+    }
+    let f = firsts.len()
+    while f > 0 {
+        f -= 1
+        // Of one member, the highest code first.
+        let left: Vec<u64> = []
+        for i in firsts[f]..g.hop_order.len() { if g.same_member(firsts[f], i) { left.push(i) } }
+        while left.len() > 0 && g.why.is_empty() {
+            let top: u64 = 0
+            for i in 1..left.len() { if g.hops[g.hop_order[left[i]].to_u64()].code > g.hops[g.hop_order[left[top]].to_u64()].code { top = i } }
+            let i = left[top]
+            left[top] = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            let h = g.hops[g.hop_order[i].to_u64()].clone()
+            g.hop_method(mut q, cx, mut a, n, h, line, major)
+            g.shelve(mut out[i])
+        }
+    }
+    g.w.methods.append(kept)
+    out
+}
+
+fn Gen.hop_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, h: Hop, line: u32, major: u16) needs { langserve.Stop } {
+    let ctor = h.code == H_CTOR
+    let iface = g.c.kind == langserve.K_INTERFACE
+    let y = q.w.x.sym(h.r)
+    let is_static = y.flags & langserve.S_STATIC != 0u16 && !ctor
+    let calls = langserve.is_callable(y.kind)
+    let full = ""
+    if ctor {
+        let w = if y.kind == langserve.K_CTOR { q.jattr_method_desc(h.r) ?? "" } else { "()V" }
+        full = g.ctor_desc(mut q, cx, mut a, g.c.r, w)
+    }
+    let d = if ctor { twin(full, g.marker(mut q, g.c.r)) } else { g.hop_desc(mut q, h) }
+    let (nk, dk) = (g.w.cp.sym(h.name), g.w.cp.sym(d))
+    g.w.begin_method(if ctor { 0x1000u16 } else if iface { 0x1009u16 } else { 0x1008u16 }, nk, dk)
+    let tries: u8 = 0u8
+    loop {
+        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: !ctor, is_init: ctor, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
+        g.line(cx, line)
+        if ctor || calls {
+            let end = g.m.next_local() - if ctor { 1u32 } else { 0u32 }
+            let at: u32 = 0u32
+            while at < end { g.m.load(at); at += redeye.classfile.v_width(g.m.local_type(at)) }
+            let own = if ctor { g.cls } else { let s = if h.is_sup { h.sup } else { inst(g.c.r) }; g.owner(mut q, s, h.r) }
+            let k = if ctor { let i = g.w.cp.sym("<init>"); let e = g.w.cp.sym(full); g.w.cp.k_method(own, i, e) }
+                else if iface { let i = g.w.cp.sym(q.w.x.name(h.r)); let e = g.w.cp.sym(q.jattr_method_desc(h.r) ?? ""); g.w.cp.k_interface_method(own, i, e) }
+                else { g.member(mut q, h.r, own) }
+            g.m.invoke(mut g.w.cp, if is_static { redeye.classfile.OP_INVOKESTATIC } else if ctor || h.is_sup || y.flags & langserve.S_PRIVATE != 0u16 { redeye.classfile.OP_INVOKESPECIAL } else { redeye.classfile.OP_INVOKEVIRTUAL }, k)
+            if ctor { g.m.emit(redeye.classfile.OP_RETURN) } else { let t = erased(mut q, q.java_sig(h.r)); if t == langserve.JT_VOID { g.m.emit(redeye.classfile.OP_RETURN) } else { g.give(t) } }
+        } else { g.hop_field(mut q, cx, n, h, is_static) }
+        if !g.why.is_empty() || g.seal(cx, n, mut tries) { break }
+        if !g.why.is_empty() { return }
+    }
+    if calls {
+        let (ts, sure) = q.java_throws(h.r)
+        if !sure { g.no(cx, n, "throws clause"); return }
+        let fails: Vec<u32> = []
+        for t in ts { let e = erased(mut q, t); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
+        if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
+    }
+    g.w.end_method()
+}
+
+/// The body of a method that reads, writes or updates field `h.r`.
+fn Gen.hop_field(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, h: Hop, is_static: bool) needs { langserve.Stop } {
+    let t = erased(mut q, q.java_sig(h.r))
+    let under: u8 = if is_static { 0u8 } else { 1u8 }
+    let own = g.owner(mut q, if h.is_sup { h.sup } else { inst(g.c.r) }, h.r)
+    let f = g.member(mut q, h.r, own)
+    let get = if is_static { redeye.classfile.OP_GETSTATIC } else { redeye.classfile.OP_GETFIELD }
+    let put = if is_static { redeye.classfile.OP_PUTSTATIC } else { redeye.classfile.OP_PUTFIELD }
+    let string = "java/lang/String"
+    if h.code == H_JOIN && g.w.major_version() < 53u16 {
+        g.new_builder()
+        if !is_static { g.m.load(0u32); g.m.emit(redeye.classfile.OP_DUP_X1) }
+        g.m.field(mut g.w.cp, get, f)
+        g.append(if desc(mut q, t) == "L$string;" { "L$string;" } else { "Ljava/lang/Object;" })
+        g.m.load(under.to_u32())
+        g.append("Ljava/lang/Object;")
+        g.virtual_("java/lang/StringBuilder", "toString", "()L$string;")
+    } else {
+        if !is_static { g.m.load(0u32) }
+        if h.code != H_READ && h.code != H_WRITE && !is_static { g.m.emit(redeye.classfile.OP_DUP) }
+        if h.code != H_WRITE { g.m.field(mut g.w.cp, get, f) }
+        if h.code == H_READ { g.give(t); return }
+        if h.code >= H_STEP + 4u32 && h.code < H_OP { g.dup_under(t, under) }
+        if h.code == H_WRITE { g.m.load(under.to_u32()) }
+        else if h.code == H_JOIN {
+            if desc(mut q, t) != "L$string;" { g.static_(string, "valueOf", "(Ljava/lang/Object;)L$string;") }
+            g.m.load(under.to_u32())
+            g.static_(string, "valueOf", "(Ljava/lang/Object;)L$string;")
+            g.indy_concat("\u{1}\u{1}", "(L$string;L$string;)${desc(mut q, t)}", [])
+        } else {
+            let p = if h.code < H_OP { promoted(t, langserve.JT_INT) } else { hop_type(h.code) }
+            if t != langserve.JT_BOOL { g.prim(t, p) }
+            if h.code < H_OP {
+                let _ = g.push_as(1i64, p)
+                g.m.emit((if h.code % 4u32 == 0u32 { redeye.classfile.OP_IADD } else { redeye.classfile.OP_ISUB }) + fam(p))
+            } else { 
+                g.m.load(under.to_u32())
+                if h.code >= H_LONG { g.m.emit(redeye.classfile.OP_L2I) }
+                let c = if h.code >= H_LONG { h.code - H_LONG + H_SHIFT } else { h.code }
+                g.m.emit(redeye.classfile.OP_IADD + ((c - H_OP) / 2u32).to_u8())
+            }
+            if t == langserve.JT_BOOL { g.m.emit(redeye.classfile.OP_I2B) } else { g.prim(p, t) }
+        }
+    }
+    if !(h.code >= H_STEP + 4u32 && h.code < H_OP) { g.dup_under(t, under) }
+    g.m.field(mut g.w.cp, put, f)
+    g.give(t)
+}
