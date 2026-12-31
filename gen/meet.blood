@@ -1,0 +1,76 @@
+/// The types of values that meet on the stack, as javac 25 has them: not that of the whole expression, but the least upper bound
+/// of what the parts left there.
+namespace redeye.gen
+
+/// The value on top meets those that `chain` brings, of type `had` so far (0: none). Gives all of them one type and returns it.
+fn Gen.meet_tops(mut g: Gen, mut q: langserve.Q, had: u32, chain: u32) -> u32 needs { langserve.Stop } {
+    let v = g.m.top()
+    if had == 0u32 || had == v { return v }
+    let to = g.join(mut q, had, v)
+    if to == redeye.classfile.V_TOP { if g.why.is_empty() { g.why = "type of values that meet" }; return v }
+    g.m.force_stack_top(to)
+    g.m.retop(chain, to)
+    to
+}
+
+/// The least upper bound of two types on the stack; `V_TOP` when it is not certain.
+fn Gen.join(mut g: Gen, mut q: langserve.Q, a: u32, b: u32) -> u32 needs { langserve.Stop } {
+    if a == b || b == redeye.classfile.V_NULL { return a }
+    if a == redeye.classfile.V_NULL { return b }
+    let s = g.join_names(mut q, g.v_name(a), g.v_name(b)) ?? return redeye.classfile.V_TOP
+    g.w.cp.v_class(std.bytes.of_str(s))
+}
+
+/// The name in the class constant of verification type `v`.
+fn Gen.v_name(g: Gen, v: u32) -> str { std.text.from_utf8_lossy(g.w.cp.text_of(g.w.cp.name_of(v >> 4u32))) }
+
+/// `join` of classes by binary names and arrays by descriptors.
+fn Gen.join_names(mut g: Gen, mut q: langserve.Q, a: str, b: str) -> Option<str> needs { langserve.Stop } {
+    if a == b { return .Some(a.clone()) }
+    let object = "java/lang/Object"
+    if a == object || b == object { return .Some(object) }
+    let (x, y) = (a.starts_with("["), b.starts_with("["))
+    if x && y {
+        let (c, d) = (a[1..a.len()].clone(), b[1..b.len()].clone())
+        // Arrays of numbers have in common with others that they are arrays.
+        if c.len() == 1 || d.len() == 1 { return .Some("java/io/Serializable") }
+        let e = g.join_names(mut q, element(c), element(d))?
+        return .Some(if e.starts_with("[") { "[$e" } else { "[L$e;" })
+    }
+    if x || y {
+        let o = if x { b } else { a }
+        if o == "java/lang/Cloneable" || o == "java/io/Serializable" { return .Some(o.clone()) }
+        let s = g.raw(mut q, "java/io/Serializable")?
+        let t = g.raw(mut q, o)?
+        // Of those that arrays have, `Cloneable` could be the other one.
+        let c = g.raw(mut q, "java/lang/Cloneable")?
+        if q.java_goes(s, t) == langserve.FITS && q.java_goes(c, t) == langserve.MISFIT { return .Some("java/io/Serializable") }
+        return .None
+    }
+    let (t, u) = (g.raw(mut q, a)?, g.raw(mut q, b)?)
+    let (up, down) = (q.java_goes(t, u), q.java_goes(u, t))
+    if up == langserve.UNSURE || down == langserve.UNSURE { return .None }
+    if up == langserve.FITS { return .Some(a.clone()) }
+    if down == langserve.FITS { return .Some(b.clone()) }
+    let l = q.java_lub_obj(t, u)
+    if !l.known() { return .None }
+    let e = q.java_erased(l)
+    if e.k != langserve.TY_INST { return .None }
+    let s = q.jattr_binary(e.r)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn element(d: str) -> str { if d.starts_with("L") { d[1..d.len() - 1].clone() } else { d.clone() } }
+
+/// The class with binary name `name`, without type arguments.
+fn Gen.raw(mut g: Gen, mut q: langserve.Q, name: str) -> Option<langserve.Ty> needs { langserve.Stop } {
+    if name.contains("$$") {
+        let r = g.nested_ref(mut q, name)
+        // Local classes are in the file itself.
+        if r.sym == langserve.NONE { return .None }
+        return .Some(langserve.Ty { k: langserve.TY_INST, r })
+    }
+    let r = q.java_class(name.replace("/", "."), g.file_id)
+    if r.sym == langserve.NONE || q.jattr_binary(r) != name { return .None }
+    .Some(langserve.Ty { k: langserve.TY_INST, r })
+}
