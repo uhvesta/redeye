@@ -85,7 +85,25 @@ Other releases and worker mode were not run on this build.
 4. Start-up, reading of class files and lexing (`wip/perf-start`, `wip/perf-front`, langserve `work/pf-*`).
 5. Porting Error Prone checks. Feeding Error Prone from redeye would save at most about 29% of its CPU, so porting is the better way.
 
-### F. Tidying
+### F. Not looked at yet
+
+These have no branch and mostly no test, so their size is unknown.
+
+1. Other platforms. Everything was measured on macOS on Apple Silicon. Linux comes first, for Bazel and CI; then Windows.
+2. The compiler API: tools that call javac inside a JVM (`javax.tools`, `JavacTask`, `-Xplugin`) and not as a command.
+   Decide which of them redeye serves, and how.
+3. Real annotation processing. The 185 repositories were compared with it turned off, so they say nothing about Dagger,
+   AutoValue and the like. Compare them again with the processors of their own builds.
+4. Exact diagnostics: wording, order, the limits `-Xmaxerrs` and `-Xmaxwarns`, exit codes, and which stream they go to.
+5. Extremes: very deep nesting, methods and constant pools over the limits of the class file, unusual encodings, and
+   memory on very large targets.
+6. Shipping: release binaries, CI that runs the checks of section 4, and a switch that sends everything to javac when
+   redeye gets something wrong.
+7. The comparison setup. The scripts are in `wip/harness`, but the checkouts and the reference output of javac were in
+   temporary folders. Make them again with a script that anyone can run, with the revision of each repository fixed.
+8. The `wip/*` branches need a review before use: what is in them is known only from their names and commit messages.
+
+### G. Tidying
 
 Run `wip/gen-tests` (63 tests, never run), remove the old `emit`, and choose a licence. Nothing here may be taken from the
 source of javac, which is GPL: only from the specifications, `javap`, class files and experiments.
@@ -112,7 +130,16 @@ Rules:
 - When uncertain, the generator refuses the file. A refusal costs time; wrong code is a bug that stops a release.
 - Compare with the javac of the JDK that is being replaced, not always with 24.
 
-Done means: all of these pass for releases 8 to 25 on `main`, and only annotation processors and plugins start a JVM.
+Done means:
+
+- all of these pass for releases 8 to 25 on `main`, on Linux and macOS;
+- only annotation processors and plugins start a JVM;
+- new repositories and random programs, not seen before, turn up no wrong code for a long stretch. The list in section 3 holds only what is
+  known; most bugs so far were found by running new code, so expect more;
+- the speed target is met. **Proposed, to be decided:** a third of the CPU of a warm javac on Dialogflow. Today it is only
+  a little less than warm. Without a number, "maximal performance" can never be finished.
+
+It is useful before that: files it is not certain of go to javac, so it can be tried once 3A is done.
 
 ## 5. The work loop
 
