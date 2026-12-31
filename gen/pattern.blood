@@ -41,31 +41,36 @@ fn loop_parts(ks: Vec<u32>, k: u8) -> Option<(u32, u32)> {
     if k == langserve.J_WHILE { .Some((ks[0], ks[1])) } else if k == langserve.J_DO { .Some((ks[1], ks[0])) } else if k == langserve.J_FOR { .Some((ks[1], ks[3])) } else { .None }
 }
 
-/// Whether a statement can complete normally (JLS 14.22).
-fn ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u8 needs { langserve.Stop } {
+/// Whether a statement with these labels can complete normally (JLS 14.22).
+fn ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, labels: Vec<u32>) -> u8 needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     let ks = kids(a, n)
     if n.k == langserve.J_RETURN || n.k == langserve.J_THROW || n.k == langserve.J_BREAK || n.k == langserve.J_CONTINUE || n.k == langserve.J_YIELD { return ENDS_NO }
-    if n.k == langserve.J_BLOCK { for k in ks { let e = ends(mut q, cx, mut a, k); if e != ENDS_YES { return e } }; return ENDS_YES }
+    if n.k == langserve.J_BLOCK { for k in ks { let e = ends(mut q, cx, mut a, k, []); if e != ENDS_YES { return e } }; return ENDS_YES }
     if n.k == langserve.J_IF {
         if ks.len() < 3 { return ENDS_YES }
-        let (x, y) = (ends(mut q, cx, mut a, ks[1]), ends(mut q, cx, mut a, ks[2]))
+        let (x, y) = (ends(mut q, cx, mut a, ks[1], []), ends(mut q, cx, mut a, ks[2], []))
         return if x == ENDS_YES || y == ENDS_YES { ENDS_YES } else if x == ENDS_NO && y == ENDS_NO { ENDS_NO } else { ENDS_WHO }
     }
     if loop_parts(ks, n.k) is .Some((c, body)) {
-        let left = if !breaks(a, body) { ENDS_NO } else if has_labeled(a, body) { ENDS_WHO } else { ENDS_YES }
+        let left = if leaves(cx, a, body, labels, true) { ENDS_YES } else { ENDS_NO }
         let on = a.c.tree.node(c).k == langserve.J_EMPTY
         if !on { let v = q.jattr_const(cx, mut a, c); if v is .Unknown { return ENDS_WHO }; if v is .Bool(true) { on = true } }
-        return if on || left == ENDS_YES { left } else if n.k != langserve.J_DO { ENDS_YES } else { let e = ends(mut q, cx, mut a, body); if e == ENDS_NO && (left != ENDS_NO || has_continue(a, body)) { ENDS_WHO } else { e } }
+        return if on || left == ENDS_YES { left } else if n.k != langserve.J_DO { ENDS_YES } else { let e = ends(mut q, cx, mut a, body, []); if e == ENDS_NO && has_continue(a, body) { ENDS_WHO } else { e } }
     }
-    if n.k == langserve.J_SYNC { return ends(mut q, cx, mut a, ks[1]) }
+    if n.k == langserve.J_LABEL {
+        let own = with_label(cx, labels, n)
+        let to = ks[ks.len() - 1]
+        return if leaves(cx, a, to, own, false) { ENDS_YES } else { ends(mut q, cx, mut a, to, own) }
+    }
+    if n.k == langserve.J_SYNC { return ends(mut q, cx, mut a, ks[1], []) }
     if n.k == langserve.J_TRY {
         let to = ks.len()
-        if n.f & langserve.JF_BODY != 0u8 { to -= 1; let e = ends(mut q, cx, mut a, ks[to]); if e != ENDS_YES { return e } }
+        if n.f & langserve.JF_BODY != 0u8 { to -= 1; let e = ends(mut q, cx, mut a, ks[to], []); if e != ENDS_YES { return e } }
         let all = ENDS_NO
         for i in (n.x >> 16u32).to_u64()..to {
             let k = a.c.tree.node(ks[i])
-            let e = ends(mut q, cx, mut a, if k.k == langserve.J_CATCH { a.c.tree.kid(k, k.n.to_u64() - 1) } else { ks[i] })
+            let e = ends(mut q, cx, mut a, if k.k == langserve.J_CATCH { a.c.tree.kid(k, k.n.to_u64() - 1) } else { ks[i] }, [])
             if e == ENDS_YES || all == ENDS_NO { all = e }
         }
         return all
@@ -83,7 +88,7 @@ fn has_continue(a: langserve.JAttr, id: u32) -> bool {
 
 /// The pattern variables that are in scope after `id` (JLS 6.3.2), and after the statements in it that no block holds: javac
 /// declares those before the outermost one too. False when that is not certain.
-fn stay(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) -> bool needs { langserve.Stop } {
+fn stay(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, labels: Vec<u32>, mut out: Vec<u32>) -> bool needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     let ks = kids(a, n)
     if n.k == langserve.J_IF {
@@ -92,36 +97,30 @@ fn stay(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, m
         let no = vs.len()
         if ks.len() > 2 { known_when(a, ks[0], true, mut vs) }
         if vs.len() > 0 {
-            let (x, y) = (ends(mut q, cx, mut a, ks[1]), if ks.len() > 2 { ends(mut q, cx, mut a, ks[2]) } else { ENDS_YES })
+            let (x, y) = (ends(mut q, cx, mut a, ks[1], []), if ks.len() > 2 { ends(mut q, cx, mut a, ks[2], []) } else { ENDS_YES })
             if x == ENDS_WHO && y != ENDS_NO || y == ENDS_WHO && x != ENDS_NO { return false }
             for i in 0..vs.len() { if if i < no { x == ENDS_NO && y == ENDS_YES } else { y == ENDS_NO && x == ENDS_YES } { out.push(vs[i]) } }
         }
-        for i in 1..ks.len() { if !stay(mut q, cx, mut a, ks[i], mut out) { return false } }
+        for i in 1..ks.len() { if !stay(mut q, cx, mut a, ks[i], [], mut out) { return false } }
     } else if loop_parts(ks, n.k) is .Some((c, body)) {
-        if !breaks(a, body) { known_when(a, c, false, mut out) }
-        return stay(mut q, cx, mut a, body, mut out)
-    } else if n.k == langserve.J_FOREACH || n.k == langserve.J_LABEL { return stay(mut q, cx, mut a, ks[ks.len() - 1], mut out) }
-    else if n.k == langserve.J_SWITCH { for i in 1..ks.len() { for k in kids(a, a.c.tree.node(ks[i])) { if !stay(mut q, cx, mut a, k, mut out) { return false } } } }
+        if !leaves(cx, a, body, labels, true) { known_when(a, c, false, mut out) }
+        return stay(mut q, cx, mut a, body, [], mut out)
+    } else if n.k == langserve.J_FOREACH || n.k == langserve.J_LABEL { return stay(mut q, cx, mut a, ks[ks.len() - 1], if n.k == langserve.J_LABEL { with_label(cx, labels, n) } else { [] }, mut out) }
+    else if n.k == langserve.J_SWITCH { for i in 1..ks.len() { for k in kids(a, a.c.tree.node(ks[i])) { if !stay(mut q, cx, mut a, k, [], mut out) { return false } } } }
     true
 }
 
-/// Whether a `break` below `id` leaves the loop it is the body of; one with a label counts.
-fn breaks(a: langserve.JAttr, id: u32) -> bool {
+/// Whether a `break` below `id` leaves the statement with one of these labels, or with `bare` the loop without one.
+fn leaves(cx: langserve.Cx, a: langserve.JAttr, id: u32, labels: Vec<u32>, bare: bool) -> bool {
     let n = a.c.tree.node(id)
-    if n.k == langserve.J_BREAK { return true }
+    if n.k == langserve.J_BREAK { return if n.x == langserve.NONE { bare } else { labels.contains(cx.toks[n.x.to_u64()].h) } }
     if n.k == langserve.J_LAMBDA || n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
     let own = n.k == langserve.J_WHILE || n.k == langserve.J_DO || n.k == langserve.J_FOR || n.k == langserve.J_FOREACH || n.k == langserve.J_SWITCH
-    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); if if own { has_labeled(a, k) } else { breaks(a, k) } { return true } }
+    for i in 0..n.n.to_u64() { if leaves(cx, a, a.c.tree.kid(n, i), labels, bare && !own) { return true } }
     false
 }
 
-fn has_labeled(a: langserve.JAttr, id: u32) -> bool {
-    let n = a.c.tree.node(id)
-    if n.k == langserve.J_BREAK { return n.x != langserve.NONE }
-    if n.k == langserve.J_LAMBDA || n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
-    for i in 0..n.n.to_u64() { if has_labeled(a, a.c.tree.kid(n, i)) { return true } }
-    false
-}
+fn with_label(cx: langserve.Cx, labels: Vec<u32>, n: langserve.JNode) -> Vec<u32> { let all = labels.clone(); all.push(cx.toks[n.a.to_u64()].h); all }
 
 /// Reserves the slot of a pattern: of its variable, or of the record it takes apart.
 fn Gen.bind(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, p: u32) needs { langserve.Stop } {
@@ -138,7 +137,7 @@ fn Gen.bind(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let l = if t == langserve.NONE { langserve.NONE } else { local_at(cx, t) }
     if l == langserve.NONE { g.no(cx, n, "pattern without a variable"); return }
     let e = g.local_type(mut q, cx, mut a, l)
-    if g.why.is_empty() { let _ = g.declare(mut q, cx, mut a, t, e) }
+    if g.why.is_empty() { let s = g.declare(mut q, cx, mut a, t, e); g.mark_local(mut q, cx, mut a, n, n.a, t, s, TA_LOCAL) }
 }
 
 /// Whether `id` is an outermost condition with pattern variables.
@@ -176,7 +175,10 @@ fn Gen.hoisted_stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     binds(a, id, mut vs)
     if vs.len() == 0 { return false }
     let seen: Vec<u32> = []
-    if !stay(mut q, cx, mut a, id, mut seen) { g.no(cx, n, "scope of a pattern variable"); return true }
+    let labels: Vec<u32> = []
+    let at = g.up[id.to_u64()]
+    while a.c.tree.node(at).k == langserve.J_LABEL { labels = with_label(cx, labels, a.c.tree.node(at)); at = g.up[at.to_u64()] }
+    if !stay(mut q, cx, mut a, id, labels, mut seen) { g.no(cx, n, "scope of a pattern variable"); return true }
     let had = g.placed.len()
     for v in seen {
         if g.placed.contains(v) { continue }
@@ -191,11 +193,14 @@ fn Gen.hoisted_stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
         return true
     }
     let first = g.m.next_local()
-    for v in vs { if !g.placed.contains(v) { g.bind(mut q, cx, mut a, v) } }
+    let own = false
+    for v in vs { if !g.placed.contains(v) { g.bind(mut q, cx, mut a, v); own = true } }
     g.hoisted = true
     g.stmt(mut q, cx, mut a, id)
     g.hoisted = false
     g.placed.truncate(had)
+    // The block javac makes for the variables ends the line too.
+    if own { g.m.drop_idle_line() }
     g.m.end_scopes(first)
     true
 }

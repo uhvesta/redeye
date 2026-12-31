@@ -127,11 +127,12 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         } else if !g.push(c, want) { g.no(cx, n, "constant of another type") }
         return
     }
-    if n.k == langserve.J_COND && !is_ref(want) && want != langserve.JT_VOID {
+    if (n.k == langserve.J_COND || n.k == langserve.J_SWITCH) && !is_ref(want) && want != langserve.JT_VOID {
         let own = g.type_of(mut q, cx, mut a, id)
         if !is_ref(own) && own != want { g.arm = want }
     }
     g.loose = true
+    g.goal = if a.c.tree.node(bare(a, id)).k == langserve.J_CAST { want } else { langserve.JT_UNK }
     let t = g.value(mut q, cx, mut a, id)
     g.loose = false
     if a.c.tree.node(bare(a, id)).k == langserve.J_ASSIGN && is_ref(t) && !is_ref(want) && want != langserve.JT_VOID {
@@ -214,7 +215,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let and = n.x == langserve.pk("&&")
             if and || n.x == langserve.pk("||") {
                 if settled(mut q, cx, mut a, ks[0]) is .Some(v) {
-                    if g.m.is_alive() { g.own_home(mut q, cx, mut a, ks[0]) }
+                    if g.m.is_alive() { if v == and { g.own_home(mut q, cx, mut a, ks[0]) } else { g.constant_home(mut q, cx, mut a, ks[0]) } }
                     if v == and { g.expr(mut q, cx, mut a, ks[1], langserve.JT_BOOL) } else { g.m.push_int(mut g.w.cp, if v { 1i32 } else { 0i32 }) }
                     return t
                 }
@@ -235,11 +236,13 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         langserve.J_COND => {
             let t = g.type_of(mut q, cx, mut a, id)
             if g.arm != langserve.JT_UNK { t = g.arm; g.arm = langserve.JT_UNK }
+            let of = if t == langserve.JT_NULL { g.null_as } else { t }
+            g.null_as = langserve.JT_NULL
             let fixed = chosen(mut q, cx, mut a, ks[0]) is .Some(_)
             if !fixed { let at = g.whole_spot(mut q, cx, mut a, ks[0], langserve.JT_BOOL); g.line(cx, at) }
             let r = g.choice(mut q, cx, mut a, ks[0])
             let no = g.jump_false(r)
-            let v = if is_ref(t) { g.vtype(mut q, t) } else { 0u32 }
+            let v = if is_ref(of) && of != langserve.JT_NULL { g.vtype(mut q, of) } else { 0u32 }
             let out: u32 = 0u32
             let meets = g.opts.javac >= 25u16
             let first: u32 = 0u32
@@ -260,7 +263,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             t
         }
         langserve.J_CAST => {
-            if n.x != 1u32 { g.no(cx, n, "cast to several types"); return langserve.JT_VOID }
+            if n.x != 1u32 { return g.cast_all(mut q, cx, mut a, n, ks) }
             let t = g.type_of(mut q, cx, mut a, id)
             if a.c.tree.node(bare(a, ks[1])).k == langserve.J_CALL { g.poly = t }
             // An object is cast from what is there to `t` at once.
@@ -270,13 +273,15 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             g.poly = langserve.JT_UNK
             // An object that a call gives is cast once.
             if is_ref(t) && a.c.tree.node(ks[1]).k == langserve.J_CALL { for i in 0..g.tas.len() { g.tas[i].end = langserve.NONE } }
-            if has_anno(cx, a.c.tree.node(ks[0]).a.to_u64(), a.c.tree.node(ks[0]).b.to_u64()) { let k = a.c.tree.node(bare(a, ks[1])).k; if !is_ref(t) || !is_ref(f) || k == langserve.J_COND || k == langserve.J_SWITCH { g.no(cx, n, "type annotation in code") }; g.mark_code(mut q, cx, mut a, n, ks[0], a.c.tree.node(ks[0]).a, TA_CAST, langserve.Ty {}, 0) }
+            if has_anno(cx, a.c.tree.node(ks[0]).a.to_u64(), a.c.tree.node(ks[0]).b.to_u64()) { let k = a.c.tree.node(bare(a, ks[1])).k; if k == langserve.J_COND || k == langserve.J_SWITCH || is_ref(f) && !is_ref(t) && unboxed(mut q, f) == f { g.no(cx, n, "type annotation in code") }; if is_ref(t) && is_ref(f) { g.mark_code(mut q, cx, mut a, n, ks[0], a.c.tree.node(ks[0]).a, TA_CAST, langserve.Ty {}, 0) } }
             // javac casts `null` and one array type to another also where nothing can fail.
             let arrays = is_ref(t) && is_ref(f) && f != t && q.jt.nodes[t.to_u64()].k == langserve.JK_ARRAY && q.jt.nodes[f.to_u64()].k == langserve.JK_ARRAY
             if arrays || f == langserve.JT_NULL && is_ref(t) && t != q.java_lang_j("Object") { g.cast_to(mut q, t); return t }
             if is_ref(f) && !is_ref(t) && unboxed(mut q, f) == f { f = boxed(mut q, t); g.cast_to(mut q, f) }
             if is_ref(f) != is_ref(t) { let at = g.head_spot(mut q, cx, mut a, ks[1], t); g.line(cx, at) }
             g.coerce(mut q, cx, n, f, t)
+            // Without a `checkcast` they are on what comes next.
+            if !is_ref(t) || !is_ref(f) { g.mark_code(mut q, cx, mut a, n, ks[0], a.c.tree.node(ks[0]).a, TA_CAST, langserve.Ty {}, 0) }
             t
         }
         langserve.J_INSTOF => {
@@ -302,18 +307,33 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             } else { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.ldc(mut g.w.cp, k) }
             q.java_lang_j("Class")
         }
-        langserve.J_SWITCH => { let t = g.type_of(mut q, cx, mut a, id); let _ = g.switch_on(mut q, cx, mut a, id, X_YIELD, t); t }
+        langserve.J_SWITCH => { let t = if g.arm != langserve.JT_UNK { g.arm } else { g.type_of(mut q, cx, mut a, id) }; g.arm = langserve.JT_UNK; let _ = g.switch_on(mut q, cx, mut a, id, X_YIELD, t); t }
         langserve.J_LAMBDA => g.lambda(mut q, cx, mut a, id)
         langserve.J_MREF => g.mref(mut q, cx, mut a, id)
         _ => { g.no(cx, n, "expression kind ${n.k}"); langserve.JT_VOID }
     }
 }
 
+/// Whether `id` is a string literal.
+fn is_text(a: langserve.JAttr, id: u32) -> bool { let n = a.c.tree.node(id); n.k == langserve.J_LIT && a.d.src[a.d.toks[n.a.to_u64()].at.to_u64()] == 34u8 }
+
 /// The token whose line an expression is on.
 fn spot(a: langserve.JAttr, id: u32) -> u32 {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_COND { return spot(a, a.c.tree.kid(n, 0)) }
     if n.k == langserve.J_CALL { return n.x }
+    // javac joins string literals in a row when it reads them: the `+` before the first is left, or the literal alone.
+    if n.k == langserve.J_BIN && a.d.toks[n.t.to_u64()].h == 43u32 {
+        let on = n
+        while is_text(a, a.c.tree.kid(on, 1)) {
+            let left = a.c.tree.kid(on, 0)
+            if is_text(a, left) { return a.c.tree.node(left).a }
+            let l = a.c.tree.node(left)
+            if l.k != langserve.J_BIN || a.d.toks[l.t.to_u64()].h != 43u32 || !is_text(a, a.c.tree.kid(l, 1)) { break }
+            on = l
+        }
+        return on.t
+    }
     // The bracket.
     if n.k == langserve.J_INDEX { return a.c.tree.node(a.c.tree.kid(n, 0)).b }
     if n.t != langserve.NONE && (n.k == langserve.J_BIN || n.k == langserve.J_FIELD || n.k == langserve.J_ASSIGN ||  n.k == langserve.J_INSTOF || n.k == langserve.J_POST || n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF) { return n.t }
@@ -352,6 +372,8 @@ fn Gen.head_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 
 /// The token whose line the operand `id` of `? :` or a loop is on: when it is unboxed or boxed, where it starts.
 fn Gen.whole_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, want: u32) -> u32 needs { langserve.Stop } {
+    let k = a.c.tree.node(bare(a, id))
+    if k.k == langserve.J_COND { if chosen(mut q, cx, mut a, a.c.tree.kid(k, 0)) is .Some(v) { return g.whole_spot(mut q, cx, mut a, a.c.tree.kid(k, if v { 1 } else { 2 }), want) } }
     let ty = q.jattr_ty(cx, mut a, id)
     let t = if ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, ty) }
     if t == langserve.JT_UNK || is_ref(t) == is_ref(want) { spot(a, id) } else { g.head_spot(mut q, cx, mut a, id, want) }
@@ -421,6 +443,7 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if and || n.x == langserve.pk("||") {
             if settled(mut q, cx, mut a, ks[0]) is .Some(v) {
                 if v == and { return g.cond(mut q, cx, mut a, ks[1]) }
+                if g.m.is_alive() { g.constant_home(mut q, cx, mut a, ks[0]) }
                 return Cond { op: if v { redeye.classfile.OP_GOTO } else { redeye.classfile.DONT_GOTO }, t: 0u32, f: 0u32 }
             }
         }
@@ -566,14 +589,35 @@ fn Gen.interface_method(mut g: Gen, mut q: langserve.Q, id: u32, r: langserve.Re
     if home_of(q, r) == q.java_lang("Object").r { g.w.cp.k_interface_object_method(o, name, d, id) } else { g.w.cp.k_interface_method(o, name, d) }
 }
 
-/// The value of a constant reached through an expression, which is evaluated: an object must be there.
+/// Notes the instances that what is left of the dot in `n` would go through, though it is not evaluated: javac keeps their
+/// fields, which since release 18 it leaves out when nothing uses them.
+fn Gen.passed_over(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    if g.w.major_version() < 62u16 || !g.inner(q, g.c.r) { return }
+    let k = a.c.tree.kid(n, 0)
+    let rn = a.c.tree.node(k)
+    let to = g.c.r
+    if super_of(mut q, cx, mut a, n) is .Some(x) { to = x }
+    else if rn.k == langserve.J_THIS { if rn.n > 0u32 { to = q.jattr_ty(cx, mut a, k).r } }
+    else if rn.k == langserve.J_TYPE || q.jattr_name(cx, mut a, k).k == langserve.JN_TYPE { return }
+    else { g.no(cx, n, "constant of an object that is not evaluated"); return }
+    let (at, first) = (g.c.r, true)
+    while !same(at, to) && g.inner(q, at) {
+        if !first || !(g.in_ctor && !g.in_init) && g.slots.lookup(OUTER) is .None { g.outer_used.insert(at.sym, true) }
+        first = false
+        at = g.kept(q, at)
+    }
+}
+
+/// The value of a constant reached through an expression, which is evaluated if the field is in reach: an object must be there.
 fn Gen.known_field(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> langserve.JConst needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k != langserve.J_FIELD { return .None }
     let r = q.jattr_name(cx, mut a, id)
     if r.k != langserve.JN_FIELD { return .None }
     let v = q.jattr_field_const(r.r)
+    // Of one out of reach javac leaves only the value.
     if v is .None { return v }
+    if g.far(mut q, cx, mut a, id) { g.passed_over(mut q, cx, mut a, n); return v }
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     g.receiver(mut q, cx, mut a, n, r.site, is_static)
     if !is_static { g.non_null_call() }
@@ -602,12 +646,6 @@ fn Gen.load(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     let loose = g.loose
     g.loose = false
-    if !is_static && n.k == langserve.J_FIELD && !(q.jattr_field_const(r.r) is .None) && g.host(mut q, cx, a, n, r.r, r.site, .None) is .Some(_) {
-        // Of a constant field out of reach javac leaves only the value.
-        let t = g.type_of(mut q, cx, mut a, id)
-        if !g.push(q.jattr_field_const(r.r), t) { g.no(cx, n, "constant of another type") }
-        return t
-    }
     let known = g.known_field(mut q, cx, mut a, id)
     if !(known is .None) {
         let t = g.type_of(mut q, cx, mut a, id)
@@ -692,6 +730,28 @@ fn bare(a: langserve.JAttr, id: u32) -> u32 {
     at
 }
 
+/// A cast to several types: to all but the one that is wanted, or else the first, then to that.
+fn Gen.cast_all(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>) -> u32 needs { langserve.Stop } {
+    let goal = g.goal
+    g.goal = langserve.JT_UNK
+    let ts: Vec<u32> = []
+    for i in 0..ks.len() - 1 { ts.push(g.type_of(mut q, cx, mut a, ks[i])) }
+    if !g.why.is_empty() { return langserve.JT_VOID }
+    let last = ts[0]
+    if ts.contains(goal) { last = goal } else if goal != langserve.JT_UNK && !(is_ref(goal) && q.java_goes_j(goal, last) == 1u8) { g.no(cx, n, "cast to several types"); return langserve.JT_VOID }
+    let own = g.value(mut q, cx, mut a, ks[ks.len() - 1])
+    if !is_ref(own) || own == langserve.JT_NULL { g.no(cx, n, "cast to several types"); return langserve.JT_VOID }
+    for t in ts { if t != last && q.java_goes_j(t, own) != 1u8 { g.cast_to(mut q, t); own = t } }
+    let more = q.java_goes_j(last, own) != 1u8
+    for i in 0..ts.len() {
+        let y = a.c.tree.node(ks[i])
+        if !more && has_anno(cx, y.a.to_u64(), y.b.to_u64()) { g.no(cx, n, "type annotation in code") }
+        g.mark_code(mut q, cx, mut a, n, ks[i], y.a, TA_CAST, langserve.Ty {}, i)
+    }
+    if more { g.cast_to(mut q, last) }
+    last
+}
+
 fn Gen.cast_to(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } { let k = g.w.cp.k_class(g.cname(mut q, t)); g.cast_k(k) }
 
 fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
@@ -706,7 +766,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
         g.m.load(0u32)
         if g.c.kind == langserve.K_ENUM { g.m.load(1u32); g.m.load(2u32) }
-        else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID } }
+        else if g.inner(q, c.site.r) { let ht = q.jt.inst(g.kept(q, c.site.r), 0, 0); if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID } }
         g.args(mut q, cx, mut a, n, ks.view_of(), c)
         g.push_caps(mut q, cx, mut a, n, c.site.r)
         g.line(cx, n.t)
@@ -860,7 +920,7 @@ fn Gen.new_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         from = 2
         let _ = g.value(mut q, cx, mut a, ks[1])
         g.check_null(mut q, cx, mut a, ks[1])
-    } else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_of(mut q, cx, n, c.site.r, ht) { return langserve.JT_VOID } }
+    } else if g.inner(q, c.site.r) { let ht = q.jt.inst(g.kept(q, c.site.r), 0, 0); if !g.outer_of(mut q, cx, n, c.site.r, ht) { return langserve.JT_VOID } }
     g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len()], c)
     g.push_caps(mut q, cx, mut a, n, c.site.r)
     g.construct(mut q, cx, mut a, id, c)
@@ -877,8 +937,10 @@ fn Gen.needs_check(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 
 /// Throws when the value of `id` on the stack is null, unless it cannot be.
 fn Gen.check_null(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
-    if g.needs_check(mut q, cx, mut a, id) { g.m.emit(redeye.classfile.OP_DUP); g.line(cx, spot(a, id)); g.non_null_call() }
+    if g.needs_check(mut q, cx, mut a, id) { g.not_null_at(cx, spot(a, id)) }
 }
+
+fn Gen.not_null_at(mut g: Gen, cx: langserve.Cx, at: u32) { g.m.emit(redeye.classfile.OP_DUP); g.line(cx, at); g.non_null_call() }
 
 /// `new T(..) { .. }`.
 fn Gen.new_anon(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
@@ -892,13 +954,13 @@ fn Gen.new_anon(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.m.new_object(mut g.w.cp, k)
     g.m.emit(redeye.classfile.OP_DUP)
     let d = "("
-    if g.inner(q, r) { let ht = q.jt.inst(holder(q, r), 0, 0); d.push(desc(mut q, ht)); if !g.outer_this(mut q, cx, n, ht) { return langserve.JT_VOID } }
+    if g.inner(q, r) { let ht = q.jt.inst(g.kept(q, r), 0, 0); d.push(desc(mut q, ht)); if !g.climb(mut q, cx, n, ht, false, true) { return langserve.JT_VOID } }
     let from: u64 = 1
     let c = q.jattr_call(cx, mut a, id)
     if n.f & langserve.JF_RECV != 0u8 {
         from = 2
         let t = g.value(mut q, cx, mut a, ks[1])
-        let ot = q.jt.inst(holder(q, c.site.r), 0, 0)
+        let ot = q.jt.inst(g.kept(q, c.site.r), 0, 0)
         d.push(desc(mut q, ot))
         g.check_null(mut q, cx, mut a, ks[1])
     }
@@ -1024,6 +1086,8 @@ fn Gen.assign(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     if !step && n.x == 0u32 {
         // A field takes what its own type allows, and the value is that too.
         if raw == langserve.JT_UNK { raw = t }
+        let y = a.c.tree.kid(n, 1)
+        if a.c.tree.node(bare(a, y)).k == langserve.J_COND && g.type_of(mut q, cx, mut a, y) == langserve.JT_NULL { g.null_as = raw }
         g.expr(mut q, cx, mut a, a.c.tree.kid(n, 1), raw)
         if keep { g.dup_under(t, under) }
         g.put(slot, under, is_static, field, t)

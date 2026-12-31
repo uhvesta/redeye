@@ -41,35 +41,35 @@ fn Gen.ctor_desc(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if q.w.x.files[r.file.to_u64()].external && d != "()V" { return d.clone() }
     if q.w.x.sym(r).kind == langserve.K_ENUM { return "(Ljava/lang/String;I${d[1..d.len()]}" }
     let o = "("
-    if g.inner(q, r) { let h = q.jt.inst(holder(q, r), 0, 0); o.push(desc(mut q, h)) }
+    if g.inner(q, r) { let h = q.jt.inst(g.kept(q, r), 0, 0); o.push(desc(mut q, h)) }
     o.push(d[1..d.len() - 2])
     for l in g.caps_of(mut q, cx, mut a, r) { let t = g.local_type(mut q, cx, mut a, l); o.push(desc(mut q, t)) }
     o.push(")V")
     o
 }
 
-/// Pushes the innermost instance around this one that is a `target`; `climb` with `exact`, the one of that very class.
-fn Gen.outer_this(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, target: u32) -> bool needs { langserve.Stop } { g.climb(mut q, cx, n, target, false, false) }
-
-/// The same for the instance that the new object of inner class `r` gets: a local class takes the class around it, not
-/// another that extends it.
+/// Pushes the instance that the new object of inner class `r` gets: the innermost one that is a `target`, but a local class
+/// takes the class around it, not another that extends it.
 fn Gen.outer_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, r: langserve.Ref, target: u32) -> bool needs { langserve.Stop } {
     let p = q.w.x.sym(r).parent
     let member = p != langserve.NONE && langserve.is_type_kind(q.w.x.sym(langserve.Ref { file: r.file, sym: p }).kind)
     g.climb(mut q, cx, n, target, false, !member)
 }
 
+/// Pushes the innermost instance around this one that is a `target`; with `exact`, the one of that very class.
 fn Gen.climb(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, target: u32, skip: bool, exact: bool) -> bool needs { langserve.Stop } {
     let at = g.c.r
     let first = true
-    if g.in_static { g.no(cx, n, "no enclosing instance"); return false }
+    // A lambda carries the instance around instead of `this` where it needs only that, or has no other.
+    let bare = g.in_static && g.slots.contains(OUTER)
+    if g.in_static && !bare { g.no(cx, n, "no enclosing instance"); return false }
     loop {
         let t = q.jt.inst(at, 0, 0)
-        if !(first && skip) && (if exact { t == target } else { q.java_goes_j(target, t) == 1u8 }) { if first { g.m.load(0u32) }; return true }
+        if !(first && (skip || bare)) && (if exact { t == target } else { q.java_goes_j(target, t) == 1u8 }) { if first { g.m.load(0u32) }; return true }
         if !g.inner(q, at) { g.no(cx, n, "no enclosing instance"); return false }
         g.step_out(mut q, at, first)
         first = false
-        at = holder(q, at)
+        at = g.kept(q, at)
     }
 }
 
@@ -126,11 +126,13 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let own = q.java_self(r)
     let sig = ""
     let generic = is_generic(own)
-    if !sig_params(mut q, cx, r, r, mut sig) { g.no(cx, n, "type parameters not certain"); return }
+    let base = if anon && !of_enum { a.c.tree.node(a.c.tree.kid(maker, 0)) } else { n }
+    let head = if anon { (base.a, base.b) } else { (n.a, body_of(cx, n.t)) }
+    if !g.sig_params(mut q, cx, head, r, r, mut sig) { g.no(cx, n, "type parameters not certain"); return }
     let tail = ""
     let site = holder(q, r)
     for bare in bases {
-        let b = placed(mut q, cx, site, bare) ?? { g.no(cx, n, "arguments of an outer class"); return }
+        let b = g.placed(mut q, cx, head, site, bare) ?? { g.no(cx, n, "arguments of an outer class"); return }
         let e = erased(mut q, b)
         if e == langserve.JT_UNK { g.no(cx, n, "supertype not certain"); return }
         let name = g.cname(mut q, e)
@@ -156,7 +158,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { bodies = true } }
     access |= if is_anno { 0x2600u16 } else if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
     if enum_abstract(mut q, r) { access |= 0x0400u16 }
-    let outer = if g.inner(q, r) { q.jt.inst(nest, 0, 0) } else { 0u32 }
+    let outer = if g.inner(q, r) { q.jt.inst(g.kept(q, r), 0, 0) } else { 0u32 }
     let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
     g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, is_anno, mods, outer, keeps, strict: major < 61u16 && g.strict_at(cx, a, id) }
     g.this_ref = r
@@ -177,8 +179,9 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if kind == langserve.K_ENUM { g.enum_first(q, cx, a, ks) }
     if !g.why.is_empty() { return }
     let has_ctor = false
-    let checks = asserts(mut q, cx, mut a, ks)
+    let checks = kind != langserve.K_INTERFACE && asserts(mut q, cx, mut a, ks)
     let has_clinit = kind == langserve.K_ENUM || checks
+    for o in g.offs { if o.by == r.sym { has_clinit = true } }
     let has_canon = false
     let canon = if is_record { canonical(mut q, r) } else { "" }
     g.comp_fields(mut q, cx, mut a, n)
@@ -256,6 +259,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     for i in 0..hops.len() { if i < early { g.w.methods.append(hops[i]) } }
     if kind == langserve.K_ENUM && g.why.is_empty() { g.enum_array(mut q, cx, a, n, ks, major) }
     for i in early..hops.len() { g.w.methods.append(hops[i]) }
+    if g.why.is_empty() { g.read_back(mut q, cx, mut a, n, major) }
     if g.why.is_empty() { g.lambda_methods(mut q, cx, mut a, major) }
     if !g.why.is_empty() { return }
     if has_clinit { g.clinit(mut q, cx, mut a, n, ks, major) }
@@ -268,7 +272,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         let m: u32 = 0u32
         if g.method_around(a, id) is .Some(mn) {
             let mr = g.declared(cx, mn.t)
-            let d = q.jattr_method_desc(mr) ?? ""
+            let d = if mn.f & langserve.JF_COMPACT != 0u8 { canonical(mut q, nest) } else { q.jattr_method_desc(mr) ?? "" }
             let ctor = mn.f & langserve.JF_CTOR != 0u8
             if ctor { d = g.ctor_desc(mut q, cx, mut a, nest, d) }
             let nk = g.w.cp.sym(if ctor { "<init>" } else { q.w.x.name(mr) })

@@ -33,44 +33,48 @@ fn is_inner(q: langserve.Q, r: langserve.Ref) -> bool {
 }
 
 /// `t` as written in class `site`, with what the engine leaves out: after the arguments of an inner class, those of the
-/// classes around it. None when they are not certain. A type without them is raw.
-fn placed(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, t: langserve.Ty) -> Option<langserve.Ty> needs { langserve.Stop } {
+/// classes around it. None when they are not certain. A type without them is raw. The tokens `at` have the written type.
+fn Gen.placed(g: Gen, mut q: langserve.Q, cx: langserve.Cx, at: (u32, u32), site: langserve.Ref, t: langserve.Ty) -> Option<langserve.Ty> needs { langserve.Stop } {
     let o = t.clone()
     o.args = []
-    for x in t.args { o.args.push(placed(mut q, cx, site, x)?) }
-    if t.k != langserve.TY_INST || is_map(t.r) || !is_inner(q, t.r) || t.args.len() > q.java_self(t.r).args.len() { return .Some(o) }
+    for x in t.args { o.args.push(g.placed(mut q, cx, at, site, x)?) }
+    if t.k != langserve.TY_INST || is_map(t.r) || !g.is_within(q, t.r) || t.args.len() != q.java_self(t.r).args.len() { return .Some(o) }
     let h = holder(q, t.r)
-    let around = whole(mut q, h)
-    let c = t.r
-    while is_inner(q, c) { let up = holder(q, c); if is_local(q, c) { if whole(mut q, up).args.len() > 0 { return .None }; break }; c = up }
-    if is_local(q, t.r) { return .Some(o) }
+    let around = g.whole(mut q, h)
     if around.args.len() == 0 { return .Some(o) }
+    if is_local(q, t.r) { for x in around.args { o.args.push(x.clone()) }; return .Some(o) }
+    let on = qualified(q, cx, at, t.r)
+    if on is .Some(true) {
+        // What it is named on is raw, or has nothing to say itself.
+        if q.java_self(h).args.len() == 0 { let up = q.java_self(h).clone(); for x in g.placed(mut q, cx, at, site, up)?.args { o.args.push(x.clone()) } }
+        return .Some(o)
+    }
     let s = site
     while s.sym != langserve.NONE {
-        if same(s, h) { if qualified(q, cx, t.r) { return .None }; for x in around.args { o.args.push(x.clone()) }; return .Some(o) }
-        let up = whole(mut q, s)
+        if same(s, h) { if on is .None { return .None }; for x in around.args { o.args.push(x.clone()) }; return .Some(o) }
+        let up = g.whole(mut q, s)
         for _ in 0..64 {
-            up = super_type(mut q, cx, up)? ?? break
+            up = g.super_type(mut q, cx, up)? ?? break
             if same(up.r, h) {
-                if qualified(q, cx, t.r) { return .None }
+                if on is .None { return .None }
                 if up.args.len() == around.args.len() { for x in up.args { o.args.push(x.clone()) }; return .Some(o) }
-                return if up.args.len() == 0 && !is_inner(q, h) { .Some(o) } else { .None }
+                return if up.args.len() == 0 && !g.is_within(q, h) { .Some(o) } else { .None }
             }
         }
         s = holder(q, s)
     }
     // A class of the one around it is another way to it: `In.Deep` has arguments, `Out.In.Deep` has none.
-    if is_inner(q, h) { .None } else { .Some(o) }
+    if g.is_within(q, h) { .None } else { .Some(o) }
 }
 
 /// The superclass that is written for `t`, whose arguments and those of the classes around it are all there.
-fn super_type(mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<Option<langserve.Ty>> needs { langserve.Stop } {
+fn Gen.super_type(g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<Option<langserve.Ty>> needs { langserve.Stop } {
     let (bs, sure) = q.java_bases(q.java_self(t.r))
     if !sure { return .None }
     for b in bs {
         if q.w.x.sym(b.r).kind == langserve.K_INTERFACE { continue }
-        let up = placed(mut q, cx, holder(q, t.r), b)?
-        if t.args.len() == 0 && whole(mut q, t.r).args.len() > 0 { up.args = []; return .Some(.Some(up)) }
+        let up = g.placed(mut q, cx, (0u32, cx.toks.len().to_u32()), holder(q, t.r), b)?
+        if t.args.len() == 0 && g.whole(mut q, t.r).args.len() > 0 { up.args = []; return .Some(.Some(up)) }
         let (c, from, free) = (t.r, 0u64, false)
         while from < t.args.len() {
             let own = q.java_self(c).args.clone()
@@ -98,21 +102,50 @@ fn super_type(mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<O
     .Some(.None)
 }
 
-/// Whether member class `r` is named after a dot and the name of its class, which makes it raw.
-fn qualified(q: langserve.Q, cx: langserve.Cx, r: langserve.Ref) -> bool {
+/// Whether the tokens `at` name member class `r` after a dot and the name of its class, which makes it raw. None when
+/// they name it in several ways.
+fn qualified(q: langserve.Q, cx: langserve.Cx, at: (u32, u32), r: langserve.Ref) -> Option<bool> {
     let h = q.w.x.sym(holder(q, r)).h
-    for i in 2..cx.toks.len() { if cx.toks[i].h == q.w.x.sym(r).h && is_punct(cx.toks[i - 1], P_DOT) && cx.toks[i - 2].h == h { return true } }
-    false
+    let (raw, plain, full) = (false, false, false)
+    for i in at.0.to_u64()..at.1.to_u64() {
+        if cx.toks[i].h != q.w.x.sym(r).h { continue }
+        let d = dot_before(cx, i, at.0.to_u64())
+        if d == 0 { plain = true } else if cx.toks[d - 1].h == h { raw = true } else if is_punct(cx.toks[d - 1], P_GT) { full = true } else { return .None }
+    }
+    // One on a class with arguments has them already.
+    if raw && plain || full && !raw && !plain { .None } else { .Some(raw) }
+}
+
+/// The dot before the name at token `i` and its annotations, or 0.
+fn dot_before(cx: langserve.Cx, i: u64, from: u64) -> u64 {
+    let k = i
+    if k == 0 || is_punct(cx.toks[k - 1], P_DOT) && k > from { return if k == 0 { 0 } else { k - 1 } }
+    while k > from && !is_punct(cx.toks[k - 1], 59u32) {
+        k -= 1
+        if is_punct(cx.toks[k], P_DOT) && past_annos(cx, k + 1) == i { return k }
+    }
+    0
+}
+
+/// The `{` of the class whose name is at `name`.
+fn body_of(cx: langserve.Cx, name: u32) -> u32 {
+    let (i, deep) = (name, 0u32)
+    while i.to_u64() < cx.toks.len() {
+        let t = cx.toks[i.to_u64()]
+        if is_punct(t, 40u32) { deep += 1u32 } else if is_punct(t, 41u32) { deep -= 1u32 } else if deep == 0u32 && is_punct(t, 123u32) { break }
+        i += 1u32
+    }
+    i
 }
 
 /// Whether a class is declared in a body, not as a member.
 fn is_local(q: langserve.Q, r: langserve.Ref) -> bool { holder(q, r).sym != q.w.x.sym(r).parent }
 
 /// `r` with its type parameters and then those of the classes around it.
-fn whole(mut q: langserve.Q, r: langserve.Ref) -> langserve.Ty {
+fn Gen.whole(g: Gen, mut q: langserve.Q, r: langserve.Ref) -> langserve.Ty {
     let t = q.java_self(r).clone()
     let h = r
-    while is_inner(q, h) && !is_local(q, h) { h = holder(q, h); for x in q.java_self(h).args { t.args.push(x.clone()) } }
+    while g.is_within(q, h) { h = holder(q, h); for x in q.java_self(h).args { t.args.push(x.clone()) } }
     t
 }
 
@@ -137,7 +170,7 @@ fn sig_class(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { la
     if name.is_empty() { return false }
     let done = false
     let own = t.args.len()
-    if is_inner(q, t.r) {
+    if is_local(q, t.r) || q.w.x.name(t.r).is_empty() { own = q.java_self(t.r).args.len() } else if is_inner(q, t.r) {
         // An inner class of a generic one names it with its arguments, which `t` can have after its own.
         let up = holder(q, t.r)
         let around = q.java_self(up).clone()
@@ -169,7 +202,7 @@ fn sig_class(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { la
 }
 
 /// Appends `<T:...>` when `r` declares type parameters.
-fn sig_params(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, r: langserve.Ref, mut o: str) -> bool needs { langserve.Stop } {
+fn Gen.sig_params(g: Gen, mut q: langserve.Q, cx: langserve.Cx, at: (u32, u32), site: langserve.Ref, r: langserve.Ref, mut o: str) -> bool needs { langserve.Stop } {
     if q.w.x.sym(r).tparams.len == 0u32 { return true }
     o.push("<")
     for i in 0..255u8 {
@@ -179,7 +212,7 @@ fn sig_params(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, r: lang
         let bs = q.java_bounds(langserve.Ty { k: langserve.TY_VAR, r, name: name.clone(), ptr: i })
         if bs.len() == 0 { o.push("Ljava/lang/Object;") }
         for j in 0..bs.len() {
-            let b = placed(mut q, cx, site, bs[j]) ?? return false
+            let b = g.placed(mut q, cx, at, site, bs[j]) ?? return false
             if j > 0 || b.k == langserve.TY_INST && q.w.x.sym(b.r).kind == langserve.K_INTERFACE { o.push(":") }
             if !sig_of(mut q, b, mut o) { return false }
         }
@@ -189,12 +222,12 @@ fn sig_params(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, r: lang
 }
 
 /// The `Signature` of a method, empty when it needs none; none when it is not certain. `always` asks for one anyway.
-fn sig_method(mut q: langserve.Q, cx: langserve.Cx, r: langserve.Ref, always: bool) -> Option<str> needs { langserve.Stop } {
+fn Gen.sig_method(g: Gen, mut q: langserve.Q, cx: langserve.Cx, at: (u32, u32), r: langserve.Ref, always: bool) -> Option<str> needs { langserve.Stop } {
     let site = holder(q, r)
     let ps: Vec<langserve.Ty> = []
-    for p in q.java_params_of(r) { ps.push(placed(mut q, cx, site, p)?) }
+    for p in q.java_params_of(r) { ps.push(g.placed(mut q, cx, at, site, p)?) }
     let ctor = q.w.x.sym(r).kind == langserve.K_CTOR
-    let ret = if ctor { langserve.Ty.builtin("void") } else { let t = q.java_sig(r).clone(); placed(mut q, cx, site, t)? }
+    let ret = if ctor { langserve.Ty.builtin("void") } else { let t = q.java_sig(r).clone(); g.placed(mut q, cx, at, site, t)? }
     let (ts, sure) = q.java_throws(r)
     if !sure { return .None }
     let odd = false
@@ -203,7 +236,7 @@ fn sig_method(mut q: langserve.Q, cx: langserve.Cx, r: langserve.Ref, always: bo
     for p in ps { if is_generic(p) { need = true } }
     if !need { return .Some("") }
     let o = ""
-    if !sig_params(mut q, cx, site, r, mut o) { return .None }
+    if !g.sig_params(mut q, cx, at, site, r, mut o) { return .None }
     o.push("(")
     for p in ps { if !sig_of(mut q, p, mut o) { return .None } }
     o.push(")")

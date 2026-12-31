@@ -14,6 +14,7 @@ fn map_ref(top: langserve.Ref) -> langserve.Ref { langserve.Ref { file: top.file
 fn Gen.has_map(g: Gen, r: langserve.Ref) -> bool {
     if r.file != g.file_id { return false }
     for m in g.maps { if m.top == r.sym { return true } }
+    for o in g.offs { if o.top == r.sym { return true } }
     g.marked.contains(r.sym)
 }
 
@@ -89,6 +90,7 @@ fn Gen.find_maps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         if k != skip { g.find_maps(mut q, cx, mut a, k, top); continue }
         if has_kind(a, k, langserve.J_CLASS, langserve.J_BODY, true) && has_kind(a, k, langserve.J_SWITCH, langserve.J_SWITCH, true) { g.no(cx, n, "switch in a class that is never made") }
     }
+    if n.k == langserve.J_ASSERT && !(settled(mut q, cx, mut a, ks[0]) ?? false) { g.find_off(q, cx, a, id, top) }
     if n.k != langserve.J_SWITCH || is_open(cx, a, n) { return }
     let t = g.type_of(mut q, cx, mut a, ks[0])
     let r = enum_of(q, t) ?? return
@@ -154,6 +156,22 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let nk = g.w.cp.sym(map_field(mut q, m.e))
         g.w.begin_field(0x1018u16, nk, dk)
         g.w.end_field()
+    }
+    for o in g.offs.clone() {
+        if o.top != top.sym { continue }
+        // javac can have several such classes then.
+        if maps.len() > 0 || g.marked.contains(top.sym) { g.no(cx, n, "assert in an interface beside a switch on an enum"); return }
+        let nk = g.w.cp.sym(OFF)
+        let bk = g.w.cp.sym("Z")
+        g.w.begin_field(0x1018u16, nk, bk)
+        g.w.end_field()
+        let tries: u8 = 0u8
+        g.made(0x0008u16, "<clinit>", "()V", major, 0u32)
+        g.m.line(o.line)
+        g.assert_init(mut q, top)
+        g.m.emit(redeye.classfile.OP_RETURN)
+        if !g.seal(cx, n, mut tries) { g.no(cx, n, "too many constants"); return }
+        g.w.end_method()
     }
     // Without arrays it is there for constructors only.
     if maps.len() > 0 {
@@ -463,6 +481,11 @@ fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     g.expr(mut q, cx, mut a, id, t)
     g.m.store(s)
     g.line(cx, n.a)
+    g.word_index(words, s)
+}
+
+/// Leaves the number of the word that equals the string in slot `s`, or -1, in the slot it returns.
+fn Gen.word_index(mut g: Gen, words: Vec<(str, i32, i32)>, s: u32) -> u32 {
     let at = g.m.new_local(redeye.classfile.V_INT)
     g.m.push_int(mut g.w.cp, -1i32)
     g.m.store(at)

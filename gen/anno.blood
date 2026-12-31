@@ -243,8 +243,7 @@ fn Gen.marks_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     let marks = g.marks(mut q, cx, mut a, m, m.a, langserve.AT_METHOD)
     g.method_types(mut q, cx, mut a, m, r, mut marks)
     put_marks(mut g.w.methods, mut g.w.cp, marks)
-    let ps: Vec<u32> = []
-    for k in kids(a, m) { if a.c.tree.node(k).k == langserve.J_PARAM { ps.push(k) } }
+    let (ps, _) = params_of(a, m)
     g.param_marks(mut q, cx, mut a, ps)
 }
 
@@ -263,7 +262,7 @@ fn Gen.plain_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         let e = mods_end(cx, i.to_u32())
         let xs = q.jattr_annos(cx, mut a, i, e, langserve.AT_LOCAL_VARIABLE) ?? { g.no(cx, n, "annotation not certain"); return }
         let ps = q.jattr_annos(cx, mut a, i, e, langserve.AT_PARAMETER) ?? { g.no(cx, n, "annotation not certain"); return }
-        for j in 0..xs.len() { if xs[j].keep != langserve.JK_SOURCE && (xs[j].type_use || !xs[j].decl && !ps[j].decl) { g.no(cx, n, "type annotation in code"); return } }
+        for j in 0..xs.len() { if xs[j].keep != langserve.JK_SOURCE && (xs[j].type_use || !xs[j].decl && !ps[j].decl) { g.no(cx, n, "type annotation in code"); g.why_at = cx.toks[i].at; return } }
         i = e
     }
 }
@@ -279,7 +278,9 @@ fn code_spans(cx: langserve.Cx, a: langserve.JAttr, id: u32, mut out: Vec<(u32, 
     // Where the cast of an element goes javac moves those of the call that it comes from.
     let held = if n.k == langserve.J_FOREACH && a.c.tree.node(bare(a, ks[1])).k == langserve.J_CALL { bare(a, ks[1]) } else { langserve.NONE }
     if args != 0 && !(n.k == langserve.J_NEW && n.f & langserve.JF_BODY != 0u8) { out.push((args.to_u32(), langserve.past_angles(cx.toks, args).to_u32())) }
-    if n.k == langserve.J_NEW || n.k == langserve.J_NEWARR || ks.len() > 0 && (n.k == langserve.J_MREF || n.k == langserve.J_CAST && n.x == 1u32) { let t = a.c.tree.node(ks[0]); if t.k == langserve.J_TYPE { out.push((t.a, t.b)) } }
+    if n.k == langserve.J_NEW || n.k == langserve.J_NEWARR || ks.len() > 0 && (n.k == langserve.J_MREF || n.k == langserve.J_CAST) { let t = a.c.tree.node(ks[0]); if t.k == langserve.J_TYPE { out.push((t.a, if n.k == langserve.J_CAST { a.c.tree.node(ks[ks.len() - 2]).b } else { t.b })) } }
+    if n.k == langserve.J_PAT && ks.len() > 0 && n.t != langserve.NONE { out.push((n.a, n.t)) }
+    if n.k == langserve.J_CATCH { out.push((n.a + 2u32, n.t)) }
     if n.k == langserve.J_INSTOF { let t = a.c.tree.node(ks[1]); if t.k == langserve.J_TYPE { out.push((n.t + 1u32, t.b)) } }
     for k in ks { if k != held { code_spans(cx, a, k, mut out) } else { for x in kids(a, a.c.tree.node(k)) { code_spans(cx, a, x, mut out) } } }
 }
@@ -318,14 +319,14 @@ fn Gen.mark_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 fn Gen.pc_target(g: Gen, kind: u8) -> Vec<u8> { let pc = g.m.here(); [kind, (pc >> 8u32).to_u8(), (pc & 0xFFu32).to_u8()] }
 
 /// The same for type `id` of an expression, which starts at token `from`. Of a new array `whole` is the type, and `dims` how
-/// many dimensions are written apart from it.
+/// many dimensions are written apart from it; of a cast `dims` is which of its types this is.
 fn Gen.mark_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, id: u32, from: u32, kind: u8, whole: langserve.Ty, dims: u64) needs { langserve.Stop } {
     let e = a.c.tree.node(id).b
     if !has_anno(cx, from.to_u64(), e.to_u64()) { return }
     let to = g.pc_target(kind)
-    if kind == TA_CAST { to.push(0u8) }
+    if kind == TA_CAST { to.push(dims.to_u8()) }
     let t = if kind == TA_NEW { whole.clone() } else { q.jattr_ty(cx, mut a, id).clone() }
-    g.mark_type(mut q, cx, mut a, n, from, e, from, langserve.NONE, to, t, with([], TP_ARRAY, dims))
+    g.mark_type(mut q, cx, mut a, n, from, e, from, langserve.NONE, to, t, with([], TP_ARRAY, if kind == TA_NEW { dims } else { 0 }))
 }
 
 /// The same for the type arguments that `n` states.
@@ -422,6 +423,30 @@ fn Gen.mark_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if p.found.vis.len() + p.found.inv.len() > 0 { g.tas.push(CodeMark { key: ta, group: g.phase + 1u32, at: ta, rank: langserve.NONE, target: [kind], end: langserve.NONE, local: key, found: p.found }) }
 }
 
+/// Keeps those on the types of a `catch`, its kids but the last and the last rows of the exception table.
+fn Gen.mark_catch(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>) needs { langserve.Stop } {
+    if !has_anno(cx, n.a.to_u64(), n.t.to_u64()) { return }
+    let many = ks.len() - 1
+    for i in 0..many {
+        let y = a.c.tree.node(ks[i])
+        let row = (g.m.catches.len() - many + i).to_u32()
+        let p = Place { target: [], found: TypeMarks {} }
+        let t = q.jattr_ty(cx, mut a, ks[i]).clone()
+        if t.k == langserve.TY_TYPE { t.k = langserve.TY_INST }
+        let from = y.a.to_u64()
+        // The modifiers are of the first type.
+        if i == 0 { from = mods_end(cx, n.a + 2u32); g.on_modified(mut q, cx, mut a, n, n.a + 2u32, langserve.AT_PARAMETER, t, from, mut p) }
+        if g.walk(mut q, cx, mut a, n, from, t, [], mut p) != y.b.to_u64() { g.unplaced(cx, n) }
+        if p.found.vis.len() + p.found.inv.len() == 0 { continue }
+        let target: Vec<u8> = [TA_CATCH, (row >> 8u32).to_u8(), (row & 0xFFu32).to_u8()]
+        let k = g.tas.len()
+        // Code that is there more than once has them where it is last.
+        for j in 0..g.tas.len() { if g.tas[j].key == y.a && g.tas[j].target[0] == TA_CATCH { k = j } }
+        if k < g.tas.len() { g.tas[k].target = target; continue }
+        g.tas.push(CodeMark { key: y.a, group: g.phase + 1u32, at: y.a, rank: langserve.NONE, target, end: langserve.NONE, local: 0u32, found: p.found })
+    }
+}
+
 /// Whether the method around the variable at token `name`, or the initialisers of its class, have no other variable of that name.
 fn Gen.once(g: Gen, cx: langserve.Cx, a: langserve.JAttr, name: u32) -> bool {
     let at = langserve.NONE
@@ -470,7 +495,7 @@ fn Gen.put_code_marks(mut g: Gen) {
 }
 
 /// The annotations on the types of the written parameters of lambda `n`, whose parameters are `ts`.
-fn Gen.lambda_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+fn Gen.lambda_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ts: Vec<langserve.Ty>) needs { langserve.Stop } {
     let ks = kids(a, n)
     let p = Place { target: [], found: TypeMarks {} }
     for inner in [false, true] {
@@ -478,6 +503,7 @@ fn Gen.lambda_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
             let pn = a.c.tree.node(ks[i])
             if !has_anno(cx, pn.a.to_u64(), pn.t.to_u64()) { continue }
             let t = q.jattr_local(cx, mut a, local_at(cx, pn.t)).clone()
+            if !t.known() { t = ts[i].clone() }
             let from = mods_end(cx, pn.a)
             p.target = [TA_FORMAL, i.to_u8()]
             let had = p.found.vis.len() + p.found.inv.len()
@@ -561,11 +587,13 @@ const TA_CLASS_BOUND: u8 = 17u8
 const TA_METHOD_BOUND: u8 = 18u8
 const TA_FIELD: u8 = 19u8
 const TA_RETURN: u8 = 20u8
+const TA_RECEIVER: u8 = 21u8
 const TA_FORMAL: u8 = 22u8
 const TA_THROWS: u8 = 23u8
 
 const TA_LOCAL: u8 = 0x40u8
 const TA_RESOURCE: u8 = 0x41u8
+const TA_CATCH: u8 = 0x42u8
 const TA_INSTANCEOF: u8 = 0x43u8
 const TA_NEW: u8 = 0x44u8
 const TA_CTOR_REF: u8 = 0x45u8
@@ -603,13 +631,12 @@ fn Gen.on_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     g.found(mut q, cx, n, xs, path, false, mut p)
 }
 
-/// How many instances are around one of class `r`; none for a class in code.
-fn Gen.depth(g: Gen, q: langserve.Q, r: langserve.Ref) -> Option<u64> {
+/// How many instances are around one of class `r`.
+fn Gen.depth(g: Gen, q: langserve.Q, r: langserve.Ref) -> u64 {
     let d: u64 = 0
     let at = r
     loop {
-        if g.spot_of(at) != 0u8 { return .None }
-        if !g.inner(q, at) { return .Some(d) }
+        if !g.is_within(q, at) { return d }
         d += 1
         at = holder(q, at)
     }
@@ -683,11 +710,10 @@ fn Gen.text(g: Gen, cx: langserve.Cx, i: u64) -> str { std.text.from_utf8_lossy(
 fn Gen.walk_names(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, names: Vec<(u64, u64, u64)>, j: u64, r: langserve.Ref, args: Vec<langserve.Ty>, path: Vec<(u8, u8)>, mut p: Place) needs { langserve.Stop } {
     let (from, name, open) = names[j]
     if g.text(cx, name) != q.w.x.name(r) { g.unplaced(cx, n); return }
-    let depth = g.depth(q, r) ?? { g.unplaced(cx, n); return }
+    let depth = g.depth(q, r)
     let at = with(path, TP_INNER, depth)
     g.on_type(mut q, cx, mut a, n, from, name, at, langserve.AT_TYPE_USE, mut p)
     let own = if open == 0 { 0 } else { q.java_self(r).args.len() }
-    if own > args.len() { g.unplaced(cx, n); return }
     if j > 0 {
         let h = holder(q, r)
         let rest: Vec<langserve.Ty> = []
@@ -697,11 +723,20 @@ fn Gen.walk_names(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     }
     let k = open
     for i in 0..own {
-        k = g.walk(mut q, cx, mut a, n, k, args[i], with(at, (3u8, i.to_u8()), 1), mut p)
+        let t = langserve.Ty {}
+        if i < args.len() { t = args[i].clone() } else { t = type_arg(mut q, cx, k) }
+        k = g.walk(mut q, cx, mut a, n, k, t, with(at, (3u8, i.to_u8()), 1), mut p)
         if !g.why.is_empty() { return }
         if !is_punct(cx.toks[k], if i + 1 < own { 44u32 } else { P_GT }) { g.unplaced(cx, n); return }
         k += 1
     }
+}
+
+/// The type argument at token `i`, of `?` its bound.
+fn type_arg(mut q: langserve.Q, cx: langserve.Cx, i: u64) -> langserve.Ty needs { langserve.Stop } {
+    let k = past_annos(cx, i)
+    if is_punct(cx.toks[k], 63u32) { k += 2 } else { k = i }
+    q.java_type_at(cx, k, langserve.jt_type(cx.toks, k)).clone()
 }
 
 /// The annotations among the modifiers from token `ta` that are on the type `t` after them, written at token `at`.
@@ -730,7 +765,7 @@ fn Gen.on_modified(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
             while more.len() > 1 { more.truncate(more.len() - 1); r = holder(q, r); if r.sym == langserve.NONE { g.unplaced(cx, n); return } }
             if g.text(cx, more[0]) != q.w.x.name(r) { g.unplaced(cx, n); return }
         }
-        let depth = g.depth(q, r) ?? { g.unplaced(cx, n); return }
+        let depth = g.depth(q, r)
         path = with(path, TP_INNER, depth)
     } else if core.k != langserve.TY_VAR && core.k != langserve.TY_BUILTIN { g.unplaced(cx, n); return }
     g.found(mut q, cx, n, xs, path, true, mut p)
@@ -792,9 +827,7 @@ fn Gen.param_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
 /// The annotations on the types in the header of method `n`, which is `r`: what types hold in themselves of the result, the type
 /// parameters and exceptions; then the modifiers of the method and of each parameter; then what the types of parameters hold.
 fn Gen.method_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, mut m: Marks) needs { langserve.Stop } {
-    let ps: Vec<u32> = []
-    for k in kids(a, n) { if a.c.tree.node(k).k == langserve.J_PARAM { ps.push(k) } }
-    for k in ps { if cx.toks[a.c.tree.node(k).b.to_u64() - 1].h == langserve.hash_str("this") { g.no(cx, n, "receiver parameter"); return } }
+    let (ps, me) = params_of(a, n)
     let head = langserve.past_group(cx.toks, n.t.to_u64() + 1)
     let end = head
     while !is_punct(cx.toks[end], 123u32) && !is_punct(cx.toks[end], 59u32) && cx.toks[end].h != langserve.hash_str("default") && cx.toks[end].kind != langserve.T_EOF { end = if is_anno(cx, end) { langserve.past_ann(cx.toks, end) } else { end + 1 } }
@@ -823,12 +856,26 @@ fn Gen.method_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     g.on_modified(mut q, cx, mut a, n, n.a, if ctor { langserve.AT_CONSTRUCTOR } else { langserve.AT_METHOD }, ret, at, mut p)
     let ts = q.java_params_of(r)
     if ts.len() != ps.len() { g.unplaced(cx, n); return }
+    // The type of `this`, or in the constructor of an inner class that of the instance around.
+    let own = langserve.Ty {}
+    if me is .Some(k) {
+        own = g.whole(mut q, if ctor { holder(q, home_of(q, r)) } else { home_of(q, r) })
+        let pn = a.c.tree.node(k)
+        p.target = [TA_RECEIVER]
+        g.on_modified(mut q, cx, mut a, n, pn.a, langserve.AT_PARAMETER, own, mods_end(cx, pn.a), mut p)
+    }
     for i in 0..ps.len() {
         let pn = a.c.tree.node(ps[i])
         p.target = [TA_FORMAL, i.to_u8()]
         // Those on dimensions are among the modifiers' for javac: the order is not certain with others in the type.
         g.after_name(cx, n, pn.t)
         g.on_modified(mut q, cx, mut a, n, pn.a, langserve.AT_PARAMETER, ts[i], mods_end(cx, pn.a), mut p)
+    }
+    if me is .Some(k) {
+        let pn = a.c.tree.node(k)
+        let from = mods_end(cx, pn.a)
+        p.target = [TA_RECEIVER]
+        if has_anno(cx, from, pn.b.to_u64()) { if g.walk(mut q, cx, mut a, n, from, own, [], mut p) != pn.b.to_u64() - (if ctor { 3 } else { 1 }) { g.unplaced(cx, n) } }
     }
     for i in 0..ps.len() {
         let pn = a.c.tree.node(ps[i])
