@@ -1,0 +1,473 @@
+/// The command as a program: what the `javac` launcher does before javac itself reads the arguments, what is printed without
+/// compiling anything, and handing the whole command to the JDK's own javac.
+namespace redeye
+
+/// What the launcher makes of the arguments.
+struct Launch {
+    args: Vec<str>
+    /// The Java virtual machine says this before anything else.
+    first: str
+    /// The options after `-J`.
+    jvm: Vec<str>
+    /// Why only the real launcher can do it, or "".
+    why: str
+    /// The launcher's own error, or "".
+    refused: str
+}
+
+/// Takes the options for the Java virtual machine out and puts the jars of `DIR/*` into class paths. `with` adds what
+/// JDK_JAVAC_OPTIONS holds.
+fn launch(args: Vec<str>) -> Launch needs { std.sys.Host } {
+    let l = Launch { args: [], jvm: [], first: "", why: "", refused: "" }
+    for n in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"] {
+        let v = std.sys.Env.var(n) ?? continue
+        for w in v.split(" ") { if w != "" && !jvm_option_is_idle(w) { l.why = "$n" } }
+        l.first.push("Picked up $n: $v\n")
+    }
+    let after_path = false
+    for a in args {
+        if a == "-J" { l.why = "-J without an option" }
+        if a.starts_with("-J") {
+            l.jvm.push(a.clone())
+            if !jvm_option_is_idle(a[2..a.len()].clone()) { l.why = "option $a" }
+            continue
+        }
+        if a == "--class-path=" && l.refused == "" { l.refused = "Error: --class-path= requires class path specification" }
+        if after_path && a.contains("*") { l.args.push(with_jars(a)) }
+        else if a.starts_with("--class-path=") && a.contains("*") { l.args.push("--class-path=${with_jars(a[13..a.len()].clone())}") }
+        else { l.args.push(a.clone()) }
+        after_path = a == "-cp" || a == "-classpath" || a == "--class-path"
+    }
+    if l.args.len() == 0u64 { return l }
+    if std.sys.Env.var("JDK_JAVAC_OPTIONS") is .Some(v) {
+        match env_words(v) {
+            .Some(ws) => { let all = ws; for a in l.args { all.push(a.clone()) }; l.args = all }
+            .None => if l.refused == "" { l.refused = usage_error("unmatched quote in environment variable JDK_JAVAC_OPTIONS") }
+        }
+    }
+    l
+}
+
+/// The class path with each entry `DIR/*` replaced by the jars in DIR, in the order in which the directory has them.
+fn with_jars(path: str) -> str needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for p in path.split(":") {
+        if p != "*" && !p.ends_with("/*") { out.push(p.clone()); continue }
+        let dir = p[0..p.len() - 1u64].clone()
+        let n = out.len()
+        let cmd = std.sys.command("/bin/ls")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, if dir == "" { "." } else { dir })
+        if (try std.sys.Process.run_status(cmd)).ok() is .Some(r) {
+            for name in r.stdout.split("\n") { if name.ends_with(".jar") || name.ends_with(".JAR") { out.push("$dir$name") } }
+        }
+        if out.len() == n { out.push(p.clone()) }
+    }
+    join_with_sep(out, ":")
+}
+
+/// Whether `bin/javac` of the JDK is its own launcher and not redeye put in its place, which would start itself again.
+fn has_own_javac(java_home: str) -> bool needs { std.sys.Fs } {
+    let path = "$java_home/bin/javac"
+    let buf = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0u64, 2u64, mut buf)?
+    } catch { std.sys.IoError { .. } => return false }
+    let b = buf.view_of()
+    // A script starts with `#!`; redeye is far larger than the launcher.
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    b.len == 2u64 && !(b[0] == 35u8 && b[1] == 33u8) && st.len < 2000000u64
+}
+
+/// Runs the JDK's own javac with the arguments and the streams of this process, and gives its exit code.
+fn run_javac(java_home: str, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let own = has_own_javac(java_home)
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(if own { "$java_home/bin/javac" } else { "$java_home/bin/java" }))]
+    if !own {
+        for a in args { if a.starts_with("-J") { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a[2..a.len()].clone()))) } }
+        for a in ["-m", "jdk.compiler/com.sun.tools.javac.Main"] { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    }
+    for a in args {
+        if !own && a.starts_with("-J") { continue }
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+    match (try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), how)).ok() {
+        .Some(.Code { code }) => code
+        .Some(_) => 134u8
+        .None => { std.sys.Stdio.eprintln("redeye: could not run $java_home/bin/javac"); 2u8 }
+    }
+}
+
+/// What javac prints for `--help`, `--help-extra`, `--help-lint` or `--version`. The JDK is asked once and its answer kept,
+/// apart for each language that the environment names.
+fn javac_text(java_home: str, option: str) -> Option<str> needs { std.sys.Host } {
+    let release = std.sys.Fs.read_text("$java_home/release") ?? return .None
+    let tongue = ""
+    for n in ["LC_ALL", "LC_MESSAGES", "LANG"] { tongue.push("$n=${std.sys.Env.var(n) ?? ""} ") }
+    let root = redeye.ap.resolve_cache_root(std.sys.Env.var("XDG_CACHE_HOME"), std.sys.Env.var("HOME"))
+    let dir = "$root/redeye/text/${redeye.ap.jdk_pool_key(java_home, "$release$tongue")}"
+    let file = "$dir/javac$option"
+    if (try std.sys.Fs.read_text(file)).ok() is .Some(t) { if t != "" { return .Some(t) } }
+    let own = has_own_javac(java_home)
+    let cmd = std.sys.command(if own { "$java_home/bin/javac" } else { "$java_home/bin/java" })
+    if !own { std.sys.arg(mut cmd, "-m"); std.sys.arg(mut cmd, "jdk.compiler/com.sun.tools.javac.Main") }
+    std.sys.arg(mut cmd, option)
+    let r = std.sys.Process.run_status(cmd) ?? return .None
+    if !(r.status is .Code { code: 0 }) || r.stdout == "" || r.stderr != "" { return .None }
+    if (try std.sys.Fs.make_dir_all(dir)).ok() is .Some(_) { let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(r.stdout).view_of()) }
+    .Some(r.stdout)
+}
+
+/// Whether javac speaks the language of the messages written here.
+fn speaks_english(java_home: str) -> bool needs { std.sys.Host } {
+    let t = javac_text(java_home, "--help") ?? return false
+    t.starts_with("Usage: javac <options> <source files>\nwhere possible options include:\n")
+}
+
+enum FileIs { File, Dir, Missing }
+
+fn what_is(path: str) -> FileIs needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .Missing
+    if st.kind is .Dir { .Dir } else { .File }
+}
+
+/// What to do with a command line.
+enum Verdict {
+    /// Compile. The text is to be printed first, on standard output or in the log.
+    Go(str)
+    Exit(u8)
+    Javac(str)
+}
+
+/// Where everything that javac says goes: the file of `-Xstdout`, or "" for the standard streams.
+pub fn CompileOpts.log(o: CompileOpts) -> str {
+    let out = ""
+    for s in o.steps { if s.kind is .Log(p) { out = p.clone() } }
+    out
+}
+
+/// Writes text for standard error, or the log.
+fn tell(log: str, text: str) needs { std.sys.Host } {
+    if log == "" { let _ = try std.sys.Stdio.write_err_bytes(text); return }
+    try {
+        let fd = std.sys.Fs.open(log, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Judges the command line as javac does, in the order of its arguments, and prints what javac says to one that is wrong or
+/// asks for no compilation.
+fn judge(o: CompileOpts, java_home: str, version: u16, first: str) -> Verdict needs { std.sys.Host } {
+    if o.unsure != "" { return .Javac(o.unsure.clone()) }
+    let log = ""
+    // What is printed before a log is open goes to standard output.
+    let out = ""
+    let logged = ""
+    let shown = false
+    let checked = 0u64
+    let fault = ""
+    for s in o.steps {
+        fault = o.bad_source(checked, s.after)
+        checked = s.after
+        if fault != "" { break }
+        match s.kind {
+            .Show(what) => {
+                let t = javac_text(java_home, what) ?? return .Javac("the text of $what")
+                if log == "" { out.push(t) } else { logged.push(t) }
+                shown = true
+            }
+            .Log(path) => {
+                if path == "" || what_is(path) is .Dir { return .Javac("-Xstdout $path") }
+                let dir = parent_dir_of(path)
+                if dir != "" && !(what_is(dir) is .Dir) { return .Javac("-Xstdout $path") }
+                let fd = std.sys.Fs.open(path, .Truncate) ?? return .Javac("-Xstdout $path")
+                std.sys.Fs.close_quiet(move fd)
+                if log != "" { tell(log, logged) }
+                log = path.clone()
+                logged = ""
+            }
+            .Level(name, raw) => {
+                let v = (if name == "--source" { o.source_ver } else { o.target_ver }) ?? version
+                let given = parse_java_version(raw) ?? v
+                if given < 8u16 && version < 20u16 && given >= 7u16 { return .Javac("$name $raw") }
+                if given > version || given < 8u16 {
+                    fault = "invalid ${name[2..name.len()]} release: $raw"
+                }
+            }
+            .Since(v, a) => if version < v { fault = "invalid flag: $a" }
+        }
+        if fault != "" { break }
+    }
+    if fault == "" { fault = o.bad_source(checked, o.sources.len()) }
+    let usage = fault != ""
+    let code = 2u8
+    if usage && shown {
+        // Something was asked and answered, and nothing found to compile: javac calls that a success.
+        if !(fault.starts_with("file not found: ") || fault.starts_with("not a file: ")) { return .Javac("command line after --help or --version") }
+        let first_bad = o.first_bad_source()
+        if first_bad == 0u64 && o.class_names.len() > 0u64 { return .Javac("command line after --help or --version") }
+        if first_bad == 0u64 { code = 0u8 }
+    }
+    if fault == "" && o.fault != "" {
+        if shown { return .Javac("command line after --help or --version") }
+        fault = o.fault.clone()
+        usage = true
+    }
+    if !usage && o.release_text is .Some(raw) {
+        if o.opaque { return .Javac("options beside --release") }
+        let v = o.release ?? 0u16
+        if v == 7u16 && version < 20u16 { return .Javac("--release 7") }
+        let all: Vec<str> = []
+        for x in [("--source", o.source_ver is .Some(_)), ("--target", o.target_ver is .Some(_))] { if x.1 { all.push("option ${x.0} cannot be used together with --release") } }
+        if v < 8u16 || v > version { all.push("release version $raw not supported") }
+        fault = join_with_sep(all, "\nerror: ")
+        usage = fault != ""
+    }
+    if !usage {
+        if o.sources.len() == 0u64 && o.class_names.len() == 0u64 {
+            if o.opaque || o.extra_flags.contains("-Xprint") { return .Javac("no sources") }
+            if !shown { fault = if o.proc_given || o.proc_path_given || o.processors.len() > 0u64 { "no source files or class names" } else { "no source files" } }
+            else {
+                say_all(first, out, log, logged)
+                return .Exit(0u8)
+            }
+        } else {
+            let found = o.late_faults(version)
+            if found.len() == 0u64 {
+                if log != "" { tell(log, logged) }
+                return .Go(out)
+            }
+            // Which of several comes first is javac's to say, and so are warnings before it.
+            if found.len() > 1u64 || !o.quiet() { return .Javac("command line") }
+            fault = found[0].0.clone()
+            code = found[0].1
+        }
+    }
+    if !speaks_english(java_home) { return .Javac("the language of messages") }
+    let text = if usage { usage_error(fault) } else if code == 1u8 { "error: $fault\n1 error" } else { "error: $fault" }
+    say_all(first, out, log, "$logged${if log == "" { "" } else { "$text\n" }}")
+    if log == "" { tell("", "$text\n") }
+    .Exit(code)
+}
+
+fn say_all(first: str, out: str, log: str, logged: str) needs { std.sys.Host } {
+    if first != "" { tell("", first) }
+    if out != "" { let _ = try std.sys.Stdio.write_out(out) }
+    if log != "" { tell(log, logged) }
+}
+
+/// What javac says about the first of the sources in this range that is no file.
+fn CompileOpts.bad_source(o: CompileOpts, from: u64, to: u64) -> str needs { std.sys.Fs } {
+    for i in from..to {
+        let p = o.sources[i]
+        match what_is(p) {
+            .File => {}
+            .Dir => return "not a file: $p"
+            .Missing => return "file not found: $p"
+        }
+    }
+    ""
+}
+
+/// How many good sources stand before the first bad one.
+fn CompileOpts.first_bad_source(o: CompileOpts) -> u64 needs { std.sys.Fs } {
+    for i in 0..o.sources.len() { if !(what_is(o.sources[i]) is .File) { return i } }
+    o.sources.len()
+}
+
+/// What javac finds wrong once all options are read, with its exit code.
+fn CompileOpts.late_faults(o: CompileOpts, version: u16) -> Vec<(str, u8)> needs { std.sys.Fs } {
+    let out: Vec<(str, u8)> = []
+    let dirs: Vec<str> = []
+    if o.output_dir is .Some(d) { dirs.push(d.clone()) }
+    if o.source_out_dir is .Some(d) { if d != "" { dirs.push(d.clone()) } }
+    if extra_value(o, ["-h"]) is .Some(d) { if d != "" { dirs.push(d) } }
+    for d in dirs { if what_is(d) is .File { out.push(("not a directory: $d", 2u8)) } }
+    if extra_value(o, ["-profile"]) is .Some(_) {
+        let target = o.release ?? o.target_ver ?? version
+        if target >= 9u16 { out.push(("option -profile not allowed with target $target", 2u8)) }
+    }
+    if o.extra_flags.contains("--enable-preview") {
+        if o.release is .None && o.source_ver is .None { out.push(("--enable-preview must be used with either -source or --release", 2u8)) }
+        else {
+            let source = o.release ?? o.source_ver ?? version
+            if source != version { out.push(("invalid source release $source with --enable-preview\n  (preview language features are only supported for release $version)", 2u8)) }
+        }
+    }
+    if o.class_names.len() > 0u64 && !o.class_names_wanted() { out.push(("Class names, '${join_with_sep(o.class_names, ",")}', are only accepted if annotation processing is explicitly requested", 1u8)) }
+    out
+}
+
+/// Whether an option names processors, so that class names are processed.
+fn CompileOpts.class_names_wanted(o: CompileOpts) -> bool { o.processors.len() > 0u64 || o.proc_mode is .Only || o.extra_flags.contains("-Xprint") }
+
+/// Whether no option makes javac warn about the command line.
+fn CompileOpts.quiet(o: CompileOpts) -> bool {
+    if o.opaque || o.xlint.len() > 0u64 || o.werror || o.source_ver is .Some(_) || o.target_ver is .Some(_) || (o.release ?? 17u16) < 9u16 { return false }
+    if o.proc_mode is .Only || o.processors.len() > 0u64 { return false }
+    let i = 0u64
+    while i < o.extra_flags.len() {
+        let f = o.extra_flags[i]
+        i += if takes_value(f) { 2u64 } else { 1u64 }
+        if f == "-encoding" || f == "-h" || f == "-Xmaxerrs" || f == "-Xmaxwarns" || f == "-profile" || f == "--enable-preview" || f.starts_with("-A") || f.starts_with("-implicit:") || f.starts_with("-Xpkginfo:") || f.starts_with("-Xprefer:") { continue }
+        return false
+    }
+    true
+}
+
+const SERVICE: str = "META-INF/services/javax.annotation.processing.Processor"
+
+/// Whether javac could find an annotation processor in one of these jars and directories.
+fn may_have_processors(path: Vec<str>) -> bool needs { std.sys.Fs } {
+    for p in path {
+        match what_is(p) {
+            .Missing => continue
+            .Dir => { if std.sys.Fs.exists("$p/$SERVICE") ?? true { return true } }
+            .File => {
+                let (_, _, cd) = redeye.classfile.read_zip_cd_from_file(p, false) ?? return true
+                let b = cd.view_of()
+                if std.bytes.find(b, 0u64, b.len, std.bytes.of_str(SERVICE).view_of()) < b.len { return true }
+                // The manifest can lead to more jars.
+                if leads_to_jars(p, b) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The first jar of the class path that is no zip file, where javac stops with an error. The end record tells it.
+fn broken_jar(paths: Vec<str>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let bad = std.tasks.par_map_dynamic(paths.view_of(), 16, { p => (p.ends_with(".jar") || p.ends_with(".zip")) && what_is(p) is .File && !ends_as_zip(p) })
+    for i in 0..bad.len() { if bad[i] { return .Some(paths[i].clone()) } }
+    .None
+}
+
+fn ends_as_zip(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    if st.len < 22u64 { return false }
+    let buf = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, st.len - 22u64, 22u64, mut buf)?
+    } catch { std.sys.IoError { .. } => return false }
+    let b = buf.view_of()
+    if b.len == 22u64 && b[0] == 80u8 && b[1] == 75u8 && b[2] == 5u8 && b[3] == 6u8 { return true }
+    // A comment may follow the record.
+    redeye.classfile.read_zip_cd_from_file(path, false) is .Some(_)
+}
+
+/// Whether the manifest of jar `path`, which has the directory `cd`, may name a class path of its own.
+fn leads_to_jars(path: str, cd: [u8]) -> bool needs { std.sys.Fs } {
+    let i = 0u64
+    while i + 46u64 <= cd.len {
+        let n = redeye.classfile.zip_u2_le(cd, i + 28u64).to_u64()
+        let name = i + 46u64
+        if name + n > cd.len { return true }
+        if n == 20u64 && std.text.from_utf8_lossy(cd[name..name + n]).lower() == "meta-inf/manifest.mf" {
+            let size = redeye.classfile.zip_u4_le(cd, i + 20u64)
+            let e = redeye.classfile.JarEntryMeta {
+                name: "META-INF/MANIFEST.MF",
+                compression_method: redeye.classfile.zip_u2_le(cd, i + 10u64),
+                crc32: redeye.classfile.zip_u4_le(cd, i + 16u64),
+                compressed_size: size,
+                uncompressed_size: redeye.classfile.zip_u4_le(cd, i + 24u64),
+                local_header_offset: 0u32,
+            }
+            let at = redeye.classfile.zip_u4_le(cd, i + 42u64).to_u64()
+            let buf = std.bytes.Bytes.new()
+            try {
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let _ = std.sys.Fs.read_at(fd, at, size.to_u64() + 30u64 + 65535u64, mut buf)?
+            } catch { std.sys.IoError { .. } => return true }
+            let text = redeye.classfile.read_jar_entry_bytes(buf.view_of(), e) ?? return true
+            return std.text.from_utf8_lossy(text.view_of()).lower().contains("class-path:")
+        }
+        i = name + n + redeye.classfile.zip_u2_le(cd, i + 30u64).to_u64() + redeye.classfile.zip_u2_le(cd, i + 32u64).to_u64()
+    }
+    false
+}
+
+/// Turns annotation processing off where javac would look for processors and find none, or not look.
+fn settle_processing(mut o: CompileOpts, version: u16) needs { std.sys.Fs } {
+    if !(o.proc_mode is .Full) || o.processors.len() > 0u64 || extra_value(o, ["--processor-module-path"]) is .Some(_) { return }
+    // Since JDK 23 only an option that is about processing starts the search.
+    let looks = version < 23u16 || o.proc_given || o.proc_path_given
+    if looks && may_have_processors(if o.proc_path_given { o.processor_path.clone() } else { o.classpath.clone() }) { return }
+    o.proc_mode = .None
+    o.processor_path = []
+}
+
+/// The command, up to where something has to be compiled.
+enum Start {
+    Exit(u8)
+    /// The options, and what the virtual machine and then javac print before anything else, on standard error and output.
+    Compile(CompileOpts, str, str)
+}
+
+/// The arguments of a request to a worker, whose JVM runs already.
+fn without_jvm_options(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    for a in args { if !a.starts_with("-J") { out.push(a.clone()) } }
+    out
+}
+
+/// The arguments that are not redeye's own.
+fn javac_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args { if a != "--verbose" && a != "--incremental" { out.push(a.clone()) } }
+    out
+}
+
+fn start(args: Vec<str>, java_home: str) -> Start needs { std.sys.Host } {
+    let mine = javac_args(args)
+    let l = launch(mine)
+    // With outputs that only redeye makes, the JVM of the helper gets the options.
+    if l.why != "" && !parse_command(mine).packs() { return .Exit(run_javac(java_home, mine)) }
+    if l.refused != "" {
+        if !speaks_english(java_home) { return .Exit(run_javac(java_home, mine)) }
+        tell("", "${l.first}${l.refused}\n")
+        return .Exit(if l.refused.starts_with("Error:") { 1u8 } else { 2u8 })
+    }
+    if l.args.len() == 0u64 {
+        let t = javac_text(java_home, "--help") ?? return .Exit(run_javac(java_home, mine))
+        say_all(l.first, t, "", "")
+        return .Exit(2u8)
+    }
+    let words: Vec<str> = Vec.with_capacity(l.args.len())
+    for a in l.args {
+        if !a.starts_with("@") || a.len() == 1u64 { words.push(a.clone()); continue }
+        let path = a[1..a.len()].clone()
+        if what_is(path) is .Missing && speaks_english(java_home) {
+            tell("", "${l.first}error: file not found: $path\n")
+            return .Exit(3u8)
+        }
+        let text = std.sys.Fs.read_text(path) ?? return .Exit(run_javac(java_home, mine))
+        for w in argfile_words(text) ?? return .Exit(run_javac(java_home, mine)) { words.push(w.clone()) }
+    }
+    let opts = parse_command(words)
+    opts.raw = mine.clone()
+    opts.jvm = l.jvm.clone()
+    if args.contains("--verbose") { opts.verbose = true }
+    if args.contains("--incremental") { opts.incremental = true }
+    if !opts.classpath_given {
+        opts.classpath = path_entries(with_jars(std.sys.Env.var("CLASSPATH") ?? ""))
+        opts.classpath_given = true
+    }
+    let version = jdk_feature_version(std.sys.Fs.read_text("$java_home/release") ?? "") ?? return .Exit(run_javac(java_home, mine))
+    match judge(opts, java_home, version, l.first) {
+        .Exit(code) => .Exit(code)
+        .Javac(why) => {
+            if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $why") }
+            // redeye's own outputs are made from what the helper compiles.
+            if opts.packs() { return .Exit(compile_via_helper(opts, .Normal)) }
+            emit_tier_trace(.Normal)
+            .Exit(run_javac(java_home, mine))
+        }
+        .Go(out) => { settle_processing(mut opts, version); .Compile(opts, l.first, out) }
+    }
+}

@@ -1,0 +1,83 @@
+namespace redeye
+
+fn joined(v: Option<Vec<str>>) -> str {
+    let ws = v ?? return "none"
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+test "the words of an argument file" {
+    assert joined(argfile_words("-d out\tA.java\r\nB.java")) == "[-d][out][A.java][B.java]"
+    assert joined(argfile_words("# all\n-d out #x\nA.java#y")) == "[-d][out][A.java#y]"
+    assert joined(argfile_words("\"a b\" 'c d' e\"f g\"h")) == "[a b][c d][ef gh]"
+    assert joined(argfile_words("a\\b \"c\\\\d\" \"e\\tf\"")) == "[a\\b][c\\d][e\tf]"
+    assert joined(argfile_words("\"a\\\n   b\" \"\"")) == "[ab][]"
+    assert joined(argfile_words("\"open here\nB.java")) == "[open here][B.java]"
+}
+
+test "the words of JDK_JAVAC_OPTIONS" {
+    assert joined(env_words(" -d \"o u\" 'x y'z ")) == "[-d][o u][x yz]"
+    assert joined(env_words("a\\b # c")) == "[a\\b][#][c]"
+    assert joined(env_words("'open")) == "none"
+}
+
+fn fault(args: Vec<str>) -> str { let o = parse_command(args); if o.unsure != "" { "?" } else { o.fault.clone() } }
+
+test "options that javac refuses" {
+    assert fault(["-cp"]) == "--class-path requires an argument"
+    assert fault(["-foo:bar", "A.java"]) == "?"
+    assert fault(["-proc:foo"]) == "invalid flag: -proc:foo"
+    assert fault(["-g:LINES"]) == "invalid flag: -g:LINES"
+    assert fault(["-d=x"]) == "invalid flag: -d=x"
+    // Of several releases javac judges the last, and that after everything else.
+    assert parse_flags(["--release", "08", "A.java"]) is .Err(_)
+    assert parse_flags(["--release", "08", "--release", "17", "A.java"]) is .Ok(_)
+    assert fault(["-source", "x"]) == "invalid source release: x"
+    assert fault(["-A"]) == "-A requires an argument; use '-Akey' or '-Akey=value'"
+    assert fault(["-g:lines,,vars", "-Akey=1", "A.java"]) == ""
+    // The first mistake counts.
+    assert fault(["-proc:foo", "-g:foo"]) == "invalid flag: -proc:foo"
+}
+
+test "a JVM that runs already gets no -J options" {
+    assert without_jvm_options(["-J-Xmx1g", "-d", "o", "A.java"]) == ["-d", "o", "A.java"]
+}
+
+test "of options given twice the last counts" {
+    let o = parse_command(["-d", "a", "-cp", "x.jar", "-d", "b", "--class-path=y.jar:", "--release", "17", "--release=21", "A.java"])
+    assert o.output_dir is .Some("b")
+    assert o.classpath == ["y.jar", "."]
+    assert o.release is .Some(21)
+    assert o.fault == "" && o.unsure == ""
+}
+
+test "the options for debug information add up" {
+    assert parse_command(["-g:none", "-g"]).debug_info is .None
+    assert parse_command(["-g", "-g:none"]).debug_info is .None
+    assert parse_command(["-g:lines", "-g:none", "-g:vars", "-g"]).debug_info is .Custom("lines,vars")
+}
+
+test "bytes become text as the character set says" {
+    assert decode([99u8, 0xE9u8], charset_named("latin1") ?? .Utf8) is .Some("cé")
+    assert decode([0x80u8], charset_named("windows-1252") ?? .Utf8) is .Some("€")
+    assert decode([0xE9u8], charset_named("US-ASCII") ?? .Utf8) is .None
+    assert decode([0xFFu8, 0xFEu8, 0x61u8, 0u8], charset_named("UTF-16") ?? .Utf8) is .Some("a")
+    assert decode([0u8, 0x61u8], charset_named("utf-16") ?? .Utf8) is .Some("a")
+    assert charset_named("nonesuch") is .None
+}
+
+test "the package that a package-info.java declares" {
+    assert declared_package("/** Doc; package no; */\n// package x;\npackage pk . doc ;\n") is .Some("pk/doc")
+    assert declared_package("package a.b;") is .Some("a/b")
+    assert declared_package("@Deprecated package a;") is .None
+}
+
+test "names of preview classes and methods" {
+    assert preview_used("class A { ScopedValue<String> s; }", 24u16) == "ScopedValue"
+    assert preview_used("class A { MyScopedValue s; }", 24u16) == ""
+    assert preview_used("class A { void f() { Thread.ofVirtual(); } }", 20u16) == "Thread.ofVirtual"
+    assert preview_used("class A { void f() { Thread.ofVirtual(); } }", 21u16) == ""
+    assert preview_used("import java.util.concurrent.*; class A { StructuredTaskScope<?> s; }", 25u16) == "StructuredTaskScope"
+    assert preview_used("class A { void f() { System.out.println(); } }", 24u16) == ""
+}

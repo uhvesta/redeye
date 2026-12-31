@@ -4,42 +4,25 @@ pub const VERSION: str = "0.1.0"
 
 pub const USAGE: str = "usage: redeye [options] [@argfile ...] <source.java ...>
 
-  Fast native Blood Java 8-25 compiler with 4-tier fast-path routing.
+  A Java compiler that takes the command line of the JDK's javac (javac --help) and gives its results.
 
-javac options:
-  -cp, -classpath <path>       Specify where to find user class files
-  -p, --module-path <path>     Specify where to find application modules
-  --release <N>                Compile for Java release N (8..25)
-  -source <N>                  Provide source compatibility with release N
-  -target <N>                  Generate class files for specific JVM version
-  -d <dir>                     Specify where to place generated class files
-  -s <dir>                     Specify where to place generated source files
-  -proc:none|only|full         Control annotation processing
-  -processor <class1,...>      Names of annotation processors to run
-  -processorpath <path>        Specify where to find annotation processors
-  -Xlint[:key,...]             Enable recommended warnings
-  -Xplugin:<name>              Name and optional arguments for a plug-in
-  -g[:none|lines,vars,source]  Generate debugging info
-  -nowarn                      Generate no warnings
-  -Werror                      Terminate compilation if warnings occur
-  -parameters                  Generate metadata for reflection on method parameters
-
-JavaBuilder / redeye options:
-  --ijar <path>                Output header jar (ijar) path
-  --jdeps <path>               Output jdeps proto path
-  --output <path>              Output .jar path
+options that javac does not have:
+  --output <path>              Put the classes into this .jar
+  --ijar <path>                Put what other targets need of the classes into this .jar
+  --jdeps <path>               Write the dependencies as Bazel reads them
   --persistent_worker          Run as a Bazel persistent worker
   --incremental                Enable incremental compilation
-  --explain-tier               Print chosen 4-tier fast-path and exit
-  --verbose                    Print routing and compilation details
-  --version                    Print version information and exit
-  --help, -help                Print this help message and exit
+  --explain-tier               Print which part of redeye would compile this and exit
+  --verbose                    Print who compiles what
+  --redeye-version             Print the version of redeye and exit
+  --redeye-help                Print this and exit
 "
 
 pub fn format_tier_explanation(opts: CompileOpts) -> str {
     let (tier, reason) = choose_tier(opts)
-    let major = effective_major_version(opts)
-    "tier=${tier_name(tier)} major=$major reason=$reason"
+    // Without a release it is that of the JDK.
+    let major = if opts.release is .None && opts.source_ver is .None && opts.target_ver is .None { "" } else { " major=${effective_major_version(opts)}" }
+    "tier=${tier_name(tier)}$major reason=$reason"
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } {
@@ -53,36 +36,10 @@ priv fn trace_enabled() -> bool needs { std.sys.Env } {
     false
 }
 
-priv fn emit_tier_trace(tier: CompileTier) needs { std.sys.Env, std.sys.Stdio } {
+fn emit_tier_trace(tier: CompileTier) needs { std.sys.Env, std.sys.Stdio } {
     if trace_enabled() {
         std.sys.Stdio.eprintln("[redeye] tier=${tier_name(tier)}")
     }
-}
-
-priv fn expand_argfiles_fs(args: Vec<str>, depth: u32) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    if depth > 16 {
-        return .Err("argfile expansion exceeded maximum nesting depth (16)")
-    }
-    let out: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if a.starts_with("@") && a.len() > 1 {
-            let path = a[1..a.len()].clone()
-            let content = std.sys.Fs.read_text(path) ?? {
-                return .Err("could not read argfile: $path")
-            }
-            let tokens = tokenize_argfile(content)
-            let expanded = expand_argfiles_fs(tokens, depth + 1)?
-            for tok in expanded {
-                out.push(tok.clone())
-            }
-        } else {
-            out.push(a)
-        }
-        i += 1
-    }
-    .Ok(out)
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -117,7 +74,7 @@ fn join_path(dir: str, rel: str) -> str {
     }
 }
 
-priv fn join_with_sep(items: Vec<str>, sep: str) -> str {
+fn join_with_sep(items: Vec<str>, sep: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < items.len() {
@@ -337,75 +294,26 @@ fn collect_class_files(
     }
 }
 
+/// javac's own arguments of the request, with the outputs in `work_out_dir`. The options stand as they were given.
 fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str> {
-    let jargs: Vec<str> = []
-    if work_out_dir != "" {
-        jargs.push("-d")
-        jargs.push(work_out_dir.clone())
+    let jargs = opts.jvm.clone()
+    if work_out_dir != "" { jargs.push("-d"); jargs.push(work_out_dir.clone()) }
+    if opts.classpath_given || opts.classpath.len() > 0 { jargs.push("-cp"); jargs.push(join_with_sep(opts.classpath, ":")) }
+    let i: u64 = 0u64
+    while i < opts.given.len() {
+        let a = opts.given[i].clone()
+        i += 1u64
+        let next = i < opts.given.len() && meaning(a) is .Known(_, _, true)
+        if a == "-cp" || a == "-classpath" || a.starts_with("--class-path") || (a == "-d" && work_out_dir != "") { if next { i += 1u64 }; continue }
+        jargs.push(a)
+        if next { jargs.push(opts.given[i].clone()); i += 1u64 }
     }
-    if opts.source_out_dir is .Some(sdir) {
-        jargs.push("-s")
-        jargs.push(sdir.clone())
-    }
-    if opts.classpath.len() > 0 {
-        jargs.push("-cp")
-        jargs.push(join_with_sep(opts.classpath, ":"))
-    }
-    if opts.module_path.len() > 0 {
-        jargs.push("--module-path")
-        jargs.push(join_with_sep(opts.module_path, ":"))
-    }
-    if opts.release is .Some(r) {
-        jargs.push("--release")
-        jargs.push("${r}")
-    } else {
-        if opts.source_ver is .Some(s) {
-            jargs.push("-source")
-            jargs.push("${s}")
-        }
-        if opts.target_ver is .Some(t) {
-            jargs.push("-target")
-            jargs.push("${t}")
-        }
-    }
-    match opts.proc_mode {
-        .None => jargs.push("-proc:none")
-        .Only => jargs.push("-proc:only")
-        .Full => {}
-    }
-    if opts.processors.len() > 0 {
-        jargs.push("-processor")
-        jargs.push(join_with_sep(opts.processors, ","))
-    }
-    if opts.processor_path.len() > 0 {
-        jargs.push("-processorpath")
-        jargs.push(join_with_sep(opts.processor_path, ":"))
-    }
-    if opts.xlint.len() > 0 {
-        jargs.push("-Xlint:${join_with_sep(opts.xlint, ",")}")
-    }
-    for plug in opts.xplugins {
-        jargs.push("-Xplugin:${plug}")
-    }
-    match opts.debug_info {
-        .Default => {}
-        .All => jargs.push("-g")
-        .None => jargs.push("-g:none")
-        .Custom(c) => jargs.push("-g:${c}")
-    }
-    if opts.nowarn { jargs.push("-nowarn") }
-    if opts.werror { jargs.push("-Werror") }
-    if opts.parameters { jargs.push("-parameters") }
-    for ef in filter_javac_extra_flags(opts.extra_flags) {
-        jargs.push(ef.clone())
-    }
-    for src in opts.sources {
-        jargs.push(src.clone())
-    }
+    for src in opts.sources { jargs.push(src.clone()) }
+    for c in opts.class_names { jargs.push(c.clone()) }
     jargs
 }
 
-priv fn compile_via_helper(
+fn compile_via_helper(
     opts: CompileOpts,
     effective_tier: CompileTier,
 ) -> u8 needs { std.sys.Host } {
@@ -417,6 +325,8 @@ priv fn compile_via_helper(
             return 2
         }
     }
+    // A command that javac could be given as it is goes to the JDK's own, with the streams of this process.
+    if opts.raw.len() > 0 && !opts.packs() { return run_javac(java_home, opts.raw) }
 
     let cwd = std.sys.Fs.resolve(".") ?? "."
     let using_staging = (opts.output_dir is .None) && (opts.output_jar is .Some(_))
@@ -495,67 +405,42 @@ priv fn compile_via_helper(
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    if args.len() == 0 {
-        say(USAGE)
-        return 0
+    if args.contains("--persistent_worker") {
+        if args.contains("--verbose") { std.sys.Stdio.eprintln("[redeye] entering persistent worker mode") }
+        return run_worker_stdio().to_u8()
     }
-    let expanded = match expand_argfiles_fs(args, 0) {
-        .Ok(v) => v
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("redeye: $msg")
-            return 2
-        }
+    if args.contains("--redeye-version") { say("redeye $VERSION\n"); return 0 }
+    if args.contains("--redeye-help") { say(USAGE); return 0 }
+    if args.contains("--explain-tier") { say("${format_tier_explanation(parse_command(args))}\n"); return 0 }
+    let java_home = redeye.ap.detect_java_home() ?? {
+        std.sys.Stdio.eprintln("redeye: no JDK found; set JAVA_HOME")
+        return 2
     }
-    let opts = match parse_flags(expanded) {
-        .Ok(o) => o
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("redeye: $msg")
-            return 2
-        }
-    }
-    if opts.show_version {
-        say("redeye $VERSION\n")
-        return 0
-    }
-    if opts.show_help {
-        say(USAGE)
-        return 0
+    let (opts, first, out) = match start(args, java_home) {
+        .Exit(code) => return code
+        .Compile(o, first, out) => (o, first, out)
     }
     let (tier, reason) = choose_tier(opts)
-    if opts.explain_tier {
-        say("${format_tier_explanation(opts)}\n")
-        return 0
-    }
     if opts.verbose {
         std.sys.Stdio.eprintln("[redeye] ${format_tier_explanation(opts)}")
     }
-    if opts.persistent_worker {
-        if opts.verbose {
-            std.sys.Stdio.eprintln("[redeye] entering persistent worker mode")
-        }
-        return run_worker_stdio().to_u8()
-    }
-    if opts.sources.len() == 0 {
-        std.sys.Stdio.eprintln("redeye: no source files")
-        return 2
-    }
-
     match tier {
         .Hottest => {
-            let refused = match redeye.ap.detect_java_home() {
-                .None => "no JDK"
-                .Some(java_home) => {
+            let refused = {
+                {
                     let warm = TypedJdk.new()
                     match compile_request(mut warm, opts, java_home, "", "0") {
                         .Done(classes, by_javac, said) => {
                             if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {
                                 std.sys.Stdio.eprintln("[redeye] tier=Hottest+Normal native=${opts.sources.len() - by_javac} javac=$by_javac")
                             }
-                            if said.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(said) }
+                            // javac says what is wrong with a place that cannot be written to.
                             if write_typed_classes(opts, classes) is .Err(msg) {
-                                std.sys.Stdio.eprintln("redeye: $msg")
-                                return 1
+                                if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $msg") }
+                                return compile_via_helper(opts, .Normal)
                             }
+                            say_all(first, out, "", "")
+                            if said.len() > 0 { tell(opts.log(), said) }
                             if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
                             return 0
                         }

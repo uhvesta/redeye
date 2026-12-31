@@ -348,7 +348,7 @@ priv fn send_frame_tcp(port: u16, opcode: u16, seq: u32, payload: [u8]) -> Resul
     exchange_frame_on_fd(move fd, frame_bytes)
 }
 
-priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str) -> Result<u16, str> needs { std.sys.Host } {
+priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str, jvm: Vec<str>) -> Result<u16, str> needs { std.sys.Host } {
     let _ = try std.sys.Fs.remove(port_file)
 
     let java_bin = path_join(java_home, "bin/java")
@@ -356,6 +356,7 @@ priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str)
     for flag in helper_jvm_flags() {
         std.sys.arg(mut cmd, flag)
     }
+    for flag in jvm { std.sys.arg(mut cmd, flag) }
     std.sys.arg(mut cmd, "-cp")
     std.sys.arg(mut cmd, cache_dir)
     std.sys.arg(mut cmd, "RedeyeHelper")
@@ -397,12 +398,13 @@ priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str)
     .Err("timed out waiting for warm helper JVM daemon to start")
 }
 
-priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd: str, jvm: Vec<str>) -> (i32, str) needs { std.sys.Host } {
     let java_bin = path_join(java_home, "bin/java")
     let cmd = std.sys.command(java_bin)
     for flag in helper_jvm_flags() {
         std.sys.arg(mut cmd, flag)
     }
+    for flag in jvm { std.sys.arg(mut cmd, flag) }
     std.sys.arg(mut cmd, "-cp")
     std.sys.arg(mut cmd, cache_dir)
     std.sys.arg(mut cmd, "RedeyeHelper")
@@ -432,7 +434,12 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
 ///
 /// The JVM belongs to this process of redeye: it starts when it is first needed, serves every later request and ends with
 /// the process, as javac's own does. Falls back to `--one-shot` if it cannot be reached.
-pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+///
+/// `-J` options are for the JVM: it gets them if it starts now, and one that runs already goes on as it is.
+pub fn compile_via_helper_jvm(java_home: str, given: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+    let args: Vec<str> = Vec.with_capacity(given.len())
+    let jvm: Vec<str> = []
+    for a in given { if a.starts_with("-J") { if a.len() > 2u64 { jvm.push(a[2..a.len()].clone()) } } else { args.push(a.clone()) } }
     let (cache_dir, _) = match ensure_helper_compiled(java_home) {
         .Ok(pair) => pair
         .Err(msg) => return (2, msg)
@@ -451,7 +458,7 @@ pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32,
     }
 
     // 2. Start a fresh warm helper JVM daemon and send the compile request.
-    if start_warm_helper_daemon(java_home, cache_dir, port_file) is .Ok(port) {
+    if start_warm_helper_daemon(java_home, cache_dir, port_file, jvm) is .Ok(port) {
         if send_frame_tcp(port, OP_RUN_JAVAC_FALLBACK, 3, payload.view_of()) is .Ok(resp_frame) {
             if decode_javac_response(resp_frame.payload.view_of()) is .Ok(res) {
                 return res
@@ -460,5 +467,5 @@ pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32,
     }
 
     // 3. Fallback to one-shot in-process RedeyeHelper invocation.
-    run_helper_one_shot(java_home, cache_dir, args, cwd)
+    run_helper_one_shot(java_home, cache_dir, args, cwd, jvm)
 }

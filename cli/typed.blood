@@ -34,10 +34,10 @@ fn compared(release: u16) -> bool { release >= 17u16 && release <= 25u16 }
 /// Whether a program without errors is compiled the same with option `a` and its value: it is about messages, or asks for
 /// what the native compiler does anyway. `-sourcepath` and `-h` depend on the files; `typed_files_refused` looks at those.
 fn harmless(a: str, value: Option<str>) -> bool {
-    if a == "-encoding" {
-        let v = std.text.ascii_lower_str(value ?? "")
-        return v == "utf-8" || v == "utf8"
-    }
+    if a == "-encoding" { return charset_named(value ?? "") is .Some(_) }
+    if a.starts_with("-A") || a.starts_with("-Xpkginfo:") || a.starts_with("-Xprefer:") || a == "-XprintRounds" || a == "-XprintProcessorInfo" { return true }
+    // Sources that use a preview are refused by themselves; the classes of others are the same.
+    if a == "--enable-preview" { return true }
     if a == "-Xmaxerrs" || a == "-Xmaxwarns" || a == "-sourcepath" || a == "--source-path" || a == "-h" { return value is .Some(_) }
     a == "-XDskipDuplicateBridges=true" || a == "-XDcompilePolicy=simple" || a == "--should-stop=ifError=FLOW" || a == "-implicit:none" || a == "-implicit:class" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
 }
@@ -78,6 +78,8 @@ fn typed_files_refused(opts: CompileOpts, dir: str, units: Vec<java_frontend.Jav
 
 /// Why the options need javac, if they do.
 pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
+    if opts.unsure != "" { return .Some(opts.unsure.clone()) }
+    if opts.class_names.len() > 0u64 { return .Some("class names") }
     if opts.module_path.len() > 0 { return .Some("module path") }
     if opts.proc_mode is .Only { return .Some("-proc:only") }
     // `-s` says where processors put sources. None run here, and javac does not ask for the directory then.
@@ -91,10 +93,12 @@ pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str>
         if !harmless(extra[i], next) { return .Some("option ${extra[i]}") }
         i += if next is .Some(_) { 2u64 } else { 1u64 }
     }
-    if opts.debug_info is .Custom(s) { for x in s.split(",") { if x != "lines" && x != "vars" && x != "source" { return .Some("-g:$s") } } }
+    if opts.debug_info is .Custom(s) { for x in s.split(",") { if x != "" && x != "lines" && x != "vars" && x != "source" { return .Some("-g:$s") } } }
     if opts.release is .Some(_) && (opts.source_ver is .Some(_) || opts.target_ver is .Some(_)) { return .Some("-source or -target with --release") }
     let source = opts.source_ver ?? opts.release ?? jdk_version
     if source > (opts.target_ver ?? opts.release ?? jdk_version) { return .Some("-target is older than -source") }
+    // javac then warns that it sees the classes of the JDK itself.
+    if opts.source_ver is .Some(v) { if v < jdk_version && !opts.xlint.contains("none") && !opts.xlint.contains("-options") { return .Some("-source $v without --release has a warning") } }
     if !compared(source) { return .Some("-source $source has not been compared with javac yet") }
     // Until JDK 23 javac runs every processor it finds on the class path.
     if jdk_version < 23u16 && opts.classpath.len() > 0 && !(opts.proc_mode is .None) { return .Some("annotation processors may be on the class path") }
@@ -263,17 +267,23 @@ pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: s
     if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
     let units: Vec<java_frontend.JavaUnit> = Vec.with_capacity(opts.sources.len())
     let seen: Set<str> = Set.new()
+    let encoding = extra_value(opts, ["-encoding"])
     for p in opts.sources {
         if seen.contains(p) { return .Refused("$p is given twice") }
         seen.insert(p.clone())
-        let source = std.sys.Fs.read_text(at_dir(dir, p)) ?? return .Refused("$p cannot be read as UTF-8")
+        let source = match read_source(at_dir(dir, p), encoding, version) { .Ok(t) => t, .Err(why) => return .Refused(why) }
         if source.contains("lombok") { return .Refused("$p: Lombok annotation") }
         units.push(java_frontend.JavaUnit { path: p.clone(), source })
     }
     if typed_files_refused(opts, dir, units) is .Some(why) { return .Refused(why) }
     let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
     for c in opts.classpath { classpath.push(at_dir(dir, c)) }
-    compile_typed(mut warm, java_home, typed_build(opts, version), units, classpath)
+    if broken_jar(classpath) is .Some(p) { return .Refused("$p is no zip file") }
+    if letters_refused(units) is .Some(why) { return .Refused(why) }
+    if preview_refused(units, opts.source_ver ?? opts.release ?? version) is .Some(why) { return .Refused(why) }
+    let build = typed_build(opts, version)
+    let major = build.major
+    with_package_info(compile_typed(mut warm, java_home, build, units, classpath), opts, major, units)
 }
 
 fn at_dir(dir: str, path: str) -> str {
@@ -325,6 +335,7 @@ pub fn compile_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, di
     let jar = "$tmp/native.jar"
     if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) { return .Refused(e) }
     let some = opts.clone()
+    some.given = part_flags(opts.given)
     some.sources = part.left.clone()
     for p in part.with { some.sources.push(p.clone()) }
     some.classpath = [jar]
