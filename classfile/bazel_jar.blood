@@ -1,0 +1,125 @@
+/// Jars as Bazel's JavaBuilder writes them.
+namespace redeye.classfile
+
+/// `META-INF/` and the manifest first, then what `files` are and the directories around them, by path. Times are those that
+/// Bazel gives: the start of 2010, for classes two seconds more. A file in `packed` is written as it is there, deflated.
+pub fn bazel_jar(headers: Vec<(str, str)>, files: Vec<(str, Vec<u8>)>, packed: Vec<Vec<u8>>) -> Vec<u8> {
+    let names: Vec<(str, u64)> = []
+    let dirs: Set<str> = Set.new()
+    let size: u64 = 1024
+    for i in 0..files.len() {
+        let n = files[i].0
+        size += 2 * n.len() + 128 + (if packed.len() > 0 { packed[i].len() } else { files[i].1.len() })
+        names.push((n.clone(), i))
+        let at = n.len()
+        while at > 0 {
+            at -= 1
+            if n.byte(at) != '/' { continue }
+            // What is around a known directory is known.
+            if !dirs.insert(n[0..at + 1].clone()) { break }
+            names.push((n[0..at + 1].clone(), files.len()))
+            size += 2 * at + 128
+        }
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    let text = "Manifest-Version: 1.0\r\nCreated-By: bazel\r\n"
+    for h in headers { text.push(manifest_line("${h.0}: ${h.1}")) }
+    text.push("\r\n")
+    let z = JarOut { out: Vec.with_capacity(size), dir: [], count: 0 }
+    let none: Vec<u8> = []
+    // The first entry of a jar says that it is one.
+    z.entry("META-INF/", none, none, true)
+    z.entry("META-INF/MANIFEST.MF", std.bytes.of_str(text), none, false)
+    for n in names {
+        if n.0 == "META-INF/" { continue }
+        if n.1 == files.len() { z.entry(n.0, none, none, false) } else { z.entry(n.0, files[n.1].1, if packed.len() > 0 { packed[n.1] } else { none }, false) }
+    }
+    z.finish()
+}
+
+/// A line of a manifest, broken after 72 bytes; those that go on start with a space.
+pub fn manifest_line(line: str) -> str {
+    let b = std.bytes.of_str(line)
+    let out: Vec<u8> = []
+    let room: u64 = 72
+    for x in b {
+        if room == 0 { out.push(13u8); out.push(10u8); out.push(32u8); room = 71 }
+        out.push(x)
+        room -= 1
+    }
+    out.push(13u8)
+    out.push(10u8)
+    std.text.from_utf8_lossy(out)
+}
+
+struct JarOut { out: Vec<u8>, dir: Vec<u8>, count: u64 }
+
+fn JarOut.entry(mut z: JarOut, name: str, data: Vec<u8>, packed: Vec<u8>, first: bool) {
+    let at = z.out.len().to_u32()
+    let nb = std.bytes.of_str(name)
+    let deflated = packed.len() > 0
+    let version: u16 = if deflated { 20u16 } else { 10u16 }
+    let flags: u16 = if deflated { 0x0808u16 } else { 0x0800u16 }
+    let method: u16 = if deflated { 8u16 } else { 0u16 }
+    let time: u16 = if name.ends_with(".class") { 1u16 } else { 0u16 }
+    let date: u16 = 15393u16
+    let crc = std.hash.crc32(data)
+    let (csize, size) = (if deflated { packed.len().to_u32() } else { data.len().to_u32() }, data.len().to_u32())
+    let extra: u16 = if first { 4u16 } else { 0u16 }
+    put_u4_le(mut z.out, ZIP_LOCAL_HEADER_SIG)
+    put_u2_le(mut z.out, version)
+    put_u2_le(mut z.out, flags)
+    put_u2_le(mut z.out, method)
+    put_u2_le(mut z.out, time)
+    put_u2_le(mut z.out, date)
+    // What was deflated is followed by these three.
+    put_u4_le(mut z.out, if deflated { 0u32 } else { crc })
+    put_u4_le(mut z.out, if deflated { 0u32 } else { csize })
+    put_u4_le(mut z.out, if deflated { 0u32 } else { size })
+    put_u2_le(mut z.out, nb.len().to_u16())
+    put_u2_le(mut z.out, extra)
+    z.out.push_bytes(nb)
+    if first { put_u4_le(mut z.out, 0x0000CAFEu32) }
+    if deflated {
+        z.out.push_bytes(packed)
+        put_u4_le(mut z.out, 0x08074B50u32)
+        put_u4_le(mut z.out, crc)
+        put_u4_le(mut z.out, csize)
+        put_u4_le(mut z.out, size)
+    } else { z.out.push_bytes(data) }
+    put_u4_le(mut z.dir, ZIP_CENTRAL_DIR_SIG)
+    put_u2_le(mut z.dir, version)
+    put_u2_le(mut z.dir, version)
+    put_u2_le(mut z.dir, flags)
+    put_u2_le(mut z.dir, method)
+    put_u2_le(mut z.dir, time)
+    put_u2_le(mut z.dir, date)
+    put_u4_le(mut z.dir, crc)
+    put_u4_le(mut z.dir, csize)
+    put_u4_le(mut z.dir, size)
+    put_u2_le(mut z.dir, nb.len().to_u16())
+    put_u2_le(mut z.dir, extra)
+    put_u2_le(mut z.dir, 0u16)
+    put_u2_le(mut z.dir, 0u16)
+    put_u2_le(mut z.dir, 0u16)
+    put_u4_le(mut z.dir, 0u32)
+    put_u4_le(mut z.dir, at)
+    z.dir.push_bytes(nb)
+    if first { put_u4_le(mut z.dir, 0x0000CAFEu32) }
+    z.count += 1
+}
+
+fn JarOut.finish(move z: JarOut) -> Vec<u8> {
+    let JarOut { out, dir, count } = move z
+    let at = out.len().to_u32()
+    out.push_bytes(dir)
+    put_u4_le(mut out, ZIP_EOCD_SIG)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, count.to_u16())
+    put_u2_le(mut out, count.to_u16())
+    put_u4_le(mut out, dir.len().to_u32())
+    put_u4_le(mut out, at)
+    put_u2_le(mut out, 0u16)
+    out
+}

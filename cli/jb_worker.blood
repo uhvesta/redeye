@@ -1,0 +1,317 @@
+/// `--javabuilder --persistent_worker`: requests of Bazel, several at a time, by the native compiler where it can. The others go to one
+/// `JavaBuilder --persistent_worker`, started for the first of them. It lives as long as this process: its standard input is a pipe
+/// that only this process holds, and it ends when that is closed, however this process ends.
+namespace redeye
+
+enum JbWork {
+    /// A request with an id of its own, and who waits for the answer.
+    Ask(redeye.worker.WorkRequest, std.sync.Sink<redeye.worker.WorkResponse>)
+    End
+}
+
+struct JbShared {
+    config: JbConfig
+    home: str
+    javac: u16
+    /// The state of compiles that are over, for the next ones, and how many there are with those at work. All together they may
+    /// take what one may.
+    warm: std.sync.Mutex<JbWarm>
+    /// One for each state that may be at work.
+    turns: std.sync.Channel<bool>
+    /// Requests that were cancelled and are not answered yet.
+    cancelled: std.sync.Mutex<Vec<i32>>
+    out: std.sync.Mutex<bool>
+    child: std.sync.Channel<JbWork>
+    asks: std.sync.Channel<redeye.worker.WorkRequest>
+}
+
+struct JbWarm { idle: Vec<TypedKeep>, made: u64 }
+
+/// So many targets are compiled at a time; each makes use of all processors by itself.
+const JB_AT_ONCE: u64 = 4
+
+/// The state that suits a target best: with the target itself, else with its JDK, else a new one while there may be more.
+fn JbWarm.take(mut w: JbWarm, label: str, jdk: str) -> TypedKeep {
+    let at: Option<u64> = .None
+    for i in 0..w.idle.len() {
+        let k = w.idle[i]
+        if k.has(label) || k.has("$label reduced") { at = .Some(i); break }
+        if at is .None && k.has_jdk(jdk) { at = .Some(i) }
+    }
+    if at is .None && w.made >= JB_AT_ONCE { at = .Some(0) }
+    if at is .Some(i) { if w.idle.remove(i) is .Some(k) { k.limit(TYPED_KEEP_BYTES / w.made); return k } }
+    w.made += 1
+    let most = TYPED_KEEP_BYTES / w.made
+    for i in 0..w.idle.len() { w.idle[i].limit(most) }
+    TypedKeep.new(most)
+}
+
+/// Serves requests until standard input ends.
+pub fn jb_worker(c: JbConfig, home: str, javac: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let s = JbShared {
+        config: c.clone(), home: home.clone(), javac
+        warm: std.sync.Mutex.new(JbWarm { idle: [], made: 0 }), turns: std.sync.Channel.new(JB_AT_ONCE), cancelled: std.sync.Mutex.new([]), out: std.sync.Mutex.new(true)
+        child: std.sync.Channel.new(64), asks: std.sync.Channel.new(1024)
+    }
+    for _ in 0..JB_AT_ONCE { let _ = s.turns.send(true) }
+    // Only the first task may start programs.
+    let ok = scope {
+        let reader = fork { jb_take(s) }
+        jb_keep_child(s)
+        std.tasks.Task.join_ok(move reader)
+    }
+    let JbShared { config: _, home: _, javac: _, warm, turns, cancelled, out, child, asks } = move s
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move turns)
+    let _ = std.sync.Mutex.into_inner(move warm)
+    let _ = std.sync.Mutex.into_inner(move cancelled)
+    let _ = std.sync.Mutex.into_inner(move out)
+    std.sync.Channel.close_drain(move child, { move w => jb_unsent(move w) })
+    if ok { 0 } else { 1 }
+}
+
+/// Reads requests until standard input ends and has each served by a task; false when it ends within one.
+fn jb_take(s: view JbShared) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let buf: Vec<u8> = []
+    scope {
+        let good = true
+        let at_work: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while good {
+            let (requests, more) = jb_read(mut buf)
+            for r in requests {
+                // The answer to a request that is cancelled says so; a cancel has none of its own.
+                if r.cancel { s.cancelled.with({ c => c.push(r.request_id) }) } else { let _ = s.asks.send(r.clone()); at_work.push(fork { jb_serve(s) }) }
+            }
+            good = more
+        }
+        for t in move at_work { std.tasks.Task.join_ok(move t) }
+    }
+    jb_finish(s)
+    buf.len() == 0
+}
+
+fn jb_finish(s: view JbShared) { match move s.child.send(.End) { .Ok(_) => {}, .Err(.Closed { item }) => jb_unsent(move item), .Err(.Full { item }) => jb_unsent(move item) } }
+
+fn jb_unsent(move w: JbWork) { match move w { .Ask(_, to) => to.release(), .End => {} } }
+
+/// The next requests, waiting for one. False at the end of standard input or when what came is no request; `buf` then keeps a rest.
+fn jb_read(mut buf: Vec<u8>) -> (Vec<redeye.worker.WorkRequest>, bool) needs { std.sys.Stdio } {
+    let out: Vec<redeye.worker.WorkRequest> = []
+    let chunk = std.bytes.Bytes.new()
+    while out.len() == 0 {
+        let n = std.sys.Stdio.read_in(mut chunk) ?? 0
+        if n == 0 { return (out, false) }
+        buf.push_bytes(chunk.view_of())
+        chunk.clear()
+        let at: u64 = 0
+        while redeye.worker.read_delimited(buf, at) is .Some((payload, next)) {
+            out.push(redeye.worker.decode_work_request(payload) ?? return (out, false))
+            at = next
+        }
+        if at > 0 { buf = buf[at..].to_vec() }
+        if buf.len() >= 10 && redeye.worker.decode_varint_u64(buf, 0) is .None { return (out, false) }
+    }
+    (out, true)
+}
+
+/// Answers one of the requests that wait; there is a task for each.
+fn jb_serve(s: view JbShared) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let r = s.asks.recv() ?? return
+    let answer = jb_answer(s, r)
+    answer.request_id = r.request_id
+    // Told of its cancelling in time, Bazel wants to hear that; the outputs do not matter then.
+    let gone = s.cancelled.with({ c =>
+        let kept: Vec<i32> = []
+        for x in c { if x != r.request_id { kept.push(x) } }
+        let gone = kept.len() < c.len()
+        c = kept
+        gone
+    })
+    if gone { answer = redeye.worker.WorkResponse { exit_code: 0, output: "", request_id: r.request_id, was_cancelled: true } }
+    let wire = redeye.worker.encode_work_response_delimited(answer)
+    s.out.with({ ok => if ok { if (try std.sys.Stdio.write_out(wire)) is .Err(_) { ok = false } } })
+}
+
+fn jb_answer(s: view JbShared, r: redeye.worker.WorkRequest) -> redeye.worker.WorkResponse needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let t = std.perf.now_ns()
+    let said = ""
+    let (why, rest) = jb_try(s, r, mut said)
+    if why == "" {
+        if s.config.trace { std.sys.Stdio.eprintln("[redeye] $rest ${(std.perf.now_ns() - t) / 1000000} ms") }
+        return redeye.worker.WorkResponse { exit_code: 0, output: said, request_id: r.request_id, was_cancelled: false }
+    }
+    if s.config.trace { std.sys.Stdio.eprintln("[redeye] JavaBuilder: $why") }
+    jb_ask(s, r)
+}
+
+/// Compiles the request here; why not, if not, and for the trace what was done. `said` is what javac said of files left to it.
+fn jb_try(s: view JbShared, r: redeye.worker.WorkRequest, mut said: str) -> (str, str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = r.sandbox_dir
+    let all = jb_expand(r.arguments, dir) ?? return ("a parameter file cannot be read", "")
+    let a = jb_parse(all) ?? return ("arguments that are not whole", "")
+    // Known before anything is compiled.
+    let o = match jb_options(a, s.config.error_prone) { .Ok(o) => o, .Err(why) => return (why, "") }
+    let digests = input_digests(r.inputs)
+    let jdk = jb_jdk(a, o, s.home, dir, digests) ?? return ("the JDK has no release file", "")
+    let _ = s.turns.recv()
+    let warm = s.warm.with({ w => w.take(a.output, jdk.key) })
+    let before = warm.stats
+    let made = jb_native(mut warm, a, s.config.error_prone, jdk, s.javac, dir, digests)
+    let again = warm.stats.compiled - before.compiled
+    s.warm.with({ w => w.idle.push(move warm) })
+    let _ = s.turns.send(true)
+    let m = match made { .Refused(why) => return (why, ""), .Made(m) => m }
+    let n = m.left.len()
+    if n > 0 { if jb_rest(s, a, mut m, dir) is .Err(e) { return (e, "") } }
+    if jb_write(a, m, dir) is .Err(e) { return (e, "") }
+    said = m.said.clone()
+    let of = "${a.sources.len()} files ($again compiled), ${a.label}"
+    if m.joined > 0 { return ("", "native but for ${m.joined} files as before: $of") }
+    ("", if n == 0 { "native: $of" } else { "partly native: ${a.sources.len() - n} of ${a.sources.len()} files, ${a.label}: ${m.why}" })
+}
+
+/// Has the child compile the files that are left, beside the classes of the others.
+fn jb_rest(s: view JbShared, a: JbArgs, mut m: JbMade, dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let ours = "${a.output}.redeye.jar"
+    let theirs = "${a.output}.javac.jar"
+    jb_put(dir, ours, redeye.classfile.bazel_jar([], m.classes, []))?
+    let v: Vec<str> = ["--output", theirs.clone(), "--system", a.system.clone(), "--target_label", a.label.clone(), "--strict_java_deps", "OFF", "--sources"]
+    for x in m.left { v.push(x.clone()) }
+    for x in m.with { v.push(x.clone()) }
+    v.push("--classpath")
+    v.push(ours.clone())
+    for x in a.classpath { v.push(x.clone()) }
+    v.push("--javacopts")
+    for x in a.javacopts { v.push(x.clone()) }
+    v.push("-XepDisableAllChecks")
+    v.push("--")
+    let params = "${a.output}.redeye.params"
+    let text = ""
+    for x in v { if x.contains("\n") { return .Err("argument with a line break") }; text.push(if x.starts_with("@") { "@" } else { "" }); text.push(x); text.push("\n") }
+    jb_put(dir, params, std.bytes.of_str(text))?
+    let answer = jb_ask(s, redeye.worker.WorkRequest { arguments: ["@$params"], inputs: [], request_id: 0, cancel: false, verbosity: 0, sandbox_dir: dir.clone() })
+    let made: Option<Vec<(str, Vec<u8>)>> = if answer.exit_code == 0 { jar_classes(at_dir(dir, theirs)) } else { .None }
+    for p in [ours, theirs, params] { let _ = try std.sys.Fs.remove(at_dir(dir, p)) }
+    let made = made ?? return .Err("${m.why}; and alone they fail: ${answer.output}")
+    let have: Set<str> = Set.new()
+    for c in m.classes { have.insert(c.0.clone()) }
+    for c in made { if have.insert(c.0.clone()) { m.classes.push((c.0.clone(), c.1.clone())) } }
+    if has_native(m.classes) { return .Err("header for native code") }
+    m.said = answer.output.clone()
+    // The next time these files may be what they are.
+    let (label, turn, said) = (m.label.clone(), m.turn, m.said.clone())
+    s.warm.with({ w => for i in 0..w.idle.len() { if w.idle[i].has(label) { w.idle[i].joined(label, turn, made, said) } } })
+    .Ok(())
+}
+
+fn jar_classes(path: str) -> Option<Vec<(str, Vec<u8>)>> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) ?? return .None
+    let out: Vec<(str, Vec<u8>)> = []
+    for e in redeye.classfile.list_jar_entries(b.view_of()) {
+        if e.name.ends_with(".class") { out.push((e.name.clone(), redeye.classfile.read_jar_entry_bytes(b.view_of(), e)?)) }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Has the child do the request; a second one, should it end without an answer.
+fn jb_ask(s: view JbShared, r: redeye.worker.WorkRequest) -> redeye.worker.WorkResponse {
+    for _ in 0..2 {
+        let back: std.sync.Channel<redeye.worker.WorkResponse> = std.sync.Channel.new(1)
+        let sent = match move s.child.send(.Ask(r.clone(), back.sink())) { .Ok(_) => true, .Err(.Closed { item }) => { jb_unsent(move item); false }, .Err(.Full { item }) => { jb_unsent(move item); false } }
+        let got: Option<redeye.worker.WorkResponse> = if sent { (try back.recv()).ok() } else { .None }
+        std.sync.Channel.release(move back)
+        if got is .Some(a) { return a }
+    }
+    redeye.worker.WorkResponse { exit_code: 1, output: "redeye: JavaBuilder ended without an answer\n", request_id: 0, was_cancelled: false }
+}
+
+struct JbChild { io: std.sys.IoChild, buf: Vec<u8>, waits: Vec<(i32, std.sync.Sink<redeye.worker.WorkResponse>)>, next: i32 }
+
+/// Owns the child: started for the first request that needs it, and again if it ended by itself.
+fn jb_keep_child(s: view JbShared) needs { std.sys.Host } {
+    while (try s.child.recv()).ok() is .Some(w) {
+        match move w {
+            .End => { break }
+            .Ask(r, to) => {
+                let c = jb_start(s) ?? {
+                    // Dropped without an answer, `to` tells that there is none.
+                    to.release()
+                    continue
+                }
+                if !jb_pass(mut c, r, move to) { jb_drop(move c); continue }
+                let more = jb_with_child(s, mut c)
+                jb_drop(move c)
+                if !more { break }
+            }
+        }
+    }
+}
+
+/// Passes requests on and hands the answers out. True when the child is gone, false when all is done.
+fn jb_with_child(s: view JbShared, mut c: JbChild) -> bool needs { std.sys.Host } {
+    let ending = false
+    loop {
+        // With nothing under way there is nothing to hear from the child.
+        let w: Option<JbWork> = if c.waits.len() > 0 { s.child.try_recv().ok() } else if ending { .None } else { (try s.child.recv()).ok() }
+        match move w {
+            .Some(.End) => { ending = true }
+            .Some(.Ask(r, to)) => { if !jb_pass(mut c, r, move to) { return !ending } }
+            .None => { if c.waits.len() == 0 { return false } }
+        }
+        if c.waits.len() > 0 && !jb_hear(mut c) { return !ending }
+    }
+}
+
+/// Gives the child a request under an id of its own.
+fn jb_pass(mut c: JbChild, r: redeye.worker.WorkRequest, move to: std.sync.Sink<redeye.worker.WorkResponse>) -> bool {
+    c.next += 1
+    let x = r.clone()
+    x.request_id = c.next
+    if (try c.io.write_all(redeye.worker.encode_work_request_delimited(x))) is .Err(_) { to.release(); return false }
+    c.waits.push((c.next, move to))
+    true
+}
+
+/// Reads what the child says within a millisecond; false when it is gone.
+fn jb_hear(mut c: JbChild) -> bool {
+    let chunk = std.bytes.Bytes.new()
+    match try c.io.read_stdout_within(mut chunk, 1000000) {
+        .Ok(n) => { if n == 0 { return false } }
+        .Err(e) => { return e.kind is .TimedOut }
+    }
+    c.buf.push_bytes(chunk.view_of())
+    let at: u64 = 0
+    while redeye.worker.read_delimited(c.buf, at) is .Some((payload, next)) {
+        at = next
+        let r = redeye.worker.decode_work_response(payload) ?? return false
+        for k in 0..c.waits.len() {
+            if c.waits[k].0 != r.request_id { continue }
+            let w = c.waits.remove(k) ?? return false
+            let (_, to) = move w
+            let _ = to.send(r)
+            to.release()
+            break
+        }
+    }
+    if at > 0 { c.buf = c.buf[at..].to_vec() }
+    true
+}
+
+fn jb_start(s: view JbShared) -> Option<JbChild> needs { std.sys.Host } {
+    let cmd = std.sys.command(s.config.java)
+    for o in s.config.jvm_opts { std.sys.arg(mut cmd, o) }
+    std.sys.arg(mut cmd, "-jar")
+    std.sys.arg(mut cmd, s.config.jar)
+    std.sys.arg(mut cmd, "--persistent_worker")
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) ?? return .None
+    .Some(JbChild { io, buf: [], waits: [], next: 0 })
+}
+
+/// Ends the child; whoever still waits is told by the closing of the channel.
+fn jb_drop(move c: JbChild) needs { std.sys.Host } {
+    let JbChild { io, buf: _, waits, next: _ } = move c
+    for w in move waits { let (_, to) = move w; to.release() }
+    // JavaBuilder ends at once when its input does.
+    io.close_stdin()
+    io.abort()
+}

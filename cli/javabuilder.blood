@@ -1,0 +1,243 @@
+/// Bazel's JavaBuilder with the native compiler in it: the same arguments, the same outputs. Whatever is not certain is left to the
+/// real one: `redeye --javabuilder --config=FILE ARGUMENTS` replaces itself by it, the worker keeps it as a child.
+namespace redeye
+
+/// The file that `redeye_javabuilder` in `bazel/` writes: one `key=value` a line.
+pub struct JbConfig {
+    /// The `java` that runs the real JavaBuilder, its options, and the jar.
+    pub java: str = ""
+    pub jvm_opts: Vec<str> = []
+    pub jar: str = ""
+    pub error_prone: ErrorProne = .Strict
+    /// Says on standard error what became of each target.
+    pub trace: bool = false
+}
+
+pub fn jb_config(text: str) -> Option<JbConfig> {
+    let c = JbConfig {}
+    for line in text.split("\n") {
+        if line == "" || line.starts_with("#") { continue }
+        let at = line.find("=") ?? return .None
+        let (k, v) = (line[0..at].clone(), line[at + 1..line.len()].clone())
+        if k == "java" { c.java = v }
+        else if k == "jar" { c.jar = v }
+        else if k == "jvm_opt" { c.jvm_opts.push(v) }
+        else if k == "trace" { c.trace = v == "1" }
+        else if k == "error_prone" { c.error_prone = if v == "skip" { .Skip } else if v == "absent" { .Absent } else if v == "strict" { .Strict } else { return .None } }
+        else { return .None }
+    }
+    if c.java == "" || c.jar == "" { return .None }
+    .Some(c)
+}
+
+/// What the native compiler made of a target, before anything is written.
+pub struct JbMade {
+    pub classes: Vec<(str, Vec<u8>)>
+    /// Files that a javac has to compile still, and those it needs beside them.
+    pub left: Vec<str>
+    pub with: Vec<str>
+    pub why: str
+    /// How many files a javac compiled earlier whose classes are among these, and what was said of them.
+    pub joined: u64 = 0
+    pub said: str = ""
+    /// The compilation that left them.
+    pub label: str = ""
+    pub turn: u64 = 0
+    pub used: Vec<(str, UsedJar)>
+    pub tops: Vec<(str, Vec<str>)>
+}
+
+pub enum JbNative {
+    Made(JbMade)
+    Refused(str)
+}
+
+/// The class path without the jars that no direct dependency rested on when it was compiled, by their `.jdeps` files. JavaBuilder
+/// tries it first, so what a `.jdeps` file says is about it. None when that would be the whole class path.
+fn jb_reduced(a: JbArgs, dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if a.reduce != "JAVABUILDER_REDUCED" || a.direct.len() == 0 { return .None }
+    let keep: Set<str> = Set.new()
+    for d in a.direct { keep.insert(d.clone()) }
+    for p in a.deps_artifacts {
+        let m = redeye.worker.decode_jdeps(std.sys.Fs.read(at_dir(dir, p)) ?? return .None) ?? return .None
+        for d in m.deps { if d.kind != redeye.worker.JDEPS_UNUSED { keep.insert(d.path.clone()) } }
+    }
+    let out: Vec<str> = []
+    for c in a.classpath { if keep.contains(c) { out.push(c.clone()) } }
+    if out.len() == a.classpath.len() { .None } else { .Some(out) }
+}
+
+/// The JDK whose classes the sources see: where it is, what tells its contents, and the key it is kept by.
+pub struct JbJdk { pub home: str, pub mark: str, pub key: str }
+
+/// `java_home` is the JDK that runs JavaBuilder. A sandbox has links to the files, elsewhere for each request, so it is where those lead.
+pub fn jb_jdk(a: JbArgs, o: CompileOpts, java_home: str, dir: str, digests: Map<str, Vec<u8>>) -> Option<JbJdk> needs { std.sys.Fs } {
+    let given = if o.release is .Some(_) { java_home.clone() } else { at_dir(dir, a.system) }
+    let file = std.sys.Fs.resolve("$given/lib/modules") ?? ""
+    let home = if file.ends_with("/lib/modules") { file[0..file.len() - 12].clone() } else { given.clone() }
+    let mark = std.sys.Fs.read_text("$given/release") ?? return .None
+    if digests.lookup("${a.system}/lib/modules") is .Some(d) { for b in d { mark.push(" $b") } }
+    else if (try std.sys.Fs.stat("$home/lib/modules")).ok() is .Some(st) { mark.push("${st.len} ${st.modified.ns}") }
+    .Some(JbJdk { key: typed_jdk_key((o.release ?? 0u16).to_u32(), home, mark), home, mark })
+}
+
+/// Compiles the target of `a`, with its reduced class path if it can be. `digests` are those that came with the request, by path.
+pub fn jb_native(mut warm: TypedKeep, a: JbArgs, ep: ErrorProne, jdk: JbJdk, javac: u16, dir: str, digests: Map<str, Vec<u8>>) -> JbNative needs { std.sys.Fs, std.tasks.Tasks } {
+    if jb_reduced(a, dir) is .Some(cp) {
+        let b = a.clone()
+        b.classpath = cp
+        match jb_native_with(mut warm, "${a.output} reduced", b, ep, jdk, javac, dir, digests) {
+            .Made(m) => { if m.left.len() == 0 && m.joined == 0 { return .Made(m) } }
+            .Refused(_) => {}
+        }
+    }
+    jb_native_with(mut warm, a.output, a, ep, jdk, javac, dir, digests)
+}
+
+/// `jb_native` with the class path of `a`. `javac` is the version of the JDK that runs JavaBuilder, whose result this has to be.
+fn jb_native_with(mut warm: TypedKeep, label: str, a: JbArgs, ep: ErrorProne, jdk: JbJdk, javac: u16, dir: str, digests: Map<str, Vec<u8>>) -> JbNative needs { std.sys.Fs, std.tasks.Tasks } {
+    let o = match jb_options(a, ep) { .Ok(o) => o, .Err(why) => return .Refused(why) }
+    let release = o.release ?? o.source_ver ?? return .Refused("no release")
+    if release > javac { return .Refused("release $release is newer than the JDK") }
+    if !compared(release) { return .Refused("release $release has not been compared with javac yet") }
+    if javac != 24u16 && javac != 25u16 { return .Refused("javac $javac has not been compared yet") }
+    let at: Vec<SourceAt> = Vec.with_capacity(o.sources.len())
+    let seen: Set<str> = Set.new()
+    for p in o.sources {
+        if !p.ends_with(".java") || !seen.insert(p.clone()) { return .Refused("source $p") }
+        at.push(SourceAt { name: p.clone(), path: at_dir(dir, p), digest: digests.lookup(p) ?? [] })
+    }
+    let cp: Vec<langserve.JarAt> = Vec.with_capacity(o.classpath.len())
+    for c in o.classpath { cp.push(langserve.JarAt { name: c.clone(), path: at_dir(dir, c), digest: digests.lookup(c) ?? [] }) }
+    let build = jb_build(o, javac)
+    warm.ask = true
+    let m = JbMade { classes: [], left: [], with: [], why: "", label: label.clone(), used: [], tops: [] }
+    match compile_typed(mut warm, label, typed_facts(build), jdk.home, jdk.mark, build, at, cp) {
+        .Refused(why) => return .Refused(why)
+        .Classes(c) => { m.classes = c }
+        .Joined(c, n, said) => { m.classes = c; m.joined = n; m.said = said }
+        .Partly(p) => { m.classes = p.classes; m.left = p.left; m.with = p.with; m.why = p.why; m.turn = p.turn }
+    }
+    let rests = std.mem.replace<TypedRests>(mut warm.rests, TypedRests {})
+    if rests.constants { return .Refused("header for native code") }
+    m.used = rests.used
+    m.tops = rests.tops
+    if m.tops.len() != at.len() { return .Refused("a source is not indexed") }
+    for i in 0..at.len() { if m.tops[i].1.len() == 0 && !at[i].name.ends_with("package-info.java") { return .Refused("${at[i].name}: no type") } }
+    if a.strict_deps != "" && a.strict_deps != "OFF" {
+        let direct: Set<str> = Set.new()
+        for d in a.direct { direct.insert(d.clone()) }
+        for u in m.used { if u.1.kind == redeye.worker.JDEPS_EXPLICIT && !direct.contains(u.0) { return .Refused("${u.0} is no direct dependency") } }
+    }
+    if rests.native && has_native(m.classes) { return .Refused("header for native code") }
+    if m.classes.len() > 30000 { return .Refused("too many classes for one jar") }
+    .Made(m)
+}
+
+/// What the options ask of the native compiler, for the output of javac `javac`.
+pub fn jb_build(o: CompileOpts, javac: u16) -> TypedBuild {
+    let b = typed_build(o, javac)
+    b.gen.javac = javac
+    b
+}
+
+fn has_native(classes: Vec<(str, Vec<u8>)>) -> bool {
+    for c in classes {
+        let i = redeye.classfile.read_class(c.1.view_of()) ?? return true
+        for m in i.methods { if m.access_flags & 0x0100u16 != 0u16 { return true } }
+    }
+    false
+}
+
+/// Writes what JavaBuilder writes for a target without annotation processing.
+pub fn jb_write(a: JbArgs, m: JbMade, dir: str) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let headers: Vec<(str, str)> = []
+    if a.label != "" { headers.push(("Target-Label", a.label.clone())) }
+    if a.rule_kind != "" { headers.push(("Injecting-Rule-Kind", a.rule_kind.clone())) }
+    let packed: Vec<Vec<u8>> = if a.compress { std.tasks.par_map_dynamic(m.classes.view_of(), 8, { c => std.compress.deflate.deflate(c.1) }) } else { [] }
+    jb_put(dir, a.output, redeye.classfile.bazel_jar(headers, m.classes, packed))?
+    for p in [a.native_header.clone(), a.generated_sources.clone()] { if p != "" { jb_put(dir, p, redeye.classfile.bazel_jar([], [], []))? } }
+    if a.manifest_proto != "" { jb_put(dir, a.manifest_proto, jb_manifest(a.sources, m.tops))? }
+    if a.jdeps != "" { jb_put(dir, a.jdeps, jb_jdeps(a.label, m.used, m.tops))? }
+    .Ok(())
+}
+
+fn jb_put(dir: str, path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } { write_file_ensuring_parent(at_dir(dir, path), data) }
+
+/// `blaze.buildjar.Manifest` of `java_compilation.proto`: the sources by path, with their packages and top-level types.
+pub fn jb_manifest(sources: Vec<str>, tops: Vec<(str, Vec<str>)>) -> Vec<u8> {
+    let order: Vec<u64> = []
+    for i in 0..sources.len() { order.push(i) }
+    order.sort_by { a, b => sources[a].cmp(sources[b]) }
+    let out: Vec<u8> = []
+    for i in order {
+        let u: Vec<u8> = []
+        redeye.worker.encode_str_field(mut u, 1, sources[i])
+        if tops[i].0 != "" { redeye.worker.encode_str_field(mut u, 2, tops[i].0) }
+        redeye.worker.encode_bool_field(mut u, 3, false)
+        for t in tops[i].1 { redeye.worker.encode_str_field(mut u, 4, t) }
+        redeye.worker.encode_bytes_field(mut out, 1, u)
+    }
+    out
+}
+
+/// `blaze_deps.Dependencies` of `deps.proto`, in the order of the class path.
+pub fn jb_jdeps(label: str, used: Vec<(str, UsedJar)>, tops: Vec<(str, Vec<str>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in used {
+        let d: Vec<u8> = []
+        redeye.worker.encode_str_field(mut d, 1, u.0)
+        redeye.worker.encode_u32_field(mut d, 2, u.1.kind)
+        redeye.worker.encode_bytes_field(mut out, 1, d)
+    }
+    if label != "" { redeye.worker.encode_str_field(mut out, 2, label) }
+    redeye.worker.encode_bool_field(mut out, 3, true)
+    let pkgs: Vec<str> = []
+    for t in tops { if !pkgs.contains(t.0) { pkgs.push(t.0.clone()) } }
+    pkgs.sort_by { a, b => a.cmp(b) }
+    for p in pkgs { redeye.worker.encode_str_field(mut out, 4, p) }
+    out
+}
+
+/// `redeye --javabuilder --config=FILE [--persistent_worker] ARGUMENTS`: the exit code, or the command that has to do it instead.
+pub fn jb_main(args: Vec<str>) -> (u8, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } {
+    let rest: Vec<str> = []
+    let config = ""
+    let worker = false
+    for a in args {
+        if a.starts_with("--config=") && config == "" { config = a[9..a.len()].clone() } else if a == "--persistent_worker" { worker = true } else { rest.push(a.clone()) }
+    }
+    let c = jb_config(std.sys.Fs.read_text(config) ?? "") ?? { std.sys.Stdio.eprintln("redeye: no configuration in '$config'"); return (2, []) }
+    let home = jb_home(c.java)
+    let javac = jdk_feature_version(std.sys.Fs.read_text("$home/release") ?? "") ?? 0u16
+    if worker { return (jb_worker(c, home, javac), []) }
+    let why = jb_once(rest, c, home, javac) ?? return (0, [])
+    if c.trace { std.sys.Stdio.eprintln("[redeye] JavaBuilder: $why") }
+    let argv: Vec<str> = [c.java.clone()]
+    for o in c.jvm_opts { argv.push(o.clone()) }
+    argv.push("-jar")
+    argv.push(c.jar.clone())
+    for r in rest { argv.push(r.clone()) }
+    (0, argv)
+}
+
+/// `JAVA_HOME` of `HOME/bin/java`.
+fn jb_home(java: str) -> str { if java.ends_with("/bin/java") { java[0..java.len() - 9].clone() } else { "" } }
+
+/// Compiles one target alone; why it was not, if it was not. A file that is refused is no gain here: one JVM is started for it or for all.
+fn jb_once(args: Vec<str>, c: JbConfig, home: str, javac: u16) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let all = jb_expand(args, "") ?? return .Some("a parameter file cannot be read")
+    let a = jb_parse(all) ?? return .Some("arguments that are not whole")
+    let o = match jb_options(a, c.error_prone) { .Ok(o) => o, .Err(why) => return .Some(why) }
+    let jdk = jb_jdk(a, o, home, "", Map.new()) ?? return .Some("the JDK has no release file")
+    let warm = TypedKeep.new()
+    match jb_native(mut warm, a, c.error_prone, jdk, javac, "", Map.new()) {
+        .Refused(why) => .Some(why)
+        .Made(m) => {
+            if m.left.len() > 0 { return .Some(m.why) }
+            if jb_write(a, m, "") is .Err(e) { return .Some(e) }
+            if c.trace { std.sys.Stdio.eprintln("[redeye] native: ${a.sources.len()} files") }
+            .None
+        }
+    }
+}

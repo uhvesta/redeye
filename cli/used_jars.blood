@@ -1,0 +1,236 @@
+/// Which jars of the class path a target rests on: what JavaBuilder writes to its `.jdeps` file, and what the check of strict
+/// dependencies looks at.
+///
+/// As observed: a jar is explicit when a source names one of its types, in an import too; the types of expressions do not count.
+/// It is implicit when a class of it was read all the same, and incomplete when it only has classes in a package that was looked at.
+namespace redeye
+
+@derive(Copy)
+pub struct UsedJar {
+    /// Its place in `Workspace.jars`.
+    pub jar: u64
+    /// `JDEPS_*`
+    pub kind: u32
+    /// The top-level class that says so.
+    pub by: u64
+}
+
+/// What a source names.
+struct Named {
+    keys: Vec<u64>
+    /// The packages it looks into.
+    stars: Vec<u32>
+    /// Names that are not found yet.
+    open: Vec<u32>
+    /// Whether it has `native`, and `@Native`.
+    native: bool = false
+    constants: bool = false
+}
+
+/// The jars that the sources rest on when the classes `read` were read, in the order of the class path.
+fn used_jars(ws: langserve.Workspace, files: Vec<Source>, read: Set<u64>) -> Vec<UsedJar> {
+    let w = ws.w
+    let most = ws.on_shelf.len()
+    let kinds: Map<u64, UsedJar> = Map.new()
+    let seen: Set<u32> = Set.new()
+    for f in files {
+        if f.names is .Some(n) {
+            for k in n.keys { let at = w.jar_classes.lookup(k) ?? continue; let j = at >> 32u32; if j < most { kinds.insert(j, UsedJar { jar: j, kind: redeye.worker.JDEPS_EXPLICIT, by: k }) } }
+            for p in n.stars { seen.insert(p) }
+        }
+    }
+    for k in read.items_view() {
+        let at = w.jar_classes.lookup(k) ?? continue
+        let j = at >> 32u32
+        if j >= most { continue }
+        seen.insert((k >> 32u32).to_u32())
+        if !kinds.contains(j) { kinds.insert(j, UsedJar { jar: j, kind: redeye.worker.JDEPS_IMPLICIT, by: k }) }
+    }
+    for k in w.jar_classes.keys_view() {
+        if !seen.contains((k >> 32u32).to_u32()) { continue }
+        let at = w.jar_classes.lookup(k) ?? continue
+        let j = at >> 32u32
+        if j < most && !kinds.contains(j) { kinds.insert(j, UsedJar { jar: j, kind: redeye.worker.JDEPS_INCOMPLETE, by: k }) }
+    }
+    let out: Vec<UsedJar> = []
+    for j in kinds.keys_view() { out.push(kinds.lookup(j) ?? continue) }
+    out.sort_by { a, b => a.jar.cmp(b.jar) }
+    out
+}
+
+/// The keys of the classes of jars that source `id` names, and the packages it looks into.
+fn names_in(w: langserve.World, id: u32, own: Set<u64>) -> Named {
+    let f = w.x.files[id.to_u64()].file
+    let pkg = langserve.hash(f.bytes(f.pkg))
+    let n = Named { keys: [], stars: [pkg], open: [] }
+    let single: Map<u32, u64> = Map.new()
+    // Types that the file declares, at any depth.
+    let here: Set<u32> = Set.new()
+    for s in f.syms { if s.kind == langserve.K_CLASS || s.kind == langserve.K_INTERFACE || s.kind == langserve.K_ENUM { here.insert(s.h) } }
+    for m in f.imports {
+        let path = f.bytes(m.path)
+        let star = m.flags & langserve.I_STAR != 0u8
+        let fixed = m.flags & langserve.I_STATIC != 0u8
+        let full: Vec<u8> = []
+        full.push_bytes(path)
+        if !star && !fixed { if full.len() > 0 { full.push(46u8) }; full.push_bytes(f.bytes(m.name)) }
+        if star && !fixed { n.stars.push(langserve.hash(path)); if class_in(w, path) is .None { continue } }
+        let k = class_in(w, full.view_of()) ?? continue
+        if !own.contains(k) { n.keys.push(k) }
+        if !star && !fixed { single.insert(m.alias_h, k) }
+    }
+    let src = f_text(w, id)
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let i: u64 = 0
+    while i < toks.len() {
+        if toks[i].kind != langserve.T_IDENT { i += 1; continue }
+        let word = src[toks[i].at.to_u64()..toks[i].end.to_u64()]
+        if std.bytes.eq(word, b"import") || std.bytes.eq(word, b"package") {
+            while i < toks.len() && !is_punct(src, toks[i], ';') { i += 1 }
+            continue
+        }
+        // A chain `a.b.C.d`, from its first name.
+        let from = i
+        let end = i + 1
+        while end + 1 < toks.len() && is_punct(src, toks[end], '.') && toks[end + 1].kind == langserve.T_IDENT { end += 2 }
+        if is_word(src, toks[from], b"native") { n.native = true }
+        if from > 0 && is_punct(src, toks[from - 1], '@') && is_word(src, toks[end - 1], b"Native") { n.constants = true }
+        i = end
+        if from > 0 && (is_punct(src, toks[from - 1], '.') || is_colons(src, toks, from)) { continue }
+        let called = end < toks.len() && is_punct(src, toks[end], '(')
+        if end == from + 1 && called && !(from > 0 && (is_punct(src, toks[from - 1], '@') || is_word(src, toks[from - 1], b"new"))) { continue }
+        let h = langserve.hash(word)
+        if here.contains(h) { continue }
+        if single.contains(h) { continue }
+        let k = langserve.class_key(pkg, h)
+        if own.contains(k) { continue }
+        if w.jar_classes.contains(k) { n.keys.push(k); continue }
+        let found = false
+        for s in n.stars { let k = langserve.class_key(s, h); if own.contains(k) || w.jar_classes.contains(k) { if !own.contains(k) { n.keys.push(k) }; found = true; break } }
+        if found || w.jar_classes.contains(langserve.class_key(langserve.hash(b"java.lang"), h)) { continue }
+        if end > from + 1 {
+            let path: Vec<u8> = []
+            for t in 0..(end - from + 1) / 2 { if t > 0 { path.push(46u8) }; path.push_bytes(src[toks[from + 2 * t].at.to_u64()..toks[from + 2 * t].end.to_u64()]) }
+            if class_in(w, path.view_of()) is .Some(k) { if !own.contains(k) { n.keys.push(k) }; continue }
+        }
+        n.open.push(h)
+    }
+    inherited(w, id, src, mut n, own)
+    n
+}
+
+/// Adds the member types that a source names through a class that only inherits them.
+fn inherited(w: langserve.World, id: u32, src: Vec<u8>, mut n: Named, own: Set<u64>) {
+    let open: Set<u32> = Set.new()
+    for h in n.open { open.insert(h) }
+    provide { langserve.Never } {
+        let q = langserve.Q.new(w)
+        let a = langserve.JAttr.open(id, src.clone())
+        let d = langserve.Doc.open(id, .Java, src.clone())
+        let cx = d.cx()
+        for i in 0..a.c.tree.nodes.len() {
+            let x = a.c.tree.nodes[i]
+            let r = langserve.Ref { file: langserve.NONE, sym: langserve.NONE }
+            if x.k == langserve.J_TYPE && (open.contains(cx.toks[x.a.to_u64()].h) || x.b > x.a + 1u32) {
+                let t = q.jattr_ty(cx, mut a, i.to_u32())
+                while t.k == langserve.TY_BUILTIN && t.args.len() == 1 { t = t.args[0].clone() }
+                if t.k == langserve.TY_INST { r = t.r }
+            } else if x.k == langserve.J_NAME && open.contains(cx.toks[x.a.to_u64()].h) {
+                let m = q.jattr_name(cx, mut a, i.to_u32())
+                if m.k == langserve.JN_TYPE { r = m.r }
+            }
+            if r.file == langserve.NONE || r.sym == langserve.NONE || !w.class_facts.contains(r.file) { continue }
+            let k = langserve.binary_key(q.jattr_binary(r))
+            if !own.contains(k) && !n.keys.contains(k) { n.keys.push(k) }
+        }
+    }
+}
+
+/// The class that `path`, a dotted name, is or is a member of.
+fn class_in(w: langserve.World, path: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    for i in 0..path.len + 1 {
+        if i < path.len && path[i] != 46u8 { continue }
+        let k = langserve.class_key(langserve.hash(path[0..if from == 0 { 0 } else { from - 1 }]), langserve.hash(path[from..i]))
+        if w.jar_classes.contains(k) { return .Some(k) }
+        from = i + 1
+    }
+    .None
+}
+
+fn f_text(w: langserve.World, id: u32) -> Vec<u8> {
+    if w.x.files[id.to_u64()].text is .Some(t) { return t.clone() }
+    w.texts.lookup(id) ?? []
+}
+
+fn is_punct(src: Vec<u8>, t: langserve.Tok, c: u8) -> bool { t.kind == langserve.T_PUNCT && t.end == t.at + 1u32 && src[t.at.to_u64()] == c }
+
+fn is_word(src: Vec<u8>, t: langserve.Tok, w: [u8]) -> bool { t.kind == langserve.T_IDENT && std.bytes.eq(src[t.at.to_u64()..t.end.to_u64()], w) }
+
+/// Whether `::` is before token `i`.
+fn is_colons(src: Vec<u8>, toks: Vec<langserve.Tok>, i: u64) -> bool {
+    let t = toks[i - 1]
+    t.kind == langserve.T_PUNCT && src[t.end.to_u64() - 1] == ':' && t.end.to_u64() >= 2 && src[t.end.to_u64() - 2] == ':'
+}
+
+/// The jars and types of the sources, unless a class that was loaded for a source as it was before may be the reason for a jar.
+///
+/// All that a first compilation loads is loaded here; what it loads for certain is in `sure`. When both give the same jars, a first
+/// compilation gives them too.
+fn Target.rests_on(mut t: Target) -> bool needs { std.tasks.Tasks } {
+    if t.rests is .Some(_) { return true }
+    let ids: Vec<u32> = []
+    let todo: Vec<(u64, u32)> = []
+    for i in 0..t.files.len() { ids.push(t.files[i].fid); if t.files[i].names is .None { todo.push((i, t.files[i].fid)) } }
+    let w: langserve.World = t.ws.w
+    let own = own_tops(w, ids)
+    let k: u64 = 0
+    for n in move std.tasks.par_map_dynamic(todo.view_of(), 4, { a => names_in(w, a.1, own) }) { t.files[todo[k].0].names = .Some(move n); k += 1 }
+    let read: Set<u64> = Set.new()
+    for x in t.ws.w.tried.items_view() { if x is .Class(k) { read.insert(k) } }
+    let used = used_jars(t.ws, t.files, read)
+    if t.edited {
+        let sure = used_jars(t.ws, t.files, sure_read(t.ws.w, t.files, ids))
+        if sure.len() != used.len() { return false }
+        for i in 0..used.len() { if used[i].jar != sure[i].jar || used[i].kind != sure[i].kind { return false } }
+    }
+    let r = TypedRests {}
+    for j in used { r.used.push((t.ws.on_shelf[j.jar].clone(), j)) }
+    for s in t.files {
+        let f = t.ws.w.x.files[s.fid.to_u64()].file
+        let names: Vec<str> = []
+        for i in 0..f.syms.len() { let y = f.syms[i]; if y.parent == langserve.NONE && langserve.is_type_kind(y.kind) { names.push(f.sym_name(i.to_u32())) } }
+        r.tops.push((f.str_of(f.pkg), names))
+        if s.names is .Some(n) { r.native = r.native || n.native; r.constants = r.constants || n.constants }
+    }
+    t.rests = .Some(r)
+    true
+}
+
+/// The classes that a first compilation of the sources reads whatever else it does: those they name, those that a source asked
+/// for that has not changed since, and all above them.
+fn sure_read(w: langserve.World, files: Vec<Source>, ids: Vec<u32>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let todo: Vec<u64> = []
+    for x in w.java_named(ids) { if x is .Class(k) { todo.push(k) } }
+    for f in files { for k in f.asks { todo.push(k) } }
+    while todo.len() > 0 {
+        let k = todo.pop() ?? 0
+        if !out.insert(k) { continue }
+        for r in w.x.java_tops((k >> 32).to_u32(), (k & 0xffffffff).to_u32()) {
+            if w.class_facts.get_view(r.file) is .Some(c) { for a in c.above() { todo.push(langserve.binary_key(a)) } }
+        }
+    }
+    out
+}
+
+fn own_tops(w: langserve.World, ids: Vec<u32>) -> Set<u64> {
+    let own: Set<u64> = Set.new()
+    for id in ids {
+        let f = w.x.files[id.to_u64()].file
+        let p = langserve.hash(f.bytes(f.pkg))
+        for s in f.syms { if s.parent == langserve.NONE { own.insert(langserve.class_key(p, s.h)) } }
+    }
+    own
+}

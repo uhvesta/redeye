@@ -1,0 +1,33 @@
+/// The bytes are those that JavaBuilder writes.
+namespace redeye.classfile
+
+test "lines of a manifest are broken after 72 bytes" {
+    let x = "x".repeat(100)
+    let l = manifest_line("Target-Label: $x")
+    assert(l == "Target-Label: ${"x".repeat(58)}\r\n ${"x".repeat(42)}\r\n")
+    assert(manifest_line("A: b") == "A: b\r\n")
+}
+
+test "an empty jar" {
+    let j = bazel_jar([], [], [])
+    assert(j.len() == 284)
+    // `META-INF/` with the mark of a jar, at the start of 2010.
+    assert(std.bytes.eq(j[0..43], b"PK\x03\x04\x0a\x00\x00\x08\x00\x00\x00\x00\x21\x3c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x00\x04\x00META-INF/\xfe\xca\x00\x00"))
+}
+
+test "entries by path, directories first" {
+    let one: Vec<u8> = [1u8, 2u8]
+    let files: Vec<(str, Vec<u8>)> = [("b/A.class", one.clone()), ("b/A$$B.class", one.clone()), ("C.class", one.clone())]
+    let names: Vec<str> = []
+    for e in list_jar_entries(bazel_jar([("Target-Label", "//b")], files, []).view_of()) { names.push(e.name.clone()) }
+    assert(names == ["META-INF/", "META-INF/MANIFEST.MF", "C.class", "b/", "b/A$$B.class", "b/A.class"])
+}
+
+test "packed entries come back" {
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str("abc".repeat(50)))
+    let j = bazel_jar([], [("A.class", data.clone())], [std.compress.deflate.deflate(data)])
+    for e in list_jar_entries(j.view_of()) {
+        if e.name == "A.class" { assert(e.compression_method == 8u16); assert(std.bytes.eq(read_jar_entry_bytes(j.view_of(), e) ?? [], data)) }
+    }
+}
