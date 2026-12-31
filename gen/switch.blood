@@ -190,7 +190,6 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
                 let h = g.m.entry_handler(state, gv)
                 g.m.add_catch(mut g.w.cp, start, end, h, gone)
                 let s = g.m.new_local(gv)
-                g.show(s, "ex", "Ljava/lang/NoSuchFieldError;", 0u32)
                 g.m.store(s)
                 g.m.end_scopes(s)
                 g.m.land_here(out)
@@ -200,7 +199,8 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         if !g.seal(cx, n, mut tries) { g.no(cx, n, "too many constants"); return }
         g.w.end_method()
     }
-    if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
+    let src = g.w.cp.sym(source)
+    g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
     let hk = g.w.cp.k_class(q.jattr_binary(top))
     g.w.attrs.enclosing_method_attr(mut g.w.cp, hk, 0u32)
     g.nesting(mut q, cx, mut a, a.c.tree.node(a.c.tree.root), map_ref(top), major, [])
@@ -348,7 +348,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let (yes, no) = (g.exits[me].brk, g.exits[me].cont)
     g.exits.truncate(me)
     g.m.switch_end(id)
-    if what != X_TEST || !text && !open { g.line(cx, if text || of is .Some(_) { n.a } else { n.b - 1u32 }) }
+    g.line(cx, if text || open || of is .Some(_) { n.a } else { n.b - 1u32 })
     if what == X_TEST { return Cond { op: redeye.classfile.OP_GOTO, t: yes, f: no } }
     if !early { g.m.land_here(yes) }
     g.m.exclude_locals(yes, first)
@@ -414,25 +414,11 @@ fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         return
     }
     let want = g.exits[i].want
-    // A member whose erased type is wider is cast to its own type, not to that of the `switch`.
-    let own = want
-    let shape = a.c.tree.node(bare(a, value)).k
-    if is_ref(want) && (shape == langserve.J_CALL || shape == langserve.J_NAME || shape == langserve.J_FIELD) {
-        let t = g.type_of(mut q, cx, mut a, value)
-        if is_ref(t) && t != langserve.JT_NULL { own = t }
-    }
-    g.expr(mut q, cx, mut a, value, own)
+    g.expr(mut q, cx, mut a, value, want)
     if !g.why.is_empty() { return }
-    // A value that waits in a variable comes back with the type of that.
-    let own_types = g.opts.javac >= 25u16 && g.exits[i].result == langserve.NONE
     if is_ref(want) {
-        if g.exits[i].casts && g.opts.javac < 25u16 && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
-        else if !own_types { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
-    }
-    if is_ref(want) && own_types && g.m.is_alive() {
-        let (met, brk) = (g.exits[i].met, g.exits[i].brk)
-        let v = g.meet_tops(mut q, met, brk)
-        g.exits[i].met = v
+        if g.exits[i].casts && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
+        else { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
     }
     let j = g.go_out(mut q, cx, mut a, n, ran, i)
     let had = g.exits[i].brk
@@ -445,6 +431,7 @@ fn Gen.go_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let (result, kept) = (g.exits[i].result, g.exits[i].kept.clone())
     if result != langserve.NONE { g.m.store(result) }
     for r in ran { g.run_last(mut q, cx, mut a, r) }
+    if ran.len() > 0 { g.line(cx, n.a) }
     let k = kept.len()
     while k > 0 { k -= 1; g.m.load(kept[k]) }
     if result != langserve.NONE { g.m.load(result) }
@@ -458,7 +445,6 @@ fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     let sv = g.w.cp.v_class("java/lang/String")
     let id = a.c.tree.kid(n, 0)
     let s = g.m.new_local(sv)
-    g.secret(cx, n, s, "", "")
     let t = g.type_of(mut q, cx, mut a, id)
     g.expr(mut q, cx, mut a, id, t)
     g.m.store(s)

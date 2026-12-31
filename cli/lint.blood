@@ -1,0 +1,149 @@
+/// What a native compile says: the warnings that langserve found, as javac writes them.
+namespace redeye
+
+/// Which warnings to tell in full, and how many.
+pub struct LintAsk {
+    pub on: u64
+    pub max: u64
+    pub werror: bool
+}
+
+/// Warnings that javac at least notes, whatever the options say.
+const NOTED: [u8; 4] = [langserve.JL_DEPRECATION, langserve.JL_REMOVAL, langserve.JL_UNCHECKED, langserve.JL_PREVIEW]
+
+fn lint_default() -> u64 {
+    langserve.jl_bit(langserve.JL_DEP_ANN) | langserve.jl_bit(langserve.JL_STRICTFP) | langserve.jl_bit(langserve.JL_SYNCHRONIZATION) | langserve.jl_bit(langserve.JL_REMOVAL) | langserve.jl_bit(langserve.JL_PREVIEW)
+}
+
+/// The kinds that langserve finds all of.
+fn lint_native() -> u64 { lint_default() | langserve.jl_bit(langserve.JL_DEPRECATION) | langserve.jl_bit(langserve.JL_UNCHECKED) | langserve.jl_bit(langserve.JL_RAWTYPES) }
+
+/// What the options ask for, or why only javac can answer: the first kind that is not told natively.
+pub fn lint_ask(opts: CompileOpts) -> Result<LintAsk, str> {
+    let (all, none, given, not) = (false, opts.nowarn, 0u64, 0u64)
+    let keys: Vec<str> = opts.xlint.clone()
+    let max: u64 = 100u64
+    for i in 0..opts.extra_flags.len() {
+        let f = opts.extra_flags[i].clone()
+        if f == "-deprecation" { keys.push("deprecation") }
+        if f == "-Xmaxwarns" && i + 1u64 < opts.extra_flags.len() {
+            let v = std.text.parse_u64(opts.extra_flags[i + 1u64]) ?? 0u64
+            // What is no number above zero leaves the limit as it is without the option.
+            max = if v == 0u64 { 100u64 } else { v }
+        }
+    }
+    for k in keys {
+        if k == "all" { all = true; continue }
+        if k == "none" { none = true; continue }
+        let (minus, name) = if k.starts_with("-") { (true, k[1..k.len()].clone()) } else { (false, k.clone()) }
+        let bit = 0u64
+        for i in 0..langserve.JL_NAMES.len { if langserve.JL_NAMES[i] == name { bit = 1u64 << i } }
+        if bit == 0u64 { return .Err("-Xlint:$k") }
+        if minus { not |= bit } else { given |= bit }
+    }
+    let mandatory = 0u64
+    for k in NOTED { mandatory |= langserve.jl_bit(k) }
+    let on = if all { ((1u64 << langserve.JL_NAMES.len) - 1u64) & ~not | given } else if none { given } else { lint_default() & ~not | given }
+    // `-Xlint:none` is `-nowarn`: what is left are the kinds that would be noted.
+    if none { on &= mandatory }
+    for i in 0..langserve.JL_NAMES.len { if on & ~lint_native() & (1u64 << i) != 0u64 { return .Err("-Xlint:${langserve.JL_NAMES[i]}") } }
+    if !none { on |= langserve.jl_bit(langserve.JL_INEXACT) }
+    .Ok(LintAsk { on, max, werror: opts.werror })
+}
+
+/// A source of the request with what was found in it.
+pub struct LintSource {
+    pub path: str
+    pub src: Vec<u8>
+    pub found: langserve.JLintFile
+}
+
+pub struct LintSaid {
+    pub text: str
+    /// `-Werror` met a warning: nothing after the first class with one is written.
+    pub failed: bool
+}
+
+/// The whole of what javac prints: the warnings in the order `o`, the notes, and how many there were.
+pub fn lint_text(ask: LintAsk, files: Vec<LintSource>, o: langserve.JLintOrder) -> LintSaid {
+    let out = ""
+    let order = o.all.clone()
+    let failed = ask.werror && order.len() > 0u64
+    let seen = 0u64
+    let (told, lost) = (0u64, 0u64)
+    // By kind: the files with one that was told, and those with one that was not.
+    let said: Vec<(u8, u32)> = []
+    let kept: Vec<(u8, u32)> = []
+    for k in NOTED { for i in 0..files.len() { if files[i].found.notes & langserve.jl_bit(k) != 0u64 { kept.push((k, i.to_u32())) } } }
+    let lines: Map<u32, langserve.LineIndex> = Map.new()
+    for x in order {
+        if failed && seen == o.first { out.push("error: warnings found and -Werror specified\n") }
+        seen += 1u64
+        let f = files[x.0.to_u64()]
+        let w = f.found.out[x.1.to_u64()]
+        if told >= ask.max {
+            if noted(w.key) { if !kept.contains((w.key, x.0)) { kept.push((w.key, x.0)) } } else { lost += 1u64 }
+            continue
+        }
+        told += 1u64
+        if noted(w.key) && !said.contains((w.key, x.0)) { said.push((w.key, x.0)) }
+        if !lines.contains(x.0) { lines.insert(x.0, langserve.LineIndex.build(f.src.view_of())) }
+        lint_one(mut out, f, w)
+    }
+    if failed && seen == o.first { out.push("error: warnings found and -Werror specified\n") }
+    for k in NOTED {
+        let at: Vec<u32> = []
+        for x in kept { if x.0 == k { at.push(x.1) } }
+        if at.len() == 0u64 { continue }
+        let full = ask.on & langserve.jl_bit(k) != 0u64
+        let one = files[at[0].to_u64()].path.clone()
+        out.push(if at.len() > 1u64 { "Note: Some input files ${if full { "additionally " } else { "" }}${note_of(k, "")}\n" }
+            else if full && said.contains((k, at[0])) { "Note: $one ${note_more(k)}\n" }
+            else { "Note: $one ${note_of(k, "s")}\n" })
+        if !full { out.push("Note: Recompile with -Xlint:${langserve.JL_NAMES[k.to_u64()]} for details.\n") }
+    }
+    if failed { out.push("1 error\n") }
+    if told > 0u64 { out.push(if told == 1u64 { "1 warning\n" } else { "$told warnings\n" }) }
+    if lost > 0u64 { out.push("only showing the first $told warnings, of ${told + lost} total; use -Xmaxwarns if you would like to see more\n") }
+    LintSaid { text: out, failed }
+}
+
+fn noted(k: u8) -> bool { k == NOTED[0] || k == NOTED[1] || k == NOTED[2] || k == NOTED[3] }
+
+fn note_of(k: u8, s: str) -> str {
+    if k == langserve.JL_DEPRECATION { "use$s or override$s a deprecated API." }
+    else if k == langserve.JL_REMOVAL { "use$s or override$s a deprecated API that is marked for removal." }
+    else if k == langserve.JL_UNCHECKED { "use$s unchecked or unsafe operations." }
+    else { "use$s preview features of Java SE." }
+}
+
+fn note_more(k: u8) -> str {
+    if k == langserve.JL_UNCHECKED { "has additional unchecked or unsafe operations." }
+    else { "has additional ${note_of(k, "").replace("use or override", "uses or overrides of")}" }
+}
+
+/// The first line of the message with the place, the line of the source with a caret below it, and the rest.
+fn lint_one(mut out: str, f: LintSource, w: langserve.JLint) {
+    let src = f.src.view_of()
+    let at = w.at.to_u64()
+    let (line, from, i) = (1u64, 0u64, 0u64)
+    while i < at {
+        let c = src[i]
+        i += 1u64
+        if c == 13u8 && i < src.len && src[i] == 10u8 { if i == at { break }; i += 1u64 }
+        if c == 13u8 || c == 10u8 { line += 1u64; from = i }
+    }
+    let to = at
+    while to < src.len && src[to] != 10u8 && src[to] != 13u8 { to += 1u64 }
+    let cut = (try std.text.find(w.msg, "\n")).ok()
+    let first = if cut is .Some(n) { w.msg[0u64..n].clone() } else { w.msg.clone() }
+    let key = if w.key.to_u64() < langserve.JL_NAMES.len { "[${langserve.JL_NAMES[w.key.to_u64()]}] " } else { "" }
+    out.push("${f.path}:$line: warning: $key$first\n${std.text.from_utf8_lossy(src[from..to])}\n")
+    // One column for each UTF-16 unit, and a tab for a tab.
+    for k in from..at {
+        let c = src[k]
+        if c == 9u8 { out.push("\t") } else if c < 128u8 || c >= 192u8 { out.push(if c >= 240u8 { "  " } else { " " }) }
+    }
+    out.push("^\n")
+    if cut is .Some(n) { out.push(w.msg[n + 1u64..w.msg.len()]); out.push("\n") }
+}

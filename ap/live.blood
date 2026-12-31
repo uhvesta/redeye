@@ -433,6 +433,34 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
 /// The JVM belongs to this process of redeye: it starts when it is first needed, serves every later request and ends with
 /// the process, as javac's own does. Falls back to `--one-shot` if it cannot be reached.
 pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
+    let (rc, said) = run_via_helper_jvm(java_home, args, cwd)
+    (rc, paths_as_given(said, cwd, args))
+}
+
+/// What javac said, with the paths of the sources as `args` has them: the helper JVM cannot change its directory and so
+/// got absolute ones.
+pub fn paths_as_given(said: str, cwd: str, args: Vec<str>) -> str {
+    let base = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
+    if cwd == "" || !said.contains(base) { return said.clone() }
+    let given: Set<str> = Set.new()
+    for a in args { if a.ends_with(".java") && !a.starts_with("/") { given.insert(a.clone()) } }
+    let out: Vec<str> = []
+    for l in said.split("\n") {
+        let line = l.clone()
+        let head = if line.starts_with("Note: $base") { "Note: " } else { "" }
+        let from = head.len() + base.len()
+        if line.len() > from && line.starts_with("$head$base") {
+            let rest = line[from..line.len()].clone()
+            if (try std.text.find(rest, ".java")).ok() is .Some(end) {
+                if given.contains(rest[0u64..end + 5u64].clone()) { out.push("$head$rest"); continue }
+            }
+        }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn run_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32, str) needs { std.sys.Host } {
     let (cache_dir, _) = match ensure_helper_compiled(java_home) {
         .Ok(pair) => pair
         .Err(msg) => return (2, msg)

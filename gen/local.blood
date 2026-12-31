@@ -185,28 +185,6 @@ fn Gen.method_around(g: Gen, a: langserve.JAttr, id: u32) -> Option<langserve.JN
     .None
 }
 
-/// The parameter types that constructor `c` has as a member of its class with the arguments of this use.
-fn Gen.handed(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, c: langserve.JCallee) -> Vec<u32> needs { langserve.Stop } {
-    let ps: Vec<u32> = []
-    if c.k != langserve.JM_CTOR { return ps }
-    let r = home_of(q, c.r)
-    let raw = n.k == langserve.J_NEW && !is_punct(cx.toks[a.c.tree.node(a.c.tree.kid(n, 0)).b.to_u64() - 1], P_GT)
-    for p in c.params {
-        let t = if raw { erased(mut q, p) } else { erased(mut q, langserve.java_subst(p, r, c.site.args.view_of())) }
-        if t == langserve.JT_UNK { g.no(cx, n, "anonymous class of a generic constructor") }
-        ps.push(t)
-    }
-    ps
-}
-
-/// The type that `handed` erases, of parameter `i`, for its signature.
-fn handed_ty(q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, c: langserve.JCallee, i: u64) -> langserve.Ty {
-    let t = langserve.java_subst(c.params[i], home_of(q, c.r), c.site.args.view_of())
-    let raw = n.k == langserve.J_NEW && c.site.args.len() > 0 && !is_punct(cx.toks[a.c.tree.node(a.c.tree.kid(n, 0)).b.to_u64() - 1], P_GT)
-    if raw { t.args = [] }
-    t
-}
-
 /// The only constructor of an anonymous class: it hands its arguments on.
 fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
     let cls = a.c.tree.node(id)
@@ -216,7 +194,8 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let c = q.jattr_call(cx, mut a, pid)
     let iface = g.c.sup_r.sym == langserve.NONE
     if !iface && c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, p, "constructor not certain"); return }
-    let ps = if iface { [] } else { g.handed(mut q, cx, a, p, c) }
+    let ps: Vec<u32> = []
+    if !iface { for t in c.params { if t.k == langserve.TY_VAR || has_tvar(t) { g.no(cx, p, "anonymous class of a generic constructor"); return }; ps.push(erased(mut q, t)) } }
     let given = p.k == langserve.J_NEW && p.f & langserve.JF_RECV != 0u8
     let hidden: Vec<u16> = []
     let d = "("
@@ -230,15 +209,6 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     for l in caps { let t = g.local_type(mut q, cx, mut a, l); d.push(desc(mut q, t)); hidden.push(0x1010u16) }
     d.push(")V")
     if !g.why.is_empty() { return }
-    let ns: Vec<(str, u16)> = []
-    if is_enum { ns.push(("$$enum$$name", 0u16)); ns.push(("$$enum$$ordinal", 0u16)) }
-    if g.c.outer != 0u32 { ns.push((g.outer_field(q, g.c.r), 0u16)) }
-    if given { ns.push(("x0", 0u16)) }
-    if ps.len() > 0 && (g.opts.vars || g.opts.params) {
-        for s in g.names_of(mut q, c.r, ps.len()) ?? { g.no(cx, p, "parameter names not certain"); return } { ns.push((s.clone(), 0u16)) }
-    } else { for t in ps { ns.push(("", 0u16)) } }
-    for l in caps { ns.push(("val$$${local_name(cx, l)}", 0u16)) }
-    for i in 0..ns.len() { ns[i] = (ns[i].0.clone(), hidden[i]) }
     let nk = g.w.cp.sym("<init>")
     let dk = g.w.cp.sym(d)
     let spread = false
@@ -255,21 +225,9 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.label = 0u32
         let at: u32 = 1u32
         let first: u32 = 0u32
-        g.show_this()
-        let types = desc_parts(d)
         for i in 0..hidden.len() {
             if i == hidden.len() - caps.len() - ps.len() - (if given { 1 } else { 0 }) { first = at }
-            if i >= hidden.len() - caps.len() { g.slots.insert(caps[i - (hidden.len() - caps.len())], at) } else if g.opts.vars && hidden[i] & 0x1000u16 == 0u16 {
-                let k = i + ps.len() + caps.len()
-                let vs = 0u32
-                if k >= hidden.len() { vs = g.var_sig(mut q, cx, handed_ty(q, cx, a, p, c, k - hidden.len()), cx.toks[p.a.to_u64()].at) }
-                else if hidden[i] & 0x8000u16 == 0u16 {
-                    let ty = q.jattr_ty(cx, mut a, a.c.tree.kid(p, 1))
-                    if ty.k != langserve.TY_INST || !same(ty.r, holder(q, g.c.sup_r)) { g.no(cx, p, "instance around a superclass"); return }
-                    vs = g.var_sig(mut q, cx, ty, cx.toks[p.a.to_u64()].at)
-                }
-                g.show(at, ns[i].0, types[i], vs)
-            }
+            if i >= hidden.len() - caps.len() { g.slots.insert(caps[i - (hidden.len() - caps.len())], at) }
             at += redeye.classfile.v_width(g.m.local_type(at))
         }
         if first == 0u32 { first = at }
@@ -300,7 +258,7 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         if !g.why.is_empty() { return }
     }
     if !is_enum { g.anon_throws(mut q, cx, mut a, p, c, ks) }
-    if is_enum || g.c.outer != 0u32 || g.opts.params && ns.len() > 0 { g.param_list(ns) }
+    if is_enum || g.c.outer != 0u32 { g.param_flags(hidden) }
     // javac states a signature here when the interface was written out and variables are carried.
     if iface && caps.len() > 0 && !(p.k == langserve.J_NEW && open_type(cx, a.c.tree.node(a.c.tree.kid(p, 0)))) { g.method_sig("()V") }
     g.w.end_method()

@@ -36,73 +36,18 @@ const ENDS_NO: u8 = 0u8
 const ENDS_YES: u8 = 1u8
 const ENDS_WHO: u8 = 2u8
 
-/// The condition and the body of a loop, none for a `for` over elements.
-fn loop_parts(ks: Vec<u32>, k: u8) -> Option<(u32, u32)> {
-    if k == langserve.J_WHILE { .Some((ks[0], ks[1])) } else if k == langserve.J_DO { .Some((ks[1], ks[0])) } else if k == langserve.J_FOR { .Some((ks[1], ks[3])) } else { .None }
-}
-
 /// Whether a statement can complete normally (JLS 14.22).
-fn ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u8 needs { langserve.Stop } {
+fn ends(a: langserve.JAttr, id: u32) -> u8 {
     let n = a.c.tree.node(id)
     let ks = kids(a, n)
     if n.k == langserve.J_RETURN || n.k == langserve.J_THROW || n.k == langserve.J_BREAK || n.k == langserve.J_CONTINUE || n.k == langserve.J_YIELD { return ENDS_NO }
-    if n.k == langserve.J_BLOCK { for k in ks { let e = ends(mut q, cx, mut a, k); if e != ENDS_YES { return e } }; return ENDS_YES }
+    if n.k == langserve.J_BLOCK { for k in ks { let e = ends(a, k); if e != ENDS_YES { return e } }; return ENDS_YES }
     if n.k == langserve.J_IF {
         if ks.len() < 3 { return ENDS_YES }
-        let (x, y) = (ends(mut q, cx, mut a, ks[1]), ends(mut q, cx, mut a, ks[2]))
+        let (x, y) = (ends(a, ks[1]), ends(a, ks[2]))
         return if x == ENDS_YES || y == ENDS_YES { ENDS_YES } else if x == ENDS_NO && y == ENDS_NO { ENDS_NO } else { ENDS_WHO }
     }
-    if loop_parts(ks, n.k) is .Some((c, body)) {
-        let left = if !breaks(a, body) { ENDS_NO } else if has_labeled(a, body) { ENDS_WHO } else { ENDS_YES }
-        let on = a.c.tree.node(c).k == langserve.J_EMPTY
-        if !on { let v = q.jattr_const(cx, mut a, c); if v is .Unknown { return ENDS_WHO }; if v is .Bool(true) { on = true } }
-        return if on || left == ENDS_YES { left } else if n.k != langserve.J_DO { ENDS_YES } else { let e = ends(mut q, cx, mut a, body); if e == ENDS_NO && (left != ENDS_NO || has_continue(a, body)) { ENDS_WHO } else { e } }
-    }
-    if n.k == langserve.J_SYNC { return ends(mut q, cx, mut a, ks[1]) }
-    if n.k == langserve.J_TRY {
-        let to = ks.len()
-        if n.f & langserve.JF_BODY != 0u8 { to -= 1; let e = ends(mut q, cx, mut a, ks[to]); if e != ENDS_YES { return e } }
-        let all = ENDS_NO
-        for i in (n.x >> 16u32).to_u64()..to {
-            let k = a.c.tree.node(ks[i])
-            let e = ends(mut q, cx, mut a, if k.k == langserve.J_CATCH { a.c.tree.kid(k, k.n.to_u64() - 1) } else { ks[i] })
-            if e == ENDS_YES || all == ENDS_NO { all = e }
-        }
-        return all
-    }
     if n.k == langserve.J_EXPR || n.k == langserve.J_LOCAL || n.k == langserve.J_EMPTY || n.k == langserve.J_CLASS || n.k == langserve.J_FOREACH { ENDS_YES } else { ENDS_WHO }
-}
-
-fn has_continue(a: langserve.JAttr, id: u32) -> bool {
-    let n = a.c.tree.node(id)
-    if n.k == langserve.J_CONTINUE { return true }
-    if n.k == langserve.J_LAMBDA || n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
-    for i in 0..n.n.to_u64() { if has_continue(a, a.c.tree.kid(n, i)) { return true } }
-    false
-}
-
-/// The pattern variables that are in scope after `id` (JLS 6.3.2), and after the statements in it that no block holds: javac
-/// declares those before the outermost one too. False when that is not certain.
-fn stay(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) -> bool needs { langserve.Stop } {
-    let n = a.c.tree.node(id)
-    let ks = kids(a, n)
-    if n.k == langserve.J_IF {
-        let vs: Vec<u32> = []
-        known_when(a, ks[0], false, mut vs)
-        let no = vs.len()
-        if ks.len() > 2 { known_when(a, ks[0], true, mut vs) }
-        if vs.len() > 0 {
-            let (x, y) = (ends(mut q, cx, mut a, ks[1]), if ks.len() > 2 { ends(mut q, cx, mut a, ks[2]) } else { ENDS_YES })
-            if x == ENDS_WHO && y != ENDS_NO || y == ENDS_WHO && x != ENDS_NO { return false }
-            for i in 0..vs.len() { if if i < no { x == ENDS_NO && y == ENDS_YES } else { y == ENDS_NO && x == ENDS_YES } { out.push(vs[i]) } }
-        }
-        for i in 1..ks.len() { if !stay(mut q, cx, mut a, ks[i], mut out) { return false } }
-    } else if loop_parts(ks, n.k) is .Some((c, body)) {
-        if !breaks(a, body) { known_when(a, c, false, mut out) }
-        return stay(mut q, cx, mut a, body, mut out)
-    } else if n.k == langserve.J_FOREACH || n.k == langserve.J_LABEL { return stay(mut q, cx, mut a, ks[ks.len() - 1], mut out) }
-    else if n.k == langserve.J_SWITCH { for i in 1..ks.len() { for k in kids(a, a.c.tree.node(ks[i])) { if !stay(mut q, cx, mut a, k, mut out) { return false } } } }
-    true
 }
 
 /// Whether a `break` below `id` leaves the loop it is the body of; one with a label counts.
@@ -131,14 +76,13 @@ fn Gen.bind(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if !g.why.is_empty() { return }
         let v = g.vtype(mut q, r)
         g.rec_slots.insert(p, g.m.new_local(v))
-        g.secret(cx, n, 0u32, "", "")
         return
     }
     let t = n.t
     let l = if t == langserve.NONE { langserve.NONE } else { local_at(cx, t) }
     if l == langserve.NONE { g.no(cx, n, "pattern without a variable"); return }
     let e = g.local_type(mut q, cx, mut a, l)
-    if g.why.is_empty() { let _ = g.declare(mut q, cx, mut a, t, e) }
+    if g.why.is_empty() { let _ = g.declare(mut q, cx, t, e) }
 }
 
 /// Whether `id` is an outermost condition with pattern variables.
@@ -170,32 +114,28 @@ fn Gen.hoist(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 /// An `if` or loop with the variables of its patterns. Those that what follows can see keep their slots.
 fn Gen.hoisted_stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    let around = n.k == langserve.J_FOREACH || n.k == langserve.J_SWITCH
-    if !g.has_pats || g.hoisted || !around && n.k != langserve.J_IF && n.k != langserve.J_WHILE && n.k != langserve.J_DO && n.k != langserve.J_FOR { return false }
+    if !g.has_pats || g.hoisted || n.k != langserve.J_IF && n.k != langserve.J_WHILE && n.k != langserve.J_DO && n.k != langserve.J_FOR { return false }
     let vs: Vec<u32> = []
     binds(a, id, mut vs)
     if vs.len() == 0 { return false }
+    let ks = kids(a, n)
     let seen: Vec<u32> = []
-    if !stay(mut q, cx, mut a, id, mut seen) { g.no(cx, n, "scope of a pattern variable"); return true }
-    let had = g.placed.len()
-    for v in seen {
-        if g.placed.contains(v) { continue }
-        if a.c.tree.node(g.up[id.to_u64()]).k == langserve.J_CASE { g.no(cx, n, "pattern variable of a case"); return true }
-        g.bind(mut q, cx, mut a, v)
-        g.placed.push(v)
+    if n.k == langserve.J_IF {
+        let (yes, no) = (ends(a, ks[1]), if ks.len() > 2 { ends(a, ks[2]) } else { ENDS_YES })
+        if yes != ENDS_YES && no != ENDS_NO { known_when(a, ks[0], false, mut seen) }
+        if ks.len() > 2 && no != ENDS_YES && yes != ENDS_NO { known_when(a, ks[0], true, mut seen) }
+        if seen.len() > 0 && (yes == ENDS_WHO || no == ENDS_WHO) { g.no(cx, n, "scope of a pattern variable"); return true }
+    } else {
+        let (c, body) = if n.k == langserve.J_WHILE { (ks[0], ks[1]) } else if n.k == langserve.J_DO { (ks[1], ks[0]) } else { (ks[1], ks[3]) }
+        if !breaks(a, body) { known_when(a, c, false, mut seen) }
     }
-    if around {
-        if g.placed.len() == had { return false }
-        g.stmt(mut q, cx, mut a, id)
-        g.placed.truncate(had)
-        return true
-    }
+    if seen.len() > 0 && a.c.tree.node(g.up[id.to_u64()]).k == langserve.J_CASE { g.no(cx, n, "pattern variable of a case"); return true }
+    for v in seen { g.bind(mut q, cx, mut a, v) }
     let first = g.m.next_local()
-    for v in vs { if !g.placed.contains(v) { g.bind(mut q, cx, mut a, v) } }
+    for v in vs { let stays = false; for s in seen { if s == v { stays = true } }; if !stays { g.bind(mut q, cx, mut a, v) } }
     g.hoisted = true
     g.stmt(mut q, cx, mut a, id)
     g.hoisted = false
-    g.placed.truncate(had)
     g.m.end_scopes(first)
     true
 }
@@ -209,7 +149,6 @@ fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let t = g.type_of(mut q, cx, mut a, a.c.tree.kid(p, 0))
     if !g.why.is_empty() { return none }
     if slot == langserve.NONE || !is_ref(from) || !is_ref(t) || from == langserve.JT_NULL { g.no(cx, n, "pattern"); return none }
-    if (if g.opts.level != 0u16 { g.opts.level } else { g.w.major_version() }) < 65u16 && q.java_goes_j(t, from) == 1u8 { g.no(cx, n, "newer than the source level"); return none }
     // A variable is read twice, anything else is kept.
     let e = ks[0]
     while a.c.tree.node(e).k == langserve.J_PAREN { e = a.c.tree.kid(a.c.tree.node(e), 0) }
@@ -217,12 +156,11 @@ fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if a.c.tree.node(e).k == langserve.J_NAME { plain = q.jattr_name(cx, mut a, e).k == langserve.JN_LOCAL }
     let kept = g.m.next_local()
     // javac keeps a constant too, but goes on with the constant.
-    if !(q.jattr_const(cx, mut a, e) is .None) { g.line(cx, n.t); let v = g.vtype(mut q, from); let s = g.m.new_local(v); g.secret(cx, n, s, "", ""); g.expr(mut q, cx, mut a, e, from); g.m.store(s); plain = true }
+    if !(q.jattr_const(cx, mut a, e) is .None) { g.line(cx, n.t); let v = g.vtype(mut q, from); let s = g.m.new_local(v); g.expr(mut q, cx, mut a, e, from); g.m.store(s); plain = true }
     if !plain {
         // It is kept as what the erased code gives, which may be less than its type.
         let v = g.vtype(mut q, from)
         let _ = g.m.new_local(v)
-        g.secret(cx, n, kept, "", "")
         g.line(cx, n.t)
         g.loose = true
         let own = g.value(mut q, cx, mut a, e)
@@ -441,7 +379,6 @@ fn Gen.open_subject(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     // Until release 23 the subject is an `Object` whatever its type.
     o.of = if g.w.major_version() < 67u16 { q.java_lang_j("Object") } else { t }
     o.subject = g.m.new_local(g.vtype(mut q, o.of))
-    g.secret(cx, n, o.subject, "", "")
     g.m.store(o.subject)
     g.line(cx, n.a)
     o.from = g.m.new_local(redeye.classfile.V_INT)
@@ -486,11 +423,7 @@ fn Gen.case_head(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.m.store(g.pattern_slot(cx, a, a.c.tree.kid(c, j)))
         g.take_apart(mut q, cx, mut a, a.c.tree.kid(c, j), mut no)
     }
-    if !g.why.is_empty() { return }
-    if !g.guarded(mut q, cx, mut a, c) {
-        g.bound_at = if c.x == 1u32 && a.c.tree.node(a.c.tree.kid(c, 0)).k == langserve.J_PAT { g.m.here() } else { langserve.NONE }
-        return
-    }
+    if !g.why.is_empty() || !g.guarded(mut q, cx, mut a, c) { return }
     let r = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
     if c.f & langserve.JF_GUARD != 0u8 {
         let was = g.hoisted
