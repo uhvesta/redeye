@@ -1,0 +1,117 @@
+/// Unit tests for Google SDK parity cases 01, 04, and 08.
+namespace redeye.gen
+
+priv const GC_LANG: str = r#"package java.lang;
+public class Object { public Object() { } }
+public final class String { public String concat(String s) { return s; } }
+public interface Runnable { void run(); }
+"#
+
+priv fn gc_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn gc_compile(text: str, major: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 65u16 { 21 } else { 17 }
+    gc_put(mut w, "/jdk/src/java/lang/Lang.java", GC_LANG)
+    gc_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return .Err("no file")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err("refused: ${g.why}") }
+    .Ok(g.out)
+} }
+
+priv fn gc_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn gc_hex(bytes: Vec<u8>) -> str {
+    let hex = std.bytes.Bytes.new()
+    for x in bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex.view_of())
+}
+
+priv fn gc_find(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+test "gen/google_01_anon_in_super_of_inner_carries_outer_instance" {
+    let src = r#"class T {
+  int f;
+  interface N { int next(int x); }
+  class Base { Base(N n) {} }
+  static class SBase { SBase(N n) {} }
+  static class TopSub extends SBase {
+    TopSub() { super(new N() { public int next(int x) { return x; } }); }
+  }
+  class Inner extends Base {
+    Inner() { super(new N() { public int next(int x) { return x + f; } }); }
+  }
+}
+"#
+    let outs = match gc_compile(src, 61u16) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; return }
+    }
+    let inner_anon = gc_find(outs.clone(), "T$$Inner$$1") ?? { assert false; return }
+    assert gc_bytes_contain(inner_anon.clone(), "this$$0")
+    assert gc_bytes_contain(inner_anon, "(LT;)V")
+    let top_anon = gc_find(outs, "T$$TopSub$$1") ?? { assert false; return }
+    assert !gc_bytes_contain(top_anon, "this$$0")
+}
+
+test "gen/google_04_lambda_in_inner_ctor_captures_outer_param" {
+    let src = r#"class T {
+  int f;
+  class In {
+    int h;
+    Runnable r;
+    In(int x) { r = () -> { int z = f + x; }; }
+    In(int x, int y) { r = () -> { int z = y + f + h + x; }; }
+  }
+}
+"#
+    let outs = match gc_compile(src, 65u16) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; return }
+    }
+    let cls = gc_find(outs, "T$$In") ?? { assert false; return }
+    // First lambda: private static void lambda$new$0(T, int) -> captures (LT;I)
+    assert gc_bytes_contain(cls.clone(), "(LT;I)V")
+    // Second lambda: private void lambda$new$1(int, T, int) -> order of first use: y, f(outer), x
+    assert gc_bytes_contain(cls, "(ILT;I)V")
+}
+
+test "gen/google_08_folded_string_literal_branch_uses_first_literal_line" {
+    let src = "class T {\n  String f(boolean b) {\n    return \"x\".concat(\n        b\n            ? \"one\"\n                + \"two\"\n            : \"three\"\n                + \"four\"\n                + \"five\");\n  }\n}\n"
+    let outs = match gc_compile(src, 61u16) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; return }
+    }
+    let cls = gc_find(outs, "T") ?? { assert false; return }
+    // LineNumberTable entries (start_pc u16, line_number u16):
+    // pc=0 line=3, pc=2 line=4, pc=6 line=5 ("one"), pc=11 line=7 ("three"), pc=13 line=3
+    let hex = gc_hex(cls)
+    assert hex.contains("0005000000030002000400060005000b0007000d0003")
+}

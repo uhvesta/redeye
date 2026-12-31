@@ -329,13 +329,24 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     }
 }
 
-/// The token whose line an expression is on.
-fn spot(a: langserve.JAttr, id: u32) -> u32 {
+/// Whether `id` is a string literal or a `+` chain of string literals that javac folds into a single literal at `n.a`.
+fn is_str_lit_chain(cx: langserve.Cx, a: langserve.JAttr, id: u32) -> bool {
     let n = a.c.tree.node(id)
-    if n.k == langserve.J_COND { return spot(a, a.c.tree.kid(n, 0)) }
+    if n.k == langserve.J_LIT { return cx.src[cx.toks[n.a.to_u64()].at.to_u64()] == 34u8 }
+    if n.k == langserve.J_BIN && n.x == 43u32 {
+        return is_str_lit_chain(cx, a, a.c.tree.kid(n, 0)) && is_str_lit_chain(cx, a, a.c.tree.kid(n, 1))
+    }
+    false
+}
+
+/// The token whose line an expression is on.
+fn spot(cx: langserve.Cx, a: langserve.JAttr, id: u32) -> u32 {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_COND { return spot(cx, a, a.c.tree.kid(n, 0)) }
     if n.k == langserve.J_CALL { return n.x }
     // The bracket.
     if n.k == langserve.J_INDEX { return a.c.tree.node(a.c.tree.kid(n, 0)).b }
+    if n.k == langserve.J_BIN && is_str_lit_chain(cx, a, id) { return n.a }
     if n.t != langserve.NONE && (n.k == langserve.J_BIN || n.k == langserve.J_FIELD || n.k == langserve.J_ASSIGN ||  n.k == langserve.J_INSTOF || n.k == langserve.J_POST || n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF) { return n.t }
     n.a
 }
@@ -360,7 +371,7 @@ fn Gen.head_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let r = q.jattr_name(cx, mut a, id)
         if r.k == langserve.JN_FIELD { raw = erased(mut q, q.java_sig(r.r)); if q.w.x.sym(r.r).flags & langserve.S_STATIC == 0u16 { site = erased(mut q, r.site) } }
     }
-    if want != langserve.JT_VOID && is_ref(raw) && raw != langserve.JT_UNK && !(is_ref(want) && q.java_goes_j(want, raw) == 1u8) && g.type_of(mut q, cx, mut a, id) != raw { return spot(a, id) }
+    if want != langserve.JT_VOID && is_ref(raw) && raw != langserve.JT_UNK && !(is_ref(want) && q.java_goes_j(want, raw) == 1u8) && g.type_of(mut q, cx, mut a, id) != raw { return spot(cx, a, id) }
     if site != langserve.JT_UNK { return g.head_spot(mut q, cx, mut a, a.c.tree.kid(n, 0), site) }
     if n.k == langserve.J_BIN || n.k == langserve.J_COND || n.k == langserve.J_INDEX || n.k == langserve.J_POST || n.k == langserve.J_INSTOF || n.k == langserve.J_ASSIGN || n.k == langserve.J_UN && n.f & langserve.JF_BODY != 0u8 {
         let k = a.c.tree.kid(n, 0)
@@ -374,7 +385,7 @@ fn Gen.head_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 fn Gen.whole_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, want: u32) -> u32 needs { langserve.Stop } {
     let ty = q.jattr_ty(cx, mut a, id)
     let t = if ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, ty) }
-    if t == langserve.JT_UNK || is_ref(t) == is_ref(want) { spot(a, id) } else { g.head_spot(mut q, cx, mut a, id, want) }
+    if t == langserve.JT_UNK || is_ref(t) == is_ref(want) { spot(cx, a, id) } else { g.head_spot(mut q, cx, mut a, id, want) }
 }
 
 /// The distance of a shift: an `int`, whatever its written type.
@@ -726,7 +737,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if c.k != langserve.JM_CTOR && c.k != langserve.JM_DEFAULT_CTOR { g.no(cx, n, "constructor not certain"); return langserve.JT_VOID }
         g.m.load(0u32)
         if g.c.kind == langserve.K_ENUM { g.m.load(1u32); g.m.load(2u32) }
-        else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID } }
+        else if g.inner(q, c.site.r) { let ht = q.jt.inst(g.outer_holder(q, c.site.r), 0, 0); if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID } }
         g.args(mut q, cx, mut a, n, ks.view_of(), c)
         g.push_caps(mut q, cx, mut a, n, c.site.r)
         g.line(cx, n.t)
@@ -880,7 +891,7 @@ fn Gen.new_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         from = 2
         let _ = g.value(mut q, cx, mut a, ks[1])
         g.check_null(mut q, cx, mut a, ks[1])
-    } else if g.inner(q, c.site.r) { let ht = q.jt.inst(holder(q, c.site.r), 0, 0); if !g.outer_of(mut q, cx, n, c.site.r, ht) { return langserve.JT_VOID } }
+    } else if g.inner(q, c.site.r) { let ht = q.jt.inst(g.outer_holder(q, c.site.r), 0, 0); if !g.outer_of(mut q, cx, n, c.site.r, ht) { return langserve.JT_VOID } }
     g.args(mut q, cx, mut a, n, ks.view_of()[from..ks.len()], c)
     g.push_caps(mut q, cx, mut a, n, c.site.r)
     g.construct(mut q, cx, mut a, id, c)
@@ -897,7 +908,7 @@ fn Gen.needs_check(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 
 /// Throws when the value of `id` on the stack is null, unless it cannot be.
 fn Gen.check_null(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
-    if g.needs_check(mut q, cx, mut a, id) { g.m.emit(redeye.classfile.OP_DUP); g.line(cx, spot(a, id)); g.non_null_call() }
+    if g.needs_check(mut q, cx, mut a, id) { g.m.emit(redeye.classfile.OP_DUP); g.line(cx, spot(cx, a, id)); g.non_null_call() }
 }
 
 /// `new T(..) { .. }`.
@@ -912,7 +923,13 @@ fn Gen.new_anon(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.m.new_object(mut g.w.cp, k)
     g.m.emit(redeye.classfile.OP_DUP)
     let d = "("
-    if g.inner(q, r) { let ht = q.jt.inst(holder(q, r), 0, 0); d.push(desc(mut q, ht)); if !g.outer_this(mut q, cx, n, ht) { return langserve.JT_VOID } }
+    if g.inner(q, r) {
+        let ht = q.jt.inst(g.outer_holder(q, r), 0, 0)
+        d.push(desc(mut q, ht))
+        if g.spot_of(r) == L_ABOVE {
+            if !g.outer_above(mut q, cx, n, ht) { return langserve.JT_VOID }
+        } else if !g.outer_this(mut q, cx, n, ht) { return langserve.JT_VOID }
+    }
     let from: u64 = 1
     let c = q.jattr_call(cx, mut a, id)
     if n.f & langserve.JF_RECV != 0u8 {
