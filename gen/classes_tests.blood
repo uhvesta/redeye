@@ -1,0 +1,356 @@
+/// Codegen unit tests for inner classes & captures, records, enums, and bridge methods.
+/// Expected bytecode, fields, lines, frames, and BootstrapMethods are from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/inner_class_this0" {
+    let cs = gen_compile(r#"
+class T {
+    int x = 5;
+    class In { int get() { return x; } }
+}
+"#)
+    assert class_fields(cs, "T$$In") == "this$$0:LT;"
+    assert method_code_desc(cs, "T$$In", "<init>", "(LT;)V") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: putfield T$$In.this$$0:LT;",
+        "5: aload_0",
+        "6: invokespecial java/lang/Object.<init>:()V",
+        "9: return",
+    ], "\n")
+    assert method_code(cs, "T$$In", "get") == std.text.join([
+        "0: aload_0",
+        "1: getfield T$$In.this$$0:LT;",
+        "4: getfield T.x:I",
+        "7: ireturn",
+    ], "\n")
+}
+
+test "gen/inner_class_no_outer_capture" {
+    let cs = gen_compile(r#"
+class T {
+    int x = 5;
+    class In { int get() { return 42; } }
+}
+"#)
+    // Java 18+ elides unused `this$0` field on inner classes.
+    assert class_fields(cs, "T$$In") == ""
+    assert method_code(cs, "T$$In", "get") == std.text.join([
+        "0: bipush 42",
+        "2: ireturn",
+    ], "\n")
+}
+
+test "gen/anon_class_capture" {
+    let cs = gen_compile(r#"
+class T {
+    interface F { long f(); }
+    static F make(long k, int j) {
+        return new F() { public long f() { return k + j; } };
+    }
+}
+"#)
+    assert method_code(cs, "T", "make") == std.text.join([
+        "0: new T$$1",
+        "3: dup",
+        "4: lload_0",
+        "5: iload_2",
+        "6: invokespecial T$$1.<init>:(JI)V",
+        "9: areturn",
+    ], "\n")
+    assert class_fields(cs, "T$$1") == "val$$k:J\nval$$j:I"
+    assert method_code_desc(cs, "T$$1", "<init>", "(JI)V") == std.text.join([
+        "0: aload_0",
+        "1: lload_1",
+        "2: putfield T$$1.val$$k:J",
+        "5: aload_0",
+        "6: iload_3",
+        "7: putfield T$$1.val$$j:I",
+        "10: aload_0",
+        "11: invokespecial java/lang/Object.<init>:()V",
+        "14: return",
+    ], "\n")
+    assert method_code(cs, "T$$1", "f") == std.text.join([
+        "0: aload_0",
+        "1: getfield T$$1.val$$k:J",
+        "4: aload_0",
+        "5: getfield T$$1.val$$j:I",
+        "8: i2l",
+        "9: ladd",
+        "10: lreturn",
+    ], "\n")
+}
+
+test "gen/local_class_capture" {
+    let cs = gen_compile(r#"
+class T {
+    static int go(int k) {
+        class L {
+            int m;
+            L(int m) { this.m = m; }
+            int f() { return k * m; }
+        }
+        return new L(3).f();
+    }
+}
+"#)
+    assert method_code(cs, "T", "go") == std.text.join([
+        "0: new T$$1L",
+        "3: dup",
+        "4: iconst_3",
+        "5: iload_0",
+        "6: invokespecial T$$1L.<init>:(II)V",
+        "9: invokevirtual T$$1L.f:()I",
+        "12: ireturn",
+    ], "\n")
+    assert class_fields(cs, "T$$1L") == "m:I\nval$$k:I"
+    assert method_code_desc(cs, "T$$1L", "<init>", "(II)V") == std.text.join([
+        "0: aload_0",
+        "1: iload_2",
+        "2: putfield T$$1L.val$$k:I",
+        "5: aload_0",
+        "6: invokespecial java/lang/Object.<init>:()V",
+        "9: aload_0",
+        "10: iload_1",
+        "11: putfield T$$1L.m:I",
+        "14: return",
+    ], "\n")
+    assert method_code(cs, "T$$1L", "f") == std.text.join([
+        "0: aload_0",
+        "1: getfield T$$1L.val$$k:I",
+        "4: aload_0",
+        "5: getfield T$$1L.m:I",
+        "8: imul",
+        "9: ireturn",
+    ], "\n")
+}
+
+test "gen/record_fields_ctor_accessors" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x, String s) {}
+}
+"#, record_stubs())
+    assert class_fields(cs, "T$$P") == "x:I\ns:Ljava/lang/String;"
+    assert method_code_desc(cs, "T$$P", "<init>", "(ILjava/lang/String;)V") == std.text.join([
+        "0: aload_0",
+        "1: invokespecial java/lang/Record.<init>:()V",
+        "4: aload_0",
+        "5: iload_1",
+        "6: putfield T$$P.x:I",
+        "9: aload_0",
+        "10: aload_2",
+        "11: putfield T$$P.s:Ljava/lang/String;",
+        "14: return",
+    ], "\n")
+    assert method_code(cs, "T$$P", "x") == "0: aload_0\n1: getfield T$$P.x:I\n4: ireturn"
+    assert method_code(cs, "T$$P", "s") == "0: aload_0\n1: getfield T$$P.s:Ljava/lang/String;\n4: areturn"
+}
+
+test "gen/record_object_methods" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x, String s) {}
+}
+"#, record_stubs())
+    assert class_bsms(cs, "T$$P") == "invokeStatic java/lang/runtime/ObjectMethods.bootstrap:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object; [T$$P, \"x;s\", getField T$$P.x:I, getField T$$P.s:Ljava/lang/String;]"
+    assert method_code(cs, "T$$P", "equals") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: invokedynamic bsm#0:equals:(LT$$P;Ljava/lang/Object;)Z",
+        "7: ireturn",
+    ], "\n")
+    assert method_code(cs, "T$$P", "hashCode") == std.text.join([
+        "0: aload_0",
+        "1: invokedynamic bsm#0:hashCode:(LT$$P;)I",
+        "6: ireturn",
+    ], "\n")
+    assert method_code(cs, "T$$P", "toString") == std.text.join([
+        "0: aload_0",
+        "1: invokedynamic bsm#0:toString:(LT$$P;)Ljava/lang/String;",
+        "6: areturn",
+    ], "\n")
+}
+
+test "gen/record_compact_ctor" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x) {
+        P {
+            if (x < 0) throw new IllegalArgumentException();
+        }
+    }
+}
+"#, record_stubs())
+    assert method_code_desc(cs, "T$$P", "<init>", "(I)V") == std.text.join([
+        "0: aload_0",
+        "1: invokespecial java/lang/Record.<init>:()V",
+        "4: iload_1",
+        "5: ifge 16",
+        "8: new java/lang/IllegalArgumentException",
+        "11: dup",
+        "12: invokespecial java/lang/IllegalArgumentException.<init>:()V",
+        "15: athrow",
+        "16: aload_0",
+        "17: iload_1",
+        "18: putfield T$$P.x:I",
+        "21: return",
+    ], "\n")
+    assert method_lines(cs, "T$$P", "<init>") == "0:4 4:5 16:4 21:6"
+    assert method_frames(cs, "T$$P", "<init>") == "full(16, [class T$$P, int], [])"
+}
+
+test "gen/enum_plain" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    enum E { A, B }
+}
+"#, enum_stubs())
+    assert class_fields(cs, "T$$E") == "A:LT$$E;\nB:LT$$E;\n$$VALUES:[LT$$E;"
+    assert method_code(cs, "T$$E", "values") == std.text.join([
+        "0: getstatic T$$E.$$VALUES:[LT$$E;",
+        "3: invokevirtual [LT$$E;.clone:()Ljava/lang/Object;",
+        "6: checkcast [LT$$E;",
+        "9: areturn",
+    ], "\n")
+    assert method_code(cs, "T$$E", "valueOf") == std.text.join([
+        "0: ldc T$$E",
+        "2: aload_0",
+        "3: invokestatic java/lang/Enum.valueOf:(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;",
+        "6: checkcast T$$E",
+        "9: areturn",
+    ], "\n")
+    assert method_code(cs, "T$$E", "$$values") == std.text.join([
+        "0: iconst_2",
+        "1: anewarray T$$E",
+        "4: dup",
+        "5: iconst_0",
+        "6: getstatic T$$E.A:LT$$E;",
+        "9: aastore",
+        "10: dup",
+        "11: iconst_1",
+        "12: getstatic T$$E.B:LT$$E;",
+        "15: aastore",
+        "16: areturn",
+    ], "\n")
+    assert method_code(cs, "T$$E", "<clinit>") == std.text.join([
+        "0: new T$$E",
+        "3: dup",
+        "4: ldc \"A\"",
+        "6: iconst_0",
+        "7: invokespecial T$$E.<init>:(Ljava/lang/String;I)V",
+        "10: putstatic T$$E.A:LT$$E;",
+        "13: new T$$E",
+        "16: dup",
+        "17: ldc \"B\"",
+        "19: iconst_1",
+        "20: invokespecial T$$E.<init>:(Ljava/lang/String;I)V",
+        "23: putstatic T$$E.B:LT$$E;",
+        "26: invokestatic T$$E.$$values:()[LT$$E;",
+        "29: putstatic T$$E.$$VALUES:[LT$$E;",
+        "32: return",
+    ], "\n")
+}
+
+test "gen/enum_with_ctor" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    enum E {
+        A(1), B(2);
+        final int v;
+        E(int v) { this.v = v; }
+        int dbl() { return v * 2; }
+    }
+}
+"#, enum_stubs())
+    assert method_code_desc(cs, "T$$E", "<init>", "(Ljava/lang/String;II)V") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: iload_2",
+        "3: invokespecial java/lang/Enum.<init>:(Ljava/lang/String;I)V",
+        "6: aload_0",
+        "7: iload_3",
+        "8: putfield T$$E.v:I",
+        "11: return",
+    ], "\n")
+    assert method_code(cs, "T$$E", "dbl") == std.text.join([
+        "0: aload_0",
+        "1: getfield T$$E.v:I",
+        "4: iconst_2",
+        "5: imul",
+        "6: ireturn",
+    ], "\n")
+}
+
+test "gen/enum_with_body" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    enum E {
+        A { int v() { return 1; } };
+        abstract int v();
+    }
+}
+"#, enum_stubs())
+    assert method_code(cs, "T$$E", "<clinit>") == std.text.join([
+        "0: new T$$E$$1",
+        "3: dup",
+        "4: ldc \"A\"",
+        "6: iconst_0",
+        "7: invokespecial T$$E$$1.<init>:(Ljava/lang/String;I)V",
+        "10: putstatic T$$E.A:LT$$E;",
+        "13: invokestatic T$$E.$$values:()[LT$$E;",
+        "16: putstatic T$$E.$$VALUES:[LT$$E;",
+        "19: return",
+    ], "\n")
+    assert method_code_desc(cs, "T$$E$$1", "<init>", "(Ljava/lang/String;I)V") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: iload_2",
+        "3: invokespecial T$$E.<init>:(Ljava/lang/String;I)V",
+        "6: return",
+    ], "\n")
+    assert method_code(cs, "T$$E$$1", "v") == "0: iconst_1\n1: ireturn"
+}
+
+test "gen/bridge_covariant" {
+    let cs = gen_compile(r#"
+class T {
+    static class A { Object f() { return "a"; } }
+    static class B extends A { String f() { return "b"; } }
+}
+"#)
+    assert method_code_desc(cs, "T$$B", "f", "()Ljava/lang/String;") == "0: ldc \"b\"\n2: areturn"
+    assert method_code_desc(cs, "T$$B", "f", "()Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$B.f:()Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$B"), "f", "()Ljava/lang/Object;")
+    assert bm.flags == 0x1040u16
+}
+
+test "gen/bridge_generic_compareto" {
+    let cs = gen_compile(r#"
+class T implements Comparable<T> {
+    int x;
+    public int compareTo(T o) { return x - o.x; }
+}
+"#)
+    assert method_code_desc(cs, "T", "compareTo", "(LT;)I") == std.text.join([
+        "0: aload_0",
+        "1: getfield T.x:I",
+        "4: aload_1",
+        "5: getfield T.x:I",
+        "8: isub",
+        "9: ireturn",
+    ], "\n")
+    assert method_code_desc(cs, "T", "compareTo", "(Ljava/lang/Object;)I") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: checkcast T",
+        "5: invokevirtual T.compareTo:(LT;)I",
+        "8: ireturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T"), "compareTo", "(Ljava/lang/Object;)I")
+    assert bm.flags == 0x1041u16
+}
