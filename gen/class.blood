@@ -296,10 +296,10 @@ fn Gen.classes_of(g: Gen, cx: langserve.Cx, r: langserve.Ref) -> Vec<langserve.R
     if is_map(r) { return out }
     if g.has_map(r) { out.push(map_ref(r)) }
     for local in [false, true] {
-        let i = g.all.len()
-        while i > 0 {
-            i -= 1
-            if g.all_of[i].1 != r.sym { continue }
+        let next = g.of_at.lookup(r.sym) ?? NO_MATE
+        while next != NO_MATE {
+            let i = next
+            next = g.mate[i]
             let c = langserve.Ref { file: cx.file, sym: g.all_of[i].0 }
             if (g.spot_of(c) != 0u8) == local { out.push(c) }
         }
@@ -316,12 +316,15 @@ fn Gen.nested_in(g: Gen, cx: langserve.Cx, r: langserve.Ref, mut out: Vec<langse
 fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, major: u16, permits: Vec<langserve.Ref>) needs { langserve.Stop } {
     let host = r
     loop { let h = holder(q, host); if h.sym == langserve.NONE { break }; host = h }
-    let members: Vec<langserve.Ref> = []
     let is_host = host.sym == r.sym && host.file == r.file
-    if is_host { g.nested_in(cx, r, mut members) }
-    let all: Vec<langserve.Ref> = []
-    g.nested_in(cx, host, mut all)
-    for m in all { g.mentioned.insert(g.binary(mut q, m), m) }
+    if g.nest_of != host.sym {
+        let all: Vec<langserve.Ref> = []
+        g.nested_in(cx, host, mut all)
+        g.nest_named.clear()
+        for m in all { g.nest_named.insert(g.binary(mut q, m), m) }
+        g.nest = move all
+        g.nest_of = host.sym
+    }
     // What the code and header mention so far decides the order.
     g.w.cp.place(g.cls)
     for k in g.heads { g.w.cp.place(k) }
@@ -332,9 +335,11 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
     if major >= 55u16 {
         if !is_host { let k = g.w.cp.k_class(q.jattr_binary(host)); g.w.attrs.ref_attr(mut g.w.cp, "NestHost", k) }
-        else if members.len() > 0 {
+        else if g.nest.len() > 0 {
             let ns: Vec<u32> = []
-            for m in members { ns.push(g.w.cp.k_class(g.binary(mut q, m))) }
+            for i in 0..g.nest.len() {
+                let m = g.nest[i]
+                ns.push(g.w.cp.k_class(g.binary(mut q, m))) }
             g.w.attrs.refs_attr(mut g.w.cp, "NestMembers", ns.view_of())
         }
     }
@@ -655,17 +660,35 @@ fn above(q: langserve.Q, m: langserve.Ref) -> bool {
 
 /// Whether methods `m` and `s` of types above `r` have the same parameters in it.
 fn same_in(mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, s: langserve.Ref) -> bool needs { langserve.Stop } {
-    let (ps, ss) = (q.java_params_of(m), q.java_params_of(s))
-    if ps.len() != ss.len() { return false }
-    let me = q.java_self(r)
+    let (my, sy) = (q.w.x.sym(m), q.w.x.sym(s))
+    if my.pmin == my.pmax && sy.pmin == sy.pmax && my.pmax != sy.pmax { return false }
+    let (pl, sl) = (q.java_params_j(m), q.java_params_j(s))
+    let pn = q.jt.len_of(pl)
+    if pn != q.jt.len_of(sl) { return false }
     let mh = home_of(q, m)
     let sh = home_of(q, s)
-    let mt = q.java_as(me, mh) ?? return false
-    let st = q.java_as(me, sh) ?? return false
-    for i in 0..ps.len() {
-        let x = if mt.args.len() > 0 { langserve.java_subst(ps[i], mh, mt.args.view_of()) } else { ps[i].clone() }
-        let y = if st.args.len() > 0 { langserve.java_subst(ss[i], sh, st.args.view_of()) } else { ss[i].clone() }
-        if erased(mut q, x) != erased(mut q, y) { return false }
+    let m_var = (q.jt.list_flags(pl) & langserve.JTF_VAR) != 0 && q.w.x.sym(mh).tparams.len > 0
+    let s_var = (q.jt.list_flags(sl) & langserve.JTF_VAR) != 0 && q.w.x.sym(sh).tparams.len > 0
+    let mt_list: u32 = 0
+    let st_list: u32 = 0
+    if m_var {
+        let me = q.java_self(r)
+        let mt = q.java_as(me, mh) ?? return false
+        if mt.args.len() > 0 { mt_list = q.jty_list_from(mt.args.view_of()) }
+    } else if !q.java_is_sub(r, mh) { return false }
+    if s_var {
+        let me = q.java_self(r)
+        let st = q.java_as(me, sh) ?? return false
+        if st.args.len() > 0 { st_list = q.jty_list_from(st.args.view_of()) }
+    } else if !q.java_is_sub(r, sh) { return false }
+    for i in 0..pn {
+        let p = q.jt.at(pl, i)
+        let sp = q.jt.at(sl, i)
+        let x = if mt_list != 0 { q.jt.subst(p, mh, mt_list) } else { p }
+        let y = if st_list != 0 { q.jt.subst(sp, sh, st_list) } else { sp }
+        let ex = q.java_erased_j(x)
+        let ey = q.java_erased_j(y)
+        if ex != ey { return false }
     }
     true
 }
