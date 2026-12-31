@@ -29,18 +29,68 @@ pub struct TypedJdk {
 pub fn TypedJdk.new() -> TypedJdk { TypedJdk { key: "", jdk: .None } }
 
 /// The releases whose output has been compared with javac's on real code.
-fn compared(release: u16) -> bool { release == 17u16 || release == 21u16 }
+fn compared(release: u16) -> bool { release >= 17u16 && release <= 25u16 }
+
+/// Whether a program without errors is compiled the same with option `a` and its value: it is about messages, or asks for
+/// what the native compiler does anyway. `-sourcepath` and `-h` depend on the files; `typed_files_refused` looks at those.
+fn harmless(a: str, value: Option<str>) -> bool {
+    if a == "-encoding" {
+        let v = std.text.ascii_lower_str(value ?? "")
+        return v == "utf-8" || v == "utf8"
+    }
+    if a == "-Xmaxerrs" || a == "-Xmaxwarns" || a == "-sourcepath" || a == "--source-path" || a == "-h" { return value is .Some(_) }
+    a == "-implicit:none" || a == "-implicit:class" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
+}
+
+/// The value of the last `-sourcepath` or `-h`.
+fn extra_value(opts: CompileOpts, names: Vec<str>) -> Option<str> {
+    let out: Option<str> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < opts.extra_flags.len() {
+        if names.contains(opts.extra_flags[i]) { out = .Some(opts.extra_flags[i + 1u64].clone()); i += 1u64 }
+        i += 1u64
+    }
+    out
+}
+
+/// Why the files need javac because of an option, if they do. javac also compiles sources of the source path that nobody
+/// named, so each of them has to be among the sources; and it writes headers for native methods.
+fn typed_files_refused(opts: CompileOpts, dir: str, units: Vec<java_frontend.JavaUnit>) -> Option<str> needs { std.sys.Fs } {
+    if extra_value(opts, ["-h"]) is .Some(_) {
+        for u in units { if u.source.contains("native") || u.source.contains("Native") { return .Some("-h with native methods") } }
+    }
+    let path = extra_value(opts, ["-sourcepath", "--source-path"]) ?? return .None
+    let named: Set<str> = Set.new()
+    for u in units { named.insert(std.sys.Fs.resolve(at_dir(dir, u.path)) ?? return .Some("-sourcepath")) }
+    let todo: Vec<str> = []
+    for p in path.split(":") { if p != "" && (std.sys.Fs.exists(at_dir(dir, p)) ?? true) { todo.push(std.sys.Fs.resolve(at_dir(dir, p)) ?? return .Some("-sourcepath")) } }
+    while todo.len() > 0u64 {
+        let d = todo.pop() ?? ""
+        for e in std.sys.Fs.list(d) ?? return .Some("-sourcepath") {
+            let at = "$d/${e.name}"
+            if e.name.ends_with(".java") { if !named.contains(at) { return .Some("sources of -sourcepath that are not given") } }
+            else if e.kind is .Dir { if !e.name.contains(".") { todo.push(at) } }
+            else if e.kind is .Symlink { return .Some("links below -sourcepath") }
+        }
+    }
+    .None
+}
 
 /// Why the options need javac, if they do.
 pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
     if opts.module_path.len() > 0 { return .Some("module path") }
     if opts.proc_mode is .Only { return .Some("-proc:only") }
-    if opts.source_out_dir is .Some(_) { return .Some("-s") }
+    // `-s` says where processors put sources. None run here, and javac does not ask for the directory then.
     if opts.parameters { return .Some("-parameters") }
     if opts.werror { return .Some("-Werror") }
     if opts.xlint.len() > 0 { return .Some("-Xlint") }
     let extra = filter_javac_extra_flags(opts.extra_flags)
-    if extra.len() > 0 { return .Some("option ${extra[0]}") }
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let next: Option<str> = if takes_value(extra[i]) && i + 1u64 < extra.len() { Option.Some(extra[i + 1u64].clone()) } else { Option.None }
+        if !harmless(extra[i], next) { return .Some("option ${extra[i]}") }
+        i += if next is .Some(_) { 2u64 } else { 1u64 }
+    }
     let lines_only = match opts.debug_info {
         .Default => true
         .Custom(s) => s == "source,lines" || s == "lines,source"
@@ -198,6 +248,7 @@ pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: s
         if source.contains("lombok") { return .Refused("$p: Lombok annotation") }
         units.push(java_frontend.JavaUnit { path: p.clone(), source })
     }
+    if typed_files_refused(opts, dir, units) is .Some(why) { return .Refused(why) }
     let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
     for c in opts.classpath { classpath.push(at_dir(dir, c)) }
     compile_typed(mut warm, java_home, opts.release ?? version, units, classpath)
