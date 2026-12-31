@@ -127,9 +127,9 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         } else if !g.push(c, want) { g.no(cx, n, "constant of another type") }
         return
     }
-    if n.k == langserve.J_COND && !is_ref(want) && want != langserve.JT_VOID {
+    if (n.k == langserve.J_COND || n.k == langserve.J_SWITCH || n.k == langserve.J_PAREN) && !is_ref(want) && want != langserve.JT_VOID {
         let own = g.type_of(mut q, cx, mut a, id)
-        if !is_ref(own) && own != want { g.arm = want }
+        if !is_ref(own) && own != want && g.by_arm(mut q, cx, mut a, id) { g.arm = want }
     }
     g.loose = true
     let t = g.value(mut q, cx, mut a, id)
@@ -145,6 +145,25 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     }
     if t != langserve.JT_VOID && is_ref(t) != is_ref(want) && want != langserve.JT_VOID { let at = g.head_spot(mut q, cx, mut a, id, want); g.line(cx, at) }
     g.coerce(mut q, cx, n, t, want)
+}
+
+/// Whether javac converts the arms of `id` to another primitive type one by one, and not the value once. The two can differ
+/// when run: an `int` that becomes a `double` by way of `float` is rounded.
+fn Gen.by_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_SWITCH { return !is_open(cx, a, n) }
+    if n.k == langserve.J_PAREN {
+        let k = bare(a, id)
+        let c = a.c.tree.node(k)
+        return c.k == langserve.J_COND && chosen(mut q, cx, mut a, a.c.tree.kid(c, 0)) is .Some(_) && g.by_arm(mut q, cx, mut a, k)
+    }
+    // The conditional that javac declares pattern variables at has one value.
+    if n.k != langserve.J_COND || g.opens(a, id) { return false }
+    if chosen(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(yes) {
+        let k = a.c.tree.kid(n, if yes { 1 } else { 2 })
+        return g.type_of(mut q, cx, mut a, k) == g.type_of(mut q, cx, mut a, id) && g.by_arm(mut q, cx, mut a, k)
+    }
+    true
 }
 
 /// Runs `id` for what it does and drops its value.
@@ -265,6 +284,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             if a.c.tree.node(bare(a, ks[1])).k == langserve.J_CALL { g.poly = t }
             // An object is cast from what is there to `t` at once.
             g.loose = is_ref(t)
+            if !is_ref(t) && !is_ref(g.type_of(mut q, cx, mut a, ks[1])) && g.by_arm(mut q, cx, mut a, ks[1]) { g.arm = t }
             let f = g.value(mut q, cx, mut a, ks[1])
             g.loose = false
             g.poly = langserve.JT_UNK
@@ -275,7 +295,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let arrays = is_ref(t) && is_ref(f) && f != t && q.jt.nodes[t.to_u64()].k == langserve.JK_ARRAY && q.jt.nodes[f.to_u64()].k == langserve.JK_ARRAY
             if arrays || f == langserve.JT_NULL && is_ref(t) && t != q.java_lang_j("Object") { g.cast_to(mut q, t); return t }
             if is_ref(f) && !is_ref(t) && unboxed(mut q, f) == f { f = boxed(mut q, t); g.cast_to(mut q, f) }
-            if is_ref(f) != is_ref(t) { let at = g.head_spot(mut q, cx, mut a, ks[1], t); g.line(cx, at) }
+            if is_ref(f) != is_ref(t) { let at = g.head_spot(mut q, cx, mut a, ks[1], t); let sn = a.c.tree.node(ks[1]); if sn.k == langserve.J_SWITCH && is_open(cx, a, sn) { g.last_place(mut q, cx, mut a, ks[1], false, mut at) }; g.line(cx, at) }
             g.coerce(mut q, cx, n, f, t)
             t
         }
@@ -302,7 +322,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             } else { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.ldc(mut g.w.cp, k) }
             q.java_lang_j("Class")
         }
-        langserve.J_SWITCH => { let t = g.type_of(mut q, cx, mut a, id); let _ = g.switch_on(mut q, cx, mut a, id, X_YIELD, t); t }
+        langserve.J_SWITCH => { let t = g.type_of(mut q, cx, mut a, id); if g.arm != langserve.JT_UNK { t = g.arm; g.arm = langserve.JT_UNK }; let _ = g.switch_on(mut q, cx, mut a, id, X_YIELD, t); t }
         langserve.J_LAMBDA => g.lambda(mut q, cx, mut a, id)
         langserve.J_MREF => g.mref(mut q, cx, mut a, id)
         _ => { g.no(cx, n, "expression kind ${n.k}"); langserve.JT_VOID }
@@ -314,6 +334,7 @@ fn spot(a: langserve.JAttr, id: u32) -> u32 {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_COND { return spot(a, a.c.tree.kid(n, 0)) }
     if n.k == langserve.J_CALL { return n.x }
+    if n.k == langserve.J_INSTOF { let p = a.c.tree.node(a.c.tree.kid(n, 1)); if p.k == langserve.J_PAT || p.k == langserve.J_RECPAT { return p.a } }
     // The bracket.
     if n.k == langserve.J_INDEX { return a.c.tree.node(a.c.tree.kid(n, 0)).b }
     if n.t != langserve.NONE && (n.k == langserve.J_BIN || n.k == langserve.J_FIELD || n.k == langserve.J_ASSIGN ||  n.k == langserve.J_INSTOF || n.k == langserve.J_POST || n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF) { return n.t }

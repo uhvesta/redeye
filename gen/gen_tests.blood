@@ -1,0 +1,56 @@
+/// Code that `Gen` writes, compared with what javac 24 writes for the same source.
+namespace redeye.gen
+
+priv const GT_LANG: str = r#"package java.lang;
+public class Object { public Object() { } }
+public final class String { }
+public abstract class Number { }
+public final class Integer extends Number { public int intValue() { return 0; } public static Integer valueOf(int i) { return null; } }
+public final class Double extends Number { }
+public final class Float extends Number { }
+"#
+
+priv fn gt_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+/// Whether the class file of `class T { code }` for Java 21 has the bytes `want`, given in hex; or why there is none.
+priv fn gt_has(code: str, want: str) -> str { provide { langserve.Never } {
+    let text = "class T { $code }"
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    gt_put(mut w, "/jdk/src/java/lang/Lang.java", GT_LANG)
+    gt_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "no file"
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, 65u16, "T.java") { return "refused: ${g.why}" }
+    let hex = std.bytes.Bytes.new()
+    for x in g.out[0].bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+    if std.text.from_utf8_lossy(hex.view_of()).contains(want) { "" } else { "other code" }
+} }
+
+test "gen/conditional_with_a_constant_condition_is_converted_as_a_whole" {
+    // iload_0 i2f f2d dreturn: 2000000007 becomes 2.0E9.
+    assert gt_has("static final boolean ON = true; static double f(int i, float f) { return ON ? i : f; }", "1a868daf") == ""
+}
+
+test "gen/conditional_that_declares_a_pattern_variable_is_converted_as_a_whole" {
+    // iload_1 i2f goto fload_2 f2d dreturn
+    assert gt_has("static double g(Object x, int i, float f) { return x instanceof Integer n ? i : f; }", "1b86a70004248daf") == ""
+}
+
+test "gen/arms_of_other_conditionals_are_converted_one_by_one" {
+    // iload_1 i2d goto fload_2 f2d dreturn
+    assert gt_has("static double h(boolean z, int i, float f) { return z ? i : f; }", "1b87a70005248daf") == ""
+    assert gt_has("static double k(Object x, int i, float f) { if (x != null) return x instanceof Integer n ? i : f; return 1; }", "1b87a70005248daf") == ""
+}
