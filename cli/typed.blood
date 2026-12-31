@@ -10,6 +10,8 @@ pub enum TypedOutcome {
     Partly(TypedPart)
     /// All classes, with those that javac made earlier of so many files that are what they were, and what it said.
     Joined(Vec<(str, Vec<u8>)>, u64, str)
+    /// Sure native diagnostics rejected without spawning javac.
+    Rejected(Vec<NativeDiag>)
     Refused(str)
 }
 
@@ -391,6 +393,9 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
     let any = jobs.len() > 0u64
     // The first file with an error, and what it is.
     let bad: Option<(u64, str)> = .None
+    let all_diags: Vec<NativeDiag> = []
+    let any_broken = false
+    let exhausted_rounds = false
     // A file may ask for classes that are not loaded yet; it is then compiled again.
     let round = 0u32
     while jobs.len() > 0u64 {
@@ -409,16 +414,18 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
         for m in move made {
             let j = jobs[turn[k]]
             k += 1u64
-            let TypedFile { error, why, classes, wants: asks, shape } = move m
+            let TypedFile { error, why, classes, wants: asks, shape, diags, broken } = move m
             if asks.len() > 0u64 && round < 64u32 {
                 for x in move asks { wants.push(x) }
                 again.push(Job { fid: j.fid, at: j.at, size: j.size })
                 continue
             }
             t.files[j.at].shape = shape
+            if broken { any_broken = true }
             if error != "" {
                 let first = if bad is .Some(b) { j.at < b.0 } else { true }
                 if first { bad = .Some((j.at, error)) }
+                for dg in move diags { all_diags.push(dg) }
                 continue
             }
             if why != "" || t.files[j.at].why != "" { t.theirs = .None }
@@ -427,12 +434,26 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
             t.files[j.at].stale = false
         }
         // With nothing left to load the last round answers without asking.
-        if again.len() > 0u64 && t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants) == 0u64 { round = 64u32 } else { round += 1u32 }
+        if again.len() > 0u64 {
+            if t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants) == 0u64 {
+                round = 64u32
+            } else {
+                round += 1u32
+                if round == 64u32 { exhausted_rounds = true }
+            }
+        } else {
+            round += 1u32
+        }
         jobs = again
     }
     t.ws.w.closed = false
     if any { t.bytes = t.size() }
-    if bad is .Some(b) { return .Refused("${t.files[b.0].path}:${b.1}") }
+    if bad is .Some(b) {
+        if !any_broken && !exhausted_rounds && all_diags_sure(all_diags) {
+            return .Rejected(all_diags)
+        }
+        return .Refused("${t.files[b.0].path}:${b.1}")
+    }
     let seen: Set<str> = Set.new()
     let left: Vec<u32> = []
     let why = ""
@@ -483,6 +504,8 @@ struct TypedFile {
     classes: Vec<(str, Vec<u8>)>
     wants: Vec<langserve.Want>
     shape: Shape
+    diags: Vec<NativeDiag>
+    broken: bool
 }
 
 /// Checks one file and writes its classes. Asks for the classes that are not loaded, and is then called again.
@@ -513,29 +536,64 @@ fn typed_run(w: langserve.World, jobs: [Job], build: TypedBuild, files: [Source]
         let old = move q
         q = langserve.Q.new(w)
         q.inherit(mut old)
-        out.push(typed_file(w, mut q, j.fid, build, files[j.at].name))
+        out.push(typed_file(w, mut q, j.fid, build, files[j.at].name, files[j.at].path, j.at))
     }
     out
 }
 
-fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuild, name: str) -> TypedFile {
+fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuild, name: str, path: str, file_order: u64) -> TypedFile {
     provide { langserve.Never } {
         let src: Vec<u8> = if w.x.files[fid.to_u64()].text is .Some(x) { x.clone() } else { [] }
         let d = langserve.Doc.open(fid, .Java, move src)
-        let out = TypedFile { error: "", why: "", classes: [], wants: [], shape: Shape.none() }
-        for x in q.check(d) {
-            if x.sev != langserve.D_ERROR { continue }
-            let lines = langserve.LineIndex.build(d.src.view_of())
-            let (line, _) = lines.offset_to_line_col(d.src.view_of(), x.at)
-            out.error = "${line + 1u32}: ${x.msg}"
-            break
-        }
+        let out = TypedFile { error: "", why: "", classes: [], wants: [], shape: Shape.none(), diags: [], broken: false }
+        let raw_diags = q.check(d)
+        let doubted = q.doubt
         for x in q.want { out.wants.push(x.clone()) }
         if out.wants.len() > 0u64 { return out }
+        let has_diag = false
+        for x in raw_diags {
+            if x.sev == langserve.D_ERROR || x.sev == langserve.D_WARN { has_diag = true; break }
+        }
+        if has_diag {
+            let src_view = d.src.view_of()
+            let lines = langserve.LineIndex.build(src_view)
+            for x in raw_diags {
+                if x.sev != langserve.D_ERROR && x.sev != langserve.D_WARN { continue }
+                let (line0, col0) = lines.offset_to_line_col(src_view, x.at)
+                let ls = lines.line_start(line0).to_u64()
+                let le = lines.line_end(src_view, line0).to_u64()
+                let src_line = if le >= ls && le <= src_view.len {
+                    std.text.from_utf8_lossy(src_view[ls..le])
+                } else {
+                    ""
+                }
+                let is_err = x.sev == langserve.D_ERROR
+                if is_err && out.error == "" {
+                    out.error = "${line0 + 1u32}: ${x.msg}"
+                }
+                let code_sure = if is_err { is_sure_diag_code(x.code) } else { true }
+                let sure = !doubted && code_sure
+                out.diags.push(NativeDiag {
+                    file: path.clone(),
+                    file_order,
+                    line: line0 + 1u32,
+                    col: col0 + 1u32,
+                    severity: if is_err { .Error } else { .Warning },
+                    lint_key: "",
+                    code: x.code.clone(),
+                    message: x.msg.clone(),
+                    source_line: src_line,
+                    sure,
+                })
+            }
+        }
         let a = langserve.JAttr.of(d.clone())
         out.shape = shape_of(d, a.c.tree)
         // The checker says nothing of a file whose tree has holes, and there is nothing to make of one.
-        if out.shape.broken { out.why = "syntax" }
+        if out.shape.broken {
+            out.why = "syntax"
+            out.broken = true
+        }
         if out.error != "" || out.shape.broken { return out }
         if q.go_on() { generate(mut q, d, mut a, build, name, mut out); return out }
         let next = langserve.Q.new(w)
@@ -622,6 +680,8 @@ pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> 
 pub enum Compiled {
     /// The classes, how many files javac compiled, and what it said.
     Done(Vec<(str, Vec<u8>)>, u64, str)
+    /// Sure native diagnostics rejected without spawning javac.
+    Rejected(Vec<NativeDiag>)
     Refused(str)
 }
 
@@ -631,6 +691,7 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
     let part = match compile_typed_request(mut keep, opts, java_home, dir, digests) {
         .Joined(c, n, said) => return .Done(c, n, said)
         .Classes(c) => return .Done(c, 0u64, "")
+        .Rejected(diags) => return .Rejected(diags)
         .Refused(why) => return .Refused(why)
         .Partly(p) => p
     }
