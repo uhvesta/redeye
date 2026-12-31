@@ -78,6 +78,10 @@ pub struct Gen {
     hops: Vec<Hop>, hop_at: Map<u32, Vec<u32>>, hop_order: Vec<u32>, hops_known: bool,
     /// How many of `hop_order` came before each class; `$values` goes between.
     hop_mark: Map<u32, u64>,
+    /// Classes are written once, those inside another first: the uses then have a name to be replaced, see `Gen.in_one`.
+    single: bool,
+    /// Then, the class whose access methods are being listed.
+    host_of: u32,
     /// The node a use belongs to that has none itself.
     spot_id: u32,
     /// Top-level classes with a class only for the extra parameter of constructors.
@@ -96,6 +100,13 @@ pub struct Gen {
     all: Vec<u32>,
     /// The class and the one around it, for each of `all`.
     all_of: Vec<(u32, u32)>,
+    /// The last in `all_of` of the classes of each, and for each of `all_of` the one before with the same holder.
+    of_at: Map<u32, u64>,
+    mate: Vec<u64>,
+    /// The classes within top-level class `nest_of`, itself not among them, and those by name.
+    nest_of: u32,
+    nest: Vec<langserve.Ref>,
+    nest_named: Map<str, langserve.Ref>,
     /// The symbol whose name starts at an offset.
     names: Map<u32, u32>,
     /// The method declaration whose name starts at an offset.
@@ -139,8 +150,8 @@ pub fn Gen.new() -> Gen {
         opts: Opts {}, me_sig: 0u32, w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], phase: 0u32, placed: [], trails: Map.new(), ran: false, poly: langserve.JT_UNK, bound_at: langserve.NONE,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
-        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
+        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
 }
@@ -210,6 +221,8 @@ fn desc(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
 
 /// The name a class constant takes: internal for a class, a descriptor for an array.
 fn class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+    let x = q.jt.nodes[t.to_u64()]
+    if x.k == langserve.JK_INST { return q.jattr_binary(langserve.Ref { file: x.file, sym: x.sym }) }
     let d = desc(mut q, t)
     if d.len() > 2 && d.byte(0) == 76u8 { d[1..d.len() - 1].clone() } else { d }
 }
@@ -225,16 +238,41 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
     if x.k == langserve.JK_INST {
         let r = langserve.Ref { file: x.file, sym: x.sym }
         g.settled(q, r)
-        if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
+        if holder(q, r).sym != langserve.NONE {
+            if e == t {
+                if !g.mentioned.contains(s) { g.mentioned.insert(s.clone(), r) }
+            } else {
+                let c = class_name(mut q, e)
+                if !g.mentioned.contains(c) { g.mentioned.insert(c, r) }
+            }
+        }
     }
     s
+}
+
+/// Notes the nested classes of an erased type without allocating its class name unless needed.
+fn Gen.note_erased(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
+    if t == langserve.JT_UNK && g.why.is_empty() { g.why = "class not certain"; return }
+    let e = t
+    while q.jt.nodes[e.to_u64()].k == langserve.JK_ARRAY { e = q.jt.nodes[e.to_u64()].list }
+    let x = q.jt.nodes[e.to_u64()]
+    if x.k == langserve.JK_INST {
+        let r = langserve.Ref { file: x.file, sym: x.sym }
+        g.settled(q, r)
+        let b = q.jattr_binary(r)
+        if b.is_empty() && g.why.is_empty() { g.why = "class not certain" }
+        if holder(q, r).sym != langserve.NONE && !g.mentioned.contains(b) { g.mentioned.insert(b, r) }
+    } else if x.k != langserve.JK_PRIM && g.why.is_empty() {
+        let s = class_name(mut q, t)
+        if s.is_empty() { g.why = "class not certain" }
+    }
 }
 
 /// Notes the nested classes in the type of a member someone uses.
 fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
     g.settled(q, r)
-    for t in q.java_params_of(r) { let e = erased(mut q, t); let _ = g.cname(mut q, e) }
-    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
+    for t in q.java_params_of(r) { let e = erased(mut q, t); g.note_erased(mut q, e) }
+    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { g.note_erased(mut q, e) } }
 }
 
 /// Notes the nested classes written in a type of the class's own.
@@ -296,6 +334,7 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     if !g.why.is_empty() { return false }
     g.trails.clear()
     for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 0u32; g.find_trails(mut q, cx, mut a, k, mut t) }
+    if g.in_one(mut q, cx, mut a, major, source) is .Some(done) { return done }
     if !g.classes(mut q, cx, mut a, major, source) { return false }
     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
     let idle = false
@@ -379,6 +418,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     for i in 0..g.all_of.len() { g.finish(mut q, langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }) }
     g.package_info(mut q, cx, mut a, major, source)
     let i: u64 = 0
+    if g.single { g.inside_out(mut q, cx, mut a, major, source); i = g.todo.len() }
     while i < g.todo.len() && g.why.is_empty() {
         let id = g.todo[i]
         i += 1
@@ -758,9 +798,11 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     g.w.end_method()
 }
 
+const NO_MATE: u64 = 0xFFFFFFFFu64
+
 /// The entry of `Cx.locals` declared by the name at token `t`.
 fn local_at(cx: langserve.Cx, t: u32) -> u32 {
-    let at = cx.toks[t.to_u64()].at
-    for i in 0..cx.locals.len { if cx.locals[i].at == at { return i.to_u32() } }
-    langserve.NONE
+    let (h, at) = (cx.toks[t.to_u64()].h, cx.toks[t.to_u64()].at)
+    let i = cx.order.partition_point({ i => cx.locals[i.to_u64()].h < h || cx.locals[i.to_u64()].h == h && cx.locals[i.to_u64()].at < at })
+    if i < cx.order.len() && cx.locals[cx.order[i].to_u64()].at == at && cx.locals[cx.order[i].to_u64()].h == h { cx.order[i] } else { langserve.NONE }
 }
