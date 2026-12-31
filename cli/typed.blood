@@ -24,6 +24,17 @@ pub struct TypedPart {
 pub struct TypedJdk {
     key: str
     jdk: Option<java_frontend.Jdk>
+    /// What the next request asks for beside its classes, and what came of it.
+    pub ask: TypedAsk = TypedAsk {}
+}
+
+pub struct TypedAsk {
+    /// Whether the jars that the sources rest on and their types are wanted.
+    pub jars: bool = false
+    /// Those jars, by their paths.
+    pub used: Vec<(str, UsedJar)> = []
+    /// The package and the top-level types of each source.
+    pub tops: Vec<(str, Vec<str>)> = []
 }
 
 pub fn TypedJdk.new() -> TypedJdk { TypedJdk { key: "", jdk: .None } }
@@ -151,12 +162,12 @@ pub fn compile_typed(mut warm: TypedJdk, java_home: str, build: TypedBuild, unit
         }
     }
     let jdk = std.mem.replace(mut warm.jdk, .None) ?? { warm.key = ""; return .Refused("no JDK") }
-    let out = compile_with(jdk, build, units, classpath)
+    let out = compile_with(jdk, build, units, classpath, mut warm.ask)
     warm.jdk = .Some(jdk)
     out
 }
 
-fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>, mut ask: TypedAsk) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
     let s = java_frontend.JavaSession.open_with(jdk, units, classpath)
     for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR { return .Refused("${d.path}:${d.line}: ${d.message}") } }
     let jobs: Vec<Job> = Vec.with_capacity(units.len())
@@ -191,6 +202,7 @@ fn compile_with(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_front
         if again.len() > 0 && s.ws.load_classes(jdk.layer, wants, mut s.read) == 0 { round = 16u32 } else { round += 1u32 }
         jobs = again
     }
+    if ask.jars { rests_on(s.ws, units, mut ask) }
     let all: Vec<(str, Vec<u8>)> = []
     let seen: Set<str> = Set.new()
     for f in done {

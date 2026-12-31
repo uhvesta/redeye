@@ -1,5 +1,5 @@
 import java.util.*;
-class Y {
+class YieldLines {
   static class R implements AutoCloseable { public void close() { } } static void c(Object o) { } static int f() { return 1; } Object o;
   int a(int i) { return switch (i) { case 1: {
       try (R r = new R()) {

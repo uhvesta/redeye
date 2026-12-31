@@ -1,5 +1,5 @@
 import java.util.*; import java.util.function.*;
-class C {
+class YieldType {
   static <R> R get(Supplier<R> s) { return s.get(); } static <R> R id(R r) { return r; } static <R extends List<String>> R lst(Supplier<R> s) { return s.get(); }
   Map<String, ArrayList<String>> m; List<ArrayList<String>> l; ArrayList<String> al; ArrayList<String>[] arr; static class Box<T> { T f; T g() { return f; } } Box<ArrayList<String>> box;
   Collection<String> s1(int i) { return switch (i) { case 1 -> al; default -> l.get(0); }; }
