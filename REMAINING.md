@@ -1,62 +1,134 @@
-# Redeye — Status & Remaining Work
+# Redeye: what is left, how we know it is right, how we work
 
-This document tracks what `redeye` currently verifies end-to-end and what remains before `redeye` can replace `javac` across arbitrary large Java codebases (Guava, JUnit 5, Bazel itself, Gradle/Maven multi-module builds).
+State of 2026-12-31, when work stopped. `identical` means the class file is byte for byte that of javac 24.
 
----
+## 1. Where the code is
 
-## 1. Current Verified Baseline (`main` @ `aaa98fa`)
+| Where | What | State |
+|---|---|---|
+| redeye `main` | the old emitter; the typed generator (`gen/`) is there but the command does not use it | does not have the known wrong code below, which is in the new generator |
+| redeye `work/merge` | the command on the typed generator, warm incremental worker | builds, 133/133 unit tests; measured in section 2; **not for `main` before section 3A is done** |
+| langserve `work/java-merge` (`efa4e207`) | the typechecker `work/merge` is pinned to | its Java tests pass; the full gate of langserve has not finished on it |
+| redeye `wip/*`, langserve `work/java-*`, `work/pf-*` | unfinished pieces, one branch each | saved as they were: not reviewed, mostly not tested |
+| redeye `wip/harness` | scripts, reports, failing cases, untested speed patches | paths replaced by `$REDEYE_WORK` and `$HOME`: needs mending before it runs |
 
-- **Shared Frontend:** Depends directly on `langserve`'s `java_frontend` (`uhvesta/langserve` @ `8cdbf9ee`), giving Tier 1 (`Hottest`) real JLS semantic diagnostics (type mismatches, overloads, DA/DU, checked exceptions, sealed switches) without duplicating a 21k-LOC frontend.
-- **Native Tests:** `97/97` passing (`blood check --all-errors`, `blood test --timeout 30`, `blood build redeye.main`).
-- **JDK 24 Differential Oracle (`tools/oracle.py`):** **30/30 PASS** on **Tier 1 (`Hottest`, zero JVM)** against JDK 24 `javac` + `javap -v` + `java` execution (including `invokedynamic` `LambdaMetafactory`, records, sealed classes, `switch` patterns/`when`/`yield`, runtime annotations + `AnnotationDefault`, generic `Signature`, `InnerClasses`/`NestHost`/`NestMembers`, `Outer.this`, `T.class`/`int.class`, `multianewarray`, single-eval compound array/field assignments, and JDK `.jmod`/`ct.sym` collections).
-- **Bazel 9.4.0 Persistent Worker (`tools/test_bazel_worker.py`):** `[self-test]`, `[worker-e2e]` (incremental, `.jar`/`.ijar`/`.jdeps`, multiplex cancel, helper JVM fallback), and real `bazel test //...` (`StreamWorkerDemo` executing natively) **ALL PASS**.
-- **7 Real OSS Java Repos (`tools/oss_compile_test.py`) — 7/7 Tier 1 (`Hottest`) PASS (`javap -v` 0 errors, `.ijar` verified):**
+## 2. Measured on `work/merge`
 
-| Project | Java → `.class` | Cold `javac` | Warm `javac` | `redeye` Worker | vs Cold | vs Warm | Tier |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `re2j` | 19 → 44 | 695.0 ms | 706.0 ms | **41.1 ms** | 16.89× | 17.16× | Hottest |
-| `JSON-java` | 26 → 29 | 785.8 ms | 275.5 ms | **56.4 ms** | 13.93× | 4.88× | Hottest |
-| `commons-cli` | 36 → 47 | 807.2 ms | 263.7 ms | **46.2 ms** | 17.48× | 5.71× | Hottest |
-| `jackson-annotations` | 49 → 75 | 662.7 ms | 129.9 ms | **31.1 ms** | 21.33× | 4.18× | Hottest |
-| `FastCSV` | 47 → 62 | 782.2 ms | 202.6 ms | **45.8 ms** | 17.09× | 4.43× | Hottest |
-| `commons-codec` | 90 → 132 | 1,250.6 ms | 421.7 ms | **163.2 ms** | 7.66× | 2.58× | Hottest |
-| `guava-failureaccess` | 2 → 2 | 350.1 ms | 17.3 ms | **1.6 ms** | 214.98× | 10.61× | Hottest |
-| **TOTAL** | **269 → 391** | **5,333.6 ms** | **2,016.6 ms** | **385.4 ms** | **13.84×** | **5.23×** | **7/7 T1** |
+**185 open source repositories**, annotation processing off, each at its own release, JDK 24:
 
----
+| | Repositories | Identical |
+|---|---:|---:|
+| all native (Hottest) | 140 | 139 |
+| native, javac for the files refused | 32 | 30 |
+| all by javac (Normal) | 13 | not evidence about redeye |
 
-## 2. What Is Left
+26,948 of 29,184 files (92%) were compiled natively. One class file differs in each of termux-app, pkl and spotbugs.
+12 of the 13 go to javac because of Lombok, mockito because of one method the checker is not certain of.
 
-### A. Runtime Test-Suite Parity on OSS Repos (High Priority)
-- Currently `tools/oss_compile_test.py` validates **compilation, `javap -v` structural verification, and `.ijar` generation**, NOT executing each OSS repo's JUnit test suite against `redeye`-compiled `.class` files.
-- **Next step:** Run the actual upstream unit tests of `re2j`, `JSON-java`, `commons-cli`, `jackson-annotations`, `FastCSV`, and `commons-codec` using `redeye`-compiled bytecode on JDK 24, and distill every runtime/verifier deviation into a Pure cached native test in `emit/emit_tests.blood` + an oracle fixture.
-- **Expand OSS corpus** to larger, harder repos: **Gson**, **SLF4J**, **JUnit 5 (`junit-jupiter-api`)**, **Guava (`guava/src`)**, and real **Bazel** Java targets.
+**Google Dialogflow** (732 files): 2,320 classes identical, 9.4 s of CPU. A slightly earlier build took 8.6 s where a
+cold javac took 27.4 s and a warm one 9.9 s: about 3x less CPU than cold, only a little less than warm.
 
-### B. Full Bytecode Emitter & Frontend Unification (High Priority)
-1. **Lower directly from `java_frontend`'s `JTree` / resolved types (replace `emit/jparse.blood`):**
-   - Right now `cli/main.blood` calls `java_frontend` for JLS error checking, while `emit/bytecode.blood` still parses a second time with `emit/jparse.blood`.
-   - Unifying `emit/bytecode.blood` to consume `java_frontend`'s already-parsed `JTree` + resolved `JPool` types will eliminate duplicate parsing (~2× faster frontend) and unlock full JLS type inference for bytecode emission.
-2. **Missing / partial Java 8–25 bytecode constructs:**
-   - **Full generic type inference & bridge methods:** Synthetic `ACC_BRIDGE | ACC_SYNTHETIC` methods for covariant overrides and generic superclass/interface method erasure (required for downstream `javac` and runtime polymorphism in Guava/Jackson/JUnit).
-   - **Effectively-final local variable capture** in lambdas (`invokedynamic` with captured args) and anonymous/local classes (`val$x` synthetic fields + constructor params).
-   - **Anonymous & local class emission** inside method bodies (with `EnclosingMethod` attribute, `Outer.this`, and captured locals).
-   - **Full `invokedynamic` coverage:** `StringConcatFactory.makeConcatWithConstants` for Java 9+ string concatenation, `ObjectMethods.bootstrap` for `record` `equals`/`hashCode`/`toString`, `SwitchBootstraps.typeSwitch` for complex pattern switches, and intersection-type / serializable lambdas (`altMetafactory`).
-   - **Annotations completeness:** `RuntimeInvisibleAnnotations`, `RuntimeVisibleParameterAnnotations`, `RuntimeInvisibleParameterAnnotations`, repeatable annotation container wrapping, and `TYPE_USE` annotations (`RuntimeVisibleTypeAnnotations`).
-   - **Java modules (`module-info.java`)** → `module-info.class` (`Module`, `ModulePackages`, `ModuleMainClass` attributes).
-   - **StackMapTable edge cases:** Complex exception handler merges, uninitialized `new` objects across branches, and `jsr`/wide-offset branch promotion (`goto_w`) for very large methods (>32 KB bytecode).
-   - **Exact `.class` count parity:** Notice `commons-codec` currently emits 132 `.class` files vs 135 from `javac` (and `FastCSV` 62 vs 69, `re2j` 44 vs 47) — mostly anonymous inner classes and synthetic enum-switch `$SwitchMap` helper classes.
+**Suites of this repository**: `oracle.py` 30/30. `parity.py`, command line, releases 17 and 21: 614 results, of which
+347 agree natively, 256 were handed to javac (they prove nothing) and 11 are wrong: six programs that javac rejects are accepted.
+Other releases and worker mode were not run on this build.
 
-### C. Build-System & Toolchain Integration (Medium Priority)
-1. **Bazel `JavaToolchain` drop-in (`--experimental_java_classpath`, `JavaBuilder` protocol):**
-   - Full Bazel `JavaBuilder` CLI flag parity (`--output`, `--native_header_output`, `--output_deps_proto`, `--strict_java_deps`, `--reduce_classpath_mode`, `--source_jars`, `@params` files, `--javacopts`).
-   - Real `JavaInfo` / `java_toolchain` override so any Bazel repo (including Bazel itself) can compile with `--extra_toolchains=//bazel:redeye_toolchain` without custom Starlark rules.
-2. **Gradle & Maven integration:**
-   - Gradle `JavaCompile` compiler-fork / `ToolProvider` / daemon shim and Maven `plexus-compiler` plugin adapter so Gradle/Maven builds can opt into `redeye` directly.
-3. **Annotation Processors & Compiler Plugins (Tiers 2 & 3):**
-   - Native Tier 2 (`Hot`) processors for Lombok (`@Getter`/`@Setter`/`@Builder`/`@Data`/`@Value`/`@Slf4j`) and ErrorProne checks wired into real OSS targets that use them.
-   - Tier 3 (`Hotish`) warm helper JVM AP path: shared-memory (`mmap`) + Unix socket IPC (replacing JSON-over-pipes) for ~5–10 µs round-trips when running arbitrary third-party JSR-269 processors (Dagger, AutoValue, MapStruct, Immutables).
+**From earlier builds, to be repeated**: 635 Bazel targets with 0 of 1,866 classes different; 19 upstream JUnit suites,
+72,363 tests, no difference from javac, with some files compiled by javac.
 
-### D. Performance Headroom (Medium Priority)
-- **`commons-codec` (`163.2 ms`, 2.58× vs warm `javac`):** Largest repo in the current suite (90 files, 132 classes) is still ~2.6× vs warm `javac` while the smaller repos are 4.2×–17×. Profiling `commons-codec` (parallel per-file parse/emit across threads via `std.tasks.Tasks`, reducing string/vec allocations in `emit/bytecode.blood`, and skipping duplicate `jparse` once unified with `java_frontend`) should push 90–500+ file targets to **8×–15× vs warm `javac`**.
-- **Intra-target incremental rebuilds (`TargetCache`):** Wire fine-grained ABI-hash invalidation into Bazel's persistent worker so editing 1 method body in a 500-file `java_library` only recompiles that single `.java` file (<5 ms).
-- **Single-shot CLI startup:** Currently `cli/main.blood` still opens JDK `.jmod`s on every cold invocation (~30–60 ms); a lightweight background daemon (or mmap'd pre-indexed JDK symbol cache) can bring cold CLI invocations down to <10 ms as well.
+## 3. What is left
+
+### A. Before the typed generator may go to `main`: wrong results
+
+1. Wrong code: a conditional whose branch uses its own pattern variable, and `ON ? i : f` with a constant condition and
+   mixed numeric types (`wip/conditionals`).
+2. Wrong code: joined cases of pattern switches (`wip/switches`).
+3. The class that differs in termux-app, in pkl (a missing or extra `checkcast`) and in spotbugs; three cases around
+   extension of generic types. Partly in langserve `work/java-typed-fixes-4`.
+4. Google SDK cases 01, 04, 08 (classes differ) and 14 (valid code refused since the last speed change); in `wip/harness`.
+5. Invalid programs accepted: `FallThroughPattern`, `ArrayDimMissing`, `KeywordAsName`, `TryAlone`, `UnclosedComment`,
+   `VarargsNotLast` in `tools/parity_cases`; an ambiguous method reference and a pattern in `do … while` (fuzzer).
+6. The gate of langserve on `work/java-merge`, then langserve `main`, then the `rev` here.
+
+### B. Less for javac to do
+
+1. Lombok natively (`wip/lombok`, langserve `work/java-lombok`): 12 of the 13 repositories above.
+2. Processors: run them only if the sources use an annotation they support; let the JVM run only the processors and
+   compile natively after (`wip/processors`).
+3. Serializable lambdas, casts to several types, super calls of inner classes (`wip/generator`; it needs langserve
+   `work/java-cast-anno` and still refuses 13 files with "lambda with several erasures").
+4. Refusals in `parity.py`: 27 of the valid results at 17 and 21 are still `fallback`, mostly java21 and java22.
+5. Native error messages. Nearly all rejected programs are compiled again by javac to get its message.
+
+### C. Same as javac in every version and flag
+
+1. Output of the javac of JDK 17 to 23 and 25, which differs from that of 24 (`wip/javac-versions`; table in the
+   `jdks` report). Release 25 has to be compared again with JDK 25.
+2. Releases 8 to 16 in the switch code.
+3. Flags: first `-version`, `--patch-module` and `-J`, which break Maven and Gradle; then `--source-path`, modules,
+   `-h`, `--system` (`wip/options-1` to `-3`, langserve `work/java-paths`).
+4. Warnings and `-Xlint` (langserve `work/java-lint`).
+
+### D. Builds
+
+1. Bazel JavaBuilder: `wip/bazel-verified` is the tree compared on 635 targets, `wip/bazel` its unfinished move to the new worker.
+2. Worker: targets with several releases, and eviction (`wip/worker-evict-2`). `bazel test` has not been run on it.
+3. Gradle and Maven, after the flags.
+
+### E. Speed
+
+1. Files are checked again when a class they need was not loaded: Dialogflow's 732 files are compiled 1,866 times. This
+   is the largest known waste. langserve `work/pf-lead` loads classes named in full first, and that was not enough:
+   all 732 still go round again. Next: print which classes are asked for.
+2. Allocation: 24 million on Dialogflow, 80% freed almost at once. The patches are in `wip/harness` and `wip/perf-*`.
+3. Shapes that get slow faster than they grow: nested generic calls, diamond interfaces, deep conditionals, long
+   inheritance, many overloads (`scale` report).
+4. Start-up, reading of class files and lexing (`wip/perf-start`, `wip/perf-front`, langserve `work/pf-*`).
+5. Porting Error Prone checks. Feeding Error Prone from redeye would save at most about 29% of its CPU, so porting is the better way.
+
+### F. Tidying
+
+Run `wip/gen-tests` (63 tests, never run), remove the old `emit`, and choose a licence. Nothing here may be taken from the
+source of javac, which is GPL: only from the specifications, `javap`, class files and experiments.
+
+## 4. How we know it is right
+
+From strongest and cheapest to slowest. Each catches what the ones above cannot.
+
+| Check | What it shows | Pass |
+|---|---|---|
+| `blood test` | what was fixed stays fixed | all pass; the second run executes 0 |
+| `tools/oracle.py`, `tools/parity.py` | accepts, rejects, code and output on small cases, each release, command line and worker | 0 mismatches; `fallback` counted apart |
+| the 185 repositories (`rd.py`) | class files on real code | 0 differ, 0 extra; files sent to javac do not rise |
+| Google SDK (`gcj/`) | the same on large generated code | the same |
+| random programs, against javac | what nobody thought of | no wrong code, nothing wrongly accepted or rejected |
+| random edits in the worker (`incfuzz.py`) | an incremental build equals a clean one | 0 differ |
+| upstream JUnit suites | the classes run | the same tests pass as with javac |
+| Bazel, Maven, Gradle | it is a drop-in | the build is green and the jars are equal |
+
+Rules:
+
+- Equal bytes is the measure: it needs no judgement. `javap -v` or a passing test suite is weaker and is reported as such.
+- **A file that javac compiled is no evidence.** Always report the tier and the number of files that went to javac.
+- When uncertain, the generator refuses the file. A refusal costs time; wrong code is a bug that stops a release.
+- Compare with the javac of the JDK that is being replaced, not always with 24.
+
+Done means: all of these pass for releases 8 to 25 on `main`, and only annotation processors and plugins start a JVM.
+
+## 5. The work loop
+
+1. **Pick** the failure with the highest rank: wrong code, then invalid code accepted, then valid code rejected, then files
+   refused (most files first), then speed.
+2. **Reduce** it to a few lines and put it in `tools/parity_cases`. See it fail.
+3. **Find the owner.** Types, overloads and errors belong to langserve; bytecode belongs to `gen/`. Never check types here.
+4. **Fix the cause**, not the case, and add a pure unit test that is cached.
+5. **Check**: the unit tests, `parity.py --only` the group, then the 185 repositories. Differences must be 0 and refusals no higher.
+6. **Merge one thing at a time**: rebase, run step 5 on the merged tree, push. langserve first, then its `rev` here.
+7. **Every tenth merge, and before a release**: the Google SDK, JUnit suites, Bazel, and random programs.
+
+For speed the loop is: profile, change one thing, and keep it only if `pq.sh` shows fewer instructions and 0 different
+classes. Count instructions, not seconds, since the machine is seldom idle.
+
+Two lessons from this round: at most three or four jobs at once, since with more the build queue starved them all; and
+merge small and often, since most of the branches above are work that was never merged.
+
+**Start with:** 3A in the order given, then `work/merge` to `main`, then the repeated checking (E1) and Lombok (B1).
