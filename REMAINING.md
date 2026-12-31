@@ -159,3 +159,72 @@ Two lessons from this round: at most three or four jobs at once, since with more
 merge small and often, since most of the branches above are work that was never merged.
 
 **Start with:** 3A in the order given, then `work/merge` to `main`, then the repeated checking (E1) and Lombok (B1).
+
+## 6. For the next session: keep validating
+
+Fixing the list in section 3 is half of the work. The other half is to keep running code that redeye has not seen, since
+that is where the unknown bugs are. Do both: when the known failures of a level are fixed, widen the net, then fix again.
+
+### Set up (once)
+
+- [ ] Read this file, then build `work/merge` and see that section 2 still holds. If a number is worse, that comes first.
+- [ ] Make the 185 repositories again from `tools/corpus/repos.tsv` (address, revision, release, number of files), outside
+      temporary folders, and the reference output with `corpus.py ref` from `wip/harness`.
+- [ ] Bring the harness from `wip/harness` into `tools/`, without fixed paths, with one command that prints the table of section 2.
+- [ ] Keep each result in a file in the repository: date, revisions of redeye and langserve, JDK, files native, files to
+      javac, classes that differ. Then a step back is seen at once.
+
+### What the 185 repositories do not show
+
+The reference is the largest set of a repository's main sources that javac compiles without its build. So these are missing:
+
+- [ ] test sources, examples and benchmarks, which use the language in other ways (many lambdas, local and nested classes);
+- [ ] `module-info.java` and `package-info.java`;
+- [ ] files that need generated sources or a dependency that was not in the local caches. Use the real class path of the build;
+- [ ] annotation processors, turned off for all;
+- [ ] each repository at other releases than its own: take 8, 11, 17, 21 and 25 where javac accepts the sources;
+- [ ] other flags: `-g`, `-g:none`, `-parameters`, `-Xlint:all`, `-Werror`, `--enable-preview`;
+- [ ] the worker: the same repositories through it, clean and after edits.
+
+### More code to test against
+
+Add about ten at a time to `repos.tsv`, chosen for what is weak and not for being popular. None of these is in the list yet:
+
+| To find bugs in | Candidates |
+|---|---|
+| very large code | Elasticsearch, Apache Kafka, Flink, Spark's Java parts, Hadoop, Cassandra, Lucene |
+| the newest language: records, sealed types, patterns | Trino, Helidon 4, the tests of JUnit 6 |
+| hard generics and inference | jOOQ, Eclipse Collections, StreamEx, Cyclops, Reactor |
+| annotation processors | Micronaut, Quarkus, Hibernate ORM, the tests of AutoValue and Dagger (their main sources are in already) |
+| modules | JavaFX, Helidon, Eclipse Jetty |
+| Bazel builds | Bazel, gRPC Java, Protocol Buffers, Tink |
+| Maven and Gradle builds | Spring Framework, Spring Boot, Maven and Gradle themselves |
+| generated code | the rest of the Google SDK, AWS SDK v2, ANTLR grammars, Thrift |
+
+- [ ] Before adding one, check its licence allows a reduced case to be kept here; else write the case anew.
+- [ ] Do not test with the JDK's own sources: they are GPL, and nobody who works on this should be reading them.
+
+### Repeat these on every candidate for `main`
+
+- [ ] `parity.py` for all releases, 8 to 25, command line **and** worker. Only 17 and 21 on the command line were run on the last build.
+- [ ] Release 25 against JDK 25; then 17 and 21 against the javac of their own JDK.
+- [ ] The Google SDK: all of its modules, not only a sample.
+- [ ] JUnit suites. Unfinished: commons-lang, commons-pool, commons-collections, RoaringBitmap, Guava, Vavr (it needs its processor).
+      Run commons-io with javac again too, whose run timed out.
+- [ ] The 635 Bazel targets, and `bazel test`.
+- [ ] Random programs, with new seeds each time. Add what they cannot make yet: generic methods, inner classes, switch patterns.
+- [ ] Random edits in the worker, compared with a clean build.
+
+### Try to break it
+
+- [ ] Reduce every difference and refusal from new code to a case in `tools/parity_cases`, also when it is not fixed at once.
+- [ ] Change valid programs a little so that javac rejects them (another type, a missing `return`, a removed `throws`),
+      and see that redeye rejects them on the same line. Six of the known failures are of this kind.
+- [ ] Load every class with verification on (`-Xverify:all`), also where the bytes are equal.
+- [ ] After each fix ask what else has the same cause, and test two or three neighbours of the case.
+
+### When a round is over
+
+A round is: ten new repositories, one run of the list above, and all wrong code from it fixed. Write in this file what
+was run, what was not, and what was found. Stop widening after **three rounds in a row** without wrong code or a program
+wrongly accepted; what is left then is speed and refusals.
