@@ -91,19 +91,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn parent_dir_of(path: str) -> str {
-    let bs = std.bytes.of_str(path)
-    let last_slash: i64 = -1
-    let i: u64 = 0
-    while i < bs.len() {
-        if bs[i] == 47 { // '/'
-            last_slash = i.to_i64()
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 { return "" }
+            return path[0..i].clone()
         }
-        i += 1
     }
-    if last_slash <= 0 {
-        return ""
-    }
-    path[0..last_slash.to_u64()].clone()
+    ""
 }
 
 fn join_path(dir: str, rel: str) -> str {
@@ -447,16 +443,14 @@ priv fn compile_via_helper(
         return if rc > 0 && rc < 256 { rc.to_u8() } else { 1 }
     }
 
+    let class_entries: Vec<(str, Vec<u8>)> = []
+    if (opts.output_jar is .Some(_)) || (opts.ijar_path is .Some(_)) {
+        collect_class_files(work_out_dir, "", mut class_entries)
+    }
+
     // Pack --output <jar> if requested
     if opts.output_jar is .Some(jar_path) {
-        let class_entries: Vec<(str, Vec<u8>)> = []
-        collect_class_files(work_out_dir, "", mut class_entries)
-        let jb = redeye.classfile.JarBuilder.new()
-        jb.set_manifest("", [])
-        for pair in class_entries {
-            jb.add_entry(pair.0, pair.1)
-        }
-        let jar_bytes = jb.finish()
+        let jar_bytes = redeye.classfile.build_jar_from_classes(class_entries, true)
         if write_file_ensuring_parent(jar_path, jar_bytes) is .Err(msg) {
             std.sys.Stdio.eprintln("redeye: $msg")
             if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
@@ -466,13 +460,11 @@ priv fn compile_via_helper(
 
     // Pack --ijar / --output_header <ijar> if requested (real Turbine Code-stripped headers)
     if opts.ijar_path is .Some(ijar_path) {
-        let class_entries: Vec<(str, Vec<u8>)> = []
-        collect_class_files(work_out_dir, "", mut class_entries)
         let jb = redeye.classfile.JarBuilder.new()
         jb.set_manifest("", [])
         for pair in class_entries {
             let hdr_bytes = strip_class_to_header(pair.1)
-            jb.add_entry(pair.0, hdr_bytes)
+            jb.add_entry_owned(pair.0, move hdr_bytes)
         }
         let ijar_bytes = jb.finish()
         if write_file_ensuring_parent(ijar_path, ijar_bytes) is .Err(msg) {
@@ -545,7 +537,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
             let refused = match redeye.ap.detect_java_home() {
                 .None => "no JDK"
                 .Some(java_home) => {
-                    let warm = TypedJdk.new()
+                    let warm = TypedKeep.new()
                     match compile_request(mut warm, opts, java_home, "", "0") {
                         .Done(classes, by_javac, said) => {
                             if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {

@@ -13,6 +13,16 @@ pub const WIRE_I32: u32 = 5
 // Low-level varint & field wire codec
 // ---------------------------------------------------------------------------
 
+fn varint_len(value: u64) -> u64 {
+    let v = value
+    let n: u64 = 1u64
+    while v >= 128u64 {
+        v = v >> 7u64
+        n += 1u64
+    }
+    n
+}
+
 pub fn encode_varint_u64(mut buf: Vec<u8>, value: u64) {
     let v = value
     loop {
@@ -26,11 +36,17 @@ pub fn encode_varint_u64(mut buf: Vec<u8>, value: u64) {
     }
 }
 
-pub fn decode_varint_u64(data: Vec<u8>, start: u64) -> Option<(u64, u64)> {
+pub fn decode_varint_slice(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let pos = start
+    if pos < data.len {
+        let b0 = data[pos]
+        if b0 < 0x80u8 {
+            return .Some((b0.to_u64(), pos + 1u64))
+        }
+    }
     let result: u64 = 0
     let shift: u64 = 0
-    let pos = start
-    while pos < data.len() {
+    while pos < data.len {
         let b = data[pos]
         pos += 1
         result = result | (((b & 0x7Fu8).to_u64()) << shift)
@@ -45,6 +61,10 @@ pub fn decode_varint_u64(data: Vec<u8>, start: u64) -> Option<(u64, u64)> {
     .None
 }
 
+pub fn decode_varint_u64(data: Vec<u8>, start: u64) -> Option<(u64, u64)> {
+    decode_varint_slice(data.view_of(), start)
+}
+
 pub fn encode_tag(mut buf: Vec<u8>, field_number: u32, wire_type: u32) {
     let tag = ((field_number.to_u64()) << 3u64) | (wire_type.to_u64())
     encode_varint_u64(mut buf, tag)
@@ -53,13 +73,13 @@ pub fn encode_tag(mut buf: Vec<u8>, field_number: u32, wire_type: u32) {
 pub fn encode_bytes_field(mut buf: Vec<u8>, field_number: u32, payload: Vec<u8>) {
     encode_tag(mut buf, field_number, WIRE_LEN)
     encode_varint_u64(mut buf, payload.len())
-    for b in payload {
-        buf.push(b)
-    }
+    buf.push_bytes(payload.view_of())
 }
 
 pub fn encode_str_field(mut buf: Vec<u8>, field_number: u32, s: str) {
-    encode_bytes_field(mut buf, field_number, std.bytes.of_str(s))
+    encode_tag(mut buf, field_number, WIRE_LEN)
+    encode_varint_u64(mut buf, s.len())
+    buf.push_str(s)
 }
 
 pub fn encode_i32_field(mut buf: Vec<u8>, field_number: u32, value: i32) {
@@ -77,55 +97,58 @@ pub fn encode_bool_field(mut buf: Vec<u8>, field_number: u32, value: bool) {
     encode_varint_u64(mut buf, if value { 1u64 } else { 0u64 })
 }
 
-pub fn skip_field(data: Vec<u8>, pos: u64, wire_type: u32) -> Option<u64> {
+fn skip_field_slice(data: [u8], pos: u64, wire_type: u32) -> Option<u64> {
     match wire_type {
-        0 => match decode_varint_u64(data, pos) {
+        0 => match decode_varint_slice(data, pos) {
             .Some((_, next)) => .Some(next),
             .None => .None,
         },
         1 => {
-            if pos + 8 <= data.len() { .Some(pos + 8) } else { .None }
+            if pos + 8 <= data.len { .Some(pos + 8) } else { .None }
         },
-        2 => match decode_varint_u64(data, pos) {
+        2 => match decode_varint_slice(data, pos) {
             .Some((len, next)) => {
                 let end = next + len
-                if end <= data.len() { .Some(end) } else { .None }
+                if end <= data.len { .Some(end) } else { .None }
             },
             .None => .None,
         },
         5 => {
-            if pos + 4 <= data.len() { .Some(pos + 4) } else { .None }
+            if pos + 4 <= data.len { .Some(pos + 4) } else { .None }
         },
         _ => .None,
     }
 }
 
-fn read_len_slice(data: Vec<u8>, pos: u64) -> Option<(Vec<u8>, u64)> {
-    match decode_varint_u64(data, pos) {
+pub fn skip_field(data: Vec<u8>, pos: u64, wire_type: u32) -> Option<u64> {
+    skip_field_slice(data.view_of(), pos, wire_type)
+}
+
+fn read_len_span(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    match decode_varint_slice(data, pos) {
         .Some((len, start)) => {
-            let n = len
-            let end = start + n
-            if end > data.len() {
+            let end = start + len
+            if end > data.len {
                 return .None
             }
-            let out: Vec<u8> = Vec.new()
-            let i = start
-            while i < end {
-                out.push(data[i])
-                i += 1
-            }
-            .Some((out, end))
+            .Some((start, end))
         },
         .None => .None,
     }
 }
 
-fn bytes_to_str(bytes: Vec<u8>) -> Option<str> {
+fn slice_to_str(bytes: [u8]) -> Option<str> {
     try {
-        .Some(str.from_utf8(bytes)?)
+        .Some(std.text.from_utf8_slice(bytes)?)
     } catch {
         std.Malformed { .. } => .None,
     }
+}
+
+fn slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -133,16 +156,23 @@ fn bytes_to_str(bytes: Vec<u8>) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 pub fn write_delimited(msg: Vec<u8>) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new()
+    let out: Vec<u8> = Vec.with_capacity(varint_len(msg.len()) + msg.len())
     encode_varint_u64(mut out, msg.len())
-    for b in msg {
-        out.push(b)
-    }
+    out.push_bytes(msg.view_of())
     out
 }
 
+/// Returns `(payload_start, payload_end)` for a length-delimited frame at `pos`, without copying.
+pub fn read_delimited_span(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    read_len_span(data, pos)
+}
+
 pub fn read_delimited(data: Vec<u8>, pos: u64) -> Option<(Vec<u8>, u64)> {
-    read_len_slice(data, pos)
+    let view = data.view_of()
+    match read_len_span(view, pos) {
+        .Some((start, end)) => .Some((slice_to_vec(view[start..end]), end)),
+        .None => .None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -170,23 +200,44 @@ pub struct WorkResponse {
     pub was_cancelled: bool
 }
 
-pub fn encode_worker_input(input: WorkerInput) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
+fn worker_input_encoded_len(input: WorkerInput) -> u64 {
+    let n: u64 = 0u64
     if !input.path.is_empty() {
-        encode_str_field(mut buf, 1, input.path)
+        let pl = input.path.len()
+        n += 1u64 + varint_len(pl) + pl
     }
     if !input.digest.is_empty() {
-        encode_bytes_field(mut buf, 2, input.digest)
+        let dl = input.digest.len()
+        n += 1u64 + varint_len(dl) + dl
     }
+    n
+}
+
+fn encode_worker_input_into(mut buf: Vec<u8>, input: WorkerInput) {
+    if !input.path.is_empty() {
+        buf.push(0x0Au8)
+        encode_varint_u64(mut buf, input.path.len())
+        buf.push_str(input.path)
+    }
+    if !input.digest.is_empty() {
+        buf.push(0x12u8)
+        encode_varint_u64(mut buf, input.digest.len())
+        buf.push_bytes(input.digest.view_of())
+    }
+}
+
+pub fn encode_worker_input(input: WorkerInput) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(worker_input_encoded_len(input))
+    encode_worker_input_into(mut buf, input)
     buf
 }
 
-pub fn decode_worker_input(data: Vec<u8>) -> Option<WorkerInput> {
+fn decode_worker_input_slice(data: [u8]) -> Option<WorkerInput> {
     let path = ""
     let digest: Vec<u8> = Vec.new()
     let pos: u64 = 0
-    while pos < data.len() {
-        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+    while pos < data.len {
+        let (tag, after_tag) = match decode_varint_slice(data, pos) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -196,27 +247,27 @@ pub fn decode_worker_input(data: Vec<u8>) -> Option<WorkerInput> {
         match field_num {
             1 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                path = match bytes_to_str(raw) {
+                path = match slice_to_str(data[start..end]) {
                     .Some(s) => s,
                     .None => return .None,
                 }
-                pos = next
+                pos = end
             },
             2 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                digest = raw
-                pos = next
+                digest = slice_to_vec(data[start..end])
+                pos = end
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_slice(data, pos, wire_type) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -226,31 +277,74 @@ pub fn decode_worker_input(data: Vec<u8>) -> Option<WorkerInput> {
     .Some(WorkerInput { path: path, digest: digest })
 }
 
-pub fn encode_work_request(req: WorkRequest) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
+pub fn decode_worker_input(data: Vec<u8>) -> Option<WorkerInput> {
+    decode_worker_input_slice(data.view_of())
+}
+
+fn work_request_encoded_len(req: WorkRequest) -> u64 {
+    let total: u64 = 0u64
     for arg in req.arguments {
-        encode_str_field(mut buf, 1, arg)
+        let l = arg.len()
+        total += 1u64 + varint_len(l) + l
     }
     for inp in req.inputs {
-        let sub = encode_worker_input(inp)
-        encode_bytes_field(mut buf, 2, sub)
+        let sub_len = worker_input_encoded_len(inp)
+        total += 1u64 + varint_len(sub_len) + sub_len
     }
     if req.request_id != 0 {
-        encode_i32_field(mut buf, 3, req.request_id)
+        total += 1u64 + varint_len(req.request_id.to_i64().to_u64())
     }
     if req.cancel {
-        encode_bool_field(mut buf, 4, true)
+        total += 2u64
     }
     if req.verbosity != 0 {
-        encode_i32_field(mut buf, 5, req.verbosity)
+        total += 1u64 + varint_len(req.verbosity.to_i64().to_u64())
     }
     if !req.sandbox_dir.is_empty() {
-        encode_str_field(mut buf, 6, req.sandbox_dir)
+        let sl = req.sandbox_dir.len()
+        total += 1u64 + varint_len(sl) + sl
     }
+    total
+}
+
+fn encode_work_request_into(mut buf: Vec<u8>, req: WorkRequest) {
+    for arg in req.arguments {
+        buf.push(0x0Au8)
+        encode_varint_u64(mut buf, arg.len())
+        buf.push_str(arg)
+    }
+    for inp in req.inputs {
+        let sub_len = worker_input_encoded_len(inp)
+        buf.push(0x12u8)
+        encode_varint_u64(mut buf, sub_len)
+        encode_worker_input_into(mut buf, inp)
+    }
+    if req.request_id != 0 {
+        buf.push(0x18u8)
+        encode_varint_u64(mut buf, req.request_id.to_i64().to_u64())
+    }
+    if req.cancel {
+        buf.push(0x20u8)
+        buf.push(1u8)
+    }
+    if req.verbosity != 0 {
+        buf.push(0x28u8)
+        encode_varint_u64(mut buf, req.verbosity.to_i64().to_u64())
+    }
+    if !req.sandbox_dir.is_empty() {
+        buf.push(0x32u8)
+        encode_varint_u64(mut buf, req.sandbox_dir.len())
+        buf.push_str(req.sandbox_dir)
+    }
+}
+
+pub fn encode_work_request(req: WorkRequest) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(work_request_encoded_len(req))
+    encode_work_request_into(mut buf, req)
     buf
 }
 
-pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
+pub fn decode_work_request_slice(data: [u8]) -> Option<WorkRequest> {
     let arguments: Vec<str> = Vec.new()
     let inputs: Vec<WorkerInput> = Vec.new()
     let request_id: i32 = 0
@@ -259,8 +353,8 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
     let sandbox_dir: str = ""
     let pos: u64 = 0
 
-    while pos < data.len() {
-        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+    while pos < data.len {
+        let (tag, after_tag) = match decode_varint_slice(data, pos) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -270,33 +364,33 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
         match field_num {
             1 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                let s = match bytes_to_str(raw) {
+                let s = match slice_to_str(data[start..end]) {
                     .Some(v) => v,
                     .None => return .None,
                 }
                 arguments.push(s)
-                pos = next
+                pos = end
             },
             2 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                let inp = match decode_worker_input(raw) {
+                let inp = match decode_worker_input_slice(data[start..end]) {
                     .Some(v) => v,
                     .None => return .None,
                 }
                 inputs.push(inp)
-                pos = next
+                pos = end
             },
             3 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -305,7 +399,7 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
             },
             4 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -314,7 +408,7 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
             },
             5 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -323,18 +417,18 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
             },
             6 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                sandbox_dir = match bytes_to_str(raw) {
+                sandbox_dir = match slice_to_str(data[start..end]) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                pos = next
+                pos = end
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_slice(data, pos, wire_type) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -352,32 +446,63 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
     })
 }
 
-pub fn encode_work_response(resp: WorkResponse) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
+pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
+    decode_work_request_slice(data.view_of())
+}
+
+fn work_response_encoded_len(resp: WorkResponse) -> u64 {
+    let total: u64 = 0u64
     if resp.exit_code != 0 {
-        encode_i32_field(mut buf, 1, resp.exit_code)
+        total += 1u64 + varint_len(resp.exit_code.to_i64().to_u64())
     }
     if !resp.output.is_empty() {
-        encode_str_field(mut buf, 2, resp.output)
+        let ol = resp.output.len()
+        total += 1u64 + varint_len(ol) + ol
     }
     if resp.request_id != 0 {
-        encode_i32_field(mut buf, 3, resp.request_id)
+        total += 1u64 + varint_len(resp.request_id.to_i64().to_u64())
     }
     if resp.was_cancelled {
-        encode_bool_field(mut buf, 4, true)
+        total += 2u64
     }
+    total
+}
+
+fn encode_work_response_into(mut buf: Vec<u8>, resp: WorkResponse) {
+    if resp.exit_code != 0 {
+        buf.push(0x08u8)
+        encode_varint_u64(mut buf, resp.exit_code.to_i64().to_u64())
+    }
+    if !resp.output.is_empty() {
+        buf.push(0x12u8)
+        encode_varint_u64(mut buf, resp.output.len())
+        buf.push_str(resp.output)
+    }
+    if resp.request_id != 0 {
+        buf.push(0x18u8)
+        encode_varint_u64(mut buf, resp.request_id.to_i64().to_u64())
+    }
+    if resp.was_cancelled {
+        buf.push(0x20u8)
+        buf.push(1u8)
+    }
+}
+
+pub fn encode_work_response(resp: WorkResponse) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(work_response_encoded_len(resp))
+    encode_work_response_into(mut buf, resp)
     buf
 }
 
-pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
+fn decode_work_response_slice(data: [u8]) -> Option<WorkResponse> {
     let exit_code: i32 = 0
     let output: str = ""
     let request_id: i32 = 0
     let was_cancelled: bool = false
     let pos: u64 = 0
 
-    while pos < data.len() {
-        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+    while pos < data.len {
+        let (tag, after_tag) = match decode_varint_slice(data, pos) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -387,7 +512,7 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
         match field_num {
             1 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -396,19 +521,19 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
             },
             2 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                output = match bytes_to_str(raw) {
+                output = match slice_to_str(data[start..end]) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                pos = next
+                pos = end
             },
             3 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -417,7 +542,7 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
             },
             4 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -425,7 +550,7 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_slice(data, pos, wire_type) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -441,15 +566,23 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
     })
 }
 
+pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
+    decode_work_response_slice(data.view_of())
+}
+
 pub fn encode_work_request_delimited(req: WorkRequest) -> Vec<u8> {
-    let payload = encode_work_request(req)
-    write_delimited(payload)
+    let payload_len = work_request_encoded_len(req)
+    let buf: Vec<u8> = Vec.with_capacity(varint_len(payload_len) + payload_len)
+    encode_varint_u64(mut buf, payload_len)
+    encode_work_request_into(mut buf, req)
+    buf
 }
 
 pub fn decode_work_request_delimited(data: Vec<u8>, pos: u64) -> Option<(WorkRequest, u64)> {
-    match read_delimited(data, pos) {
-        .Some((payload, next)) => match decode_work_request(payload) {
-            .Some(req) => .Some((req, next)),
+    let view = data.view_of()
+    match read_len_span(view, pos) {
+        .Some((start, end)) => match decode_work_request_slice(view[start..end]) {
+            .Some(req) => .Some((req, end)),
             .None => .None,
         },
         .None => .None,
@@ -457,14 +590,18 @@ pub fn decode_work_request_delimited(data: Vec<u8>, pos: u64) -> Option<(WorkReq
 }
 
 pub fn encode_work_response_delimited(resp: WorkResponse) -> Vec<u8> {
-    let payload = encode_work_response(resp)
-    write_delimited(payload)
+    let payload_len = work_response_encoded_len(resp)
+    let buf: Vec<u8> = Vec.with_capacity(varint_len(payload_len) + payload_len)
+    encode_varint_u64(mut buf, payload_len)
+    encode_work_response_into(mut buf, resp)
+    buf
 }
 
 pub fn decode_work_response_delimited(data: Vec<u8>, pos: u64) -> Option<(WorkResponse, u64)> {
-    match read_delimited(data, pos) {
-        .Some((payload, next)) => match decode_work_response(payload) {
-            .Some(resp) => .Some((resp, next)),
+    let view = data.view_of()
+    match read_len_span(view, pos) {
+        .Some((start, end)) => match decode_work_response_slice(view[start..end]) {
+            .Some(resp) => .Some((resp, end)),
             .None => .None,
         },
         .None => .None,
@@ -491,20 +628,12 @@ pub struct JdepsModel {
     pub success: bool
 }
 
-fn encode_jdeps_dep(dep: JdepsDep) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
-    // proto2 required fields: always emit path (field 1) and kind (field 2)
-    encode_str_field(mut buf, 1, dep.path)
-    encode_u32_field(mut buf, 2, dep.kind)
-    buf
-}
-
-fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
+fn decode_jdeps_dep_slice(data: [u8]) -> Option<JdepsDep> {
     let path: str = ""
     let kind: u32 = 0
     let pos: u64 = 0
-    while pos < data.len() {
-        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+    while pos < data.len {
+        let (tag, after_tag) = match decode_varint_slice(data, pos) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -514,19 +643,19 @@ fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
         match field_num {
             1 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                path = match bytes_to_str(raw) {
+                path = match slice_to_str(data[start..end]) {
                     .Some(s) => s,
                     .None => return .None,
                 }
-                pos = next
+                pos = end
             },
             2 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(data, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -534,7 +663,7 @@ fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_slice(data, pos, wire_type) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -545,28 +674,50 @@ fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
 }
 
 pub fn encode_jdeps(model: JdepsModel) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
+    let total: u64 = 2u64 // field 3 bool: tag(1) + val(1)
+    if !model.rule_label.is_empty() {
+        let l = model.rule_label.len()
+        total += 1u64 + varint_len(l) + l
+    }
+    for dep in model.deps {
+        let pl = dep.path.len()
+        let sub_len = 1u64 + varint_len(pl) + pl + 1u64 + varint_len(dep.kind.to_u64())
+        total += 1u64 + varint_len(sub_len) + sub_len
+    }
+    let buf: Vec<u8> = Vec.with_capacity(total)
     // repeated Dependency dependency = 1
     for dep in model.deps {
-        let sub = encode_jdeps_dep(dep)
-        encode_bytes_field(mut buf, 1, sub)
+        let pl = dep.path.len()
+        let sub_len = 1u64 + varint_len(pl) + pl + 1u64 + varint_len(dep.kind.to_u64())
+        buf.push(0x0Au8)
+        encode_varint_u64(mut buf, sub_len)
+        // proto2 required fields: always emit path (field 1) and kind (field 2)
+        buf.push(0x0Au8)
+        encode_varint_u64(mut buf, pl)
+        buf.push_str(dep.path)
+        buf.push(0x10u8)
+        encode_varint_u64(mut buf, dep.kind.to_u64())
     }
     // optional string rule_label = 2
     if !model.rule_label.is_empty() {
-        encode_str_field(mut buf, 2, model.rule_label)
+        buf.push(0x12u8)
+        encode_varint_u64(mut buf, model.rule_label.len())
+        buf.push_str(model.rule_label)
     }
     // optional bool success = 3
-    encode_bool_field(mut buf, 3, model.success)
+    buf.push(0x18u8)
+    buf.push(if model.success { 1u8 } else { 0u8 })
     buf
 }
 
 pub fn decode_jdeps(data: Vec<u8>) -> Option<JdepsModel> {
+    let view = data.view_of()
     let deps: Vec<JdepsDep> = Vec.new()
     let rule_label: str = ""
     let success: bool = false
     let pos: u64 = 0
-    while pos < data.len() {
-        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+    while pos < view.len {
+        let (tag, after_tag) = match decode_varint_slice(view, pos) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -576,32 +727,32 @@ pub fn decode_jdeps(data: Vec<u8>) -> Option<JdepsModel> {
         match field_num {
             1 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(view, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                let dep = match decode_jdeps_dep(raw) {
+                let dep = match decode_jdeps_dep_slice(view[start..end]) {
                     .Some(d) => d,
                     .None => return .None,
                 }
                 deps.push(dep)
-                pos = next
+                pos = end
             },
             2 => {
                 if wire_type != WIRE_LEN { return .None }
-                let (raw, next) = match read_len_slice(data, pos) {
+                let (start, end) = match read_len_span(view, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
-                rule_label = match bytes_to_str(raw) {
+                rule_label = match slice_to_str(view[start..end]) {
                     .Some(s) => s,
                     .None => return .None,
                 }
-                pos = next
+                pos = end
             },
             3 => {
                 if wire_type != WIRE_VARINT { return .None }
-                let (val, next) = match decode_varint_u64(data, pos) {
+                let (val, next) = match decode_varint_slice(view, pos) {
                     .Some(v) => v,
                     .None => return .None,
                 }
@@ -609,7 +760,7 @@ pub fn decode_jdeps(data: Vec<u8>) -> Option<JdepsModel> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_slice(view, pos, wire_type) {
                     .Some(next) => next,
                     .None => return .None,
                 }

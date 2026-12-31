@@ -34,11 +34,7 @@ pub struct WorkerHandleResult {
 // ----------------------------------------------------------------------------
 
 priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(src.len())
-    for b in src {
-        out.push(b)
-    }
-    out
+    src.clone()
 }
 
 priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
@@ -302,12 +298,7 @@ priv fn finalize_incremental_compile(
 
     // 5. Pack --output <jar> if requested
     let jar_bytes: Option<Vec<u8>> = if opts.output_jar is .Some(_) {
-        let jb = redeye.classfile.JarBuilder.new()
-        jb.set_manifest("", [])
-        for pair in all_classes {
-            jb.add_entry(pair.0, pair.1)
-        }
-        .Some(jb.finish())
+        .Some(redeye.classfile.build_jar_from_classes(all_classes, true))
     } else {
         .None
     }
@@ -324,7 +315,7 @@ priv fn finalize_incremental_compile(
                     info.unit.package_name,
                     info.unit.imports,
                 )
-                jb.add_entry("${internal}.class", hdr)
+                jb.add_entry_owned("${internal}.class", move hdr)
             }
         }
         for u in unchanged_header_units {
@@ -335,7 +326,7 @@ priv fn finalize_incremental_compile(
                     u.package_name,
                     u.imports,
                 )
-                jb.add_entry("${internal}.class", hdr)
+                jb.add_entry_owned("${internal}.class", move hdr)
             }
         }
         .Some(jb.finish())
@@ -590,12 +581,13 @@ pub fn run_worker_stream_pure(
 ) -> (Vec<u8>, Vec<WorkerHandleResult>) {
     let out_stream: Vec<u8> = Vec.new()
     let results: Vec<WorkerHandleResult> = Vec.new()
+    let in_view = in_stream.view_of()
     let pos: u64 = 0
-    while pos < in_stream.len() {
-        match redeye.worker.read_delimited(in_stream, pos) {
-            .Some((payload, next_pos)) => {
-                pos = next_pos
-                let res = match redeye.worker.decode_work_request(payload) {
+    while pos < in_view.len {
+        match redeye.worker.read_delimited_span(in_view, pos) {
+            .Some((start, end)) => {
+                pos = end
+                let res = match redeye.worker.decode_work_request_slice(in_view[start..end]) {
                     .Some(req) => handle_work_request_pure(
                         mut cache,
                         req,
@@ -605,9 +597,7 @@ pub fn run_worker_stream_pure(
                     .None => make_error_result(0, 1, "failed to decode WorkRequest protobuf"),
                 }
                 let wire = redeye.worker.encode_work_response_delimited(res.response)
-                for b in wire {
-                    out_stream.push(b)
-                }
+                out_stream.push_bytes(wire.view_of())
                 results.push(res)
             },
             .None => break,
@@ -677,13 +667,13 @@ priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { s
 }
 
 pub struct WorkerLoopState {
-    pub typed: TypedJdk
+    pub typed: TypedKeep
     pub detected_java_home: Option<str>
 }
 
 pub fn WorkerLoopState.new() -> WorkerLoopState {
     WorkerLoopState {
-        typed: TypedJdk.new(),
+        typed: TypedKeep.new(),
         detected_java_home: .None,
     }
 }
@@ -737,7 +727,7 @@ priv fn compile_worker_via_helper(
         }
         return redeye.worker.WorkResponse {
             exit_code: rc,
-            output: diag,
+            output: if opts.verbose { "[redeye] tier=Normal reason=${fallback_reason}\n$diag" } else { diag },
             request_id: req.request_id,
             was_cancelled: false,
         }
@@ -750,12 +740,7 @@ priv fn compile_worker_via_helper(
 
     // 1. Pack --output <jar> if requested
     if opts.output_jar is .Some(jar_path) {
-        let jb = redeye.classfile.JarBuilder.new()
-        jb.set_manifest("", [])
-        for pair in class_entries {
-            jb.add_entry(pair.0, pair.1)
-        }
-        let jar_bytes = jb.finish()
+        let jar_bytes = redeye.classfile.build_jar_from_classes(class_entries, true)
         let dst = resolve_sandbox_path(req.sandbox_dir, jar_path)
         match write_worker_file(dst, jar_bytes) {
             .Ok(_) => {},
@@ -777,7 +762,7 @@ priv fn compile_worker_via_helper(
         jb.set_manifest("", [])
         for pair in class_entries {
             let hdr_bytes = strip_class_to_header(pair.1)
-            jb.add_entry(pair.0, hdr_bytes)
+            jb.add_entry_owned(pair.0, move hdr_bytes)
         }
         let ijar_bytes = jb.finish()
         let dst = resolve_sandbox_path(req.sandbox_dir, ijar_path)
@@ -888,21 +873,29 @@ priv fn handle_work_request_fs(
     }
 
     if state.detected_java_home is .None { state.detected_java_home = redeye.ap.detect_java_home() }
+    let (before, opened) = (state.typed.stats, state.typed.jars_opened())
     let refused = match state.detected_java_home {
         .None => "no JDK"
-        .Some(java_home) => match compile_request(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}") {
+        .Some(java_home) => match compile_request(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}", input_digests(req.inputs)) {
             .Refused(why) => why
             .Done(classes, by_javac, said) => {
                 let failed = write_worker_outputs(opts, req, target_key, classes)
                 let output = match failed {
                     .Err(msg) => "redeye: $msg\n"
-                    .Ok(_) => if opts.verbose { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()}\n$said" } else { said.clone() }
+                    .Ok(_) => if opts.verbose { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$said" } else { said.clone() }
                 }
                 return redeye.worker.WorkResponse { exit_code: if failed is .Err(_) { 1 } else { 0 }, output, request_id: req.request_id, was_cancelled: false }
             }
         }
     }
     compile_worker_via_helper(opts, req, target_key, refused)
+}
+
+/// The digests that Bazel sends along, as they are: bytes to compare.
+fn input_digests(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, Vec<u8>> {
+    let out: Map<str, Vec<u8>> = Map.new()
+    for i in inputs { if i.digest.len() > 0 { out.insert(i.path.clone(), i.digest.clone()) } }
+    out
 }
 
 priv fn write_worker_outputs(opts: CompileOpts, req: redeye.worker.WorkRequest, target_key: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -921,11 +914,7 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
     }
     let rem = buf.len() - from
     let out: Vec<u8> = Vec.with_capacity(rem)
-    let i = from
-    while i < buf.len() {
-        out.push(buf[i])
-        i += 1
-    }
+    out.push_bytes(buf.view_of()[from..buf.len()])
     out
 }
 
@@ -936,16 +925,19 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
 pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Host, std.tasks.Tasks } {
     let state = WorkerLoopState.new()
     let in_buf: Vec<u8> = Vec.new()
+    let read_pos: u64 = 0u64
     let chunk = std.bytes.Bytes.new()
 
     loop {
         // Drain all complete length-delimited frames already buffered
         let progressed = true
-        while progressed && in_buf.len() > 0 {
-            match redeye.worker.read_delimited(in_buf, 0) {
-                .Some((payload, next_pos)) => {
-                    in_buf = shift_buf(in_buf, next_pos)
-                    let resp = match redeye.worker.decode_work_request(payload) {
+        while progressed && read_pos < in_buf.len() {
+            let span = redeye.worker.read_delimited_span(in_buf.view_of(), read_pos)
+            match span {
+                .Some((start, end)) => {
+                    let decoded = redeye.worker.decode_work_request_slice(in_buf.view_of()[start..end])
+                    read_pos = end
+                    let resp = match decoded {
                         .Some(req) => handle_work_request_fs(mut cache, mut state, req),
                         .None => redeye.worker.WorkResponse {
                             exit_code: 1,
@@ -962,12 +954,19 @@ pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs 
                 },
                 .None => {
                     // Guard against corrupt varint prefix (>= 10 bytes with no terminator)
-                    if in_buf.len() >= 10 && redeye.worker.decode_varint_u64(in_buf, 0) is .None {
+                    if in_buf.len() - read_pos >= 10 && redeye.worker.decode_varint_slice(in_buf.view_of(), read_pos) is .None {
                         return 1
                     }
                     progressed = false
                 },
             }
+        }
+        if read_pos == in_buf.len() {
+            in_buf.clear()
+            read_pos = 0u64
+        } else if read_pos >= 4096u64 {
+            in_buf = shift_buf(in_buf, read_pos)
+            read_pos = 0u64
         }
 
         // Block waiting for the next chunk from stdin
@@ -976,12 +975,7 @@ pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs 
         if n == 0 {
             break
         }
-        let view_bytes = chunk.view_of()
-        let ci: u64 = 0
-        while ci < view_bytes.len() {
-            in_buf.push(view_bytes[ci])
-            ci += 1
-        }
+        in_buf.push_bytes(chunk.view_of())
     }
 
     0
