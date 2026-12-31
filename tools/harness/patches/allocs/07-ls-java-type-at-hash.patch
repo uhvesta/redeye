@@ -1,0 +1,71 @@
+diff --git a/engine/sem/java.blood b/engine/sem/java.blood
+index 28153cbb..8f05beee 100644
+--- a/engine/sem/java.blood
++++ b/engine/sem/java.blood
+@@ -430,6 +430,29 @@ priv fn Q.java_find(mut q: Q, ph: u32, h: u32, near: u32) -> Ref {
+     r
+ }
+ 
++@overflow(wrap)
++priv fn fnv_extend_dot(h0: u32, bs: [u8]) -> u32 {
++    let h = (h0 ^ 46u32) * 16777619u32
++    for i in 0..bs.len { h = (h ^ bs[i].to_u32()) * 16777619u32 }
++    h
++}
++
++priv fn java_dotted_span(cx: Cx, a: u64, b: u64) -> str {
++    let buf: Vec<u8> = Vec.with_capacity(64)
++    let first = true
++    let k = a
++    while k < b {
++        if is_punct(cx.toks[k], AT) { k = past_ann(cx.toks, k); continue }
++        if cx.toks[k].kind == T_IDENT {
++            if !first { buf.push(46u8) }
++            first = false
++            buf.push_bytes(cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()])
++        }
++        k += 1
++    }
++    std.text.from_utf8_lossy(buf.view_of())
++}
++
+ /// The name that the tokens `[a, b)` make, whatever white space or comments are between them.
+ pub fn java_written(cx: Cx, a: u64, b: u64) -> str {
+     let out = ""
+@@ -5108,15 +5131,32 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty needs { Stop } {
+             let e = i
+             let last_r = NOWHERE
+             let last_e = i
+-            let dotted = std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])
++            let all: u32 = t.h
++            let prev_upper = cx.src[t.at.to_u64()] >= 'A' && cx.src[t.at.to_u64()] <= 'Z'
++            let dotted = ""
++            let dotted_built = false
+             while e + 1 < b && is_punct(cx.toks[e], DOT) {
+                 let k = e + 1
+                 while k + 1 < b && is_punct(cx.toks[k], AT) { k = past_ann(cx.toks, k) }
+                 if k >= b || cx.toks[k].kind != T_IDENT { break }
+                 e = k + 1
+-                dotted.push(".")
+-                dotted.push(std.text.from_utf8_lossy(cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()]))
+-                let r = q.java_class(dotted, cx.file)
++                let ph = all
++                all = fnv_extend_dot(all, cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()])
++                let r = q.java_find(ph, cx.toks[k].h, cx.file)
++                if r.file == NONE && prev_upper {
++                    if !dotted_built {
++                        dotted = java_dotted_span(cx, i - 1, e)
++                        dotted_built = true
++                    } else {
++                        dotted.push(".")
++                        dotted.push(std.text.from_utf8_lossy(cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()]))
++                    }
++                    r = q.java_class(dotted, cx.file)
++                } else if dotted_built {
++                    dotted.push(".")
++                    dotted.push(std.text.from_utf8_lossy(cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()]))
++                }
++                prev_upper = cx.src[cx.toks[k].at.to_u64()] >= 'A' && cx.src[cx.toks[k].at.to_u64()] <= 'Z'
+                 if r.file != NONE {
+                     last_r = r
+                     last_e = e

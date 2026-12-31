@@ -1,0 +1,174 @@
+diff --git a/engine/sem/java_attr.blood b/engine/sem/java_attr.blood
+index 3ccc9d71..07e7ab5b 100644
+--- a/engine/sem/java_attr.blood
++++ b/engine/sem/java_attr.blood
+@@ -1584,6 +1584,44 @@ pub fn Q.jattr_desc(mut q: Q, t: Ty) -> Option<str> needs { Stop } {
+     if q.ja_desc(t, mut o, 0) { .Some(o) } else { .None }
+ }
+ 
++/// The erased descriptor of an interned `JPool` type id; empty when not known.
++pub fn Q.jattr_jdesc(mut q: Q, t: u32) -> str needs { Stop } {
++    if t <= JT_VOID {
++        return match t {
++            JT_INT => "I", JT_LONG => "J", JT_BOOL => "Z", JT_BYTE => "B",
++            JT_CHAR => "C", JT_SHORT => "S", JT_FLOAT => "F", JT_DOUBLE => "D",
++            JT_VOID => "V", _ => ""
++        }
++    }
++    if q.jt.desc_memo.get_view(t) is .Some(s) { return s.clone() }
++    let missed = q.missed
++    let o = ""
++    if !q.ja_jdesc(t, mut o, 0) { return "" }
++    if q.missed == missed && o.len() > 0 { q.jt.desc_memo.insert(t, o.clone()) }
++    o
++}
++
++priv fn Q.ja_jdesc(mut q: Q, t: u32, mut o: str, depth: u32) -> bool needs { Stop } {
++    if depth > 300 { return false }
++    let n = q.jt.nodes[t.to_u64()]
++    if n.k == JK_PRIM {
++        let c = match n.aux { 0u8 => "I", 1u8 => "J", 2u8 => "Z", 3u8 => "B", 4u8 => "C", 5u8 => "S", 6u8 => "F", 7u8 => "D", _ => return false }
++        o.push(c)
++        return true
++    }
++    if n.k == JK_VOID { o.push("V"); return true }
++    if n.k == JK_ARRAY { o.push("["); return q.ja_jdesc(n.list, mut o, depth + 1) }
++    if n.k == JK_INTER { return if q.jt.len_of(n.list) > 0 { q.ja_jdesc(q.jt.at(n.list, 0), mut o, depth + 1) } else { false } }
++    if n.k == JK_VAR { return q.ja_desc(q.jty_to(t), mut o, depth) }
++    if n.k != JK_INST && n.k != JK_TYPE { return false }
++    let nm = q.jattr_binary(Ref { file: n.file, sym: n.sym })
++    if nm == "" { return false }
++    o.push("L")
++    o.push(nm)
++    o.push(";")
++    true
++}
++
+ priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop } {
+     if depth > 300 { return false }
+     if t.k == TY_BUILTIN {
+diff --git a/engine/sem/java_ty.blood b/engine/sem/java_ty.blood
+index 9d3aac4c..f94cdba7 100644
+--- a/engine/sem/java_ty.blood
++++ b/engine/sem/java_ty.blood
+@@ -234,6 +234,8 @@ pub struct JPool {
+     pub psig_j_memo: Map<u64, u32>
+     /// Cached `JTy` id for `java_sig(r)` (`1 + jty_id`, keyed by `jref_key(r)`).
+     pub sig_j_memo: Map<u64, u32>
++    /// Cached JVM descriptors for interned `JPool` type ids (`Q.jattr_jdesc`).
++    pub desc_memo: Map<u32, str> = Map.new()
+     /// Per-file resolved top-level/imported type name cache: `(file << 32) | h -> Ref`.
+     pub file_type_memo: Map<u64, Ref>
+     /// 1-slot MRU cache for `Q.java_line` (never holds `missed` lines).
+@@ -494,6 +496,7 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
+     if p.psig_meta.len() > limit * 4 { p.psig_meta.clear() }
+     if p.psig_j_memo.len() > limit * 4 { p.psig_j_memo.clear() }
+     if p.sig_j_memo.len() > limit * 4 { p.sig_j_memo.clear() }
++    if p.desc_memo.len() > limit * 4 { p.desc_memo.clear() }
+     if p.file_type_memo.len() > limit * 4 { p.file_type_memo.clear() }
+     if p.cls_bloom.len() > limit * 8 { p.cls_bloom.clear() }
+     if p.wline_bloom.len() > 65536 { p.wline_bloom.clear() }
+diff -ru $REDEYE_WORK/inc/gen/anno.blood $REDEYE_WORK/pf-repeat/gen/anno.blood
+--- $REDEYE_WORK/inc/gen/anno.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-repeat/gen/anno.blood	2026-12-30 23:47:42
+@@ -891,7 +891,7 @@
+     name.push("/package-info")
+     let marks = g.marks(mut q, cx, mut a, n, 0u32, langserve.AT_PACKAGE)
+     if !g.why.is_empty() { return }
+-    g.mentioned.clear()
++    g.reset_class_memos()
+     g.indy = false
+     g.cls = g.w.begin(major, 0x1600u16, name, "java/lang/Object")
+     if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
+diff -ru $REDEYE_WORK/inc/gen/class.blood $REDEYE_WORK/pf-repeat/gen/class.blood
+--- $REDEYE_WORK/inc/gen/class.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-repeat/gen/class.blood	2026-12-30 23:47:42
+@@ -105,7 +105,7 @@
+     let is_anno = is_anno_type(q, r)
+     let marks = if anon { Marks {} } else { g.marks(mut q, cx, mut a, n, if g.spot_of(r) != 0u8 { local_mods(cx, n.a) } else { n.a }, if is_anno { langserve.AT_ANNOTATION_TYPE } else { langserve.AT_TYPE }) }
+     if !g.why.is_empty() { return }
+-    g.mentioned.clear()
++    g.reset_class_memos()
+     let kind = y.kind
+     let me = q.jattr_binary(r)
+     if me.is_empty() { g.no(cx, n, "class name not certain"); return }
+diff -ru $REDEYE_WORK/inc/gen/gen.blood $REDEYE_WORK/pf-repeat/gen/gen.blood
+--- $REDEYE_WORK/inc/gen/gen.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-repeat/gen/gen.blood	2026-12-30 23:47:42
+@@ -92,6 +92,8 @@
+     around: u32,
+     /// Nested classes that can be in the class file, by binary name.
+     mentioned: Map<str, langserve.Ref>,
++    /// Per-class memo for `Gen.cname` (cleared alongside `mentioned` on each new class).
++    cname_memo: Map<u32, str>,
+     lines: Vec<u32>,
+     file_id: u32,
+     /// The node around each.
+@@ -150,7 +152,7 @@
+         opts: Opts {}, me_sig: 0u32, w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], phase: 0u32, placed: [], trails: Map.new(), ran: false, poly: langserve.JT_UNK, bound_at: langserve.NONE,
+         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
+         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
+-        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
++        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(), cname_memo: Map.new(),
+         lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
+     }
+@@ -213,10 +215,15 @@
+     else if is_ref(t) { 4u8 } else { fam(t) }
+ }
+ 
++/// Clears per-class caches when starting a new class file.
++fn Gen.reset_class_memos(mut g: Gen) {
++    g.mentioned.clear()
++    g.cname_memo.clear()
++}
++
+ /// Descriptor of an erased type; empty when unknown.
+ fn desc(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+-    let ty = q.jty_to(t)
+-    q.jattr_desc(ty) ?? ""
++    q.jattr_jdesc(t)
+ }
+ 
+ /// The name a class constant takes: internal for a class, a descriptor for an array.
+@@ -227,6 +234,8 @@
+ 
+ /// `class_name`, noting nested classes for `InnerClasses`.
+ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
++    if g.cname_memo.get_view(t) is .Some(v) { return v.clone() }
++    let missed = q.missed
+     let s = class_name(mut q, t)
+     // No class has an empty name: the type behind it was not known.
+     if s.is_empty() && g.why.is_empty() { g.why = "class not certain" }
+@@ -238,6 +247,7 @@
+         g.settled(q, r)
+         if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
+     }
++    if q.missed == missed && !s.is_empty() { g.cname_memo.insert(t, s.clone()) }
+     s
+ }
+ 
+diff -ru $REDEYE_WORK/inc/gen/module.blood $REDEYE_WORK/pf-repeat/gen/module.blood
+--- $REDEYE_WORK/inc/gen/module.blood	2026-12-30 21:53:29
++++ $REDEYE_WORK/pf-repeat/gen/module.blood	2026-12-30 23:47:42
+@@ -62,7 +62,7 @@
+     if cx.toks[i].h != langserve.hash_str("module") || g.all.len() > 0 { g.no(cx, n, "module declaration") }
+     if !g.why.is_empty() { return true }
+     i += 1
+-    g.mentioned.clear()
++    g.reset_class_memos()
+     g.indy = false
+     g.cls = g.w.begin(major, 0x8000u16, "module-info", "")
+     if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
+diff -ru $REDEYE_WORK/inc/gen/switch.blood $REDEYE_WORK/pf-repeat/gen/switch.blood
+--- $REDEYE_WORK/inc/gen/switch.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-repeat/gen/switch.blood	2026-12-30 23:47:42
+@@ -139,7 +139,7 @@
+ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, top: langserve.Ref, major: u16, source: str) needs { langserve.Stop } {
+     let me = g.binary(mut q, map_ref(top))
+     let object = "java/lang/Object"
+-    g.mentioned.clear()
++    g.reset_class_memos()
+     g.heads.clear()
+     g.indy = false
+     g.cls = g.w.begin(major, 0x1020u16, me, object)

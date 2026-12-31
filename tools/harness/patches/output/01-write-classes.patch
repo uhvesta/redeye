@@ -1,0 +1,247 @@
+diff -ruN $REDEYE_WORK/inc/cli/main.blood $REDEYE_WORK/pf-output/cli/main.blood
+--- $REDEYE_WORK/inc/cli/main.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-output/cli/main.blood	2026-12-30 23:46:15
+@@ -91,19 +91,15 @@
+ }
+ 
+ fn parent_dir_of(path: str) -> str {
+-    let bs = std.bytes.of_str(path)
+-    let last_slash: i64 = -1
+-    let i: u64 = 0
+-    while i < bs.len() {
+-        if bs[i] == 47 { // '/'
+-            last_slash = i.to_i64()
++    let i = path.len()
++    while i > 0u64 {
++        i -= 1u64
++        if path.byte(i) == 47u8 {
++            if i == 0u64 { return "" }
++            return path[0..i].clone()
+         }
+-        i += 1
+     }
+-    if last_slash <= 0 {
+-        return ""
+-    }
+-    path[0..last_slash.to_u64()].clone()
++    ""
+ }
+ 
+ fn join_path(dir: str, rel: str) -> str {
+@@ -447,10 +443,13 @@
+         return if rc > 0 && rc < 256 { rc.to_u8() } else { 1 }
+     }
+ 
++    let class_entries: Vec<(str, Vec<u8>)> = []
++    if (opts.output_jar is .Some(_)) || (opts.ijar_path is .Some(_)) {
++        collect_class_files(work_out_dir, "", mut class_entries)
++    }
++
+     // Pack --output <jar> if requested
+     if opts.output_jar is .Some(jar_path) {
+-        let class_entries: Vec<(str, Vec<u8>)> = []
+-        collect_class_files(work_out_dir, "", mut class_entries)
+         let jb = redeye.classfile.JarBuilder.new()
+         jb.set_manifest("", [])
+         for pair in class_entries {
+@@ -466,8 +465,6 @@
+ 
+     // Pack --ijar / --output_header <ijar> if requested (real Turbine Code-stripped headers)
+     if opts.ijar_path is .Some(ijar_path) {
+-        let class_entries: Vec<(str, Vec<u8>)> = []
+-        collect_class_files(work_out_dir, "", mut class_entries)
+         let jb = redeye.classfile.JarBuilder.new()
+         jb.set_manifest("", [])
+         for pair in class_entries {
+diff -ruN $REDEYE_WORK/inc/cli/typed.blood $REDEYE_WORK/pf-output/cli/typed.blood
+--- $REDEYE_WORK/inc/cli/typed.blood	2026-12-30 23:45:44
++++ $REDEYE_WORK/pf-output/cli/typed.blood	2026-12-30 23:46:15
+@@ -25,8 +25,8 @@
+ /// What a worker keeps between requests: the classes read of one JDK and release, the jars of class paths, and of the targets
+ /// compiled last the sources, checked and with their classes.
+ pub struct TypedKeep {
+-    /// By JDK and release: the targets of one build may ask for several.
+-    jdks: Map<str, KeptJdk>
++    key: str
++    jdk: Option<java_frontend.Jdk>
+     shelf: langserve.JarShelf
+     targets: Map<str, Target>
+     now: u64
+@@ -35,11 +35,6 @@
+     pub stats: TypedStats
+ }
+ 
+-struct KeptJdk { jdk: java_frontend.Jdk, used: u64 }
+-
+-/// How many JDKs and releases a worker keeps at once.
+-const JDKS_MOST: u64 = 4
+-
+ /// What has been done since the start, for tests and `--verbose`.
+ @derive(Copy)
+ pub struct TypedStats { pub read: u64, pub compiled: u64, pub reused: u64, pub fresh: u64 }
+@@ -47,7 +42,7 @@
+ pub const TYPED_KEEP_BYTES: u64 = 1610612736u64
+ 
+ pub fn TypedKeep.new(most: u64 = TYPED_KEEP_BYTES) -> TypedKeep {
+-    TypedKeep { jdks: Map.new(), shelf: langserve.JarShelf.new(), targets: Map.new(), now: 0u64, most, stats: TypedStats { read: 0u64, compiled: 0u64, reused: 0u64, fresh: 0u64 } }
++    TypedKeep { key: "", jdk: .None, shelf: langserve.JarShelf.new(), targets: Map.new(), now: 0u64, most, stats: TypedStats { read: 0u64, compiled: 0u64, reused: 0u64, fresh: 0u64 } }
+ }
+ 
+ /// How many jars were opened so far.
+@@ -58,8 +53,6 @@
+     /// The options, the class path and the names of the sources; and what tells the contents of the class path.
+     key: str
+     marks: Vec<Vec<u8>>
+-    /// The JDK and release it was compiled for, as in `TypedKeep.jdks`.
+-    jdk: str
+     ws: langserve.Workspace
+     files: Vec<Source>
+     /// What javac made of the files that are refused here, and what it said, while none of them is stale.
+@@ -200,12 +193,16 @@
+     for u in at { if u.name.ends_with("module-info.java") { return .Refused("module-info.java") } }
+     keep.now += 1u64
+     let key = "${build.library} $java_home $jdk_text"
+-    let kept: Option<java_frontend.Jdk> = .None
+-    if keep.jdks.remove(key) is .Some(j) { if j.jdk.layer.bytes <= keep.most / 4u64 { kept = .Some(move j.jdk) } }
+-    let jdk = match move kept {
+-        .Some(j) => j
+-        .None => match java_frontend.Jdk.open(java_home, build.library) { .Ok(j) => j, .Err(e) => return .Refused(e) }
++    let big = if keep.jdk is .Some(j) { j.layer.bytes > keep.most / 4u64 } else { false }
++    if keep.key != key || big {
++        if keep.key != key { keep.targets.clear() }
++        keep.key = ""
++        match java_frontend.Jdk.open(java_home, build.library) {
++            .Ok(j) => { keep.jdk = .Some(j); keep.key = key }
++            .Err(e) => return .Refused(e)
++        }
+     }
++    let jdk = std.mem.replace(mut keep.jdk, .None) ?? { keep.key = ""; return .Refused("no JDK") }
+     let marks = keep.shelf.hold(cp)
+     let all = opts.clone()
+     for c in cp { all.push("\n${c.name}") }
+@@ -214,15 +211,15 @@
+     let out: TypedOutcome = .Refused("")
+     let old = keep.targets.remove(label)
+     let known: Option<Target> = .None
+-    if move old is .Some(o) { if o.key == all && o.jdk == key && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
++    if move old is .Some(o) { if o.key == all && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
+     match move known {
+         .Some(o) => { out = o.again(mut keep, mut jdk, build, at); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
+         .None => match Target.fresh(mut keep, mut jdk, move all, move marks, at, cp) {
+-            .Ok(o) => { o.jdk = key.clone(); out = o.compile(mut keep, mut jdk, build); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
++            .Ok(o) => { out = o.compile(mut keep, mut jdk, build); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
+             .Err(why) => { out = .Refused(why) }
+         }
+     }
+-    keep.jdks.insert(key, KeptJdk { jdk: move jdk, used: keep.now })
++    keep.jdk = .Some(jdk)
+     keep.shrink(label)
+     out
+ }
+@@ -232,29 +229,16 @@
+ 
+ /// Lets go of what was used longest ago when all takes too much, but not of target `last`.
+ fn TypedKeep.shrink(mut keep: TypedKeep, last: str) {
+-    while keep.jdks.len() > JDKS_MOST { keep.drop_jdk() }
+     loop {
+         let (sum, at, used) = (keep.shelf.bytes, "", keep.now)
+-        keep.jdks.for_each { _, j => sum += j.jdk.layer.bytes }
+         keep.targets.for_each { n, t => sum += t.bytes; if n != last && t.used < used { at = n.clone(); used = t.used } }
+         if sum <= keep.most { return }
+         if at != "" { let _ = keep.targets.remove(at); continue }
+-        if keep.jdks.len() > 1 { keep.drop_jdk(); continue }
+         keep.shelf.shrink(keep.most / 8u64)
+         return
+     }
+ }
+ 
+-/// Lets go of the JDK used longest ago and of the targets compiled for it.
+-fn TypedKeep.drop_jdk(mut keep: TypedKeep) {
+-    let (at, used) = ("", keep.now + 1u64)
+-    keep.jdks.for_each { n, j => if j.used < used { at = n.clone(); used = j.used } }
+-    let _ = keep.jdks.remove(at)
+-    let gone: Vec<str> = []
+-    keep.targets.for_each { n, t => if t.jdk == at { gone.push(n.clone()) } }
+-    for n in gone { let _ = keep.targets.remove(n) }
+-}
+-
+ /// The text of a source, or why it is not for this compiler.
+ fn source_text(u: SourceAt) -> Result<str, str> needs { std.sys.Fs } {
+     let text = std.sys.Fs.read_text(u.path) ?? return .Err("${u.name} cannot be read as UTF-8")
+@@ -288,7 +272,7 @@
+         let u = at[i]
+         files.push(Source { path: u.name.clone(), name: last_part(u.name), digest: u.digest.clone(), fid: ids[i], shape: Shape.none(), stale: true, why: "", classes: [] })
+     }
+-    .Ok(Target { key, marks, jdk: "", ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
++    .Ok(Target { key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
+ }
+ 
+ /// Finds out which files were edited and what that reaches, and compiles it.
+@@ -616,16 +600,61 @@
+     jb.finish()
+ }
+ 
+-/// Writes the classes below `dir`, many at a time: opening a file can take milliseconds.
++priv fn last_slash_in(path: str) -> i64 {
++    let i = path.len()
++    while i > 0u64 {
++        i -= 1u64
++        if path.byte(i) == 47u8 { return i.to_i64() }
++    }
++    -1i64
++}
++
++priv fn write_one_class(dir: str, rel: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
++    let path = join_path(dir, rel)
++    try {
++        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
++        defer std.sys.Fs.close_quiet(move fd)
++        std.sys.Fs.write_all(fd, data)?
++    } catch {
++        std.sys.IoError { .. } => return .Err("could not write file: $path"),
++    }
++    .Ok(())
++}
++
++/// Writes the classes below `dir`, making each directory once and writing files in parallel tiles.
+ pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+     let made: Set<str> = Set.new()
++    let has_last = false
++    let last_rel = ""
++    let root_made = false
+     for c in classes {
+-        let d = parent_dir_of(join_path(dir, c.0))
+-        if d == "" || made.contains(d) { continue }
+-        std.sys.Fs.make_dir_all(d) ?? { return .Err("could not create directory: $d") }
+-        made.insert(d)
++        let slash = last_slash_in(c.0)
++        if slash <= 0i64 {
++            if !root_made && dir != "" && dir != "." {
++                std.sys.Fs.make_dir_all(dir) ?? { return .Err("could not create directory: $dir") }
++                root_made = true
++            }
++            continue
++        }
++        let rel_dir = c.0[0..slash.to_u64()]
++        if has_last && rel_dir == last_rel { continue }
++        if made.contains(rel_dir) {
++            last_rel = rel_dir.clone()
++            has_last = true
++            continue
++        }
++        let owned_rel = rel_dir.clone()
++        let full_dir = join_path(dir, owned_rel)
++        std.sys.Fs.make_dir_all(full_dir) ?? { return .Err("could not create directory: $full_dir") }
++        made.insert(owned_rel.clone())
++        last_rel = owned_rel
++        has_last = true
+     }
+-    for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
++    if classes.len() <= 16u64 {
++        for c in classes { write_one_class(dir, c.0, c.1)? }
++        return .Ok(())
++    }
++    for r in std.tasks.par_map_dynamic(classes.view_of(), 16, { c => write_one_class(dir, c.0, c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
+     .Ok(())
+ }
+ 

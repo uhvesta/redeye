@@ -1,0 +1,91 @@
+--- $REDEYE_WORK/neon/pool/bench/method_after_04.blood	2026-12-30 23:41:34
++++ $REDEYE_WORK/pf-pool/classfile/method.blood	2026-12-30 23:41:34
+@@ -309,22 +309,48 @@
+     m.first_fault = .None
+ 
+     if !shape.is_static {
+-        let _ = m.new_local(v_object(shape.owner))
+-        m.locals[0] = if shape.is_init { V_UNINIT_THIS } else { v_object(shape.owner) }
++        let decl = v_object(shape.owner)
++        let v = if shape.is_init { V_UNINIT_THIS } else { decl }
++        m.locals.push(v)
++        m.seen.push(v)
++        m.vars.push(Variable { declared: decl, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
++        m.changes.push(LocalChange { pc: 0u32, slot: 0u32, v: v })
+     }
+     let sig = cp.sig_of(shape.desc)
+     m.result = cp.sigs[sig + 2]
+-    for i in 0..cp.sigs[sig + 1].to_u64() {
++    let n_params = cp.sigs[sig + 1].to_u64()
++    for i in 0..n_params {
+         let v = cp.sigs[sig + 3 + i]
+-        let slot = m.new_local(v)
+-        m.locals[slot.to_u64()] = v
++        let slot = m.locals.len().to_u32()
++        m.locals.push(v)
++        m.seen.push(v)
++        m.vars.push(Variable { declared: v, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
++        m.changes.push(LocalChange { pc: 0u32, slot: slot, v: v })
++        if is_wide(v) {
++            m.locals.push(V_TOP)
++            m.seen.push(V_TOP)
++            m.vars.push(Variable { declared: V_TOP, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
++        }
+     }
++    m.max_locals = m.locals.len().to_u32()
+     if m.locals.len() > 255 {
+         m.fail(.TooManyParameters)
+     }
+-    m.sync()
+     // Snapshot 0 is the frame the method starts with.
+-    let _ = m.snapshot()
++    let n = m.locals.len()
++    while n > 0 && m.locals[n - 1] == V_TOP {
++        n = n - 1
++    }
++    for i in 0..n {
++        m.snap_types.push(m.locals[i])
++    }
++    m.snaps.push(Snapshot {
++        at: 0u32,
++        n_locals: n.to_u32(),
++        n_stack: 0u32,
++        depth: 0u32,
++        pc: NOWHERE,
++    })
+ }
+ 
+ /// Records a fault at the current pc, unless there is one already.
+@@ -1068,6 +1094,32 @@
+ /// Pops the arguments of a method descriptor, last one first.
+ @inline
+ priv fn MethodBuilder.pop_arguments(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
++    let count = cp.sigs[sig + 1].to_u64()
++    if count == 0 {
++        return
++    }
++    let n = m.stack.len()
++    if n < count {
++        m.pop_arguments_slow(cp, sig)
++        return
++    }
++    let base = n - count
++    let i: u64 = 0
++    while i < count {
++        let v = m.stack[base + i]
++        let kind = cp.sigs[sig + 3 + i]
++        if ((TAKES[(kind & 15u32).to_u64()] >> (v & 15u32)) & 1u32) == 0u32 {
++            m.pop_arguments_slow(cp, sig)
++            return
++        }
++        i = i + 1
++    }
++    m.stack.truncate(base)
++    m.depth = m.depth - cp.sigs[sig]
++}
++
++@inline(never)
++priv fn MethodBuilder.pop_arguments_slow(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
+     let i = cp.sigs[sig + 1].to_u64()
+     while i > 0 {
+         i = i - 1

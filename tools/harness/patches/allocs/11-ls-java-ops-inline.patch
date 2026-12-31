@@ -1,0 +1,88 @@
+diff --git a/engine/sem/java_ex.blood b/engine/sem/java_ex.blood
+index 28f0e917..ab76de97 100644
+--- a/engine/sem/java_ex.blood
++++ b/engine/sem/java_ex.blood
+@@ -104,17 +104,25 @@ pub fn past_ann(toks: [Tok], i: u64) -> u64 {
+ }
+ 
+ /// The weakest binary operators of `[a, b)`: their level, positions and widths.
+-struct Ops { level: u8, at: Vec<(u64, u64)> }
++struct Ops { level: u8, n: u32, p0: (u64, u64), rest: Vec<(u64, u64)> }
++
++@inline fn Ops.len(o: Ops) -> u64 { o.n.to_u64() }
++@inline fn Ops.get_at(o: Ops, i: u64) -> (u64, u64) { if i == 0 { o.p0 } else { o.rest[i - 1] } }
++@inline fn Ops.clear(mut o: Ops) { o.n = 0; if o.rest.len() > 0 { o.rest.clear() } }
++@inline fn Ops.push(mut o: Ops, p: (u64, u64)) {
++    if o.n == 0 { o.p0 = p } else { o.rest.push(p) }
++    o.n += 1
++}
+ 
+ fn java_ops(toks: [Tok], a: u64, b: u64) -> Ops {
+-    let o = Ops { level: 99, at: [] }
++    let o = Ops { level: 99, n: 0, p0: (0, 0), rest: [] }
+     let i = java_operand(toks, a, b)
+     while i < b {
+         let (l, n) = java_op(toks, i)
+-        if l == 0 { return Ops { level: 0, at: [] } }
+-        if l < o.level { o.level = l; o.at.clear() }
++        if l == 0 { return Ops { level: 0, n: 0, p0: (0, 0), rest: [] } }
++        if l < o.level { o.level = l; o.clear() }
+         // Assignment and `?:` group to the right.
+-        if l == o.level && (l > 2 || o.at.len() == 0) { o.at.push((i, n)) }
++        if l == o.level && (l > 2 || o.n == 0) { o.push((i, n)) }
+         if l == 2 {
+             // The middle of `a ? b : c` is on its own.
+             let k = i + 1
+@@ -250,8 +258,8 @@ pub fn Q.java_ex(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty needs { Stop } {
+     if arg_shape(cx.toks, a, b) != ARG_VALUE { return Ty {} }
+     let o = java_ops(cx.toks, a, b)
+     if o.level == 0 { return Ty {} }
+-    if o.at.len() == 0 { return q.java_term(cx, a, b) }
+-    let p = o.at[0]
++    if o.len() == 0 { return q.java_term(cx, a, b) }
++    let p = o.p0
+     if o.level == 1 { return q.java_ex_sub(cx, a, p.0) }
+     if o.level == 2 {
+         let c = java_else(cx.toks, p.0, b)
+@@ -275,9 +283,10 @@ pub fn Q.java_ex(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty needs { Stop } {
+     if o.level == 3 || o.level == 4 || o.level == 8 || o.level == 9 { return Ty.builtin("boolean") }
+     let ty = q.java_ex_sub(cx, a, p.0)
+     if o.level == 10 { let u = q.java_unboxed(ty); return q.promoted(u, u) }
+-    for i in 0..o.at.len() {
+-        let s = o.at[i].0 + o.at[i].1
+-        let rhs = q.java_ex_sub(cx, s, if i + 1 < o.at.len() { o.at[i + 1].0 } else { b })
++    for i in 0..o.len() {
++        let cur = o.get_at(i)
++        let s = cur.0 + cur.1
++        let rhs = q.java_ex_sub(cx, s, if i + 1 < o.len() { o.get_at(i + 1).0 } else { b })
+         if o.level == 11 && is_punct(cx.toks[o.at[i].0], PLUS) && (q.is_java(ty, JV_STRING) || q.is_java(rhs, JV_STRING)) { ty = q.java_lang("String"); continue }
+         if o.level < 8 && q.java_unboxed(ty).is_b("boolean") && q.java_unboxed(rhs).is_b("boolean") { ty = Ty.builtin("boolean"); continue }
+         ty = q.promoted(ty, rhs)
+@@ -1004,9 +1013,9 @@ pub fn Q.java_accepts(mut q: Q, cx: Cx, to: Ty, a0: u64, b0: u64) -> (u8, Ty) ne
+     if is_punct(cx.toks[a], LC) { return (UNSURE, Ty {}) }
+     if cx.toks[a].kind == T_IDENT && cx.toks[a].h == JV_SWITCH { return (UNSURE, Ty {}) }
+     let o = java_ops(cx.toks, a, b)
+-    if o.level == 2 && o.at.len() > 0 {
+-        let c = java_else(cx.toks, o.at[0].0, b)
+-        let x = q.java_accepts(cx, to, o.at[0].0 + 1, c)
++    if o.level == 2 && o.len() > 0 {
++        let c = java_else(cx.toks, o.p0.0, b)
++        let x = q.java_accepts(cx, to, o.p0.0 + 1, c)
+         if x.0 == MISFIT { return x }
+         let y = q.java_accepts(cx, to, c + 1, b)
+         return if y.0 == MISFIT || x.0 == FITS { y } else { x }
+diff --git a/engine/sem/java_over.blood b/engine/sem/java_over.blood
+index 6c88f780..25257573 100644
+--- a/engine/sem/java_over.blood
++++ b/engine/sem/java_over.blood
+@@ -150,8 +150,8 @@ priv fn Q.java_arg_arms(mut q: Q, cx: Cx, a: u64, b: u64) -> Vec<JArg> needs { S
+     while i < b { if is_punct(cx.toks[i], pk("?")) { some = true; break }; i = if is_open(cx.toks[i]) { past_group(cx.toks, i) } else { i + 1 } }
+     if !some { return out }
+     let o = java_ops(cx.toks, a, b)
+-    if o.level != 2 || o.at.len() == 0 { return out }
+-    let p = o.at[0].0
++    if o.level != 2 || o.len() == 0 { return out }
++    let p = o.p0.0
+     let c = java_else(cx.toks, p, b)
+     if c <= p + 1 || c + 1 >= b { return out }
+     q.nesting += 1

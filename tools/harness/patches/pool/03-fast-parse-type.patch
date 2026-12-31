@@ -1,0 +1,81 @@
+--- $REDEYE_WORK/neon/pool/bench/cp_after_02.blood	2026-12-30 23:41:00
++++ $REDEYE_WORK/pf-pool/classfile/cp.blood	2026-12-30 23:41:00
+@@ -724,6 +724,24 @@
+ pub fn v_is_ref(v: u32) -> bool {
+     let tag = v & 15u32
+     tag == V_OBJECT || tag == V_NULL
++}
++
++@inline
++@overflow(wrap)
++priv fn find_semi(text: [u8], start: u64, end: u64) -> u64 {
++    let i = start
++    while i + 8 <= end {
++        let w = std.bytes.load_u64_le(text, i)
++        let x = w ^ 0x3B3B_3B3B_3B3B_3B3Bu64
++        if (((x - 0x0101_0101_0101_0101u64) & (x ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & 0x8080_8080_8080_8080u64) != 0u64 {
++            break
++        }
++        i = i + 8
++    }
++    while i < end && text[i] != ';' {
++        i = i + 1
++    }
++    i
+ }
+ 
+ /// Parses one descriptor at `at` (end `end`): its verification type and the position after it.
+@@ -732,40 +750,39 @@
+     if at >= end {
+         return (V_TOP, at)
+     }
+-    match cp.text[at] {
++    let text: [u8] = cp.text
++    match text[at] {
+         'I' | 'Z' | 'B' | 'C' | 'S' => (V_INT, at + 1),
+         'J' => (V_LONG, at + 1),
+         'F' => (V_FLOAT, at + 1),
+         'D' => (V_DOUBLE, at + 1),
+         'V' => (V_VOID, at + 1),
+         'L' => {
+-            let i = at + 1
+-            while i < end && cp.text[i] != ';' {
+-                i = i + 1
+-            }
+-            if i >= end || i == at + 1 {
++            let start = at + 1
++            let i = find_semi(text, start, end)
++            if i >= end || i == start {
+                 return (V_TOP, end)
+             }
+-            let name = cp.sym_within(at + 1, i)
++            let hash = hash_text(text[start..i])
++            let name = cp.sym_within_hashed(start, i, hash)
+             (v_object(cp.k_class_of(name)), i + 1)
+         }
+         '[' => {
+             let i = at
+-            while i < end && cp.text[i] == '[' {
++            while i < end && text[i] == '[' {
+                 i = i + 1
+             }
+-            if i >= end || cp.text[i] == 'V' {
++            if i >= end || text[i] == 'V' {
+                 return (V_TOP, end)
+             }
+-            if cp.text[i] == 'L' {
+-                while i < end && cp.text[i] != ';' {
+-                    i = i + 1
+-                }
++            if text[i] == 'L' {
++                i = find_semi(text, i + 1, end)
+                 if i >= end {
+                     return (V_TOP, end)
+                 }
+             }
+-            let name = cp.sym_within(at, i + 1)
++            let hash = hash_text(text[at..i + 1])
++            let name = cp.sym_within_hashed(at, i + 1, hash)
+             (v_object(cp.k_class_of(name)), i + 1)
+         }
+         _ => (V_TOP, end),

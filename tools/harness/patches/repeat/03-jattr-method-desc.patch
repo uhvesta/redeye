@@ -1,0 +1,51 @@
+diff --git a/engine/sem/java_attr.blood b/engine/sem/java_attr.blood
+index 07e7ab5b..cb7966f2 100644
+--- a/engine/sem/java_attr.blood
++++ b/engine/sem/java_attr.blood
+@@ -1651,7 +1651,9 @@ priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop
+ /// classes; a class file has those.
+ pub fn Q.jattr_method_desc(mut q: Q, r: Ref) -> Option<str> needs { Stop } {
+     if r.file == NONE || r.sym == NONE { return .None }
++    if q.jt.mdesc_memo.get_view(r) is .Some(d) { return .Some(d.clone()) }
+     if q.w.class_facts.get_view(r.file) is .Some(t) { let f = t.get(r.sym) ?? return .None; let d = t.desc(f); return if d == "" { .None } else { .Some(d) } }
++    let missed = q.missed
+     let y = q.w.x.sym(r)
+     let o = ""
+     if is_callable(y.kind) {
+@@ -1659,9 +1661,14 @@ pub fn Q.jattr_method_desc(mut q: Q, r: Ref) -> Option<str> needs { Stop } {
+         if is_type_kind(y.kind) { return .None }
+         for p in q.java_params_of(r) { if !q.ja_desc(p, mut o, 0) { return .None } }
+         o.push(")")
+-        if y.kind == K_CTOR { o.push("V"); return .Some(o) }
++        if y.kind == K_CTOR {
++            o.push("V")
++            if q.missed == missed && !q.doubt && !q.tired && q.fuel > 0 { q.jt.mdesc_memo.insert(r, o.clone()) }
++            return .Some(o)
++        }
+     }
+     if !q.ja_desc(q.java_sig(r), mut o, 0) { return .None }
++    if q.missed == missed && !q.doubt && !q.tired && q.fuel > 0 && o.len() > 0 { q.jt.mdesc_memo.insert(r, o.clone()) }
+     .Some(o)
+ }
+ 
+diff --git a/engine/sem/java_ty.blood b/engine/sem/java_ty.blood
+index f94cdba7..20a9df8f 100644
+--- a/engine/sem/java_ty.blood
++++ b/engine/sem/java_ty.blood
+@@ -236,6 +236,8 @@ pub struct JPool {
+     pub sig_j_memo: Map<u64, u32>
+     /// Cached JVM descriptors for interned `JPool` type ids (`Q.jattr_jdesc`).
+     pub desc_memo: Map<u32, str> = Map.new()
++    /// Cached JVM member descriptors (`Q.jattr_method_desc`, keyed by `Ref`).
++    pub mdesc_memo: Map<Ref, str> = Map.new()
+     /// Per-file resolved top-level/imported type name cache: `(file << 32) | h -> Ref`.
+     pub file_type_memo: Map<u64, Ref>
+     /// 1-slot MRU cache for `Q.java_line` (never holds `missed` lines).
+@@ -497,6 +499,7 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
+     if p.psig_j_memo.len() > limit * 4 { p.psig_j_memo.clear() }
+     if p.sig_j_memo.len() > limit * 4 { p.sig_j_memo.clear() }
+     if p.desc_memo.len() > limit * 4 { p.desc_memo.clear() }
++    if p.mdesc_memo.len() > limit * 4 { p.mdesc_memo.clear() }
+     if p.file_type_memo.len() > limit * 4 { p.file_type_memo.clear() }
+     if p.cls_bloom.len() > limit * 8 { p.cls_bloom.clear() }
+     if p.wline_bloom.len() > 65536 { p.wline_bloom.clear() }

@@ -1,0 +1,388 @@
+diff --git a/gen/anno.blood b/gen/anno.blood
+index 634e34b..39e1709 100644
+--- a/gen/anno.blood
++++ b/gen/anno.blood
+@@ -919,6 +919,7 @@ fn u4_at(b: [u8], i: u64) -> u64 { u2_at(b, i).to_u64() << 16u64 | u2_at(b, i +
+ fn Gen.nested_ref(mut g: Gen, mut q: langserve.Q, name: str) -> langserve.Ref needs { langserve.Stop } {
+     if !name.contains("$$") { return NOWHERE }
+     if g.mentioned.lookup(name) is .Some(r) { return r }
++    if g.nest_named.lookup(name) is .Some(r) { return r }
+     if name == LOOKUP && g.indy { return NOWHERE }
+     let dotted = name.replace("/", ".")
+     for d in [dotted.replace("$$", "."), dotted] {
+diff --git a/gen/class.blood b/gen/class.blood
+index 3a1f5be..5825e28 100644
+--- a/gen/class.blood
++++ b/gen/class.blood
+@@ -296,10 +296,10 @@ fn Gen.classes_of(g: Gen, cx: langserve.Cx, r: langserve.Ref) -> Vec<langserve.R
+     if is_map(r) { return out }
+     if g.has_map(r) { out.push(map_ref(r)) }
+     for local in [false, true] {
+-        let i = g.all.len()
+-        while i > 0 {
+-            i -= 1
+-            if g.all_of[i].1 != r.sym { continue }
++        let next = g.of_at.lookup(r.sym) ?? NO_MATE
++        while next != NO_MATE {
++            let i = next
++            next = g.mate[i]
+             let c = langserve.Ref { file: cx.file, sym: g.all_of[i].0 }
+             if (g.spot_of(c) != 0u8) == local { out.push(c) }
+         }
+@@ -316,12 +316,15 @@ fn Gen.nested_in(g: Gen, cx: langserve.Cx, r: langserve.Ref, mut out: Vec<langse
+ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, major: u16, permits: Vec<langserve.Ref>) needs { langserve.Stop } {
+     let host = r
+     loop { let h = holder(q, host); if h.sym == langserve.NONE { break }; host = h }
+-    let members: Vec<langserve.Ref> = []
+     let is_host = host.sym == r.sym && host.file == r.file
+-    if is_host { g.nested_in(cx, r, mut members) }
+-    let all: Vec<langserve.Ref> = []
+-    g.nested_in(cx, host, mut all)
+-    for m in all { g.mentioned.insert(g.binary(mut q, m), m) }
++    if g.nest_of != host.sym {
++        let all: Vec<langserve.Ref> = []
++        g.nested_in(cx, host, mut all)
++        g.nest_named.clear()
++        for m in all { g.nest_named.insert(g.binary(mut q, m), m) }
++        g.nest = move all
++        g.nest_of = host.sym
++    }
+     // What the code and header mention so far decides the order.
+     g.w.cp.place(g.cls)
+     for k in g.heads { g.w.cp.place(k) }
+@@ -332,9 +335,11 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
+     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
+     if major >= 55u16 {
+         if !is_host { let k = g.w.cp.k_class(q.jattr_binary(host)); g.w.attrs.ref_attr(mut g.w.cp, "NestHost", k) }
+-        else if members.len() > 0 {
++        else if g.nest.len() > 0 {
+             let ns: Vec<u32> = []
+-            for m in members { ns.push(g.w.cp.k_class(g.binary(mut q, m))) }
++            for i in 0..g.nest.len() {
++                let m = g.nest[i]
++                ns.push(g.w.cp.k_class(g.binary(mut q, m))) }
+             g.w.attrs.refs_attr(mut g.w.cp, "NestMembers", ns.view_of())
+         }
+     }
+@@ -655,6 +660,8 @@ fn above(q: langserve.Q, m: langserve.Ref) -> bool {
+ 
+ /// Whether methods `m` and `s` of types above `r` have the same parameters in it.
+ fn same_in(mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, s: langserve.Ref) -> bool needs { langserve.Stop } {
++    let (my, sy) = (q.w.x.sym(m), q.w.x.sym(s))
++    if my.pmin == my.pmax && sy.pmin == sy.pmax && my.pmax != sy.pmax { return false }
+     let (ps, ss) = (q.java_params_of(m), q.java_params_of(s))
+     if ps.len() != ss.len() { return false }
+     let me = q.java_self(r)
+diff --git a/gen/expr.blood b/gen/expr.blood
+index b1f8c58..ba01467 100644
+--- a/gen/expr.blood
++++ b/gen/expr.blood
+@@ -962,7 +962,7 @@ fn adds_to(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32
+         let k = a.c.tree.node(to).k
+         if (k == langserve.J_NAME || k == langserve.J_FIELD) && same(q.jattr_name(cx, mut a, to).r, r) { return true }
+     }
+-    for k in kids(a, n) { if adds_to(mut q, cx, mut a, k, r) { return true } }
++    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); if adds_to(mut q, cx, mut a, k, r) { return true } }
+     false
+ }
+ 
+diff --git a/gen/gen.blood b/gen/gen.blood
+index 918f8c2..679d41f 100644
+--- a/gen/gen.blood
++++ b/gen/gen.blood
+@@ -78,6 +78,10 @@ pub struct Gen {
+     hops: Vec<Hop>, hop_at: Map<u32, Vec<u32>>, hop_order: Vec<u32>, hops_known: bool,
+     /// How many of `hop_order` came before each class; `$values` goes between.
+     hop_mark: Map<u32, u64>,
++    /// Classes are written once, those inside another first: the uses then have a name to be replaced, see `Gen.in_one`.
++    single: bool,
++    /// Then, the class whose access methods are being listed.
++    host_of: u32,
+     /// The node a use belongs to that has none itself.
+     spot_id: u32,
+     /// Top-level classes with a class only for the extra parameter of constructors.
+@@ -96,6 +100,13 @@ pub struct Gen {
+     all: Vec<u32>,
+     /// The class and the one around it, for each of `all`.
+     all_of: Vec<(u32, u32)>,
++    /// The last in `all_of` of the classes of each, and for each of `all_of` the one before with the same holder.
++    of_at: Map<u32, u64>,
++    mate: Vec<u64>,
++    /// The classes within top-level class `nest_of`, itself not among them, and those by name.
++    nest_of: u32,
++    nest: Vec<langserve.Ref>,
++    nest_named: Map<str, langserve.Ref>,
+     /// The symbol whose name starts at an offset.
+     names: Map<u32, u32>,
+     /// The method declaration whose name starts at an offset.
+@@ -139,8 +150,8 @@ pub fn Gen.new() -> Gen {
+         opts: Opts {}, me_sig: 0u32, w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], phase: 0u32, placed: [], trails: Map.new(), ran: false, poly: langserve.JT_UNK, bound_at: langserve.NONE,
+         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
+         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
+-        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
+-        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
++        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
++        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
+     }
+ }
+@@ -296,6 +307,7 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
+     if !g.why.is_empty() { return false }
+     g.trails.clear()
+     for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 0u32; g.find_trails(mut q, cx, mut a, k, mut t) }
++    if g.in_one(mut q, cx, mut a, major, source) is .Some(done) { return done }
+     if !g.classes(mut q, cx, mut a, major, source) { return false }
+     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
+     let idle = false
+@@ -379,6 +391,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
+     for i in 0..g.all_of.len() { g.finish(mut q, langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }) }
+     g.package_info(mut q, cx, mut a, major, source)
+     let i: u64 = 0
++    if g.single { g.inside_out(mut q, cx, mut a, major, source); i = g.todo.len() }
+     while i < g.todo.len() && g.why.is_empty() {
+         let id = g.todo[i]
+         i += 1
+@@ -758,9 +771,11 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
+     g.w.end_method()
+ }
+ 
++const NO_MATE: u64 = 0xFFFFFFFFu64
++
+ /// The entry of `Cx.locals` declared by the name at token `t`.
+ fn local_at(cx: langserve.Cx, t: u32) -> u32 {
+-    let at = cx.toks[t.to_u64()].at
+-    for i in 0..cx.locals.len { if cx.locals[i].at == at { return i.to_u32() } }
+-    langserve.NONE
++    let (h, at) = (cx.toks[t.to_u64()].h, cx.toks[t.to_u64()].at)
++    let i = cx.order.partition_point({ i => cx.locals[i.to_u64()].h < h || cx.locals[i.to_u64()].h == h && cx.locals[i.to_u64()].at < at })
++    if i < cx.order.len() && cx.locals[cx.order[i].to_u64()].at == at && cx.locals[cx.order[i].to_u64()].h == h { cx.order[i] } else { langserve.NONE }
+ }
+diff --git a/gen/homes.blood b/gen/homes.blood
+index 4e5b25f..787d191 100644
+--- a/gen/homes.blood
++++ b/gen/homes.blood
+@@ -147,6 +147,6 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
+                 if a.c.tree.node(i).k == langserve.J_FIELD || r.k == langserve.JN_FIELD && g.has_member(mut q, r.site, r.r) { out.push(i) }
+             }
+         }
+-        _ => { for k in kids(a, n) { g.early(mut q, cx, mut a, k, mut out) } }
++        _ => { for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); g.early(mut q, cx, mut a, k, mut out) } }
+     }
+ }
+diff --git a/gen/lambda.blood b/gen/lambda.blood
+index 34ecca0..82b14af 100644
+--- a/gen/lambda.blood
++++ b/gen/lambda.blood
+@@ -41,7 +41,7 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
+     }
+     let was = g.ref_name.clone()
+     if made { g.ref_name = "" }
+-    for k in kids(a, n) { g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
++    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
+     g.ref_name = was
+     if !made || !g.why.is_empty() { return }
+     let caps: Vec<u32> = []
+@@ -152,7 +152,7 @@ fn Gen.uses_this(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
+     }
+     if n.k == langserve.J_NEW && n.f & langserve.JF_RECV == 0u8 && n.f & langserve.JF_BODY == 0u8 { let c = q.jattr_call(cx, mut a, id); if c.k != langserve.JM_NONE && g.inner(q, c.site.r) { return true } }
+     if n.k == langserve.J_MREF { let r = q.jattr_mref(cx, mut a, id); if r.k == langserve.JR_CTOR && g.inner(q, r.site.r) { return true } }
+-    for k in kids(a, n) { if g.uses_this(mut q, cx, mut a, k) { return true } }
++    for i in 0..n.n.to_u64() { let k = a.c.tree.kid(n, i); if g.uses_this(mut q, cx, mut a, k) { return true } }
+     false
+ }
+ 
+diff --git a/gen/local.blood b/gen/local.blood
+index 747e6df..73416dd 100644
+--- a/gen/local.blood
++++ b/gen/local.blood
+@@ -8,7 +8,7 @@ const L_INNER: u8 = 2u8
+ /// Notes the parent of every node, and each class with where it stands.
+ fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr) {
+     g.up = Vec.filled(a.c.tree.nodes.len(), langserve.NONE)
+-    for i in 0..a.c.tree.nodes.len() { for k in kids(a, a.c.tree.nodes[i]) { g.up[k.to_u64()] = i.to_u32() } }
++    for i in 0..a.c.tree.nodes.len() { let n = a.c.tree.nodes[i]; for j in 0..n.n.to_u64() { g.up[a.c.tree.kid(n, j).to_u64()] = i.to_u32() } }
+     g.names.clear()
+     g.methods_at.clear()
+     let syms = q.w.x.files[cx.file.to_u64()].file.syms.view_of()
+@@ -17,6 +17,8 @@ fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
+     let m = a.c.tree.nodes.len()
+     while m > 0 { m -= 1; let n = a.c.tree.nodes[m]; if n.k == langserve.J_METHOD { g.methods_at.insert(cx.toks[n.t.to_u64()].at, m.to_u32()) } }
+     g.all_of.clear()
++    g.of_at.clear()
++    g.mate.clear()
+     g.decl.clear()
+     g.ends.clear()
+     g.spot.clear()
+@@ -39,7 +41,10 @@ fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
+         if r.sym == langserve.NONE { g.no(cx, n, "class without a symbol"); return }
+         g.decl.insert(r.sym, id)
+         g.all.push(id)
+-        g.all_of.push((r.sym, holder(q, r).sym))
++        let of = holder(q, r).sym
++        g.mate.push(g.of_at.lookup(of) ?? NO_MATE)
++        g.of_at.insert(of, g.all_of.len())
++        g.all_of.push((r.sym, of))
+         let u = a.c.tree.node(g.up[id.to_u64()])
+         if n.k == langserve.J_CLASS && (u.k == langserve.J_UNIT || u.k == langserve.J_CLASS || u.k == langserve.J_BODY) { continue }
+         let kind = q.w.x.sym(r).kind
+diff --git a/gen/reach.blood b/gen/reach.blood
+index 04ec126..97a17f9 100644
+--- a/gen/reach.blood
++++ b/gen/reach.blood
+@@ -76,8 +76,11 @@ fn Gen.hop(mut g: Gen, cx: langserve.Cx, id: u32, h: Hop) -> str {
+     if g.hops_known { g.why = "access method not foreseen"; g.why_at = cx.toks[0].at; return "" }
+     at.push(g.hops.len().to_u32())
+     g.hop_at.insert(id, at)
+-    g.hops.push(h.clone())
+-    ""
++    let o = h.clone()
++    if g.single { o.name = "$BLANK${g.hops.len()}"; o.fresh = true }
++    let name = o.name.clone()
++    g.hops.push(o)
++    name
+ }
+ 
+ /// Numbers the uses under node `id`. Each member has one number in a top-level class, but for the protected ones and those
+@@ -105,6 +108,7 @@ fn Gen.number(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
+ 
+ fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32>, mut next: u32) {
+     for i in g.hop_at.lookup(id) ?? [] {
++        if g.single { if g.hops[i.to_u64()].host == g.host_of { g.hop_order.push(i) }; continue }
+         let h = g.hops[i.to_u64()].clone()
+         let fresh = h.is_sup || h.code != H_CTOR && !is_private(q, h.r)
+         let num = if fresh { next } else { nums.lookup(h.r.sym) ?? next }
+@@ -113,7 +117,7 @@ fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32
+         let code = h.code + if h.is_sup { 1u32 } else { 0u32 }
+         g.hops[i.to_u64()].name = if h.code == H_CTOR { "<init>" } else if code < 10u32 { "access$$${num}0$code" } else { "access$$$num$code" }
+         let seen = false
+-        for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } }
++        if !fresh { for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } } }
+         if !seen { g.hop_order.push(i) }
+     }
+ }
+@@ -129,6 +133,116 @@ fn Gen.number_all(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve
+     g.hops_known = true
+ }
+ 
++/// What the name of an access method starts with until its number is known; no source has such a name.
++const BLANK: str = "access$$#"
++
++/// Writes the classes of a file in one round where that is possible, which it is not for `None`. From Java 11 on only a
++/// class around the one that uses a member can have the method for it. So with those inside a class before the class itself,
++/// each knows all its methods, and whether the instance around it is used, once its turn comes. Only the numbers come later,
++/// and nothing depends on a name but the name in the constant pool.
++fn Gen.in_one(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> Option<bool> needs { langserve.Stop } {
++    if major < 55u16 || g.all.len() < 2 { return .None }
++    g.single = true
++    let ok = g.classes(mut q, cx, mut a, major, source)
++    g.single = false
++    if g.hops.len() > 0 {
++        // An enum has a method of its own between these, and a text of the source could look like a name to replace.
++        let odd = false
++        let mark = std.bytes.of_str(BLANK)
++        for i in 0..cx.src.len { if cx.src[i] == '$' && i >= 6 && cx.src[i - 6..i + 1] == mark[0..7] { odd = true } }
++        for h in g.hops { if h.code == H_CTOR || q.w.x.sym(langserve.Ref { file: g.file_id, sym: h.host }).kind == langserve.K_ENUM { odd = true } }
++        if odd || g.opened.len() > 0 || g.marked.len() > 0 {
++            g.hops.clear()
++            g.hop_at.clear()
++            g.hop_order.clear()
++            g.hop_mark.clear()
++            g.outer_used.clear()
++            g.opened.clear()
++            g.marked.clear()
++            g.drops.clear()
++            g.why = ""
++            return .None
++        }
++    }
++    if !ok { return .Some(false) }
++    if g.hops.len() > 0 {
++        g.number_all(mut q, cx, a)
++        if !g.why.is_empty() { return .Some(false) }
++        for i in 0..g.out.len() { if renamed(g.out[i].bytes, g.hops) is .Some(b) { g.out[i].bytes = b } }
++    }
++    .Some(true)
++}
++
++/// Writes the classes in `todo`, the last first, and leaves them in `out` in their order.
++fn Gen.inside_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) needs { langserve.Stop } {
++    let done: Vec<ClassOut> = []
++    let i = g.todo.len()
++    let before = std.mem.take(mut g.out)
++    while i > 0 && g.why.is_empty() {
++        i -= 1
++        let id = g.todo[i]
++        let r = langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }
++        g.hop_order.clear()
++        let any = false
++        for h in g.hops { if h.host == r.sym { any = true } }
++        if any {
++            g.host_of = r.sym
++            let nums: Map<u32, u32> = Map.new()
++            let next: u32 = 0u32
++            g.number(mut q, cx, a, id, mut nums, mut next)
++        }
++        let drops = g.drops.clone()
++        g.trail = g.trails.lookup(id) ?? 0u32
++        g.class(mut q, cx, mut a, id, major, source)
++        // An inner class that never uses the instance around it does not keep it, which only its code tells.
++        if g.why.is_empty() && major >= 62u16 && g.inner(q, r) && !g.outer_used.contains(r.sym) {
++            g.out.clear()
++            g.drops = drops
++            g.outer_known = true
++            g.trail = g.trails.lookup(id) ?? 0u32
++            g.class(mut q, cx, mut a, id, major, source)
++            g.outer_known = false
++        }
++        for o in move std.mem.take(mut g.out) { done.push(o) }
++    }
++    g.out = before
++    done.reverse()
++    for o in move done { g.out.push(o) }
++}
++
++/// A class file with the names of access methods in the place of `BLANK` ones; none when it has none.
++fn renamed(b: Vec<u8>, hops: Vec<Hop>) -> Option<Vec<u8>> {
++    let mark = std.bytes.of_str(BLANK)
++    let out: Vec<u8> = []
++    let from: u64 = 0
++    let n = b[8].to_u64() * 256 + b[9].to_u64()
++    let (p, i): (u64, u64) = (10, 1)
++    while i < n {
++        let tag = b[p]
++        if tag == 1u8 {
++            let end = p + 3 + b[p + 1].to_u64() * 256 + b[p + 2].to_u64()
++            if end - p > 3 + mark.len() && b[p + 3..p + 3 + mark.len()] == mark {
++                let at: u64 = 0
++                for k in p + 3 + mark.len()..end { at = at * 10 + (b[k] - '0').to_u64() }
++                let name = std.bytes.of_str(hops[at].name)
++                out.push_bytes(b[from..p + 1])
++                out.push((name.len() / 256).to_u8())
++                out.push((name.len() % 256).to_u8())
++                out.push_bytes(name)
++                from = end
++            }
++            p = end
++        } else {
++            p += if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 { 3u64 } else if tag == 15u8 { 4u64 } else if tag == 5u8 || tag == 6u8 { 9u64 } else { 5u64 }
++            if tag == 5u8 || tag == 6u8 { i += 1 }
++        }
++        i += 1
++    }
++    if from == 0 { return .None }
++    out.push_bytes(b[from..b.len()])
++    .Some(out)
++}
++
+ /// The class whose only use is the type of the extra parameter; an anonymous class of that name serves as well.
+ fn Gen.marker(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } {
+     let top = top_of(q, r)
+@@ -245,7 +359,7 @@ fn Gen.same_member(g: Gen, i: u64, j: u64) -> bool {
+ /// puts them after the other methods in the order in which they were needed, which is the order of the result.
+ fn Gen.hop_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, line: u32, major: u16) -> Vec<redeye.classfile.Blob> needs { langserve.Stop } {
+     let out: Vec<redeye.classfile.Blob> = []
+-    if !g.hops_known { return out }
++    if !g.hops_known && !g.single { return out }
+     let kept = redeye.classfile.Blob.new()
+     g.shelve(mut kept)
+     // The first use of each member.

@@ -1,0 +1,56 @@
+--- $REDEYE_WORK/inc/gen/gen.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-allocs/gen/gen.blood	2026-12-30 23:33:20
+@@ -221,6 +221,8 @@
+ 
+ /// The name a class constant takes: internal for a class, a descriptor for an array.
+ fn class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
++    let x = q.jt.nodes[t.to_u64()]
++    if x.k == langserve.JK_INST { return q.jattr_binary(langserve.Ref { file: x.file, sym: x.sym }) }
+     let d = desc(mut q, t)
+     if d.len() > 2 && d.byte(0) == 76u8 { d[1..d.len() - 1].clone() } else { d }
+ }
+@@ -236,16 +238,41 @@
+     if x.k == langserve.JK_INST {
+         let r = langserve.Ref { file: x.file, sym: x.sym }
+         g.settled(q, r)
+-        if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
++        if holder(q, r).sym != langserve.NONE {
++            if e == t {
++                if !g.mentioned.contains(s) { g.mentioned.insert(s.clone(), r) }
++            } else {
++                let c = class_name(mut q, e)
++                if !g.mentioned.contains(c) { g.mentioned.insert(c, r) }
++            }
++        }
+     }
+     s
+ }
+ 
++/// Notes the nested classes of an erased type without allocating its class name unless needed.
++fn Gen.note_erased(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
++    if t == langserve.JT_UNK && g.why.is_empty() { g.why = "class not certain"; return }
++    let e = t
++    while q.jt.nodes[e.to_u64()].k == langserve.JK_ARRAY { e = q.jt.nodes[e.to_u64()].list }
++    let x = q.jt.nodes[e.to_u64()]
++    if x.k == langserve.JK_INST {
++        let r = langserve.Ref { file: x.file, sym: x.sym }
++        g.settled(q, r)
++        let b = q.jattr_binary(r)
++        if b.is_empty() && g.why.is_empty() { g.why = "class not certain" }
++        if holder(q, r).sym != langserve.NONE && !g.mentioned.contains(b) { g.mentioned.insert(b, r) }
++    } else if x.k != langserve.JK_PRIM && g.why.is_empty() {
++        let s = class_name(mut q, t)
++        if s.is_empty() { g.why = "class not certain" }
++    }
++}
++
+ /// Notes the nested classes in the type of a member someone uses.
+ fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
+     g.settled(q, r)
+-    for t in q.java_params_of(r) { let e = erased(mut q, t); let _ = g.cname(mut q, e) }
+-    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
++    for t in q.java_params_of(r) { let e = erased(mut q, t); g.note_erased(mut q, e) }
++    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { g.note_erased(mut q, e) } }
+ }
+ 
+ /// Notes the nested classes written in a type of the class's own.

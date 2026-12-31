@@ -1,0 +1,132 @@
+--- $REDEYE_WORK/neon/pool/bench/cp_after_03.blood	2026-12-30 23:41:16
++++ $REDEYE_WORK/pf-pool/classfile/cp.blood	2026-12-30 23:41:16
+@@ -171,6 +171,9 @@
+     priv boots: Vec<u32>,
+     /// Parsed method descriptors: `[argument words, parameter count, result, parameters...]`.
+     pub sigs: Vec<u32>,
++    priv k_code: u32,
++    priv k_lnt: u32,
++    priv k_smt: u32,
+     pub fault: Option<AsmFault>,
+ }
+ 
+@@ -185,6 +188,9 @@
+         boot_specs: [],
+         boots: [],
+         sigs: [],
++        k_code: 0u32,
++        k_lnt: 0u32,
++        k_smt: 0u32,
+         fault: .None,
+     }
+     cp.seed()
+@@ -204,10 +210,37 @@
+     cp.boot_specs.clear()
+     cp.boots.clear()
+     cp.sigs.clear()
++    cp.k_code = 0u32
++    cp.k_lnt = 0u32
++    cp.k_smt = 0u32
+     cp.fault = .None
+     cp.seed()
+ }
+ 
++@inline
++pub fn ConstPool.attr_code(mut cp: ConstPool) -> u32 {
++    if cp.k_code == 0u32 {
++        cp.k_code = cp.sym("Code")
++    }
++    cp.k_code
++}
++
++@inline
++pub fn ConstPool.attr_lnt(mut cp: ConstPool) -> u32 {
++    if cp.k_lnt == 0u32 {
++        cp.k_lnt = cp.sym("LineNumberTable")
++    }
++    cp.k_lnt
++}
++
++@inline
++pub fn ConstPool.attr_smt(mut cp: ConstPool) -> u32 {
++    if cp.k_smt == 0u32 {
++        cp.k_smt = cp.sym("StackMapTable")
++    }
++    cp.k_smt
++}
++
+ priv fn ConstPool.seed(mut cp: ConstPool) {
+     cp.nodes.push(CpNode { tag: 0u32, a: 0u32, b: 0u32, c: 0u32, slot: 0u32, memo: 0u32, array: 0u32 })
+     cp.slots.push(0u32)
+--- $REDEYE_WORK/inc/classfile/blob.blood	2026-12-30 20:42:16
++++ $REDEYE_WORK/pf-pool/classfile/blob.blood	2026-12-30 23:41:16
+@@ -80,11 +80,13 @@
+ }
+ 
+ /// Opens an `attributes` list: a class member's, a `Code`'s or a record component's.
++@inline
+ pub fn Blob.begin_attrs(mut b: Blob) {
+     b.open.push((b.bytes.len(), 0u32))
+     b.bytes.push_u16_be(0u16)
+ }
+ 
++@inline
+ pub fn Blob.end_attrs(mut b: Blob) {
+     let top = b.open.len() - 1
+     let (at, n) = b.open[top]
+@@ -95,9 +97,9 @@
+     b.bytes.put_u16_be(at, n.to_u16())
+ }
+ 
+-/// Opens an attribute in the innermost open list, or alone when there is none.
+-pub fn Blob.begin_attr(mut b: Blob, mut cp: ConstPool, name: str) {
+-    let k = cp.sym(name)
++/// Opens an attribute whose name constant `k` is already interned.
++@inline
++pub fn Blob.begin_attr_k(mut b: Blob, k: u32) {
+     if !b.open.is_empty() {
+         let top = b.open.len() - 1
+         b.open[top].1 = b.open[top].1 + 1u32
+@@ -107,6 +109,13 @@
+     b.bytes.push_u32_be(0u32)
+ }
+ 
++/// Opens an attribute in the innermost open list, or alone when there is none.
++pub fn Blob.begin_attr(mut b: Blob, mut cp: ConstPool, name: str) {
++    let k = cp.sym(name)
++    b.begin_attr_k(k)
++}
++
++@inline
+ pub fn Blob.end_attr(mut b: Blob) {
+     let top = b.open.len() - 1
+     let at = b.open[top].0
+--- $REDEYE_WORK/inc/classfile/method.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-pool/classfile/method.blood	2026-12-30 23:41:16
+@@ -2102,7 +2102,7 @@
+     if m.first_fault is .Some(e) {
+         return .Err(e)
+     }
+-    out.begin_attr(mut cp, "Code")
++    out.begin_attr_k(cp.attr_code())
+     out.u2(m.max_depth.to_u16())
+     out.u2(m.max_locals.to_u16())
+     out.u4(end)
+@@ -2116,7 +2116,7 @@
+     }
+     out.begin_attrs()
+     if debug.lines && !m.lines.is_empty() {
+-        out.begin_attr(mut cp, "LineNumberTable")
++        out.begin_attr_k(cp.attr_lnt())
+         out.u2(m.lines.len().to_u16())
+         for l in m.lines {
+             out.u4(l)
+@@ -2173,7 +2173,7 @@
+ 
+ /// `StackMapTable` (JVMS §4.7.4). Each frame is told by its difference from the one before.
+ priv fn MethodBuilder.write_frames(m: MethodBuilder, mut cp: ConstPool, mut out: Blob) {
+-    out.begin_attr(mut cp, "StackMapTable")
++    out.begin_attr_k(cp.attr_smt())
+     out.u2(m.frames.len().to_u16())
+     let before = m.snaps[0]
+     // The first offset counts from pc 0, later ones from the pc after the last frame's.

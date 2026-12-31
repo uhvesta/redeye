@@ -1,0 +1,229 @@
+--- $REDEYE_WORK/inc/classfile/cp.blood	2026-12-30 20:42:16
++++ $REDEYE_WORK/pf-pool/classfile/cp.blood	2026-12-30 23:40:29
+@@ -285,69 +285,127 @@
+     cp.insert(at, hash, tag, a, b, c)
+ }
+ 
+-/// The table position of the text `s` (modified UTF-8): its cell, or the empty one it belongs in.
+-priv fn ConstPool.find_text(cp: ConstPool, s: [u8], hash: u64) -> u64 {
++@inline
++@overflow(wrap)
++priv fn hash_tail(s: [u8], start: u64, end: u64) -> u64 {
++    let rem = end - start
++    let tail: u64 = 0u64
++    let i = start
++    if rem >= 4 {
++        tail = std.bytes.load_u32_le(s, i).to_u64()
++        i = i + 4
++        if i + 2 <= end {
++            tail = tail | (std.bytes.load_u16_le(s, i).to_u64() << 32u64)
++            i = i + 2
++        }
++        if i < end {
++            tail = tail | (s[i].to_u64() << 48u64)
++        }
++    } else {
++        if rem >= 2 {
++            tail = std.bytes.load_u16_le(s, i).to_u64()
++            i = i + 2
++        }
++        if i < end {
++            tail = tail | (s[i].to_u64() << 16u64)
++        }
++    }
++    tail
++}
++
++@inline
++@overflow(wrap)
++priv fn hash_finalize(h: u64) -> u64 {
++    let x = (h ^ (h >> 32u64)) * 0x9FB2_1C65_1E98_DF25u64
++    (x ^ (x >> 32u64)) & 0xFFFF_FFFFu64
++}
++
++@overflow(wrap)
++priv fn hash_text(s: [u8]) -> u64 {
++    let n = s.len()
++    let h = n * 0x9E37_79B9_7F4A_7C15u64
++    let i: u64 = 0
++    while i + 8 <= n {
++        let w = std.bytes.load_u64_le(s, i)
++        h = (h ^ w) * 0x9E37_79B9_7F4A_7C15u64
++        i = i + 8
++    }
++    if i < n {
++        h = (h ^ hash_tail(s, i, n)) * 0x9E37_79B9_7F4A_7C15u64
++    }
++    hash_finalize(h)
++}
++
++@inline
++priv fn ConstPool.sym_mutf8_hashed(mut cp: ConstPool, s: [u8], hash: u64) -> u32 {
+     let mask = cp.table.len() - 1
+     let at = hash & mask
+     let text: [u8] = cp.text
++    let slen = s.len()
+     while true {
+         let e = cp.table[at]
+         if e == 0u64 {
+             break
+         }
+         if (e >> 32u64) == hash {
+-            let n = cp.nodes[e & 0xFFFF_FFFFu64]
+-            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == s.len() {
++            let id = e & 0xFFFF_FFFFu64
++            let n = cp.nodes[id]
++            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == slen {
+                 let from = n.a.to_u64()
+-                if std.bytes.eq(text[from..from + s.len()], s) {
+-                    break
++                if std.bytes.eq(text[from..from + slen], s) {
++                    return id.to_u32()
+                 }
+             }
+         }
+         at = (at + 1) & mask
+     }
+-    at
++    let from = cp.text.len().to_u32()
++    cp.text.push_bytes(s)
++    cp.insert(at, hash, TAG_UTF8.to_u32(), from, slen.to_u32(), 0u32)
+ }
+ 
+-priv fn hash_text(s: [u8]) -> u64 {
+-    std.hash.xxh64(s, 0u64) & 0xFFFF_FFFFu64
+-}
+-
+ /// Interns text that is already modified UTF-8.
+ pub fn ConstPool.sym_mutf8(mut cp: ConstPool, s: [u8]) -> u32 {
+     let hash = hash_text(s)
+-    let at = cp.find_text(s, hash)
+-    let e = cp.table[at]
+-    if e != 0u64 {
+-        return (e & 0xFFFF_FFFFu64).to_u32()
++    cp.sym_mutf8_hashed(s, hash)
++}
++
++@inline
++priv fn ConstPool.sym_within_hashed(mut cp: ConstPool, from: u64, to: u64, hash: u64) -> u32 {
++    let mask = cp.table.len() - 1
++    let at = hash & mask
++    let text: [u8] = cp.text
++    let slen = to - from
++    let s = text[from..to]
++    while true {
++        let e = cp.table[at]
++        if e == 0u64 {
++            break
++        }
++        if (e >> 32u64) == hash {
++            let id = e & 0xFFFF_FFFFu64
++            let n = cp.nodes[id]
++            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == slen {
++                let nf = n.a.to_u64()
++                if std.bytes.eq(text[nf..nf + slen], s) {
++                    return id.to_u32()
++                }
++            }
++        }
++        at = (at + 1) & mask
+     }
+-    let from = cp.text.len().to_u32()
+-    cp.text.push_bytes(s)
+-    cp.insert(at, hash, TAG_UTF8.to_u32(), from, s.len().to_u32(), 0u32)
++    cp.insert(at, hash, TAG_UTF8.to_u32(), from.to_u32(), slen.to_u32(), 0u32)
+ }
+ 
+ /// Interns bytes `from..to` of `text` without copying them.
+ priv fn ConstPool.sym_within(mut cp: ConstPool, from: u64, to: u64) -> u32 {
+     let hash = hash_text(cp.text[from..to])
+-    let at = cp.find_text(cp.text[from..to], hash)
+-    let e = cp.table[at]
+-    if e != 0u64 {
+-        return (e & 0xFFFF_FFFFu64).to_u32()
+-    }
+-    cp.insert(at, hash, TAG_UTF8.to_u32(), from.to_u32(), (to - from).to_u32(), 0u32)
++    cp.sym_within_hashed(from, to, hash)
+ }
+ 
+-/// True when UTF-8 `s` is its own modified UTF-8: no NUL and nothing beyond the BMP.
+-@overflow(wrap)
+-priv fn is_plain(s: [u8]) -> bool {
+-    let i: u64 = 0
+-    while i + 8 <= s.len() {
+-        let w = std.bytes.load_u64_le(s, i)
+-        if (((w - 0x0101_0101_0101_0101u64) | w) & 0x8080_8080_8080_8080u64) != 0u64 {
+-            break
+-        }
+-        i = i + 8
+-    }
++/// True when UTF-8 `s[start..]` has no NUL and nothing beyond the BMP.
++priv fn is_plain_from(s: [u8], start: u64) -> bool {
++    let i = start
+     while i < s.len() {
+         let b = s[i]
+         if b == 0u8 || b >= 0xF0u8 {
+@@ -399,12 +457,59 @@
+ }
+ 
+ /// Interns text: a name, a descriptor or the characters of a string constant.
++@overflow(wrap)
+ pub fn ConstPool.sym(mut cp: ConstPool, s: [u8]) -> u32 {
+-    if is_plain(s) {
+-        cp.sym_mutf8(s)
+-    } else {
+-        cp.sym_mutf8(encode_mutf8(s))
++    let n = s.len()
++    let h = n * 0x9E37_79B9_7F4A_7C15u64
++    let i: u64 = 0
++    while i + 8 <= n {
++        let w = std.bytes.load_u64_le(s, i)
++        if (((w - 0x0101_0101_0101_0101u64) | w) & 0x8080_8080_8080_8080u64) != 0u64 {
++            return if is_plain_from(s, i) { cp.sym_mutf8(s) } else { cp.sym_mutf8(encode_mutf8(s)) }
++        }
++        h = (h ^ w) * 0x9E37_79B9_7F4A_7C15u64
++        i = i + 8
++    }
++    let rem = n - i
++    if rem > 0 {
++        let tail: u64 = 0u64
++        let bad: u64 = 0u64
++        let j = i
++        if rem >= 4 {
++            let v4 = std.bytes.load_u32_le(s, j).to_u64()
++            bad = ((v4 - 0x0101_0101u64) | v4) & 0x8080_8080u64
++            tail = v4
++            j = j + 4
++            if j + 2 <= n {
++                let v2 = std.bytes.load_u16_le(s, j).to_u64()
++                bad = bad | (((v2 - 0x0101u64) | v2) & 0x8080u64)
++                tail = tail | (v2 << 32u64)
++                j = j + 2
++            }
++            if j < n {
++                let b = s[j].to_u64()
++                bad = bad | (((b - 1u64) | b) & 0x80u64)
++                tail = tail | (b << 48u64)
++            }
++        } else {
++            if rem >= 2 {
++                let v2 = std.bytes.load_u16_le(s, j).to_u64()
++                bad = ((v2 - 0x0101u64) | v2) & 0x8080u64
++                tail = v2
++                j = j + 2
++            }
++            if j < n {
++                let b = s[j].to_u64()
++                bad = bad | (((b - 1u64) | b) & 0x80u64)
++                tail = tail | (b << 16u64)
++            }
++        }
++        if bad != 0u64 {
++            return if is_plain_from(s, i) { cp.sym_mutf8(s) } else { cp.sym_mutf8(encode_mutf8(s)) }
++        }
++        h = (h ^ tail) * 0x9E37_79B9_7F4A_7C15u64
+     }
++    cp.sym_mutf8_hashed(s, hash_finalize(h))
+ }
+ 
+ /// Interns Java characters. Any sequence is valid, unpaired surrogates included.

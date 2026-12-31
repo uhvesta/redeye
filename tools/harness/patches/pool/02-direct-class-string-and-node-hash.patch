@@ -1,0 +1,130 @@
+--- $REDEYE_WORK/neon/pool/bench/cp_after_01.blood	2026-12-30 23:40:33
++++ $REDEYE_WORK/pf-pool/classfile/cp.blood	2026-12-30 23:40:49
+@@ -231,10 +231,9 @@
+ 
+ @overflow(wrap)
+ priv fn hash_operands(tag: u32, a: u32, b: u32, c: u32) -> u64 {
+-    let h = (a.to_u64() | (b.to_u64() << 32u64)) * 0x9E37_79B9_7F4A_7C15u64
+-    let g = (c.to_u64() | (tag.to_u64() << 32u64)) * 0xC2B2_AE3D_27D4_EB4Fu64
+-    let x = (h ^ (h >> 29u64) ^ g) * 0x9FB2_1C65_1E98_DF25u64
+-    x ^ (x >> 32u64)
++    let x = (a.to_u64() | (b.to_u64() << 32u64)) ^ ((c.to_u64() | (tag.to_u64() << 32u64)) * 0xC2B2_AE3D_27D4_EB4Fu64)
++    let h = (x ^ (x >> 30u64)) * 0x9FB2_1C65_1E98_DF25u64
++    h ^ (h >> 32u64)
+ }
+ 
+ priv fn ConstPool.grow(mut cp: ConstPool) {
+@@ -559,8 +558,16 @@
+     cp.k_class_of(n)
+ }
+ 
++@inline
+ pub fn ConstPool.k_class_of(mut cp: ConstPool, name: u32) -> u32 {
+-    cp.node(TAG_CLASS.to_u32(), name, 0u32, 0u32)
++    let k = cp.nodes[name.to_u64()].array
++    if k != 0u32 {
++        return k
++    }
++    let id = cp.nodes.len().to_u32()
++    cp.nodes.push(CpNode { tag: TAG_CLASS.to_u32(), a: name, b: 0u32, c: 0u32, slot: 0u32, memo: 0u32, array: 0u32 })
++    cp.nodes[name.to_u64()].array = id
++    id
+ }
+ 
+ pub fn ConstPool.k_string(mut cp: ConstPool, s: [u8]) -> u32 {
+@@ -568,8 +575,16 @@
+     cp.k_string_of(n)
+ }
+ 
++@inline
+ pub fn ConstPool.k_string_of(mut cp: ConstPool, text: u32) -> u32 {
+-    cp.node(TAG_STRING.to_u32(), text, 0u32, 0u32)
++    let k = cp.nodes[text.to_u64()].c
++    if k != 0u32 {
++        return k
++    }
++    let id = cp.nodes.len().to_u32()
++    cp.nodes.push(CpNode { tag: TAG_STRING.to_u32(), a: text, b: 0u32, c: 0u32, slot: 0u32, memo: 0u32, array: 0u32 })
++    cp.nodes[text.to_u64()].c = id
++    id
+ }
+ 
+ pub fn ConstPool.k_name_and_type(mut cp: ConstPool, name: u32, desc: u32) -> u32 {
+@@ -685,6 +700,7 @@
+ }
+ 
+ /// `(owner class, name, descriptor)` of a field, method or dynamic constant.
++@inline
+ pub fn ConstPool.member_of(cp: ConstPool, k: u32) -> (u32, u32, u32) {
+     let n = cp.nodes[k.to_u64()]
+     let nat = cp.nodes[n.b.to_u64()]
+@@ -757,11 +773,18 @@
+ }
+ 
+ /// The verification type of a field descriptor, or `V_VOID` for `V`.
++@inline
+ pub fn ConstPool.v_desc(mut cp: ConstPool, desc: u32) -> u32 {
+-    let n = cp.nodes[desc.to_u64()]
+-    if n.memo != 0u32 {
+-        return n.memo - 1u32
++    let memo = cp.nodes[desc.to_u64()].memo
++    if memo != 0u32 {
++        return memo - 1u32
+     }
++    cp.v_desc_slow(desc)
++}
++
++@inline(never)
++priv fn ConstPool.v_desc_slow(mut cp: ConstPool, desc: u32) -> u32 {
++    let n = cp.nodes[desc.to_u64()]
+     let end = n.a.to_u64() + n.b.to_u64()
+     let (v, after) = cp.parse_type(n.a.to_u64(), end)
+     if v == V_TOP || after != end {
+@@ -779,11 +802,18 @@
+ 
+ /// Where the parsed form of a method descriptor starts in `sigs`:
+ /// `[argument words, parameter count, result, parameters...]`.
++@inline
+ pub fn ConstPool.sig_of(mut cp: ConstPool, desc: u32) -> u64 {
+-    let n = cp.nodes[desc.to_u64()]
+-    if n.memo != 0u32 {
+-        return n.memo.to_u64() - 1
++    let memo = cp.nodes[desc.to_u64()].memo
++    if memo != 0u32 {
++        return memo.to_u64() - 1
+     }
++    cp.sig_of_slow(desc)
++}
++
++@inline(never)
++priv fn ConstPool.sig_of_slow(mut cp: ConstPool, desc: u32) -> u64 {
++    let n = cp.nodes[desc.to_u64()]
+     let at = cp.sigs.len()
+     cp.sigs.push(0u32)
+     cp.sigs.push(0u32)
+@@ -862,6 +892,7 @@
+ // ---------------------------------------------------------------------------
+ 
+ /// Gives a constant the next free slot, unless it has one. Its entry is written later, by `place`.
++@inline
+ priv fn ConstPool.reserve(mut cp: ConstPool, k: u32) -> u16 {
+     let id = k.to_u64()
+     let slot = cp.nodes[id].slot
+@@ -931,11 +962,17 @@
+ }
+ 
+ /// The pool slot of a constant, assigned on first use.
++@inline
+ pub fn ConstPool.place(mut cp: ConstPool, k: u32) -> u16 {
+     let have = cp.nodes[k.to_u64()].slot
+     if have != 0u32 {
+         return have.to_u16()
+     }
++    cp.place_slow(k)
++}
++
++@inline(never)
++priv fn ConstPool.place_slow(mut cp: ConstPool, k: u32) -> u16 {
+     let slot = cp.reserve(k)
+     // `slots` is the queue of a breadth first walk.
+     while cp.written < cp.slots.len() {

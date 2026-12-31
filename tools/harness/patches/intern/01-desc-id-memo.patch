@@ -1,0 +1,195 @@
+diff --git a/engine/sem/java_attr.blood b/engine/sem/java_attr.blood
+index 0f432c1e..90d7d6ca 100644
+--- a/engine/sem/java_attr.blood
++++ b/engine/sem/java_attr.blood
+@@ -1560,6 +1560,91 @@ fn ja_from_mutf8(b: [u8]) -> Option<str> {
+     .Some(std.text.from_utf8_lossy(o.view_of()))
+ }
+ 
++const JA_PRIM_DESCS: [str; 8] = ["I", "J", "Z", "B", "C", "S", "F", "D"]
++
++/// Appends the binary name of class `r` directly into `o` without cloning on `q.jt.bins` hits.
++priv fn Q.ja_binary_into(mut q: Q, r: Ref, mut o: str) -> bool needs { Stop } {
++    if r.file == NONE || r.sym == NONE { return false }
++    if q.jt.bins.get_view(r) is .Some(s) {
++        if s.len() == 0 { return false }
++        o.push(s)
++        return true
++    }
++    let s = q.jattr_binary(r)
++    if s.len() == 0 { return false }
++    o.push(s)
++    true
++}
++
++/// Appends the erased descriptor of interned `JTy` `id` into `o`.
++pub fn Q.ja_desc_j(mut q: Q, id: u32, mut o: str, depth: u32) -> bool needs { Stop } {
++    if depth > 300 || id == JT_UNK { return false }
++    if id <= JT_VOID {
++        if id == JT_VOID { o.push("V"); return true }
++        o.push(JA_PRIM_DESCS[(id - JT_INT).to_u64()])
++        return true
++    }
++    if id == JT_NULL { return false }
++    let n = q.jt.g(id)
++    match n.k {
++        JK_INST | JK_TYPE => {
++            let r = Ref { file: n.file, sym: n.sym }
++            let start = o.len()
++            o.push("L")
++            if !q.ja_binary_into(r, mut o) { o.truncate(start); return false }
++            o.push(";")
++            true
++        }
++        JK_ARRAY => { o.push("["); q.ja_desc_j(n.list, mut o, depth + 1) }
++        JK_INTER => if q.jt.len_of(n.list) > 0 { q.ja_desc_j(q.jt.at(n.list, 0), mut o, depth + 1) } else { false }
++        JK_VAR => {
++            let r = Ref { file: n.file, sym: n.sym }
++            let bk = BoundKey { r, idx: n.aux }
++            if q.jt.bounds_memo.get_view(bk) is .Some(bs) {
++                if bs.len() > 0 {
++                    let b0 = q.jty_from(bs[0])
++                    return q.ja_desc_j(b0, mut o, depth + 1)
++                }
++                o.push("Ljava/lang/Object;")
++                return true
++            }
++            let b = q.java_bounds(q.jty_to(id))
++            if b.len() > 0 { return q.ja_desc(b[0], mut o, depth + 1) }
++            o.push("Ljava/lang/Object;")
++            true
++        }
++        _ => false
++    }
++}
++
++/// The erased descriptor of an interned `JTy` id; none when it is not known.
++pub fn Q.jattr_desc_j(mut q: Q, id: u32) -> Option<str> needs { Stop } {
++    if id == JT_UNK || id == JT_NULL { return .None }
++    if id <= JT_VOID {
++        return .Some(if id == JT_VOID { "V" } else { JA_PRIM_DESCS[(id - JT_INT).to_u64()].clone() })
++    }
++    if q.jt.desc_j_memo.lookup(id) is .Some(d) { return .Some(d) }
++    let missed = q.missed
++    let doubt = q.doubt
++    let o = ""
++    if !q.ja_desc_j(id, mut o, 0) { return .None }
++    if q.missed == missed && !q.doubt && !doubt {
++        q.jt.desc_j_memo.insert(id, o.clone())
++    }
++    .Some(o)
++}
++
++/// The JVM class constant name of an interned `JTy` id: binary name for a class, descriptor for an array.
++pub fn Q.jattr_class_name_j(mut q: Q, id: u32) -> str needs { Stop } {
++    if id == JT_UNK { return "" }
++    let n = q.jt.g(id)
++    if n.k == JK_INST || n.k == JK_TYPE {
++        return q.jattr_binary(Ref { file: n.file, sym: n.sym })
++    }
++    let d = q.jattr_desc_j(id) ?? ""
++    if d.len() > 2 && d.byte(0) == 76u8 { d[1..d.len() - 1].clone() } else { d }
++}
++
+ /// The erased descriptor of a type; none when it is not known.
+ pub fn Q.jattr_desc(mut q: Q, t: Ty) -> Option<str> needs { Stop } {
+     let o = ""
+@@ -1582,10 +1667,9 @@ priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop
+         return true
+     }
+     if t.k != TY_INST && t.k != TY_TYPE { return false }
+-    let n = q.jattr_binary(t.r)
+-    if n == "" { return false }
++    let start = o.len()
+     o.push("L")
+-    o.push(n)
++    if !q.ja_binary_into(t.r, mut o) { o.truncate(start); return false }
+     o.push(";")
+     true
+ }
+@@ -1596,16 +1680,26 @@ priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop
+ pub fn Q.jattr_method_desc(mut q: Q, r: Ref) -> Option<str> needs { Stop } {
+     if r.file == NONE || r.sym == NONE { return .None }
+     if q.w.class_facts.get_view(r.file) is .Some(t) { let f = t.get(r.sym) ?? return .None; let d = t.desc(f); return if d == "" { .None } else { .Some(d) } }
++    if q.jt.mdesc_memo.lookup(r) is .Some(d) { return .Some(d) }
++    let missed = q.missed
++    let doubt = q.doubt
+     let y = q.w.x.sym(r)
+     let o = ""
+     if is_callable(y.kind) {
+         o.push("(")
+         if is_type_kind(y.kind) { return .None }
+-        for p in q.java_params_of(r) { if !q.ja_desc(p, mut o, 0) { return .None } }
++        let lid = q.java_params_j(r)
++        let n = q.jt.len_of(lid)
++        for i in 0..n { if !q.ja_desc_j(q.jt.at(lid, i), mut o, 0) { return .None } }
+         o.push(")")
+-        if y.kind == K_CTOR { o.push("V"); return .Some(o) }
++        if y.kind == K_CTOR {
++            o.push("V")
++            if q.missed == missed && !q.doubt && !doubt { q.jt.mdesc_memo.insert(r, o.clone()) }
++            return .Some(o)
++        }
+     }
+-    if !q.ja_desc(q.java_sig(r), mut o, 0) { return .None }
++    if !q.ja_desc_j(q.java_sig_j(r), mut o, 0) { return .None }
++    if q.missed == missed && !q.doubt && !doubt { q.jt.mdesc_memo.insert(r, o.clone()) }
+     .Some(o)
+ }
+ 
+diff --git a/engine/sem/java_over.blood b/engine/sem/java_over.blood
+index 6f5667ba..326d00a9 100644
+--- a/engine/sem/java_over.blood
++++ b/engine/sem/java_over.blood
+@@ -1413,7 +1413,7 @@ pub fn Q.java_prot_ok(mut q: Q, from: u32, r: Ref, y: Sym) -> bool needs { Stop
+     q.at_sym != NONE && q.at_file == from && q.jd_enclosing_is_sub(Ref { file: from, sym: q.at_sym }, r)
+ }
+ 
+-priv fn Q.java_params_j(mut q: Q, r: Ref) -> u32 needs { Stop } {
++pub fn Q.java_params_j(mut q: Q, r: Ref) -> u32 needs { Stop } {
+     let k = jref_key(r)
+     if q.jt.psig_j_memo.lookup(k) is .Some(v) && v != 0 { return v - 1 }
+     let missed = q.missed
+diff --git a/engine/sem/java_ty.blood b/engine/sem/java_ty.blood
+index 9d3aac4c..f265bac2 100644
+--- a/engine/sem/java_ty.blood
++++ b/engine/sem/java_ty.blood
+@@ -324,6 +324,10 @@ pub struct JPool {
+     pub others: Map<u32, JAttr> = Map.new()
+     pub bins: Map<Ref, str> = Map.new()
+     pub annos: Map<Ref, JAnnoKind> = Map.new()
++    /// Cached erased descriptors by `JTy` id (`Q.jattr_desc_j`).
++    pub desc_j_memo: Map<u32, str> = Map.new()
++    /// Cached source method/field descriptors by `Ref` (`Q.jattr_method_desc`).
++    pub mdesc_memo: Map<Ref, str> = Map.new()
+ }
+ 
+ /// Cached parsed metadata for a source `@interface` declaration.
+@@ -494,6 +498,8 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
+     if p.psig_meta.len() > limit * 4 { p.psig_meta.clear() }
+     if p.psig_j_memo.len() > limit * 4 { p.psig_j_memo.clear() }
+     if p.sig_j_memo.len() > limit * 4 { p.sig_j_memo.clear() }
++    if p.desc_j_memo.len() > limit * 4 { p.desc_j_memo.clear() }
++    if p.mdesc_memo.len() > limit * 4 { p.mdesc_memo.clear() }
+     if p.file_type_memo.len() > limit * 4 { p.file_type_memo.clear() }
+     if p.cls_bloom.len() > limit * 8 { p.cls_bloom.clear() }
+     if p.wline_bloom.len() > 65536 { p.wline_bloom.clear() }
+--- $REDEYE_WORK/inc/gen/gen.blood	2026-12-30 22:42:27
++++ $REDEYE_WORK/pf-intern/gen/gen.blood	2026-12-30 23:08:04
+@@ -215,14 +215,12 @@
+ 
+ /// Descriptor of an erased type; empty when unknown.
+ fn desc(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+-    let ty = q.jty_to(t)
+-    q.jattr_desc(ty) ?? ""
++    q.jattr_desc_j(t) ?? ""
+ }
+ 
+ /// The name a class constant takes: internal for a class, a descriptor for an array.
+ fn class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+-    let d = desc(mut q, t)
+-    if d.len() > 2 && d.byte(0) == 76u8 { d[1..d.len() - 1].clone() } else { d }
++    q.jattr_class_name_j(t)
+ }
+ 
+ /// `class_name`, noting nested classes for `InnerClasses`.
