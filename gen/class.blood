@@ -90,7 +90,7 @@ fn Gen.local_flags(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr,
 fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, major: u16, source: str) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     let anon = n.k == langserve.J_BODY
-    let r = declared(q, cx, if anon { n.a } else { n.t })
+    let r = g.declared(cx, if anon { n.a } else { n.t })
     if r.sym == langserve.NONE { g.no(cx, n, "class without a symbol"); return }
     let y = q.w.x.sym(r)
     let is_record = y.flags & langserve.S_RECORD != 0u16
@@ -180,14 +180,14 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         else if c.k == langserve.J_ECONST {
             let m = g.marks(mut q, cx, mut a, c, c.a, langserve.AT_ENUM_CONSTANT)
             g.plain_code(mut q, cx, mut a, c, c.t, c.b)
-            let nk = g.w.cp.sym(q.w.x.name(declared(q, cx, c.t)))
+            let nk = g.w.cp.sym(q.w.x.name(g.declared(cx, c.t)))
             let dk = g.w.cp.sym("L$me;")
             g.w.begin_field(0x4019u16, nk, dk)
             put_deprecated(mut g.w.fields, mut g.w.cp, m)
             put_marks(mut g.w.fields, mut g.w.cp, m)
             g.w.end_field()
         }
-        else if c.k == langserve.J_METHOD { if c.f & langserve.JF_CTOR != 0u8 { has_ctor = true; if c.f & langserve.JF_COMPACT != 0u8 || is_record && (q.jattr_method_desc(declared(q, cx, c.t)) ?? "") == canon { has_canon = true } } }
+        else if c.k == langserve.J_METHOD { if c.f & langserve.JF_CTOR != 0u8 { has_ctor = true; if c.f & langserve.JF_COMPACT != 0u8 || is_record && (q.jattr_method_desc(g.declared(cx, c.t)) ?? "") == canon { has_canon = true } } }
         else if c.k == langserve.J_INIT { g.plain_code(mut q, cx, mut a, c, c.a, c.b); if c.f & langserve.JF_STATIC != 0u8 { has_clinit = true } }
         else if c.k == langserve.J_CLASS || c.k == langserve.J_EMPTY {}
         else { g.no(cx, c, "member kind ${c.k}") }
@@ -260,7 +260,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     if g.spot_of(r) != 0u8 {
         let m: u32 = 0u32
         if g.method_around(a, id) is .Some(mn) {
-            let mr = declared(q, cx, mn.t)
+            let mr = g.declared(cx, mn.t)
             let d = q.jattr_method_desc(mr) ?? ""
             let ctor = mn.f & langserve.JF_CTOR != 0u8
             if ctor { d = g.ctor_desc(mut q, cx, mut a, nest, d) }
@@ -274,7 +274,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     }
     let permits: Vec<langserve.Ref> = []
     if y.flags & langserve.S_SEALED != 0u16 { permits = g.permitted(mut q, cx, a, n, r) }
-    for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { permits.push(declared(q, cx, a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1)).a)) } }
+    for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { permits.push(g.declared(cx, a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1)).a)) } }
     if !g.why.is_empty() { return }
     g.nesting(mut q, cx, mut a, n, r, major, permits)
     match g.w.finish() {
@@ -284,7 +284,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 }
 
 /// The classes directly in `r`: members, then local and anonymous ones, the last first.
-fn Gen.classes_of(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, r: langserve.Ref) -> Vec<langserve.Ref> {
+fn Gen.classes_of(g: Gen, cx: langserve.Cx, r: langserve.Ref) -> Vec<langserve.Ref> {
     let out: Vec<langserve.Ref> = []
     if is_map(r) { return out }
     if g.has_map(r) { out.push(map_ref(r)) }
@@ -292,17 +292,17 @@ fn Gen.classes_of(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, 
         let i = g.all.len()
         while i > 0 {
             i -= 1
-            let n = a.c.tree.node(g.all[i])
-            let c = declared(q, cx, if n.k == langserve.J_BODY { n.a } else { n.t })
-            if holder(q, c).sym == r.sym && (g.spot_of(c) != 0u8) == local { out.push(c) }
+            if g.all_of[i].1 != r.sym { continue }
+            let c = langserve.Ref { file: cx.file, sym: g.all_of[i].0 }
+            if (g.spot_of(c) != 0u8) == local { out.push(c) }
         }
     }
     out
 }
 
 /// Every class in `r`, each before its own.
-fn Gen.nested_in(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, r: langserve.Ref, mut out: Vec<langserve.Ref>) {
-    for c in g.classes_of(q, cx, a, r) { out.push(c); g.nested_in(q, cx, a, c, mut out) }
+fn Gen.nested_in(g: Gen, cx: langserve.Cx, r: langserve.Ref, mut out: Vec<langserve.Ref>) {
+    for c in g.classes_of(cx, r) { out.push(c); g.nested_in(cx, c, mut out) }
 }
 
 /// `NestHost`, `NestMembers`, `Record`, `PermittedSubclasses` and `InnerClasses`.
@@ -311,9 +311,9 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     loop { let h = holder(q, host); if h.sym == langserve.NONE { break }; host = h }
     let members: Vec<langserve.Ref> = []
     let is_host = host.sym == r.sym && host.file == r.file
-    if is_host { g.nested_in(q, cx, a, r, mut members) }
+    if is_host { g.nested_in(cx, r, mut members) }
     let all: Vec<langserve.Ref> = []
-    g.nested_in(q, cx, a, host, mut all)
+    g.nested_in(cx, host, mut all)
     for m in all { g.mentioned.insert(g.binary(mut q, m), m) }
     // What the code and header mention so far decides the order.
     g.w.cp.place(g.cls)
@@ -321,7 +321,7 @@ fn Gen.nesting(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     let rows: Vec<langserve.Ref> = []
     let made = g.w.cp.count()
     g.row_pool(mut q, 1u16, made, mut rows)
-    for c in g.classes_of(q, cx, a, r) { g.add_row(q, c, mut rows) }
+    for c in g.classes_of(cx, r) { g.add_row(q, c, mut rows) }
     if holder(q, r).sym != langserve.NONE { g.add_row(q, r, mut rows) }
     if major >= 55u16 {
         if !is_host { let k = g.w.cp.k_class(q.jattr_binary(host)); g.w.attrs.ref_attr(mut g.w.cp, "NestHost", k) }
@@ -433,7 +433,7 @@ fn Gen.enum_first(mut g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k != langserve.J_ECONST { continue }
-        let nk = g.w.cp.sym(q.w.x.name(declared(q, cx, c.t)))
+        let nk = g.w.cp.sym(q.w.x.name(g.declared(cx, c.t)))
         let f = g.w.cp.k_field(g.cls, nk, dk)
         let _ = g.w.cp.place(f)
     }
@@ -452,7 +452,7 @@ fn Gen.enum_array(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve
     for i in 0..consts.len() {
         g.m.emit(redeye.classfile.OP_DUP)
         g.m.push_int(mut g.w.cp, i.to_i32())
-        let nk = g.w.cp.sym(q.w.x.name(declared(q, cx, consts[i])))
+        let nk = g.w.cp.sym(q.w.x.name(g.declared(cx, consts[i])))
         let f = g.w.cp.k_field(g.cls, nk, dk)
         g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
         g.m.emit(redeye.classfile.OP_AASTORE)
@@ -475,11 +475,11 @@ fn Gen.enum_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let body = c.f & langserve.JF_BODY != 0u8
         let made = me.clone()
         let of = g.c.r
-        if body { let b = a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1)); of = declared(q, cx, b.a); made = q.jattr_binary(of) }
+        if body { let b = a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1)); of = g.declared(cx, b.a); made = q.jattr_binary(of) }
         let mk = g.w.cp.k_class(made)
         g.m.new_object(mut g.w.cp, mk)
         g.m.emit(redeye.classfile.OP_DUP)
-        let name = q.w.x.name(declared(q, cx, c.t)).clone()
+        let name = q.w.x.name(g.declared(cx, c.t)).clone()
         let s = g.w.cp.k_string(std.bytes.of_str(name))
         g.m.ldc(mut g.w.cp, s)
         g.m.push_int(mut g.w.cp, i)
@@ -561,7 +561,7 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k != langserve.J_METHOD || c.f & langserve.JF_CTOR != 0u8 { continue }
-        let r = declared(q, cx, c.t)
+        let r = g.declared(cx, c.t)
         own.push((r, k))
         had.push("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}")
     }
