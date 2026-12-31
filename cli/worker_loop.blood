@@ -677,248 +677,15 @@ priv fn write_worker_file(path: str, data: Vec<u8>) -> Result<(), str> needs { s
 }
 
 pub struct WorkerLoopState {
-    pub cached_jdk_key: str
-    pub cached_jdk_cp: redeye.classfile.ClasspathIndex
+    pub typed: TypedJdk
     pub detected_java_home: Option<str>
-    pub java_home_checked: bool
 }
 
 pub fn WorkerLoopState.new() -> WorkerLoopState {
     WorkerLoopState {
-        cached_jdk_key: "",
-        cached_jdk_cp: redeye.classfile.ClasspathIndex.new(),
+        typed: TypedJdk.new(),
         detected_java_home: .None,
-        java_home_checked: false,
     }
-}
-
-priv fn worker_imp_to_internal(imp: str) -> str {
-    let bs = std.bytes.of_str(imp)
-    let out: Vec<u8> = Vec.with_capacity(bs.len())
-    for b in bs {
-        if b == 46u8 {
-            out.push(47u8)
-        } else {
-            out.push(b)
-        }
-    }
-    std.text.from_utf8_lossy(out)
-}
-
-priv fn worker_cp_has_package_prefix(cp_idx: redeye.classfile.ClasspathIndex, prefix: str) -> bool {
-    for k in cp_idx.classes.keys_view() {
-        if k.starts_with(prefix) {
-            return true
-        }
-    }
-    for src in cp_idx.lazy_sources {
-        for k in src.entries.keys_view() {
-            if k.starts_with(prefix) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Fast O(1) existence check in `ClasspathIndex` with zero ZIP inflation.
-priv fn worker_cp_has_class_fast(cp_idx: redeye.classfile.ClasspathIndex, internal: str) -> bool {
-    if cp_idx.classes.contains(internal) {
-        return true
-    }
-    for src in cp_idx.lazy_sources {
-        if src.entries.contains(internal) {
-            return true
-        }
-    }
-    false
-}
-
-/// Checks if a dotted class name (possibly nested, e.g. `java.util.Map.Entry` or
-/// `com.google.re2j.MatcherInput.Encoding`) exists in `cp_idx` (trying `/` then `$`
-/// for trailing segments).
-priv fn worker_cp_has_dotted_class(cp_idx: redeye.classfile.ClasspathIndex, dotted: str) -> bool {
-    let internal = worker_imp_to_internal(dotted)
-    if worker_cp_has_class_fast(cp_idx, internal) {
-        return true
-    }
-    // Try replacing the last 1..3 '/' with '$' for nested classes/enums
-    let cur = internal.clone()
-    let attempts: u32 = 0
-    while attempts < 3 {
-        let last_slash: i64 = -1
-        let i: u64 = 0
-        while i < cur.len() {
-            if cur.byte(i) == 47u8 {
-                last_slash = i.to_i64()
-            }
-            i += 1
-        }
-        if last_slash <= 0 {
-            break
-        }
-        let pos = last_slash.to_u64()
-        let next_cand = "${cur[0..pos]}$$${cur[pos + 1..cur.len()]}"
-        if worker_cp_has_class_fast(cp_idx, next_cand) {
-            return true
-        }
-        cur = next_cand
-        attempts += 1
-    }
-    false
-}
-
-priv fn collect_nested_batch_types(
-    td: redeye.emit.TypeDecl,
-    dotted_prefix: str,
-    dollar_prefix: str,
-    mut batch_types: Set<str>,
-) {
-    let dot_name = if dotted_prefix == "" {
-        td.name.clone()
-    } else {
-        "${dotted_prefix}.${td.name}"
-    }
-    let dol_name = if dollar_prefix == "" {
-        td.name.clone()
-    } else {
-        "${dollar_prefix}$$${td.name}"
-    }
-    batch_types.insert(dot_name.clone())
-    batch_types.insert(dol_name.clone())
-    for nt in td.nested_types {
-        collect_nested_batch_types(nt, dot_name, dol_name, mut batch_types)
-    }
-}
-
-priv fn collect_unit_batch_types(
-    unit: redeye.emit.ParsedUnit,
-    mut batch_types: Set<str>,
-    mut batch_pkgs: Set<str>,
-) {
-    if unit.package_name != "" {
-        batch_pkgs.insert(unit.package_name.clone())
-    }
-    for td in unit.types {
-        let top_dot = if unit.package_name != "" {
-            "${unit.package_name}.${td.name}"
-        } else {
-            td.name.clone()
-        }
-        batch_types.insert(top_dot.clone())
-        for nt in td.nested_types {
-            collect_nested_batch_types(nt, top_dot, top_dot, mut batch_types)
-        }
-    }
-}
-
-priv fn worker_is_supported_import(
-    imp: str,
-    cp_idx: redeye.classfile.ClasspathIndex,
-    batch_types: Set<str>,
-    batch_pkgs: Set<str>,
-) -> bool {
-    if imp.ends_with(".*") {
-        let base = imp[0..imp.len() - 2].clone()
-        if batch_pkgs.contains(base) || batch_types.contains(base) {
-            return true
-        }
-        let pkg_prefix = worker_imp_to_internal(base)
-        if worker_cp_has_package_prefix(cp_idx, "${pkg_prefix}/") {
-            return true
-        }
-        if worker_cp_has_dotted_class(cp_idx, base) {
-            return true
-        }
-        return false
-    }
-    if batch_types.contains(imp) {
-        return true
-    }
-    if imp == "java.util.Objects" {
-        return true
-    }
-    if imp.starts_with("java.util.function.") {
-        return true
-    }
-    if imp.starts_with("java.lang.") && !imp.starts_with("java.lang.invoke.") {
-        return true
-    }
-    if worker_cp_has_dotted_class(cp_idx, imp) {
-        return true
-    }
-    // Check static import of member on a class in batch_types or cp_idx (e.g. `com.ext.Util.CONST`)
-    let last_dot: i64 = -1
-    let i: u64 = 0
-    while i < imp.len() {
-        if imp.byte(i) == 46u8 {
-            last_dot = i.to_i64()
-        }
-        i += 1
-    }
-    if last_dot > 0 {
-        let owner = imp[0..last_dot.to_u64()].clone()
-        if batch_types.contains(owner) || worker_cp_has_dotted_class(cp_idx, owner) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn worker_source_needs_helper_jvm(
-    unit: redeye.emit.ParsedUnit,
-    cp_idx: redeye.classfile.ClasspathIndex,
-    batch_types: Set<str>,
-    batch_pkgs: Set<str>,
-) -> Option<str> {
-    if unit.types.len() == 0 {
-        return .Some("no top-level type declarations parsed natively")
-    }
-    for imp in unit.imports {
-        if !worker_is_supported_import(imp, cp_idx, batch_types, batch_pkgs) {
-            return .Some("external import '${imp}' not in ClasspathIndex or batch")
-        }
-    }
-    .None
-}
-
-priv fn worker_ensure_jdk_cp(
-    mut state: WorkerLoopState,
-    release: u32,
-) needs { std.sys.Host } {
-    if !state.java_home_checked {
-        state.detected_java_home = redeye.ap.detect_java_home()
-        state.java_home_checked = true
-    }
-    if state.detected_java_home is .Some(jh) {
-        let key = "${jh}:${release}"
-        if state.cached_jdk_key != key {
-            state.cached_jdk_cp = redeye.classfile.load_jdk_classpath(jh, release)
-            state.cached_jdk_key = key
-        }
-    }
-}
-
-priv fn worker_native_opts_eligible(
-    opts: CompileOpts,
-) -> bool {
-    if opts.module_path.len() > 0 {
-        return false
-    }
-    if opts.proc_mode is .Only {
-        return false
-    }
-    if opts.source_out_dir is .Some(_) {
-        return false
-    }
-    if filter_javac_extra_flags(opts.extra_flags).len() > 0
-        || opts.werror
-        || opts.xlint.len() > 0
-        || opts.parameters
-    {
-        return false
-    }
-    true
 }
 
 priv fn compile_worker_via_helper(
@@ -1068,7 +835,7 @@ priv fn handle_work_request_fs(
     mut cache: redeye.worker.TargetCache,
     mut state: WorkerLoopState,
     req: redeye.worker.WorkRequest,
-) -> redeye.worker.WorkResponse needs { std.sys.Host } {
+) -> redeye.worker.WorkResponse needs { std.sys.Host, std.tasks.Tasks } {
     if req.cancel {
         return redeye.worker.WorkResponse {
             exit_code: 0,
@@ -1111,432 +878,41 @@ priv fn handle_work_request_fs(
     // Route Hotish / Normal (or targets with advanced flags)
     // directly to the warm helper JVM with full .jar / Turbine .ijar / .jdeps generation.
     let direct_reason: Option<str> = match tier {
-        .Hotish => .Some("tier=Hotish"),
-        .Normal => .Some("tier=Normal"),
-        _ => if !worker_native_opts_eligible(opts) {
-            .Some("advanced javac flags")
-        } else {
-            .None
-        },
+        .Hottest => .None
+        .Hot => .Some("Lombok and ErrorProne run in javac")
+        .Hotish => .Some("annotation processors")
+        .Normal => .Some("compiler plugin")
     }
     if direct_reason is .Some(reason) {
         return compile_worker_via_helper(opts, req, target_key, reason)
     }
 
-    let effective_rel: u32 = match opts.release {
-        .Some(r) => r.to_u32(),
-        .None => 24u32,
-    }
-    // Check if user classpath has only .jar/.zip entries (can overlay on cached JDK ClasspathIndex with 0 copy!)
-    let only_jar_cp = true
-    for entry in opts.classpath {
-        if entry != "" && !entry.ends_with(".jar") && !entry.ends_with(".zip") {
-            only_jar_cp = false
-            break
-        }
-    }
-    let fallback_cp_holder = redeye.classfile.ClasspathIndex.new()
-    if only_jar_cp {
-        worker_ensure_jdk_cp(mut state, effective_rel)
-    } else {
-        fallback_cp_holder = load_classpath_index(opts.classpath, req.sandbox_dir, effective_rel)
-    }
-    let saved_lazy_len = state.cached_jdk_cp.lazy_sources.len()
-    if only_jar_cp && opts.classpath.len() > 0 {
-        for entry in opts.classpath {
-            if entry == "" {
-                continue
-            }
-            let full = resolve_sandbox_path(req.sandbox_dir, entry)
-            try {
-                let data = std.sys.Fs.read(full)?
-                let _ = state.cached_jdk_cp.index_jar_lazy(move data)
-            } catch {
-                std.sys.IoError { .. } => {}
-            }
-        }
-    }
-
-    let input_digests = build_input_digest_map(req.inputs)
-    let plan_inputs: Vec<(str, u64)> = Vec.new()
-    let digest_by_path: Map<str, u64> = Map.new()
-    let read_cache: Map<str, str> = Map.new()
-
-    for src_path in opts.sources {
-        let d: u64 = try {
-            input_digests.get(src_path)?
-        } catch {
-            std.NotFound { .. } => {
-                let full_path = resolve_sandbox_path(req.sandbox_dir, src_path)
-                let content = std.sys.Fs.read_text(full_path) ?? {
-                    while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-                        let _ = try state.cached_jdk_cp.lazy_sources.pop()
-                    }
-                    return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: could not read source file: $full_path\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    }
+    if state.detected_java_home is .None { state.detected_java_home = redeye.ap.detect_java_home() }
+    let refused = match state.detected_java_home {
+        .None => "no JDK"
+        .Some(java_home) => match compile_typed_request(mut state.typed, opts, java_home, req.sandbox_dir) {
+            .Refused(why) => why
+            .Classes(classes) => {
+                let failed = write_worker_outputs(opts, req, target_key, classes)
+                let output = match failed {
+                    .Err(msg) => "redeye: $msg\n"
+                    .Ok(_) => if opts.verbose { "[redeye] tier=Hottest classes=${classes.len()}\n" } else { "" }
                 }
-                let h = redeye.worker.hash_bytes(std.bytes.of_str(content))
-                read_cache.insert(src_path.clone(), content)
-                h
-            },
-        }
-        plan_inputs.push((src_path.clone(), d))
-        digest_by_path.insert(src_path.clone(), d)
-    }
-
-    let plan = cache.plan_rebuild(target_key, plan_inputs)
-
-    let recompiled_infos: Vec<CompiledUnitInfo> = Vec.new()
-    let parsed_abis: Vec<redeye.worker.ParsedAbi> = Vec.new()
-    let recompiled_paths: Vec<str> = Vec.new()
-    let body_only_hits: u32 = 0
-    let fallback_reason = ""
-    let has_lombok_src = false
-    let batch_types: Set<str> = Set.new()
-    let batch_pkgs: Set<str> = Set.new()
-
-    // Also include already-cached exported symbols from TargetCache for unchanged files
-    try {
-        let tstate = cache.targets.get(target_key)?
-        for unch_path in plan.unchanged_files {
-            try {
-                let fe = tstate.files.get(unch_path)?
-                for sym in fe.exported_symbols {
-                    batch_types.insert(sym.clone())
-                }
-            } catch {
-                std.NotFound { .. } => {}
-            }
-        }
-    } catch {
-        std.NotFound { .. } => {}
-    }
-
-    // Pass 1: Parse all changed files & collect batch types (top-level + nested)
-    for path in plan.changed_files {
-        let content = try {
-            read_cache.get(path)?.clone()
-        } catch {
-            std.NotFound { .. } => {
-                let full_path = resolve_sandbox_path(req.sandbox_dir, path)
-                std.sys.Fs.read_text(full_path) ?? {
-                    while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-                        let _ = try state.cached_jdk_cp.lazy_sources.pop()
-                    }
-                    return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: could not read source file: $full_path\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    }
-                }
-            },
-        }
-        if redeye.ir.has_lombok_annotation_in_source(content) {
-            has_lombok_src = true
-            fallback_reason = "lombok annotation"
-            break
-        }
-        let rich_unit = redeye.emit.parse_java_rich(content)
-        let unit = rich_unit.unit.clone()
-        if unit.types.len() == 0 {
-            if path.ends_with("package-info.java") {
-                continue
-            }
-            fallback_reason = "no top-level type declarations in ${path}"
-            break
-        }
-        collect_unit_batch_types(unit, mut batch_types, mut batch_pkgs)
-        let abi = redeye.emit.file_abi_hash(unit)
-        let exported = unit_exported_symbols(unit)
-        let refs = redeye.emit.file_ref_names(unit)
-        let prefixes = unit_internal_prefixes(unit)
-        let d: u64 = try { digest_by_path.get(path)? } catch { std.NotFound { .. } => 0u64 }
-
-        if is_body_only_edit(cache, target_key, path, abi) {
-            body_only_hits += 1
-        }
-
-        parsed_abis.push(redeye.worker.ParsedAbi {
-            path: path.clone(),
-            abi_hash: abi,
-            exported_symbols: clone_str_vec(exported),
-        })
-        recompiled_paths.push(path.clone())
-        recompiled_infos.push(CompiledUnitInfo {
-            path: path.clone(),
-            digest_hash: d,
-            abi_hash: abi,
-            exported_symbols: exported,
-            refs: refs,
-            prefixes: prefixes,
-            unit: unit,
-            rich_unit: rich_unit,
-        })
-    }
-
-    if fallback_reason != "" || has_lombok_src {
-        while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-            let _ = try state.cached_jdk_cp.lazy_sources.pop()
-        }
-        let r = if fallback_reason != "" { fallback_reason } else { "lombok annotation" }
-        return compile_worker_via_helper(opts, req, target_key, r)
-    }
-
-    let affected = cache.compute_affected(target_key, plan, parsed_abis)
-    let affected_set: Set<str> = Set.new()
-    for aff_path in affected {
-        affected_set.insert(aff_path.clone())
-        let full_path = resolve_sandbox_path(req.sandbox_dir, aff_path)
-        let content = std.sys.Fs.read_text(full_path) ?? {
-            while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-                let _ = try state.cached_jdk_cp.lazy_sources.pop()
-            }
-            return redeye.worker.WorkResponse {
-                exit_code: 1,
-                output: "redeye: could not read source file: $full_path\n",
-                request_id: req.request_id,
-                was_cancelled: false,
-            }
-        }
-        if redeye.ir.has_lombok_annotation_in_source(content) {
-            has_lombok_src = true
-            fallback_reason = "lombok annotation"
-            break
-        }
-        let rich_unit = redeye.emit.parse_java_rich(content)
-        let unit = rich_unit.unit.clone()
-        if unit.types.len() == 0 {
-            if aff_path.ends_with("package-info.java") {
-                continue
-            }
-            fallback_reason = "no top-level type declarations in ${aff_path}"
-            break
-        }
-        collect_unit_batch_types(unit, mut batch_types, mut batch_pkgs)
-        let abi = redeye.emit.file_abi_hash(unit)
-        let exported = unit_exported_symbols(unit)
-        let refs = redeye.emit.file_ref_names(unit)
-        let prefixes = unit_internal_prefixes(unit)
-        let d: u64 = try { digest_by_path.get(aff_path)? } catch { std.NotFound { .. } => 0u64 }
-
-        recompiled_paths.push(aff_path.clone())
-        recompiled_infos.push(CompiledUnitInfo {
-            path: aff_path.clone(),
-            digest_hash: d,
-            abi_hash: abi,
-            exported_symbols: exported,
-            refs: refs,
-            prefixes: prefixes,
-            unit: unit,
-            rich_unit: rich_unit,
-        })
-    }
-
-    // Pass 2: Verify all imports across the full batch against cp_idx + batch_types
-    if fallback_reason == "" && !has_lombok_src {
-        for info in recompiled_infos {
-            let check_res = if only_jar_cp {
-                worker_source_needs_helper_jvm(info.unit, state.cached_jdk_cp, batch_types, batch_pkgs)
-            } else {
-                worker_source_needs_helper_jvm(info.unit, fallback_cp_holder, batch_types, batch_pkgs)
-            }
-            if check_res is .Some(reason) {
-                fallback_reason = reason
-                break
+                return redeye.worker.WorkResponse { exit_code: if failed is .Err(_) { 1 } else { 0 }, output, request_id: req.request_id, was_cancelled: false }
             }
         }
     }
+    compile_worker_via_helper(opts, req, target_key, refused)
+}
 
-    if fallback_reason != "" || has_lombok_src {
-        while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-            let _ = try state.cached_jdk_cp.lazy_sources.pop()
-        }
-        let r = if fallback_reason != "" { fallback_reason } else { "lombok annotation" }
-        return compile_worker_via_helper(opts, req, target_key, r)
+priv fn write_worker_outputs(opts: CompileOpts, req: redeye.worker.WorkRequest, target_key: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if opts.output_dir is .Some(d) {
+        write_classes(resolve_sandbox_path(req.sandbox_dir, d), classes)?
     }
-
-    // Run native Hot-tier ErrorProne/Lombok checks when routed to Hot tier
-    if tier is .Hot {
-        let check_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
-        for info in recompiled_infos {
-            check_units.push(info.unit.clone())
-        }
-        let diags = run_hot_tier_checks(check_units)
-        let err_out = ""
-        let has_err = false
-        for d in diags {
-            let formatted = redeye.ir.format_ir_diag(d)
-            err_out.push("redeye: ${formatted}\n")
-            if d.severity is redeye.ir.IrDiagSeverity.Error {
-                has_err = true
-            }
-        }
-        if has_err {
-            return redeye.worker.WorkResponse {
-                exit_code: 1,
-                output: err_out,
-                request_id: req.request_id,
-                was_cancelled: false,
-            }
-        }
-    }
-
-    let unchanged_header_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
-    if opts.ijar_path is .Some(_) {
-        for unch_path in plan.unchanged_files {
-            if !affected_set.contains(unch_path) {
-                let full_path = resolve_sandbox_path(req.sandbox_dir, unch_path)
-                let maybe_content: Option<str> = try std.sys.Fs.read_text(full_path)
-                if maybe_content is .Some(content) {
-                    let unit = redeye.emit.parse_java(content)
-                    if unit.types.len() > 0 {
-                        unchanged_header_units.push(unit)
-                    }
-                }
-            }
-        }
-    }
-
-    // Pre-warm decoded JDK ClassInfo entries into the cached ClasspathIndex and build
-    // a tiny zero-lazy-source ClasspathIndex for emission in ONE AST pass (no duplicate walk!)
-    let light_cp = if only_jar_cp && recompiled_infos.len() > 0 {
-        let warm_units: Vec<redeye.emit.ParsedUnit> = Vec.with_capacity(recompiled_infos.len())
-        for info in recompiled_infos {
-            warm_units.push(info.unit.clone())
-        }
-        let (all_needed, missing) = redeye.emit.collect_needed_cp_classes(warm_units, state.cached_jdk_cp)
-        if missing.len() > 0 {
-            if opts.classpath.len() == 0 {
-                let _ = state.cached_jdk_cp.preload_classes(missing)
-            } else {
-                let jdk_missing: Vec<str> = Vec.new()
-                for m in missing {
-                    if m.starts_with("java/") || m.starts_with("javax/") || m.starts_with("org/w3c/") || m.starts_with("org/xml/") {
-                        jdk_missing.push(m.clone())
-                    }
-                }
-                if jdk_missing.len() > 0 {
-                    let _ = state.cached_jdk_cp.preload_classes(jdk_missing)
-                }
-            }
-        }
-        redeye.emit.build_light_cp_from_names(all_needed, state.cached_jdk_cp)
-    } else if only_jar_cp {
-        redeye.classfile.ClasspathIndex.new()
-    } else {
-        if recompiled_infos.len() > 0 {
-            let warm_units: Vec<redeye.emit.ParsedUnit> = Vec.with_capacity(recompiled_infos.len())
-            for info in recompiled_infos {
-                warm_units.push(info.unit.clone())
-            }
-            let (all_needed, missing) = redeye.emit.collect_needed_cp_classes(warm_units, fallback_cp_holder)
-            if missing.len() > 0 {
-                let _ = fallback_cp_holder.preload_classes(missing)
-            }
-            redeye.emit.build_light_cp_from_names(all_needed, fallback_cp_holder)
-        } else {
-            fallback_cp_holder
-        }
-    }
-
-    let res = finalize_incremental_compile(
-        mut cache,
-        target_key,
-        opts,
-        req.inputs,
-        recompiled_infos,
-        recompiled_paths,
-        plan.removed_files,
-        unchanged_header_units,
-        body_only_hits,
-        req.request_id,
-        light_cp,
-    )
-
-    // Pop any temporary per-request user JAR lazy_sources so the cached JDK ClasspathIndex stays clean
-    while state.cached_jdk_cp.lazy_sources.len() > saved_lazy_len {
-        let _ = try state.cached_jdk_cp.lazy_sources.pop()
-    }
-
-    // Safety net: if native emitter produced 0 classes, fall back cleanly to warm helper JVM
-    let emitted_zero = match res.artifacts {
-        .Some(a) => a.class_files.len() == 0,
-        .None => true,
-    }
-    if emitted_zero {
-        return compile_worker_via_helper(opts, req, target_key, "native emitter produced 0 classes")
-    }
-
-    if res.artifacts is .Some(arts) {
-        // Write .class files if -d is given (or if no --output jar is given)
-        if res.output_dir is .Some(out_dir) {
-            let resolved_dir = resolve_sandbox_path(req.sandbox_dir, out_dir)
-            for pair in arts.class_files {
-                let dst = worker_join_path(resolved_dir, pair.0)
-                match write_worker_file(dst, pair.1) {
-                    .Ok(_) => {},
-                    .Err(msg) => return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: ${msg}\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    },
-                }
-            }
-        }
-
-        if res.output_jar is .Some(jar_path) {
-            if arts.jar_bytes is .Some(jb) {
-                let dst = resolve_sandbox_path(req.sandbox_dir, jar_path)
-                match write_worker_file(dst, jb) {
-                    .Ok(_) => {},
-                    .Err(msg) => return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: ${msg}\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    },
-                }
-            }
-        }
-
-        if res.ijar_path is .Some(ijar_path) {
-            if arts.ijar_bytes is .Some(ib) {
-                let dst = resolve_sandbox_path(req.sandbox_dir, ijar_path)
-                match write_worker_file(dst, ib) {
-                    .Ok(_) => {},
-                    .Err(msg) => return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: ${msg}\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    },
-                }
-            }
-        }
-
-        if res.jdeps_path is .Some(jdeps_path) {
-            if arts.jdeps_bytes is .Some(jd) {
-                let dst = resolve_sandbox_path(req.sandbox_dir, jdeps_path)
-                match write_worker_file(dst, jd) {
-                    .Ok(_) => {},
-                    .Err(msg) => return redeye.worker.WorkResponse {
-                        exit_code: 1,
-                        output: "redeye: ${msg}\n",
-                        request_id: req.request_id,
-                        was_cancelled: false,
-                    },
-                }
-            }
-        }
-    }
-
-    res.response
+    if opts.output_jar is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar), jar_of(classes, false))? }
+    if opts.ijar_path is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar), jar_of(classes, true))? }
+    if opts.jdeps_path is .Some(p) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, p), build_jdeps_bytes(opts, req.inputs, target_key))? }
+    .Ok(())
 }
 
 priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
@@ -1557,7 +933,7 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
 /// caller-owned `TargetCache`. Reads length-delimited `WorkRequest` protobufs
 /// until EOF, compiles incrementally, writes `.jar`/`.ijar`/`.jdeps`, and
 /// writes + flushes each length-delimited `WorkResponse` immediately.
-pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Host } {
+pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Host, std.tasks.Tasks } {
     let state = WorkerLoopState.new()
     let in_buf: Vec<u8> = Vec.new()
     let chunk = std.bytes.Bytes.new()
@@ -1612,7 +988,7 @@ pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs 
 }
 
 /// Entry point callable from `cli/main.blood` when `--persistent_worker` is set.
-pub fn run_worker_stdio() -> i32 needs { std.sys.Host } {
+pub fn run_worker_stdio() -> i32 needs { std.sys.Host, std.tasks.Tasks } {
     let cache = redeye.worker.TargetCache.new()
     run_persistent_worker(mut cache)
 }

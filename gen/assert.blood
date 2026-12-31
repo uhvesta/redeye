@@ -3,9 +3,9 @@ namespace redeye.gen
 
 const OFF: str = "$$assertionsDisabled"
 
-/// Whether the members `ks` of a class have an `assert` of their own.
-fn asserts(a: langserve.JAttr, ks: Vec<u32>) -> bool {
-    for k in ks { if a.c.tree.node(k).k != langserve.J_CLASS && has_assert(a, k) { return true } }
+/// Whether the members `ks` of a class have an `assert` of their own that can fail, as far as constants tell, where it can be reached.
+fn asserts(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) -> bool needs { langserve.Stop } {
+    for k in ks { if a.c.tree.node(k).k != langserve.J_CLASS && has_assert(a, k) && asserts_in(mut q, cx, mut a, k) { return true } }
     false
 }
 
@@ -14,6 +14,16 @@ fn has_assert(a: langserve.JAttr, id: u32) -> bool {
     if n.k == langserve.J_ASSERT { return true }
     if n.k == langserve.J_CLASS || n.k == langserve.J_BODY { return false }
     for i in 0..n.n.to_u64() { if has_assert(a, a.c.tree.kid(n, i)) { return true } }
+    false
+}
+
+fn asserts_in(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_CLASS || n.k == langserve.J_BODY || !has_assert(a, id) { return false }
+    if n.k == langserve.J_ASSERT { if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { return !v }; return true }
+    let only: u64 = 0
+    if n.k == langserve.J_IF || n.k == langserve.J_COND { if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) { only = if v { 1 } else { 2 } } }
+    for i in 0..n.n.to_u64() { if (only == 0 || i == only) && asserts_in(mut q, cx, mut a, a.c.tree.kid(n, i)) { return true } }
     false
 }
 
@@ -39,7 +49,7 @@ fn Gen.assert_init(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
 fn Gen.assert_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
     if g.c.kind == langserve.K_INTERFACE { g.no(cx, n, "assert in an interface"); return }
     let ks = kids(a, n)
-    if settled(mut q, cx, mut a, ks[0]) is .Some(v) { if v { return } }
+    if settled(mut q, cx, mut a, ks[0]) is .Some(v) { if v { for c in g.all { let x = a.c.tree.node(c); if x.a > n.a && x.b <= n.b { g.no(cx, x, "class in an assert that is always true"); return } }; return } }
     g.line(cx, n.a)
     let f = g.off_field()
     g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)

@@ -13,6 +13,8 @@ struct Cls {
     /// Erased type of the instance around it, 0 without one, and the field that keeps it.
     outer: u32,
     keeps: bool,
+    /// Its methods are `strictfp`, which is written before Java 17 only.
+    strict: bool,
 }
 
 /// The access flags of a member class as `InnerClasses` states them.
@@ -136,20 +138,19 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     sig.push(tail)
     let mods = if anon { 0u16 } else { written_mods(cx, if g.spot_of(r) != 0u8 { local_mods(cx, n.a) } else { n.a }, n.t) }
     let nest = holder(q, r)
-    let access = mods & 0x0C11u16
+    let access = mods & 0x0411u16
     if nest.sym != langserve.NONE && g.spot_of(r) == 0u8 && (mods & 0x0004u16 != 0u16 || q.w.x.sym(nest).kind == langserve.K_INTERFACE) { access |= 0x0001u16 }
     let ks = kids(a, n)
     g.comps = if is_record { g.comps_of(mut q, cx, mut a, n, r, ks) } else { [] }
     if is_record { access |= 0x0010u16 }
+    if is_record && major < 61u16 && g.strict_at(cx, a, id) { g.no(cx, n, "strictfp record before Java 17"); return }
     let bodies = false
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { bodies = true } }
-    if (bodies || of_enum) && major < 55u16 { g.no(cx, n, "enum constant with a body before Java 11"); return }
     access |= if is_anno { 0x2600u16 } else if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
     if enum_abstract(mut q, r) { access |= 0x0400u16 }
-    if major >= 61u16 { access &= 0xF7FFu16 }
     let outer = if g.inner(q, r) { q.jt.inst(nest, 0, 0) } else { 0u32 }
     let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
-    g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, is_anno, mods, outer, keeps }
+    g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, is_anno, mods, outer, keeps, strict: major < 61u16 && g.strict_at(cx, a, id) }
     g.this_ref = r
     g.indy = false
     g.cls = g.w.begin(major, access, me, sup)
@@ -162,11 +163,13 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     g.in_lambda = false
     g.find_lambdas(mut q, cx, mut a, ks)
     if !g.why.is_empty() { return }
-    if kind == langserve.K_ENUM { g.enum_first(q, cx, a, ks) }
+    let hops: Vec<redeye.classfile.Blob> = []
+    if kind == langserve.K_ENUM { hops = g.hop_methods(mut q, cx, mut a, n, n.t - 1u32, major); g.enum_first(q, cx, a, ks) }
     g.homes(mut q, cx, mut a, ks)
+    if kind != langserve.K_ENUM { hops = g.hop_methods(mut q, cx, mut a, n, if anon { n.a } else { n.t - 1u32 }, major) }
     if !g.why.is_empty() { return }
     let has_ctor = false
-    let checks = asserts(a, ks)
+    let checks = asserts(mut q, cx, mut a, ks)
     let has_clinit = kind == langserve.K_ENUM || checks
     let has_canon = false
     let canon = if is_record { canonical(mut q, r) } else { "" }
@@ -241,7 +244,10 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         for b in [ctors, own, others, late] { g.w.methods.append(b) }
     }
     if !is_record { g.bridges(mut q, cx, mut a, n, ks, major) }
+    let early = if kind == langserve.K_ENUM { g.hop_mark.lookup(id) ?? 0 } else { hops.len() }
+    for i in 0..hops.len() { if i < early { g.w.methods.append(hops[i]) } }
     if kind == langserve.K_ENUM && g.why.is_empty() { g.enum_array(mut q, cx, a, n, ks, major) }
+    for i in early..hops.len() { g.w.methods.append(hops[i]) }
     if g.why.is_empty() { g.lambda_methods(mut q, cx, mut a, major) }
     if !g.why.is_empty() { return }
     if has_clinit { g.clinit(mut q, cx, mut a, n, ks, major) }
@@ -397,7 +403,8 @@ fn Gen.enum_values(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, major: u16)
     let me = g.c.name.clone()
     let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
     let tries: u8 = 0u8
-    g.made(0x0009u16, "values", "()[L$me;", major, line)
+    let fp = if g.c.strict { 0x0800u16 } else { 0u16 }
+    g.made(0x0009u16 | fp, "values", "()[L$me;", major, line)
     let vn = g.w.cp.sym("$$VALUES")
     let vd = g.w.cp.sym("[L$me;")
     let vf = g.w.cp.k_field(g.cls, vn, vd)
@@ -408,7 +415,7 @@ fn Gen.enum_values(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, major: u16)
     g.m.emit(redeye.classfile.OP_ARETURN)
     let _ = g.seal(cx, n, mut tries)
     g.w.end_method()
-    g.made(0x0009u16, "valueOf", "(Ljava/lang/String;)L$me;", major, line)
+    g.made(0x0009u16 | fp, "valueOf", "(Ljava/lang/String;)L$me;", major, line)
     g.m.ldc(mut g.w.cp, g.cls)
     g.m.load(0u32)
     g.static_("java/lang/Enum", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
@@ -507,24 +514,41 @@ fn serial(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop }
 
 fn is_iface(q: langserve.Q, r: langserve.Ref) -> bool { let k = q.w.x.sym(r).kind; k == langserve.K_INTERFACE }
 
+/// The superclass and interfaces of `r`; `Object` too, but only for a class.
+fn bases_of(mut q: langserve.Q, r: langserve.Ref) -> (Option<langserve.Ref>, Vec<langserve.Ref>) needs { langserve.Stop } {
+    let (bs, _) = q.java_bases(q.java_self(r))
+    let up: Option<langserve.Ref> = .None
+    let ifs: Vec<langserve.Ref> = []
+    for b in bs { if is_iface(q, b.r) { ifs.push(b.r) } else { up = .Some(b.r) } }
+    let object = q.java_lang("Object").r
+    if is_iface(q, r) || r.file == object.file && r.sym == object.sym { return (.None, ifs) }
+    (if up is .None { .Some(object) } else { up }, ifs)
+}
+
 /// The types above `r` in the order javac makes bridges for them: each superclass with its interfaces, then the
 /// interfaces of `r`.
 fn bridge_order(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>) needs { langserve.Stop } {
-    let (bs, _) = q.java_bases(q.java_self(r))
-    for b in bs { if !is_iface(q, b.r) { add_once(b.r, mut out); bridge_order_ifaces_last(mut q, b.r, mut out) } }
-    for b in bs { if is_iface(q, b.r) { add_once(b.r, mut out); bridge_order(mut q, b.r, mut out) } }
+    let (up, ifs) = bases_of(mut q, r)
+    if up is .Some(b) { add_once(b, mut out); bridge_order_ifaces_last(mut q, b, mut out) }
+    for b in ifs { add_once(b, mut out); bridge_order(mut q, b, mut out) }
 }
 
 /// Above a superclass, its interfaces come first.
 fn bridge_order_ifaces_last(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>) needs { langserve.Stop } {
-    let (bs, _) = q.java_bases(q.java_self(r))
-    for b in bs { if is_iface(q, b.r) { add_once(b.r, mut out); bridge_order(mut q, b.r, mut out) } }
-    for b in bs { if !is_iface(q, b.r) { add_once(b.r, mut out); bridge_order_ifaces_last(mut q, b.r, mut out) } }
+    let (up, ifs) = bases_of(mut q, r)
+    for b in ifs { add_once(b, mut out); bridge_order(mut q, b, mut out) }
+    if up is .Some(b) { add_once(b, mut out); bridge_order_ifaces_last(mut q, b, mut out) }
 }
 
 fn add_once(r: langserve.Ref, mut out: Vec<langserve.Ref>) {
     for o in out { if o.file == r.file && o.sym == r.sym { return } }
     out.push(r)
+}
+
+/// Whether class `r` is public, as every member of an interface is.
+fn open_to_all(q: langserve.Q, r: langserve.Ref) -> bool {
+    let h = holder(q, r)
+    q.w.x.sym(r).flags & langserve.S_PUBLIC != 0u16 || h.sym != langserve.NONE && is_iface(q, h)
 }
 
 /// Methods with an overridden method's erasure that call the one written here, and public methods of a class that others
@@ -546,11 +570,11 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     let me = q.w.x.sym(g.c.r)
     // Up to the first superclass that is public, which passes on what is above it.
     let hidden: Vec<langserve.Ref> = []
-    if me.flags & langserve.S_PUBLIC != 0u16 && g.c.kind != langserve.K_INTERFACE {
+    if open_to_all(q, g.c.r) && g.c.kind != langserve.K_INTERFACE {
         let c = g.c.r
         loop {
             let (bs, _) = q.java_bases(q.java_self(c))
-            if bs.len() == 0 || is_iface(q, bs[0].r) || q.w.x.sym(bs[0].r).flags & langserve.S_PUBLIC != 0u16 { break }
+            if bs.len() == 0 || is_iface(q, bs[0].r) || open_to_all(q, bs[0].r) { break }
             c = bs[0].r
             hidden.push(c)
         }

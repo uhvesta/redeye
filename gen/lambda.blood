@@ -88,7 +88,7 @@ fn Gen.needs_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if r.r.sym != langserve.NONE && !langserve.is_type_kind(q.w.x.sym(r.r).kind) {
         let y = q.w.x.sym(r.r)
         let home = langserve.Ref { file: r.r.file, sym: y.parent }
-        if g.hidden_from(mut q, r.r) { g.no(cx, n, "access method"); return false }
+        if r.k != langserve.JR_CTOR { let up = super_of(mut q, cx, mut a, n); if g.host(mut q, cx, a, n, r.r, r.site, up) is .Some(_) { return true } }
         // A handle would name the class that has the member, which this one may not see.
         if !g.same_package(q, home) {
             if y.flags & langserve.S_PROTECTED != 0u16 { return true }
@@ -101,6 +101,10 @@ fn Gen.needs_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         }
     }
     if r.k == langserve.JR_UNBOUND && r.site.k == langserve.TY_VAR { let seen = seen_as(mut q, r.site, r.r); if seen.k != langserve.TY_VAR { return true } }
+    // Before Java 15 a handle does not reach private members of other classes in the nest.
+    if g.w.major_version() < 59u16 && r.r.sym != langserve.NONE && r.r.file == g.file_id && !langserve.is_type_kind(q.w.x.sym(r.r).kind) && is_private(q, r.r) && q.w.x.sym(r.r).parent != g.c.r.sym { return true }
+    // The constructor that a private class is given is private too.
+    if g.w.major_version() < 59u16 && r.k == langserve.JR_CTOR && r.site.r.file == g.file_id && r.site.r.sym != g.c.r.sym && (r.r.sym == langserve.NONE || langserve.is_type_kind(q.w.x.sym(r.r).kind)) && mods_private(q, r.site.r) { return true }
     clone || r.spread || r.k == langserve.JR_ARRAY || r.k == langserve.JR_SUPER || r.k == langserve.JR_CTOR && (g.inner(q, r.site.r) || g.spot_of(r.site.r) != 0u8)
 }
 
@@ -214,7 +218,7 @@ fn Gen.lambda(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let dk = g.w.cp.sym(g.lams[i].d)
     let iface = g.c.kind == langserve.K_INTERFACE
     let k = if iface { g.w.cp.k_interface_method(g.cls, nk, dk) } else { g.w.cp.k_method(g.cls, nk, dk) }
-    let h = g.w.cp.k_method_handle(if bare { redeye.classfile.REF_INVOKESTATIC } else if iface && g.w.major_version() >= 55u16 { redeye.classfile.REF_INVOKEINTERFACE } else if g.w.major_version() >= 55u16 { redeye.classfile.REF_INVOKEVIRTUAL } else { redeye.classfile.REF_INVOKESPECIAL }, k)
+    let h = g.w.cp.k_method_handle(if bare { redeye.classfile.REF_INVOKESTATIC } else if iface && g.w.major_version() >= 59u16 { redeye.classfile.REF_INVOKEINTERFACE } else if g.w.major_version() >= 59u16 { redeye.classfile.REF_INVOKEVIRTUAL } else { redeye.classfile.REF_INVOKESPECIAL }, k)
     g.metafactory(mut q, cx, n, s, h, carried)
 }
 
@@ -258,7 +262,7 @@ fn Gen.mref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let nk = g.w.cp.sym(if r.k == langserve.JR_CTOR { "<init>" } else if made { if cx.toks[n.t.to_u64()].h == langserve.hash_str("values") { "values" } else { "valueOf" } } else { q.w.x.name(r.r) })
     let dk = g.w.cp.sym(d)
     let k = if iface { g.w.cp.k_interface_method(o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
-    let own = y.flags & langserve.S_PRIVATE != 0u16 && g.w.major_version() < 55u16
+    let own = y.flags & langserve.S_PRIVATE != 0u16 && g.w.major_version() < 59u16
     let kind = if r.k == langserve.JR_CTOR { redeye.classfile.REF_NEWINVOKESPECIAL } else if r.k == langserve.JR_STATIC { redeye.classfile.REF_INVOKESTATIC } else if own { redeye.classfile.REF_INVOKESPECIAL }
         else if iface { redeye.classfile.REF_INVOKEINTERFACE } else { redeye.classfile.REF_INVOKEVIRTUAL }
     let h = g.w.cp.k_method_handle(kind, k)
@@ -287,7 +291,7 @@ fn Gen.lambda_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     g.in_static = bare
     g.in_lambda = true
     g.ret = erased(mut q, s.ret)
-    g.w.begin_method(if bare { 0x100Au16 } else { 0x1002u16 }, nk, dk)
+    g.w.begin_method((if bare { 0x100Au16 } else { 0x1002u16 }) | (if major < 61u16 && (g.c.strict || g.strict_code(cx, a, id)) { 0x0800u16 } else { 0u16 }), nk, dk)
     let ks = kids(a, n)
     let tries: u8 = 0u8
     loop {
@@ -360,7 +364,10 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.m.new_object(mut g.w.cp, k)
         g.m.emit(redeye.classfile.OP_DUP)
         if g.inner(q, r.site.r) { let ht = q.jt.inst(holder(q, r.site.r), 0, 0); if !g.outer_this(mut q, cx, n, ht) { return } }
-    } else if r.k == langserve.JR_SUPER { g.m.load(0u32) }
+    } else if r.k == langserve.JR_SUPER {
+        let x = super_of(mut q, cx, mut a, n) ?? g.c.r
+        if q.w.x.sym(x).kind == langserve.K_INTERFACE { g.m.load(0u32) } else { let t = q.jt.inst(x, 0, 0); if !g.climb(mut q, cx, n, t, false, true) { return } }
+    }
     else if r.k == langserve.JR_UNBOUND || r.k == langserve.JR_BOUND { 
         g.m.load(slot)
         slot += 1u32
@@ -398,9 +405,9 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if r.k == langserve.JR_CTOR {
         g.push_caps(mut q, cx, mut a, n, r.site.r)
         let c = langserve.JCallee { k: if langserve.is_type_kind(q.w.x.sym(r.r).kind) { langserve.JM_DEFAULT_CTOR } else { langserve.JM_CTOR }, r: r.r, site: r.site.clone() }
-        g.construct(mut q, cx, mut a, c)
+        g.construct(mut q, cx, mut a, id, c)
         raw = st
-    } else {
+    } else if g.ref_hop(mut q, cx, mut a, id, r) { raw = erased(mut q, r.ret) } else {
         let sn = q.jt.nodes[st.to_u64()]
         let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
         let clone = r.r.sym == langserve.NONE || sn.k == langserve.JK_ARRAY && q.w.x.name(r.r) == "clone"
@@ -415,4 +422,14 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if t == langserve.JT_VOID { if raw != langserve.JT_VOID { g.m.emit(if is_wide(raw) { redeye.classfile.OP_POP2 } else { redeye.classfile.OP_POP }) }; g.m.emit(redeye.classfile.OP_RETURN); return }
     g.coerce(mut q, cx, n, raw, t)
     g.give(t)
+}
+
+/// Calls the method of reference `id` through one of the class that may; false when this one may itself.
+fn Gen.ref_hop(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, r: langserve.JMref) -> bool needs { langserve.Stop } {
+    if r.r.sym == langserve.NONE || langserve.is_type_kind(q.w.x.sym(r.r).kind) { return false }
+    let n = a.c.tree.node(id)
+    let up = super_of(mut q, cx, mut a, n)
+    let host = g.host(mut q, cx, a, n, r.r, r.site, up) ?? return false
+    g.hop_call(mut q, cx, a, id, Hop { host, r: r.r, code: H_READ, sup: r.site.clone(), is_sup: up is .Some(_) })
+    true
 }

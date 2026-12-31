@@ -87,10 +87,10 @@ priv fn expand_argfiles_fs(args: Vec<str>, depth: u32) -> Result<Vec<str>, str> 
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    run_cli(args)
+    provide { std.tasks.PoolTasks } { run_cli(args) }
 }
 
-priv fn parent_dir_of(path: str) -> str {
+fn parent_dir_of(path: str) -> str {
     let bs = std.bytes.of_str(path)
     let last_slash: i64 = -1
     let i: u64 = 0
@@ -106,7 +106,7 @@ priv fn parent_dir_of(path: str) -> str {
     path[0..last_slash.to_u64()].clone()
 }
 
-priv fn join_path(dir: str, rel: str) -> str {
+fn join_path(dir: str, rel: str) -> str {
     if dir == "" || dir == "." {
         return rel.clone()
     }
@@ -130,7 +130,7 @@ priv fn join_with_sep(items: Vec<str>, sep: str) -> str {
     out
 }
 
-priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+fn write_file_ensuring_parent(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -426,77 +426,6 @@ pub fn strip_class_to_header(class_bytes: Vec<u8>) -> Vec<u8> {
     redeye.classfile.emit_header_class(mut model)
 }
 
-/// Checks whether a single Java source file uses constructs that require the warm helper JVM.
-fn source_needs_helper_jvm(
-    src: str,
-    unit: redeye.emit.ParsedUnit,
-    cp_idx: redeye.classfile.ClasspathIndex,
-) -> Option<str> {
-    if unit.types.len() == 0 {
-        return .Some("no top-level type declarations parsed natively")
-    }
-    for imp in unit.imports {
-        if !is_native_supported_import(imp, cp_idx) {
-            return .Some("external import '${imp}' requires warm helper JVM")
-        }
-    }
-    // Unsupported syntax or standard library references outside the native core set
-    if src.contains("javax.") {
-        return .Some("javax.* reference requires warm helper JVM")
-    }
-    if src.contains("java.util.concurrent.") {
-        return .Some("advanced java.util.concurrent requires warm helper JVM")
-    }
-    if src.contains("java.io.") && !cp_has_package_prefix(cp_idx, "java/io/") {
-        return .Some("java.io reference not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("java.util.List") && !cp_has_class_fast(cp_idx, "java/util/List") {
-        return .Some("java.util.List not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("java.util.Map") && !cp_has_class_fast(cp_idx, "java/util/Map") {
-        return .Some("java.util.Map not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("java.util.Set") && !cp_has_class_fast(cp_idx, "java/util/Set") {
-        return .Some("java.util.Set not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("java.util.Arrays") && !cp_has_class_fast(cp_idx, "java/util/Arrays") {
-        return .Some("java.util.Arrays not in ClasspathIndex requires warm helper JVM")
-    }
-    if src.contains("java.util.Collections") && !cp_has_class_fast(cp_idx, "java/util/Collections") {
-        return .Some("java.util.Collections not in ClasspathIndex requires warm helper JVM")
-    }
-    .None
-}
-
-/// Checks whether the full compilation options + parsed units can be handled on the pure native path.
-priv fn check_native_eligibility(
-    opts: CompileOpts,
-    sources_text: Vec<str>,
-    units: Vec<redeye.emit.ParsedUnit>,
-    cp_idx: redeye.classfile.ClasspathIndex,
-) -> Option<str> {
-    if opts.module_path.len() > 0 {
-        return .Some("module-path requires warm helper JVM")
-    }
-    if opts.proc_mode is .Only {
-        return .Some("-proc:only requires warm helper JVM")
-    }
-    if opts.source_out_dir is .Some(_) {
-        return .Some("-s generated sources dir requires warm helper JVM")
-    }
-    if filter_javac_extra_flags(opts.extra_flags).len() > 0 || opts.werror || opts.xlint.len() > 0 || opts.parameters {
-        return .Some("advanced javac flags require warm helper JVM")
-    }
-    let i: u64 = 0
-    while i < units.len() && i < sources_text.len() {
-        if source_needs_helper_jvm(sources_text[i], units[i], cp_idx) is .Some(reason) {
-            return .Some(reason)
-        }
-        i += 1
-    }
-    .None
-}
-
 /// Builds minimal HIR JClass skeletons from parsed units so `ir/native_plugins.blood`
 /// checks (e.g. EqualsHashCode, MissingOverride) run natively in `Hot` tier.
 fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDiag> {
@@ -538,138 +467,11 @@ fn run_hot_tier_checks(units: Vec<redeye.emit.ParsedUnit>) -> Vec<redeye.ir.IrDi
     all_diags
 }
 
-priv enum NativeCompileOutcome {
-    Ok,
-    JlsError,
-    Fallback(str),
-}
-
-priv fn collect_frontend_jar_paths(classpath: Vec<str>) -> Vec<str> needs { std.sys.Host } {
-    let paths: Vec<str> = []
-    if redeye.ap.detect_java_home() is .Some(jh) {
-        let root = if jh.ends_with("/") { jh[0..jh.len() - 1].clone() } else { jh.clone() }
-        let jmod_names: Vec<str> = [
-            "java.base.jmod",
-            "java.logging.jmod",
-            "java.xml.jmod",
-            "java.sql.jmod",
-        ]
-        for name in jmod_names {
-            let p = "${root}/jmods/${name}"
-            if std.sys.Fs.exists(p) ?? false {
-                paths.push(p)
-            }
-        }
-    }
-    for entry in classpath {
-        if entry == "" {
-            continue
-        }
-        if (entry.ends_with(".jar") || entry.ends_with(".zip") || entry.ends_with(".jmod"))
-            && (std.sys.Fs.exists(entry) ?? false)
-        {
-            paths.push(entry.clone())
-        }
-    }
-    paths
-}
-
-priv fn compile_native_units(
-    opts: CompileOpts,
-    sources_text: Vec<str>,
-    rich_units: Vec<redeye.emit.RichParsedUnit>,
-    major: u16,
-    release: u32,
-    cp_idx: redeye.classfile.ClasspathIndex,
-) -> NativeCompileOutcome needs { std.sys.Host } {
-    // Run real JLS semantic checking via `java_frontend` before emitting bytecode.
-    let frontend_units: Vec<(str, str)> = Vec.with_capacity(sources_text.len())
-    let ui: u64 = 0
-    while ui < opts.sources.len() && ui < sources_text.len() {
-        frontend_units.push((opts.sources[ui].clone(), sources_text[ui].clone()))
-        ui += 1
-    }
-    let jar_paths = collect_frontend_jar_paths(opts.classpath)
-    let jls_diags = redeye.ir.check_java_sources_with_jars(frontend_units, jar_paths, release)
-    let has_jls_err = false
-    for d in jls_diags {
-        if d.severity == java_frontend.SEV_ERROR {
-            std.sys.Stdio.eprintln(redeye.ir.format_javac_diag(d))
-            has_jls_err = true
-        }
-    }
-    if has_jls_err {
-        return NativeCompileOutcome.JlsError
-    }
-
-    let header_classes: Vec<(str, Vec<u8>)> = []
-    let need_header = opts.ijar_path is .Some(_)
-
-    if need_header {
-        for ru in rich_units {
-            let unit = ru.unit
-            let hdr_bytes = redeye.emit.emit_header_only_class(unit, major)
-            if hdr_bytes.len() > 0 && unit.types.len() > 0 {
-                let internal = redeye.emit.resolve_internal_name(unit.types[0].name, unit.package_name, unit.imports)
-                header_classes.push(("${internal}.class", hdr_bytes))
-            }
-        }
-    }
-
-    let all_classes = redeye.emit.emit_all_rich_units_with_cp(rich_units, major, cp_idx)
-    if all_classes.len() == 0 {
-        return NativeCompileOutcome.Fallback("native emitter produced 0 class files")
-    }
-
-    // Write .class files to -d <outdir> (or "." if neither -d nor --output is given)
-    let should_write_dir = (opts.output_dir is .Some(_)) || (opts.output_jar is .None)
-    if should_write_dir {
-        let out_dir = match opts.output_dir {
-            .Some(d) => d
-            .None => "."
-        }
-        for pair in all_classes {
-            let full_path = join_path(out_dir, pair.0)
-            if write_file_ensuring_parent(full_path, pair.1) is .Err(msg) {
-                return NativeCompileOutcome.Fallback(msg)
-            }
-        }
-    }
-
-    // Pack --output <jar> if requested
-    if opts.output_jar is .Some(jar_path) {
-        let jb = redeye.classfile.JarBuilder.new()
-        jb.set_manifest("", [])
-        for pair in all_classes {
-            jb.add_entry(pair.0, pair.1)
-        }
-        let jar_bytes = jb.finish()
-        if write_file_ensuring_parent(jar_path, jar_bytes) is .Err(msg) {
-            return NativeCompileOutcome.Fallback(msg)
-        }
-    }
-
-    // Pack --ijar / --output_header <ijar> if requested
-    if opts.ijar_path is .Some(ijar_path) {
-        let jb = redeye.classfile.JarBuilder.new()
-        jb.set_manifest("", [])
-        for pair in header_classes {
-            jb.add_entry(pair.0, pair.1)
-        }
-        let ijar_bytes = jb.finish()
-        if write_file_ensuring_parent(ijar_path, ijar_bytes) is .Err(msg) {
-            return NativeCompileOutcome.Fallback(msg)
-        }
-    }
-
-    if write_jdeps_output(opts) is .Err(msg) {
-        return NativeCompileOutcome.Fallback(msg)
-    }
-
-    if opts.verbose {
-        std.sys.Stdio.eprintln("[redeye] emitted ${all_classes.len()} class file(s)")
-    }
-    NativeCompileOutcome.Ok
+priv fn write_typed_classes(opts: CompileOpts, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if opts.output_dir is .Some(dir) { write_classes(dir, classes)? }
+    if opts.output_jar is .Some(jar) { write_file_ensuring_parent(jar, jar_of(classes, false))? }
+    if opts.ijar_path is .Some(jar) { write_file_ensuring_parent(jar, jar_of(classes, true))? }
+    write_jdeps_output(opts)
 }
 
 fn collect_class_files(
@@ -768,8 +570,6 @@ fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<str>
 
 priv fn compile_via_helper(
     opts: CompileOpts,
-    major: u16,
-    units: Vec<redeye.emit.ParsedUnit>,
     effective_tier: CompileTier,
 ) -> u8 needs { std.sys.Host } {
     emit_tier_trace(effective_tier)
@@ -790,11 +590,11 @@ priv fn compile_via_helper(
                 let pid = std.sys.Process.pid()
                 "/tmp/redeye-helper-out-${pid}"
             } else {
-                "."
+                "" // javac then puts each class beside its source
             }
         }
     }
-    if work_out_dir != "." {
+    if work_out_dir != "" {
         let _ = try std.sys.Fs.make_dir_all(work_out_dir)
     }
 
@@ -857,7 +657,7 @@ priv fn compile_via_helper(
     0
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if args.len() == 0 {
         say(USAGE)
         return 0
@@ -903,117 +703,41 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
         return 2
     }
 
-    let major = effective_major_version(opts)
-
-    // Read and parse source files once for native eligibility, Hot-tier checks, or ijar generation.
-    let sources_text: Vec<str> = []
-    let units: Vec<redeye.emit.ParsedUnit> = []
-    let rich_units: Vec<redeye.emit.RichParsedUnit> = []
-    let has_lombok_src = false
-    for src_path in opts.sources {
-        let content = std.sys.Fs.read_text(src_path) ?? {
-            std.sys.Stdio.eprintln("redeye: could not read source file: $src_path")
-            return 1
-        }
-        if redeye.ir.has_lombok_annotation_in_source(content) {
-            has_lombok_src = true
-        }
-        let rich_unit = redeye.emit.parse_java_rich(content)
-        sources_text.push(content)
-        units.push(rich_unit.unit.clone())
-        rich_units.push(rich_unit)
-    }
-
-    let effective_rel: u32 = match opts.release {
-        .Some(r) => r.to_u32(),
-        .None => 24u32,
-    }
-
-    // Upgrade Hottest -> Hot if Lombok annotations are detected in source without unknown APs.
-    let routed_tier: CompileTier = match tier {
-        .Hottest => if has_lombok_src { CompileTier.Hot } else { CompileTier.Hottest }
-        _ => tier
-    }
-
-    match routed_tier {
+    match tier {
         .Hottest => {
-            let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
-            if check_native_eligibility(opts, sources_text, units, cp_idx) is .Some(fallback_reason) {
-                if opts.verbose {
-                    std.sys.Stdio.eprintln("[redeye] Hottest -> Normal fallback: $fallback_reason")
-                }
-                return compile_via_helper(opts, major, units, .Normal)
-            }
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hottest tier: $reason") }
-            let missing_cp = redeye.emit.collect_missing_cp_classes(units, cp_idx)
-            if missing_cp.len() > 0 {
-                let _ = cp_idx.preload_classes(missing_cp)
-            }
-            match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
-                .Ok => {
-                    emit_tier_trace(.Hottest)
-                    0
-                }
-                .JlsError => {
-                    emit_tier_trace(.Hottest)
-                    1
-                }
-                .Fallback(msg) => {
-                    if opts.verbose {
-                        std.sys.Stdio.eprintln("[redeye] native emit failed ($msg); falling back to warm helper JVM")
+            let refused = match redeye.ap.detect_java_home() {
+                .None => "no JDK"
+                .Some(java_home) => {
+                    let warm = TypedJdk.new()
+                    match compile_typed_request(mut warm, opts, java_home, "") {
+                        .Classes(classes) => {
+                            emit_tier_trace(.Hottest)
+                            if write_typed_classes(opts, classes) is .Err(msg) {
+                                std.sys.Stdio.eprintln("redeye: $msg")
+                                return 1
+                            }
+                            if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
+                            return 0
+                        }
+                        .Refused(why) => why
                     }
-                    compile_via_helper(opts, major, units, .Normal)
                 }
             }
+            if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $refused") }
+            compile_via_helper(opts, .Normal)
         }
         .Hot => {
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hot tier: $reason") }
-            let diags = run_hot_tier_checks(units)
-            let has_error = false
-            for d in diags {
-                let formatted = redeye.ir.format_ir_diag(d)
-                std.sys.Stdio.eprintln("redeye: $formatted")
-                if d.severity is redeye.ir.IrDiagSeverity.Error {
-                    has_error = true
-                }
-            }
-            if has_error {
-                emit_tier_trace(.Hot)
-                return 1
-            }
-            // If sources are natively eligible and don't require external Lombok classpath codegen, emit natively;
-            // otherwise fall back seamlessly to the warm helper JVM.
-            let cp_idx = load_classpath_index(opts.classpath, "", effective_rel)
-            if !has_lombok_src && (check_native_eligibility(opts, sources_text, units, cp_idx) is .None) {
-                let missing_cp = redeye.emit.collect_missing_cp_classes(units, cp_idx)
-                if missing_cp.len() > 0 {
-                    let _ = cp_idx.preload_classes(missing_cp)
-                }
-                match compile_native_units(opts, sources_text, rich_units, major, effective_rel, cp_idx) {
-                    .Ok => {
-                        emit_tier_trace(.Hot)
-                        return 0
-                    }
-                    .JlsError => {
-                        emit_tier_trace(.Hot)
-                        return 1
-                    }
-                    .Fallback(msg) => {
-                        if opts.verbose {
-                            std.sys.Stdio.eprintln("[redeye] Hot native emit failed ($msg); falling back to warm helper JVM")
-                        }
-                    }
-                }
-            }
-            compile_via_helper(opts, major, units, .Hot)
+            // The native checks are only a part of what Lombok and ErrorProne do, so javac compiles the target.
+            if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hot -> Normal: Lombok and ErrorProne run in javac") }
+            compile_via_helper(opts, .Normal)
         }
         .Hotish => {
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Hotish tier: $reason") }
-            compile_via_helper(opts, major, units, .Hotish)
+            compile_via_helper(opts, .Hotish)
         }
         .Normal => {
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] executing Normal tier: $reason") }
-            compile_via_helper(opts, major, units, .Normal)
+            compile_via_helper(opts, .Normal)
         }
     }
 }

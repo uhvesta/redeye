@@ -1,0 +1,205 @@
+/// The native compiler: langserve checks the sources, `redeye.gen` writes the classes.
+///
+/// It gives javac's result or none. Whatever it is not certain of, an error in the sources too, is refused with a reason,
+/// and the caller hands the whole target to javac, whose messages and verdict then count.
+namespace redeye
+
+pub enum TypedOutcome {
+    Classes(Vec<(str, Vec<u8>)>)
+    Refused(str)
+}
+
+/// The platform classes of one JDK and release, kept between the requests of a worker.
+pub struct TypedJdk {
+    key: str
+    jdk: Option<java_frontend.Jdk>
+}
+
+pub fn TypedJdk.new() -> TypedJdk { TypedJdk { key: "", jdk: .None } }
+
+/// The releases whose output has been compared with javac's on real code.
+fn compared(release: u16) -> bool { release == 17u16 }
+
+/// Why the options need javac, if they do.
+pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
+    if opts.module_path.len() > 0 { return .Some("module path") }
+    if opts.proc_mode is .Only { return .Some("-proc:only") }
+    if opts.source_out_dir is .Some(_) { return .Some("-s") }
+    if opts.parameters { return .Some("-parameters") }
+    if opts.werror { return .Some("-Werror") }
+    if opts.xlint.len() > 0 { return .Some("-Xlint") }
+    let extra = filter_javac_extra_flags(opts.extra_flags)
+    if extra.len() > 0 { return .Some("option ${extra[0]}") }
+    let lines_only = match opts.debug_info {
+        .Default => true
+        .Custom(s) => s == "source,lines" || s == "lines,source"
+        _ => false
+    }
+    if !lines_only { return .Some("debug information other than source and lines") }
+    if opts.release is .None && (opts.source_ver is .Some(_) || opts.target_ver is .Some(_)) { return .Some("-source or -target without --release") }
+    // Until JDK 23 javac runs every processor it finds on the class path.
+    if jdk_version < 23u16 && opts.classpath.len() > 0 && !(opts.proc_mode is .None) { return .Some("annotation processors may be on the class path") }
+    let release = opts.release ?? jdk_version
+    if release > jdk_version { return .Some("release $release is newer than the JDK") }
+    if !compared(release) { return .Some("release $release has not been compared with javac yet") }
+    .None
+}
+
+/// The feature version of the JDK, from the text of its `release` file.
+pub fn jdk_feature_version(text: str) -> Option<u16> {
+    for line in text.split("\n") {
+        if !line.starts_with("JAVA_VERSION=\"") { continue }
+        let v = line[14..line.len()].clone()
+        if v.starts_with("1.") { v = v[2..v.len()].clone() }
+        let n: u32 = 0u32
+        for b in std.bytes.of_str(v) { if b < 48u8 || b > 57u8 { break }; n = n * 10u32 + (b - 48u8).to_u32() }
+        if n > 0u32 && n < 1000u32 { return .Some(n.to_u16()) }
+    }
+    .None
+}
+
+/// Compiles all of `units`, or refuses. `opts` has passed `typed_options_refused`; the paths of `classpath` are resolved.
+pub fn compile_typed(mut warm: TypedJdk, java_home: str, release: u16, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    for u in units { if u.path.ends_with("module-info.java") { return .Refused("module-info.java") } }
+    let key = "$release $java_home"
+    if warm.key != key {
+        match java_frontend.Jdk.open(java_home, release.to_u32()) {
+            .Ok(j) => { warm.jdk = .Some(j); warm.key = key }
+            .Err(e) => return .Refused(e)
+        }
+    }
+    let jdk = std.mem.replace(mut warm.jdk, .None) ?? { warm.key = ""; return .Refused("no JDK") }
+    let out = compile_with(jdk, release, units, classpath)
+    warm.jdk = .Some(jdk)
+    out
+}
+
+fn compile_with(jdk: java_frontend.Jdk, release: u16, units: Vec<java_frontend.JavaUnit>, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = java_frontend.JavaSession.open_with(jdk, units, classpath)
+    for d in s.check_all() { if d.severity == java_frontend.SEV_ERROR { return .Refused("${d.path}:${d.line}: ${d.message}") } }
+    let jobs: Vec<Job> = Vec.with_capacity(units.len())
+    for u in units {
+        let fid = s.ws.w.x.find(u.path) ?? return .Refused("${u.path}: not indexed")
+        jobs.push(Job { fid, at: jobs.len(), src: std.bytes.of_str(u.source), name: last_part(u.path) })
+    }
+    let done: Vec<Vec<(str, Vec<u8>)>> = Vec.with_capacity(units.len())
+    for _ in units { done.push([]) }
+    // A file may ask for classes that are not loaded yet; it is then compiled again.
+    let round = 0u32
+    while jobs.len() > 0 {
+        s.ws.w.closed = round == 16u32
+        let made = typed_files(s.ws.w, jobs, release + 44u16)
+        let again: Vec<Job> = []
+        let wants: Vec<langserve.Want> = []
+        let refused = ""
+        for i in 0..made.len() {
+            let j = jobs[i]
+            if made[i].wants.len() > 0 && round < 16u32 {
+                for x in made[i].wants { wants.push(x.clone()) }
+                again.push(Job { fid: j.fid, at: j.at, src: j.src.clone(), name: j.name.clone() })
+            } else if made[i].why != "" {
+                if refused == "" { refused = "${units[j.at].path}: ${made[i].why}" }
+            } else {
+                done[j.at] = std.mem.take(mut made[i].classes)
+            }
+        }
+        if refused != "" { return .Refused(refused) }
+        // With nothing left to load the last round answers without asking.
+        if again.len() > 0 && s.ws.load_classes(jdk.layer, wants, mut s.read) == 0 { round = 16u32 } else { round += 1u32 }
+        jobs = again
+    }
+    let all: Vec<(str, Vec<u8>)> = []
+    let seen: Set<str> = Set.new()
+    for f in done {
+        for c in f {
+            if seen.contains(c.0) { return .Refused("class ${c.0} is made twice") }
+            seen.insert(c.0.clone())
+            all.push(("${c.0}.class", c.1.clone()))
+        }
+    }
+    .Classes(all)
+}
+
+struct Job {
+    fid: u32
+    at: u64
+    src: Vec<u8>
+    name: str
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn typed_files(w: langserve.World, jobs: Vec<Job>, major: u16) -> Vec<TypedFile> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(jobs.view_of(), 1, { j => typed_file(w, j.fid, j.src, major, j.name) })
+}
+
+struct TypedFile {
+    why: str
+    classes: Vec<(str, Vec<u8>)>
+    wants: Vec<langserve.Want>
+}
+
+fn typed_file(w: langserve.World, fid: u32, src: Vec<u8>, major: u16, name: str) -> TypedFile {
+    provide { langserve.Never } {
+        let q = langserve.Q.new(w)
+        let a = langserve.JAttr.open(fid, src.clone())
+        let d = langserve.Doc.open(fid, .Java, src.clone())
+        let g = redeye.gen.Gen.new()
+        let ok = g.file(mut q, d.cx(), mut a, major, name)
+        let classes: Vec<(str, Vec<u8>)> = []
+        if ok { for c in g.out { classes.push((c.name.clone(), c.bytes.clone())) } }
+        let wants: Vec<langserve.Want> = []
+        for x in q.want { wants.push(x.clone()) }
+        TypedFile { why: if ok { "" } else if g.why.is_empty() { "refused" } else { g.why.clone() }, classes, wants }
+    }
+}
+
+/// Compiles the request with the native compiler, or says why javac has to. Relative paths start at `dir` if it is given.
+pub fn compile_typed_request(mut warm: TypedJdk, opts: CompileOpts, java_home: str, dir: str) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("$java_home/release") ?? return .Refused("the JDK has no release file")
+    let version = jdk_feature_version(text) ?? return .Refused("the version of the JDK is not known")
+    if typed_options_refused(opts, version) is .Some(why) { return .Refused(why) }
+    if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
+    let units: Vec<java_frontend.JavaUnit> = Vec.with_capacity(opts.sources.len())
+    let seen: Set<str> = Set.new()
+    for p in opts.sources {
+        if seen.contains(p) { return .Refused("$p is given twice") }
+        seen.insert(p.clone())
+        let source = std.sys.Fs.read_text(at_dir(dir, p)) ?? return .Refused("$p cannot be read as UTF-8")
+        if redeye.ir.has_lombok_annotation_in_source(source) { return .Refused("$p: Lombok annotation") }
+        units.push(java_frontend.JavaUnit { path: p.clone(), source })
+    }
+    let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
+    for c in opts.classpath { classpath.push(at_dir(dir, c)) }
+    compile_typed(mut warm, java_home, opts.release ?? version, units, classpath)
+}
+
+fn at_dir(dir: str, path: str) -> str {
+    if dir == "" || path.starts_with("/") { path.clone() } else if dir.ends_with("/") { "$dir$path" } else { "$dir/$path" }
+}
+
+/// A jar of the class files, or of what other targets need of them.
+pub fn jar_of(classes: Vec<(str, Vec<u8>)>, headers: bool) -> Vec<u8> {
+    let jb = redeye.classfile.JarBuilder.new()
+    jb.set_manifest("", [])
+    for c in classes {
+        if headers { jb.add_entry(c.0, strip_class_to_header(c.1)) } else { jb.add_entry(c.0, c.1) }
+    }
+    jb.finish()
+}
+
+/// Writes the classes below `dir`, many at a time: opening a file can take milliseconds.
+pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let made: Set<str> = Set.new()
+    for c in classes {
+        let d = parent_dir_of(join_path(dir, c.0))
+        if d == "" || made.contains(d) { continue }
+        std.sys.Fs.make_dir_all(d) ?? { return .Err("could not create directory: $d") }
+        made.insert(d)
+    }
+    for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
+    .Ok(())
+}

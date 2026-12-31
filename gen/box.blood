@@ -70,24 +70,43 @@ fn Gen.parts(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     out.push(id)
 }
 
-/// Joins `ids` into a string; with `first` one is already on the stack.
-fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ids: Vec<u32>, first: bool) needs { langserve.Stop } {
-    if g.w.major_version() < 53u16 { g.no(cx, n, "string concatenation before Java 9"); return }
-    if ids.len() + 1 > 200 { g.no(cx, n, "string concatenation of over 200 parts"); return }
+/// Joins `ids` into a string, which is returned as a `to`; with `first` one is already on the stack.
+fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ids: Vec<u32>, first: bool, to: str) needs { langserve.Stop } {
+    if g.w.major_version() < 53u16 { g.new_builder(); g.appends(mut q, cx, mut a, ids); return }
     let string = "Ljava/lang/String;"
     let recipe = if first { "\u{1}" } else { "" }
+    // Constants that the recipe cannot hold.
+    let apart: Vec<u32> = []
+    let next: u64 = 0
     let d = if first { "($string" } else { "(" }
-    for id in ids {
+    // A call takes fewer than 200 slots, constants counted too: more parts are joined in groups first.
+    let slots: u32 = if first { 1u32 } else { 0u32 }
+    let groups: u32 = 0u32
+    while next < ids.len() {
+        let id = ids[next]
+        next += 1
         let c = q.jattr_const(cx, mut a, id)
         if c is .Unknown { g.no(cx, n, "constant not certain"); return }
-        if c is .None { if settled(mut q, cx, mut a, id) is .Some(v) { recipe.push(if v { "true" } else { "false" }); continue } }
         let t = g.type_of(mut q, cx, mut a, id)
+        let w: u32 = if is_wide(t) { 2u32 } else { 1u32 }
+        if slots + w >= 200u32 {
+            g.indy_concat(recipe, "$d)$string", apart)
+            recipe = ""
+            d = "("
+            apart = []
+            slots = 0u32
+            groups += 1u32
+        }
+        slots += w
+        if c is .None { if settled(mut q, cx, mut a, id) is .Some(v) { recipe.push(if v { "true" } else { "false" }); continue } }
         if !g.why.is_empty() { return }
         if t == langserve.JT_NULL { recipe.push("null"); continue }
         if !(c is .None) {
             let s = q.jattr_const_text(c) ?? "\u{1}"
-            for ch in s.chars() { if ch == 1 || ch == 2 { g.no(cx, n, "marker characters in a concatenation"); return } }
-            recipe.push(s)
+            while next < ids.len() && g.joined(cx, a, ids[next - 1], ids[next]) { c = q.jattr_const(cx, mut a, ids[next]); s.push(q.jattr_const_text(c) ?? ""); next += 1 }
+            let marked = false
+            for ch in s.chars() { if ch == 1 || ch == 2 { marked = true } }
+            if marked { recipe.push("\u{2}"); apart.push(g.w.cp.k_string(std.bytes.of_str(s))) } else { recipe.push(s) }
             continue
         }
         let bk = a.c.tree.node(bare(a, id)).k
@@ -104,14 +123,78 @@ fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if desc(mut q, t) != string { g.static_("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;") }
         d.push(string)
     }
-    d.push(")$string")
+    if groups > 0u32 {
+        // Here javac has every group return a `to`, which need not be the string that the last call takes.
+        if to != string { g.no(cx, n, "over 200 parts added to an object"); return }
+        g.indy_concat(recipe, "$d)$string", apart)
+        groups += 1u32
+        if groups >= 200u32 { g.no(cx, n, "string concatenation of too many groups"); return }
+        recipe = ""
+        d = "("
+        apart = []
+        for i in 0u32..groups { recipe.push("\u{1}"); d.push(string) }
+    }
+    g.indy_concat(recipe, "$d)$to", apart)
+}
+
+fn Gen.indy_concat(mut g: Gen, recipe: str, d: str, apart: Vec<u32>) {
     let h0 = g.method_const("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
     let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, h0)
     let r = g.w.cp.k_string(std.bytes.of_str(recipe))
-    let b = g.w.cp.bootstrap(h, [r])
+    let args: Vec<u32> = [r]
+    for k in apart { args.push(k) }
+    let b = g.w.cp.bootstrap(h, args.view_of())
     let name = g.w.cp.sym("makeConcatWithConstants")
     let dk = g.w.cp.sym(d)
     let k = g.w.cp.k_invoke_dynamic(b, name, dk)
     g.indy = true
     g.m.invoke_dynamic(mut g.w.cp, k)
+}
+
+fn Gen.new_builder(mut g: Gen) {
+    let k = g.w.cp.k_class("java/lang/StringBuilder")
+    g.m.new_object(mut g.w.cp, k)
+    g.m.emit(redeye.classfile.OP_DUP)
+    let m = g.method_const("java/lang/StringBuilder", "<init>", "()V")
+    g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, m)
+}
+
+fn Gen.append(mut g: Gen, d: str) { g.virtual_("java/lang/StringBuilder", "append", "($d)Ljava/lang/StringBuilder;") }
+
+/// Adds `ids` to the builder on the stack and makes the string.
+fn Gen.appends(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ids: Vec<u32>) needs { langserve.Stop } {
+    let string = "Ljava/lang/String;"
+    let i: u64 = 0
+    while i < ids.len() && g.why.is_empty() {
+        let id = ids[i]
+        i += 1
+        if i < ids.len() && g.joined(cx, a, id, ids[i]) {
+            // Literals next to each other in one chain are one.
+            let c = q.jattr_const(cx, mut a, id)
+            let text = q.jattr_const_text(c) ?? ""
+            let at = id
+            while i < ids.len() && g.joined(cx, a, at, ids[i]) { at = ids[i]; c = q.jattr_const(cx, mut a, at); text.push(q.jattr_const_text(c) ?? ""); i += 1 }
+            let k = g.w.cp.k_string(std.bytes.of_str(text))
+            g.m.ldc(mut g.w.cp, k)
+            g.append(string)
+            continue
+        }
+        let t = g.type_of(mut q, cx, mut a, id)
+        if !g.why.is_empty() { return }
+        if is_ref(t) && t != langserve.JT_NULL && desc(mut q, t) != string { g.loose = true }
+        let _ = g.value(mut q, cx, mut a, id)
+        g.loose = false
+        g.append(if t == langserve.JT_BYTE || t == langserve.JT_SHORT { "I" } else if is_ref(t) && (t == langserve.JT_NULL || desc(mut q, t) != string) { "Ljava/lang/Object;" } else { desc(mut q, t) })
+    }
+    g.virtual_("java/lang/StringBuilder", "toString", "()$string")
+}
+
+/// Whether `x` and `y` are string literals with only a `+` between them.
+fn Gen.joined(g: Gen, cx: langserve.Cx, a: langserve.JAttr, x: u32, y: u32) -> bool {
+    for id in [x, y] { let n = a.c.tree.node(id); if n.k != langserve.J_LIT || cx.src[cx.toks[n.a.to_u64()].at.to_u64()] != 34u8 { return false } }
+    let b = a.c.tree.node(g.up[y.to_u64()])
+    if b.k != langserve.J_BIN || a.c.tree.kid(b, 1) != y { return false }
+    let left = a.c.tree.kid(b, 0)
+    let l = a.c.tree.node(left)
+    left == x || l.k == langserve.J_BIN && a.c.tree.kid(l, 1) == x
 }

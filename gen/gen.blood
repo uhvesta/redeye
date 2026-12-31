@@ -61,6 +61,16 @@ pub struct Gen {
     /// Inner classes whose outer instance is used; once `outer_known`, the others do without the field.
     outer_used: Map<u32, bool>,
     outer_known: bool,
+    /// Uses of members through a method of another class, also by node, and those that need a method of their own in the order made.
+    hops: Vec<Hop>, hop_at: Map<u32, Vec<u32>>, hop_order: Vec<u32>, hops_known: bool,
+    /// How many of `hop_order` came before each class; `$values` goes between.
+    hop_mark: Map<u32, u64>,
+    /// The node a use belongs to that has none itself.
+    spot_id: u32,
+    /// Top-level classes with a class only for the extra parameter of constructors.
+    marked: Map<u32, bool>,
+    /// Private constructors of local classes used from other classes; before Java 11 they are not private.
+    opened: Map<u32, bool>,
     /// Descriptor of the method around a local or anonymous class, or 0.
     around: u32,
     /// Nested classes that can be in the class file, by binary name.
@@ -103,8 +113,8 @@ pub fn Gen.new() -> Gen {
     Gen {
         w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 1u32, trails: Map.new(), ends_block: false, poly: langserve.JT_UNK,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
-        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
-        outer_used: Map.new(), outer_known: false, mentioned: Map.new(),
+        c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
+        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
         lines: [], file_id: langserve.NONE, up: [], all: [], decl: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
     }
@@ -240,6 +250,13 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.lines = line_starts(cx.src)
     g.why = ""
     g.outer_known = false
+    g.hops.clear()
+    g.hop_at.clear()
+    g.hop_order.clear()
+    g.hop_mark.clear()
+    g.hops_known = false
+    g.marked.clear()
+    g.opened.clear()
     g.outer_used.clear()
     g.file_id = cx.file
     g.survey(mut q, cx, a)
@@ -258,8 +275,11 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         if langserve.is_type_kind(q.w.x.sym(r).kind) && g.inner(q, r) && !g.outer_used.contains(r.sym) { idle = true }
     }
     // Class files before Java 18 keep it always.
-    if !idle || major < 62u16 { return true }
-    g.outer_known = true
+    idle = idle && major >= 62u16
+    if !idle && g.hops.len() == 0 && g.opened.len() == 0 { return true }
+    g.outer_known = idle
+    g.number_all(mut q, cx, a)
+    if !g.why.is_empty() { return false }
     g.classes(mut q, cx, mut a, major, source)
 }
 
@@ -291,8 +311,6 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         let n = a.c.tree.node(k)
         if n.k != langserve.J_CLASS && n.k != langserve.J_EMPTY { g.no(cx, n, "top-level declaration") }
     }
-    // Before Java 17 it is a flag on all methods in a class or method that has it.
-    if major < 61u16 { for t in cx.toks { if t.kind == langserve.T_IDENT && t.h == langserve.hash_str("strictfp") { g.no(cx, a.c.tree.node(a.c.tree.root), "strictfp before Java 17"); break } } }
     for k in g.all { g.todo.push(k) }
     g.package_info(mut q, cx, mut a, major, source)
     let i: u64 = 0
@@ -441,9 +459,11 @@ fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let d = "()V"
     if g.c.kind == langserve.K_ENUM { g.m.load(1u32); g.m.load(2u32); d = "(Ljava/lang/String;I)V" }
     else if g.c.sup_r.sym != langserve.NONE {
+        let c = g.plain_ctor(mut q, cx, n, g.c.sup_r)
         if g.inner(q, g.c.sup_r) { let h = q.jt.inst(holder(q, g.c.sup_r), 0, 0); if !g.outer_above(mut q, cx, n, h) { return } }
         g.push_caps(mut q, cx, mut a, n, g.c.sup_r)
         d = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, d)
+        d = g.ctor_hop(mut q, cx, g.spot_id, g.c.sup_r, c, d)
     }
     let sup = g.c.sup.clone()
     let k = g.method_const(sup, "<init>", d)
@@ -503,7 +523,9 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         for p in ps { if a.c.tree.node(p).f & langserve.JF_VARARGS != 0u8 { flags = flags | 0x0080u16 } }
     }
     if whole { g.comp_param_types(mut q, cx, mut a, cls, node, mut marks) }
-    if major >= 61u16 { flags &= 0xF7FFu16 }
+    flags = if major >= 61u16 { flags & 0xF7FFu16 } else if g.c.strict && flags & 0x0400u16 == 0u16 { flags | 0x0800u16 } else { flags }
+    if node is .Some(n) { if ctor && major < 55u16 && g.opened.contains(declared(q, cx, n.t).sym) { flags &= 0xFFFDu16 } }
+    g.spot_id = if node_id == langserve.NONE { g.decl.lookup(g.c.r.sym) ?? 0u32 } else { node_id }
     let hidden: Vec<u16> = []
     let written = d.clone()
     if ctor {
@@ -548,7 +570,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.parts.clear()
         if whole { for c in g.comps { g.parts.insert(c.f.sym, at); at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
-            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; if kept || asserts(a, ks) { g.trail = line_at(g.lines, cx.toks[cls.t.to_u64() - 1].at) }; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if g.ends_block { g.m.line(g.trail) } else if kept { g.line(cx, cls.t - 1u32) } }
+            .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; if kept || asserts(mut q, cx, mut a, ks) { g.trail = line_at(g.lines, cx.toks[cls.t.to_u64() - 1].at) }; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if g.ends_block { g.m.line(g.trail) } else if kept { g.line(cx, cls.t - 1u32) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
                 let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
@@ -614,13 +636,13 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     g.ret = langserve.JT_VOID
     g.in_ctor = false
     g.in_static = true
-    g.w.begin_method(0x0008u16, nk, dk)
+    g.w.begin_method(if g.c.strict { 0x0808u16 } else { 0x0008u16 }, nk, dk)
     let tries: u8 = 0u8
     loop {
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
         g.slots.clear()
         g.exits.clear()
-        if asserts(a, ks) { g.line(cx, cls.a); g.assert_init(mut q) }
+        if asserts(mut q, cx, mut a, ks) { g.line(cx, cls.a); g.assert_init(mut q) }
         if g.c.kind == langserve.K_ENUM { g.enum_init(mut q, cx, mut a, cls, ks) }
         g.inits(mut q, cx, mut a, ks, true)
         if g.m.is_alive() { g.m.emit(redeye.classfile.OP_RETURN) }
