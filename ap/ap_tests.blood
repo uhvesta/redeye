@@ -290,3 +290,48 @@ test "live helper cache path, source hash, and port file parsing" {
     assert(parse_port_file("abc") is .None)
     assert(parse_port_file("") is .None)
 }
+
+test "linux /usr/lib/jvm version parsing and best candidate selection" {
+    assert(parse_jvm_dir_version("java-25-openjdk-amd64") == 25)
+    assert(parse_jvm_dir_version("java-24-openjdk-amd64") == 24)
+    assert(parse_jvm_dir_version("java-21-openjdk-amd64") == 21)
+    assert(parse_jvm_dir_version("java-1.21.0-openjdk-amd64") == 21)
+    assert(parse_jvm_dir_version("java-1.8.0-openjdk-amd64") == 8)
+    assert(parse_jvm_dir_version("temurin-24-jdk-amd64") == 24)
+    assert(parse_jvm_dir_version("jdk-24") == 24)
+    assert(parse_jvm_dir_version("default-java") == 0)
+
+    // Prefers candidates with both bin/javac and release over those missing release,
+    // and prefers canonical java-25-openjdk-amd64 over legacy java-1.25.0-openjdk-amd64.
+    let ubuntu: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/openjdk-25", name: "openjdk-25", has_javac: false, has_release: false },
+        JvmCandidate { path: "/usr/lib/jvm/java-17-openjdk-amd64", name: "java-17-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-1.25.0-openjdk-amd64", name: "java-1.25.0-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-25-openjdk-amd64", name: "java-25-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-21-openjdk-amd64", name: "java-21-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/default-java", name: "default-java", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(ubuntu) is .Some("/usr/lib/jvm/java-25-openjdk-amd64"))
+
+    // Prefers JDK 24 when present alongside other releases.
+    let with_24: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/java-25-openjdk-amd64", name: "java-25-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/temurin-24-jdk-amd64", name: "temurin-24-jdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-21-openjdk-amd64", name: "java-21-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(with_24) is .Some("/usr/lib/jvm/temurin-24-jdk-amd64"))
+
+    // A candidate with a release file beats a newer/24 candidate without a release file.
+    let release_wins: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/jdk-24", name: "jdk-24", has_javac: true, has_release: false },
+        JvmCandidate { path: "/usr/lib/jvm/default-java", name: "default-java", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(release_wins) is .Some("/usr/lib/jvm/default-java"))
+
+    // Empty or no-javac lists return None.
+    let no_javac: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/openjdk-21", name: "openjdk-21", has_javac: false, has_release: false },
+    ]
+    assert(select_best_jvm_candidate(no_javac) is .None)
+    assert(select_best_jvm_candidate([]) is .None)
+}

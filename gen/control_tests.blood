@@ -1,0 +1,324 @@
+/// Codegen unit tests for conditionals and loops.
+/// Expected bytecode, lines, and StackMapTable frames are taken from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/if_else_chain" {
+    let cs = gen_compile(r#"
+class T {
+    static String f(int x) {
+        if (x < 0) return "neg";
+        else if (x == 0) return "zero";
+        return "pos";
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: ifge 7",
+        "4: ldc \"neg\"",
+        "6: areturn",
+        "7: iload_0",
+        "8: ifne 14",
+        "11: ldc \"zero\"",
+        "13: areturn",
+        "14: ldc \"pos\"",
+        "16: areturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 7:5 14:6"
+    assert method_frames(cs, "T", "f") == "same(7); same(6)"
+}
+
+test "gen/bool_short_circuit" {
+    let cs = gen_compile(r#"
+class T {
+    static boolean f(boolean a, boolean b) {
+        return a && !b || b ^ a;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: ifeq 8",
+        "4: iload_1",
+        "5: ifeq 14",
+        "8: iload_1",
+        "9: iload_0",
+        "10: ixor",
+        "11: ifeq 18",
+        "14: iconst_1",
+        "15: goto 19",
+        "18: iconst_0",
+        "19: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4"
+    assert method_frames(cs, "T", "f") == "same(8); same(5); same(3); same1(0, int)"
+}
+
+test "gen/ternary_int" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(boolean c, int a, int b) {
+        return c ? a : b;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: ifeq 8",
+        "4: iload_1",
+        "5: goto 9",
+        "8: iload_2",
+        "9: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4"
+    assert method_frames(cs, "T", "f") == "same(8); same1(0, int)"
+}
+
+test "gen/ternary_boxed" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int f(boolean c, Integer a) {
+        return c ? a : 0;
+    }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: ifeq 11",
+        "4: aload_1",
+        "5: invokevirtual java/lang/Integer.intValue:()I",
+        "8: goto 12",
+        "11: iconst_0",
+        "12: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4"
+    assert method_frames(cs, "T", "f") == "same(11); same1(0, int)"
+}
+
+test "gen/double_compare" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(double a, double b) {
+        if (a < b) return 1;
+        if (a >= b) return 2;
+        return 3;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: dload_0",
+        "1: dload_2",
+        "2: dcmpg",
+        "3: ifge 8",
+        "6: iconst_1",
+        "7: ireturn",
+        "8: dload_0",
+        "9: dload_2",
+        "10: dcmpl",
+        "11: iflt 16",
+        "14: iconst_2",
+        "15: ireturn",
+        "16: iconst_3",
+        "17: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 8:5 16:6"
+    assert method_frames(cs, "T", "f") == "same(8); same(7)"
+}
+
+test "gen/while_loop" {
+    let cs = gen_compile(r#"
+class T {
+    static int sum(int n) {
+        int s = 0;
+        int i = 0;
+        while (i < n) {
+            s += i;
+            i++;
+        }
+        return s;
+    }
+}
+"#)
+    assert method_code(cs, "T", "sum") == std.text.join([
+        "0: iconst_0",
+        "1: istore_1",
+        "2: iconst_0",
+        "3: istore_2",
+        "4: iload_2",
+        "5: iload_0",
+        "6: if_icmpge 19",
+        "9: iload_1",
+        "10: iload_2",
+        "11: iadd",
+        "12: istore_1",
+        "13: iinc 2 1",
+        "16: goto 4",
+        "19: iload_1",
+        "20: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "sum") == "0:4 2:5 4:6 9:7 13:8 19:10"
+    assert method_frames(cs, "T", "sum") == "append(4, [int, int]); same(14)"
+}
+
+test "gen/for_loop_continue" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int n) {
+        int s = 0;
+        for (int i = 0; i < n; i++) {
+            if (i == 3) continue;
+            s += i;
+        }
+        return s;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iconst_0",
+        "1: istore_1",
+        "2: iconst_0",
+        "3: istore_2",
+        "4: iload_2",
+        "5: iload_0",
+        "6: if_icmpge 27",
+        "9: iload_2",
+        "10: iconst_3",
+        "11: if_icmpne 17",
+        "14: goto 21",
+        "17: iload_1",
+        "18: iload_2",
+        "19: iadd",
+        "20: istore_1",
+        "21: iinc 2 1",
+        "24: goto 4",
+        "27: iload_1",
+        "28: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 2:5 9:6 17:7 21:5 27:9"
+    assert method_frames(cs, "T", "f") == "append(4, [int, int]); same(12); same(3); chop(5, 1)"
+}
+
+test "gen/labeled_break_continue" {
+    let cs = gen_compile(r#"
+class T {
+    static int f() {
+        int n = 0;
+        out: for (int i = 0; i < 5; i++) {
+            for (int j = 0; j < 5; j++) {
+                if (j == 2) continue out;
+                if (i == 3) break out;
+                n++;
+            }
+        }
+        return n;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iconst_0",
+        "1: istore_0",
+        "2: iconst_0",
+        "3: istore_1",
+        "4: iload_1",
+        "5: iconst_5",
+        "6: if_icmpge 47",
+        "9: iconst_0",
+        "10: istore_2",
+        "11: iload_2",
+        "12: iconst_5",
+        "13: if_icmpge 41",
+        "16: iload_2",
+        "17: iconst_2",
+        "18: if_icmpne 24",
+        "21: goto 41",
+        "24: iload_1",
+        "25: iconst_3",
+        "26: if_icmpne 32",
+        "29: goto 47",
+        "32: iinc 0 1",
+        "35: iinc 2 1",
+        "38: goto 11",
+        "41: iinc 1 1",
+        "44: goto 4",
+        "47: iload_0",
+        "48: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 2:5 9:6 16:7 24:8 32:9 35:6 41:5 47:12"
+    assert method_frames(cs, "T", "f") == "append(4, [int, int]); append(6, [int]); same(12); same(7); chop(8, 1); chop(5, 1)"
+}
+
+test "gen/foreach_array" {
+    let cs = gen_compile(r#"
+class T {
+    static int sum(int[] a) {
+        int s = 0;
+        for (int x : a) s += x;
+        return s;
+    }
+}
+"#)
+    assert method_code(cs, "T", "sum") == std.text.join([
+        "0: iconst_0",
+        "1: istore_1",
+        "2: aload_0",
+        "3: astore_2",
+        "4: aload_2",
+        "5: arraylength",
+        "6: istore_3",
+        "7: iconst_0",
+        "8: istore 4",
+        "10: iload 4",
+        "12: iload_3",
+        "13: if_icmpge 33",
+        "16: aload_2",
+        "17: iload 4",
+        "19: iaload",
+        "20: istore 5",
+        "22: iload_1",
+        "23: iload 5",
+        "25: iadd",
+        "26: istore_1",
+        "27: iinc 4 1",
+        "30: goto 10",
+        "33: iload_1",
+        "34: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "sum") == "0:4 2:5 33:6"
+    assert method_frames(cs, "T", "sum") == "full(10, [class [I, int, class [I, int, int], []); chop(22, 3)"
+}
+
+test "gen/foreach_iterable" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int len(Iterable<String> xs) {
+        int n = 0;
+        for (String s : xs) n += s.length();
+        return n;
+    }
+}
+"#, iter_stubs())
+    assert method_code(cs, "T", "len") == std.text.join([
+        "0: iconst_0",
+        "1: istore_1",
+        "2: aload_0",
+        "3: invokeinterface java/lang/Iterable.iterator:()Ljava/util/Iterator; 1",
+        "8: astore_2",
+        "9: aload_2",
+        "10: invokeinterface java/util/Iterator.hasNext:()Z 1",
+        "15: ifeq 38",
+        "18: aload_2",
+        "19: invokeinterface java/util/Iterator.next:()Ljava/lang/Object; 1",
+        "24: checkcast java/lang/String",
+        "27: astore_3",
+        "28: iload_1",
+        "29: aload_3",
+        "30: invokevirtual java/lang/String.length:()I",
+        "33: iadd",
+        "34: istore_1",
+        "35: goto 9",
+        "38: iload_1",
+        "39: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "len") == "0:4 2:5 38:6"
+    assert method_frames(cs, "T", "len") == "append(9, [int, class java/util/Iterator]); chop(28, 1)"
+}

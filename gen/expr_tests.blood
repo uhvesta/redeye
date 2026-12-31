@@ -1,0 +1,332 @@
+/// Codegen unit tests for varargs, boxing, compound assignment, and constants.
+/// Expected bytecode, fields, lines, and frames are from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/varargs_call_items" {
+    let cs = gen_compile(r#"
+class T {
+    static int g(int a, int... r) { return a + r.length; }
+    static int call() { return g(1, 2, 3); }
+}
+"#)
+    assert method_code(cs, "T", "call") == std.text.join([
+        "0: iconst_1",
+        "1: iconst_2",
+        "2: newarray int",
+        "4: dup",
+        "5: iconst_0",
+        "6: iconst_2",
+        "7: iastore",
+        "8: dup",
+        "9: iconst_1",
+        "10: iconst_3",
+        "11: iastore",
+        "12: invokestatic T.g:(I[I)I",
+        "15: ireturn",
+    ], "\n")
+    let gm = find_method(find_parsed(cs, "T"), "g", "(I[I)I")
+    assert (gm.flags & 0x0080u16) != 0u16
+}
+
+test "gen/varargs_call_empty" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(Object... xs) { return xs.length; }
+    static int call() { return f(); }
+}
+"#)
+    assert method_code(cs, "T", "call") == std.text.join([
+        "0: iconst_0",
+        "1: anewarray java/lang/Object",
+        "4: invokestatic T.f:([Ljava/lang/Object;)I",
+        "7: ireturn",
+    ], "\n")
+}
+
+test "gen/varargs_pass_array" {
+    let cs = gen_compile(r#"
+class T {
+    static int g(int... r) { return r.length; }
+    static int call(int[] a) { return g(a); }
+}
+"#)
+    assert method_code(cs, "T", "call") == std.text.join([
+        "0: aload_0",
+        "1: invokestatic T.g:([I)I",
+        "4: ireturn",
+    ], "\n")
+}
+
+test "gen/autobox_and_unbox" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static Integer box(int x) { return x; }
+    static int unbox(Integer x) { return x; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "box") == std.text.join([
+        "0: iload_0",
+        "1: invokestatic java/lang/Integer.valueOf:(I)Ljava/lang/Integer;",
+        "4: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "unbox") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/Integer.intValue:()I",
+        "4: ireturn",
+    ], "\n")
+}
+
+test "gen/unbox_in_arith" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static Integer add(Integer a, Integer b) { return a + b; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "add") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/Integer.intValue:()I",
+        "4: aload_1",
+        "5: invokevirtual java/lang/Integer.intValue:()I",
+        "8: iadd",
+        "9: invokestatic java/lang/Integer.valueOf:(I)Ljava/lang/Integer;",
+        "12: areturn",
+    ], "\n")
+}
+
+test "gen/boxed_equality" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static boolean refEq(Integer a, Integer b) { return a == b; }
+    static boolean valEq(Integer a, int b) { return a == b; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "refEq") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: if_acmpne 9",
+        "5: iconst_1",
+        "6: goto 10",
+        "9: iconst_0",
+        "10: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "valEq") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/Integer.intValue:()I",
+        "4: iload_1",
+        "5: if_icmpne 12",
+        "8: iconst_1",
+        "9: goto 13",
+        "12: iconst_0",
+        "13: ireturn",
+    ], "\n")
+    assert method_frames(cs, "T", "refEq") == "same(9); same1(0, int)"
+    assert method_frames(cs, "T", "valEq") == "same(12); same1(0, int)"
+}
+
+test "gen/foreach_unbox" {
+    let cs = gen_compile_stubs(r#"
+import java.util.List;
+class T {
+    static int sum(List<Integer> xs) {
+        int s = 0;
+        for (int x : xs) s += x;
+        return s;
+    }
+}
+"#, concat_stubs([box_stubs(), iter_stubs()]))
+    assert method_code(cs, "T", "sum") == std.text.join([
+        "0: iconst_0",
+        "1: istore_1",
+        "2: aload_0",
+        "3: invokeinterface java/util/List.iterator:()Ljava/util/Iterator; 1",
+        "8: astore_2",
+        "9: aload_2",
+        "10: invokeinterface java/util/Iterator.hasNext:()Z 1",
+        "15: ifeq 38",
+        "18: aload_2",
+        "19: invokeinterface java/util/Iterator.next:()Ljava/lang/Object; 1",
+        "24: checkcast java/lang/Integer",
+        "27: invokevirtual java/lang/Integer.intValue:()I",
+        "30: istore_3",
+        "31: iload_1",
+        "32: iload_3",
+        "33: iadd",
+        "34: istore_1",
+        "35: goto 9",
+        "38: iload_1",
+        "39: ireturn",
+    ], "\n")
+    assert method_frames(cs, "T", "sum") == "append(9, [int, class java/util/Iterator]); chop(28, 1)"
+}
+
+test "gen/compound_local_int" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int x) {
+        x += 3;
+        x *= 2;
+        return x;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iinc 0 3",
+        "3: iload_0",
+        "4: iconst_2",
+        "5: imul",
+        "6: istore_0",
+        "7: iload_0",
+        "8: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 3:5 7:6"
+}
+
+test "gen/compound_narrowing_byte" {
+    let cs = gen_compile(r#"
+class T {
+    static byte f(byte b) {
+        b += 1;
+        return b;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: iconst_1",
+        "2: iadd",
+        "3: i2b",
+        "4: istore_0",
+        "5: iload_0",
+        "6: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 5:5"
+}
+
+test "gen/compound_array_elem" {
+    let cs = gen_compile(r#"
+class T {
+    static void f(int[] a, int i) {
+        a[i] += 5;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: iload_1",
+        "2: dup2",
+        "3: iaload",
+        "4: iconst_5",
+        "5: iadd",
+        "6: iastore",
+        "7: return",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 7:5"
+}
+
+test "gen/compound_boxed_field" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    Integer n;
+    void inc() { n += 1; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "inc") == std.text.join([
+        "0: aload_0",
+        "1: aload_0",
+        "2: getfield T.n:Ljava/lang/Integer;",
+        "5: invokevirtual java/lang/Integer.intValue:()I",
+        "8: iconst_1",
+        "9: iadd",
+        "10: invokestatic java/lang/Integer.valueOf:(I)Ljava/lang/Integer;",
+        "13: putfield T.n:Ljava/lang/Integer;",
+        "16: return",
+    ], "\n")
+}
+
+test "gen/constant_folding_arith" {
+    let cs = gen_compile(r#"
+class T {
+    static final int K = 1 + 2 * 3;
+    static final String S = "a" + "b";
+    static final long L = 100L * 1000L;
+    static int f() { return K + 1; }
+}
+"#)
+    assert class_fields(cs, "T") == "K:I = 7\nS:Ljava/lang/String; = \"ab\"\nL:J = 100000L"
+    assert method_code(cs, "T", "f") == "0: bipush 8\n2: ireturn"
+}
+
+test "gen/constant_primitives" {
+    let cs = gen_compile(r#"
+class T {
+    static int ints() {
+        int a = -1;
+        int b = 5;
+        int c = 100;
+        int d = 1000;
+        int e = 100000;
+        return a + b + c + d + e;
+    }
+    static double wide() {
+        long x = 1L;
+        long y = 10L;
+        float f = 2.0f;
+        double d = 3.5;
+        return x + y + f + d;
+    }
+}
+"#)
+    assert method_code(cs, "T", "ints") == std.text.join([
+        "0: iconst_m1",
+        "1: istore_0",
+        "2: iconst_5",
+        "3: istore_1",
+        "4: bipush 100",
+        "6: istore_2",
+        "7: sipush 1000",
+        "10: istore_3",
+        "11: ldc 100000",
+        "13: istore 4",
+        "15: iload_0",
+        "16: iload_1",
+        "17: iadd",
+        "18: iload_2",
+        "19: iadd",
+        "20: iload_3",
+        "21: iadd",
+        "22: iload 4",
+        "24: iadd",
+        "25: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "wide") == std.text.join([
+        "0: lconst_1",
+        "1: lstore_0",
+        "2: ldc2_w 10L",
+        "5: lstore_2",
+        "6: fconst_2",
+        "7: fstore 4",
+        "9: ldc2_w double(0x400c000000000000)",
+        "12: dstore 5",
+        "14: lload_0",
+        "15: lload_2",
+        "16: ladd",
+        "17: l2f",
+        "18: fload 4",
+        "20: fadd",
+        "21: f2d",
+        "22: dload 5",
+        "24: dadd",
+        "25: dreturn",
+    ], "\n")
+}
+
+test "gen/class_literals" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static Class<?> ref() { return String.class; }
+    static Class<?> prim() { return int.class; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "ref") == "0: ldc java/lang/String\n2: areturn"
+    assert method_code(cs, "T", "prim") == "0: getstatic java/lang/Integer.TYPE:Ljava/lang/Class;\n3: areturn"
+}

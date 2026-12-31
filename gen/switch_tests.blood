@@ -1,0 +1,368 @@
+/// Codegen unit tests for switch on int, string, enum, and patterns.
+/// Expected bytecode, lines, catches, bootstrap methods, and frames are from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/switch_int_table" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int x) {
+        switch (x) {
+            case 0: return 10;
+            case 1: return 20;
+            case 2: return 30;
+            default: return -1;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: tableswitch 0:28 1:31 2:34 default:37",
+        "28: bipush 10",
+        "30: ireturn",
+        "31: bipush 20",
+        "33: ireturn",
+        "34: bipush 30",
+        "36: ireturn",
+        "37: iconst_m1",
+        "38: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 28:5 31:6 34:7 37:8"
+    assert method_frames(cs, "T", "f") == "same(28); same(2); same(2); same(2)"
+}
+
+test "gen/switch_int_lookup" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int x) {
+        switch (x) {
+            case 1: return 10;
+            case 100: return 20;
+            default: return 0;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: lookupswitch 1:28 100:31 default:34",
+        "28: bipush 10",
+        "30: ireturn",
+        "31: bipush 20",
+        "33: ireturn",
+        "34: iconst_0",
+        "35: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 28:5 31:6 34:7"
+    assert method_frames(cs, "T", "f") == "same(28); same(2); same(2)"
+}
+
+test "gen/switch_expr_yield" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int x) {
+        return switch (x) {
+            case 1 -> 10;
+            case 2 -> { int y = x * 3; yield y + 1; }
+            default -> 0;
+        };
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: lookupswitch 1:28 2:33 default:43",
+        "28: bipush 10",
+        "30: goto 44",
+        "33: iload_0",
+        "34: iconst_3",
+        "35: imul",
+        "36: istore_1",
+        "37: iload_1",
+        "38: iconst_1",
+        "39: iadd",
+        "40: goto 44",
+        "43: iconst_0",
+        "44: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 28:5 33:6 43:7 44:4"
+    assert method_frames(cs, "T", "f") == "same(28); same(4); same(9); same1(0, int)"
+}
+
+test "gen/switch_string_basic" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(String s) {
+        switch (s) {
+            case "a": return 1;
+            case "b": return 2;
+            default: return 0;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: iconst_m1",
+        "3: istore_2",
+        "4: aload_1",
+        "5: invokevirtual java/lang/String.hashCode:()I",
+        "8: lookupswitch 97:36 98:50 default:61",
+        "36: aload_1",
+        "37: ldc \"a\"",
+        "39: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "42: ifeq 61",
+        "45: iconst_0",
+        "46: istore_2",
+        "47: goto 61",
+        "50: aload_1",
+        "51: ldc \"b\"",
+        "53: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "56: ifeq 61",
+        "59: iconst_1",
+        "60: istore_2",
+        "61: iload_2",
+        "62: lookupswitch 0:88 1:90 default:92",
+        "88: iconst_1",
+        "89: ireturn",
+        "90: iconst_2",
+        "91: ireturn",
+        "92: iconst_0",
+        "93: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 88:5 90:6 92:7"
+    assert method_frames(cs, "T", "f") == "append(36, [class java/lang/String, int]); same(13); same(10); same(26); same(1); same(1)"
+}
+
+test "gen/switch_string_collision" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(String s) {
+        switch (s) {
+            case "Aa": return 1;
+            case "BB": return 2;
+            default: return 0;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: iconst_m1",
+        "3: istore_2",
+        "4: aload_1",
+        "5: invokevirtual java/lang/String.hashCode:()I",
+        "8: lookupswitch 2112:28 default:53",
+        "28: aload_1",
+        "29: ldc \"BB\"",
+        "31: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "34: ifeq 42",
+        "37: iconst_1",
+        "38: istore_2",
+        "39: goto 53",
+        "42: aload_1",
+        "43: ldc \"Aa\"",
+        "45: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "48: ifeq 53",
+        "51: iconst_0",
+        "52: istore_2",
+        "53: iload_2",
+        "54: lookupswitch 0:80 1:82 default:84",
+        "80: iconst_1",
+        "81: ireturn",
+        "82: iconst_2",
+        "83: ireturn",
+        "84: iconst_0",
+        "85: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 80:5 82:6 84:7"
+    assert method_frames(cs, "T", "f") == "append(28, [class java/lang/String, int]); same(13); same(10); same(26); same(1); same(1)"
+}
+
+test "gen/switch_enum" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    enum E { A, B }
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            case B: return 2;
+        }
+        return 0;
+    }
+}
+"#, enum_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$E.ordinal:()I",
+        "4: lookupswitch 0:32 1:34 default:36",
+        "32: iconst_1",
+        "33: ireturn",
+        "34: iconst_2",
+        "35: ireturn",
+        "36: iconst_0",
+        "37: ireturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:5 32:6 34:7 36:9"
+    assert method_frames(cs, "T", "f") == "same(32); same(1); same(1)"
+}
+
+test "gen/switch_pattern_type" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case Integer i -> "i" + i;
+            case String s -> s;
+            default -> "d";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: dup",
+        "2: invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;",
+        "5: pop",
+        "6: astore_1",
+        "7: iconst_0",
+        "8: istore_2",
+        "9: aload_1",
+        "10: iload_2",
+        "11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I",
+        "16: lookupswitch 0:44 1:58 default:69",
+        "44: aload_1",
+        "45: checkcast java/lang/Integer",
+        "48: astore_3",
+        "49: aload_3",
+        "50: invokedynamic bsm#1:makeConcatWithConstants:(Ljava/lang/Integer;)Ljava/lang/String;",
+        "55: goto 71",
+        "58: aload_1",
+        "59: checkcast java/lang/String",
+        "62: astore 4",
+        "64: aload 4",
+        "66: goto 71",
+        "69: ldc \"d\"",
+        "71: areturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 44:5 58:6 69:7 71:4"
+    assert method_frames(cs, "T", "f") == "append(9, [class java/lang/Object, int]); same(34); same(13); same(10); full(1, [class java/lang/Object], [class java/lang/String])"
+}
+
+test "gen/switch_pattern_guard" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case Integer i when i > 5 -> "big";
+            case Integer i -> "small";
+            case null -> "null";
+            default -> "d";
+        };
+    }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: iconst_0",
+        "3: istore_2",
+        "4: aload_1",
+        "5: iload_2",
+        "6: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I",
+        "11: tableswitch -1:70 0:36 1:59 default:75",
+        "36: aload_1",
+        "37: checkcast java/lang/Integer",
+        "40: astore_3",
+        "41: aload_3",
+        "42: invokevirtual java/lang/Integer.intValue:()I",
+        "45: iconst_5",
+        "46: if_icmpgt 54",
+        "49: iconst_1",
+        "50: istore_2",
+        "51: goto 4",
+        "54: ldc \"big\"",
+        "56: goto 80",
+        "59: aload_1",
+        "60: checkcast java/lang/Integer",
+        "63: astore 4",
+        "65: ldc \"small\"",
+        "67: goto 80",
+        "70: ldc \"null\"",
+        "72: goto 80",
+        "75: ldc \"d\"",
+        "77: goto 80",
+        "80: areturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4 36:5 59:6 70:7 75:8 80:4"
+    assert method_frames(cs, "T", "f") == "append(4, [class java/lang/Object, int]); same(31); append(17, [class java/lang/Integer]); chop(4, 1); same(10); same(4); full(4, [class java/lang/Object], [class java/lang/String])"
+}
+
+test "gen/switch_pattern_record" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x, String s) {}
+    static int f(Object o) {
+        return switch (o) {
+            case P(int x, String s) -> x + s.length();
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs()]))
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: dup",
+        "2: invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;",
+        "5: pop",
+        "6: astore_1",
+        "7: iconst_0",
+        "8: istore_2",
+        "9: aload_1",
+        "10: iload_2",
+        "11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I",
+        "16: lookupswitch 0:36 default:88",
+        "36: aload_1",
+        "37: checkcast T$$P",
+        "40: astore_3",
+        "41: aload_3",
+        "42: invokevirtual T$$P.x:()I",
+        "45: istore 6",
+        "47: iload 6",
+        "49: istore 7",
+        "51: iconst_1",
+        "52: ifeq 72",
+        "55: iload 6",
+        "57: istore 4",
+        "59: aload_3",
+        "60: invokevirtual T$$P.s:()Ljava/lang/String;",
+        "63: astore 6",
+        "65: aload 6",
+        "67: astore 5",
+        "69: goto 77",
+        "72: iconst_1",
+        "73: istore_2",
+        "74: goto 9",
+        "77: iload 4",
+        "79: aload 5",
+        "81: invokevirtual java/lang/String.length:()I",
+        "84: iadd",
+        "85: goto 92",
+        "88: iconst_0",
+        "89: goto 92",
+        "92: ireturn",
+        "93: astore_1",
+        "94: new java/lang/MatchException",
+        "97: dup",
+        "98: aload_1",
+        "99: invokevirtual java/lang/Throwable.toString:()Ljava/lang/String;",
+        "102: aload_1",
+        "103: invokespecial java/lang/MatchException.<init>:(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        "106: athrow",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "42 45 93 java/lang/Throwable\n60 63 93 java/lang/Throwable"
+    assert method_lines(cs, "T", "f") == "0:5 36:6 88:7 92:5 93:6"
+    assert method_frames(cs, "T", "f") == "append(9, [class java/lang/Object, int]); same(26); append(35, [class T$$P]); append(4, [int, class java/lang/String]); chop(10, 3); full(3, [class java/lang/Object], [int]); same1(0, class java/lang/Throwable)"
+}
