@@ -32,11 +32,16 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let made = n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF && g.needs_body(mut q, cx, mut a, id)
     if !g.why.is_empty() { return }
     let at = g.lams.len()
+    let of = ""
     if made {
-        let of = if n.k == langserve.J_MREF && !g.ref_name.is_empty() { g.ref_name.clone() } else { from.clone() }
-        let c = counts.lookup(of) ?? 0u32
-        counts.insert(of.clone(), c + 1u32)
-        g.lams.push(Lam { node: id, name: "lambda$$$of$$$c", bare: true, caps: [], d: "" })
+        of = if n.k == langserve.J_MREF && g.mref_field_name() && !g.ref_name.is_empty() { g.ref_name.clone() } else { from.clone() }
+        let name = ""
+        if !g.lambda_post_order() {
+            let c = counts.lookup(of) ?? 0u32
+            counts.insert(of.clone(), c + 1u32)
+            name = "lambda$$$of$$$c"
+        }
+        g.lams.push(Lam { node: id, name, bare: true, caps: [], d: "" })
         g.lam_at.insert(id, at.to_u32())
     }
     let was = g.ref_name.clone()
@@ -44,6 +49,11 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     for k in kids(a, n) { g.lambdas_in(mut q, cx, mut a, k, from, mut counts) }
     g.ref_name = was
     if !made || !g.why.is_empty() { return }
+    if g.lambda_post_order() {
+        let c = counts.lookup("") ?? 0u32
+        counts.insert("", c + 1u32)
+        g.lams[at].name = "lambda$$$of$$$c"
+    }
     let caps: Vec<u32> = []
     if n.k == langserve.J_LAMBDA {
         match q.jattr_captures(cx, mut a, id) { .Some(v) => { for l in v { caps.push(l) } }, .None => { g.no(cx, n, "captured variables not certain"); return } }
@@ -75,6 +85,7 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
 fn Gen.mref_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, r: langserve.JMref, s: langserve.JSam) -> Vec<u32> needs { langserve.Stop } {
     let out: Vec<u32> = []
     if r.k == langserve.JR_BOUND { out.push(g.type_of(mut q, cx, mut a, a.c.tree.kid(a.c.tree.node(id), 0))) }
+    if r.k == langserve.JR_ARRAY && g.array_mref_int() { out.push(langserve.JT_INT); return out }
     let fixed = r.params.len() + if r.k == langserve.JR_UNBOUND { 1 } else { 0 }
     for i in 0..s.params.len() { let t = erased(mut q, if r.spread && i + 1 >= fixed { r.elem } else { s.params[i] }); out.push(t) }
     out
@@ -290,7 +301,10 @@ fn Gen.mref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     if d.is_empty() { g.no(cx, n, "method reference not certain"); return langserve.JT_VOID }
     let o = if made || r.k == langserve.JR_CTOR { g.w.cp.k_class(g.cname(mut q, st)) } else { let h = erased(mut q, inst(home_of(q, r.r))); g.w.cp.k_class(g.cname(mut q, h)) }
     if !made && r.k != langserve.JR_CTOR {
-        if iface && home_of(q, r.r) == q.java_lang("Object").r { o = g.w.cp.k_class(g.cname(mut q, st)) } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
+        if iface && home_of(q, r.r) == q.java_lang("Object").r {
+            if g.iface_object_virtual() { o = g.w.cp.k_class("java/lang/Object"); iface = false }
+            else { o = g.w.cp.k_class(g.cname(mut q, st)) }
+        } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
     }
     if !made { g.note_member(mut q, r.r) }
     let nk = g.w.cp.sym(if r.k == langserve.JR_CTOR { "<init>" } else if made { if cx.toks[n.t.to_u64()].h == langserve.hash_str("values") { "values" } else { "valueOf" } } else { q.w.x.name(r.r) })
@@ -464,6 +478,7 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
         let clone = r.r.sym == langserve.NONE || sn.k == langserve.JK_ARRAY && q.w.x.name(r.r) == "clone"
         let o = if clone { g.w.cp.k_class(g.cname(mut q, st)) } else { g.owner(mut q, r.site, r.r) }
+        if !clone && iface && home_of(q, r.r) == q.java_lang("Object").r && g.iface_object_virtual() { o = g.w.cp.k_class("java/lang/Object"); iface = false }
         let nk = g.w.cp.sym(if clone { "clone" } else { q.w.x.name(r.r) })
         let dk = g.w.cp.sym(if clone { "()Ljava/lang/Object;" } else { q.jattr_method_desc(r.r) ?? "" })
         let k = if iface { g.interface_method(mut q, id, r.r, o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }

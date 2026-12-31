@@ -86,12 +86,27 @@ fn Gen.caps_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     let v: Vec<u32> = []
     if y.kind == langserve.K_CLASS && y.flags & (langserve.S_RECORD | langserve.S_STATIC) == 0u16 && (g.spot_of(r) != 0u8 || within_local(g, q, r)) {
         match q.jattr_captures(cx, mut a, id) {
-            .Some(c) => { for l in c { v.push(l) } }
+            .Some(c) => {
+                let carried: Vec<u32> = if !g.forward_nested_caps() && g.inner(q, r) { g.outer_caps(mut q, cx, mut a, holder(q, r)) } else { [] }
+                for l in c { if !carried.contains(l) { v.push(l) } }
+            }
             .None => g.no(cx, a.c.tree.node(id), "captured variables not certain")
         }
     }
     g.caps.insert(r.sym, v.clone())
     v
+}
+
+/// Variables already captured by `at` or any enclosing class reachable through `this$0`.
+fn Gen.outer_caps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, start: langserve.Ref) -> Vec<u32> needs { langserve.Stop } {
+    let out: Vec<u32> = []
+    let at = start
+    while at.sym != langserve.NONE {
+        for l in g.caps_of(mut q, cx, mut a, at) { if !out.contains(l) { out.push(l) } }
+        if !g.inner(q, at) { break }
+        at = holder(q, at)
+    }
+    out
 }
 
 /// Whether member class `r` is in a local or anonymous class.
@@ -383,14 +398,26 @@ fn Gen.non_null_call(mut g: Gen) {
 /// Keeps the variables and the instance around a new object, before anything else runs.
 fn Gen.keep(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) needs { langserve.Stop } {
     let me = g.c.r
+    // From release 25 on a constructor checks the instance around the new object, kept or not.
+    let checks = g.c.outer != 0u32 && g.w.major_version() >= 69u16
+    if g.outer_before_caps() {
+        if g.c.keeps {
+            g.m.load(0u32)
+            g.m.load(1u32)
+            if checks { g.not_null() }
+            let nk = g.w.cp.sym(g.outer_field(q, me))
+            let dk = g.w.cp.sym(desc(mut q, g.c.outer))
+            let f = g.w.cp.k_field(g.cls, nk, dk)
+            g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+        } else if checks { g.m.load(1u32); g.not_null(); g.m.emit(redeye.classfile.OP_POP) }
+    }
     for l in g.caps_of(mut q, cx, mut a, me) {
         g.m.load(0u32)
         g.m.load(g.slots.lookup(l) ?? 0u32)
         let f = g.val_field(mut q, cx, mut a, me, l)
         g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
     }
-    // From release 25 on a constructor checks the instance around the new object, kept or not.
-    let checks = g.c.outer != 0u32 && g.w.major_version() >= 69u16
+    if g.outer_before_caps() { return }
     if !g.c.keeps {
         if checks { g.m.load(1u32); g.not_null(); g.m.emit(redeye.classfile.OP_POP) }
         return
