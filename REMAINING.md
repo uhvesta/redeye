@@ -8,7 +8,7 @@ State of 2026-12-31, when work stopped. `identical` means the class file is byte
 |---|---|---|
 | redeye `main` | the old emitter; the typed generator (`gen/`) is there but the command does not use it | does not have the known wrong code below, which is in the new generator |
 | redeye `work/merge` | the command on the typed generator, warm incremental worker | builds, 133/133 unit tests; measured in section 2; **not for `main` before section 3A is done** |
-| langserve `work/java-merge` (`efa4e207`) | the typechecker `work/merge` is pinned to | its Java tests pass; the full gate of langserve has not finished on it |
+| langserve `work/java-merge` (`efa4e207`) | the typechecker `work/merge` is pinned to | 585 of 587 tests named java pass, the two that fail (`java-rpc` in `adapters/`) also fail on langserve `main`; the full gate of langserve has not finished on it |
 | redeye `wip/*`, langserve `work/java-*`, `work/pf-*` | unfinished pieces, one branch each | saved as they were: not reviewed, mostly not tested |
 | redeye `wip/harness` | scripts, reports, failing cases, untested speed patches | paths replaced by `$REDEYE_WORK` and `$HOME`: needs mending before it runs |
 
@@ -56,7 +56,7 @@ Other releases and worker mode were not run on this build.
    compile natively after (`wip/processors`).
 3. Serializable lambdas, casts to several types, super calls of inner classes (`wip/generator`; it needs langserve
    `work/java-cast-anno` and still refuses 13 files with "lambda with several erasures").
-4. Refusals in `parity.py`: 27 of the valid results at 17 and 21 are still `fallback`, mostly java21 and java22.
+4. Refusals in `parity.py`: 39 of the results for valid programs at 17 and 21 are still `fallback`, mostly java25, java21 and java22.
 5. Native error messages. Nearly all rejected programs are compiled again by javac to get its message.
 
 ### C. Same as javac in every version and flag
