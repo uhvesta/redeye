@@ -17,6 +17,7 @@ import dataclasses
 import glob
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -549,6 +550,131 @@ def run_worker_e2e(redeye_bin: Path, java_bin: Optional[str]) -> None:
                 proc.wait()
 
 
+def run_reuse_e2e(redeye_bin: Path) -> None:
+    """What a worker keeps between requests: every answer is held against a cold compile of the same text."""
+    exe = str(redeye_bin.resolve())
+    env = dict(os.environ, REDEYE_JAVAC="off")
+    with tempfile.TemporaryDirectory(prefix="redeye-reuse-") as tmp:
+        root = Path(tmp).resolve()
+
+        def write(base: Path, files: dict[str, str]) -> None:
+            for name, text in files.items():
+                (base / name).parent.mkdir(parents=True, exist_ok=True)
+                (base / name).write_text(text, encoding="utf-8")
+
+        def cold(base: Path, names: list[str], cp: str, out: str) -> dict[str, bytes]:
+            args = ["--release", "21"] + (["-cp", cp] if cp else []) + ["--output", out] + names
+            r = subprocess.run([exe, *args], cwd=str(base), env=env, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            with zipfile.ZipFile(base / out) as z:
+                return {n: z.read(n) for n in z.namelist() if n.endswith(".class")}
+
+        write(root, {"lib/Lib.java": "package lib; public class Lib { public static int one() { return 1; } }\n"})
+        cold(root, ["lib/Lib.java"], "", "lib.jar")
+        a = "package p; class A { int f(int x) { return x + lib.Lib.one(); } }\n"
+        files = {
+            "p/A.java": a,
+            "p/B.java": "package p; class B { Object g(A a) { return a.f(2); } }\n",
+            "p/C.java": "package p; class C { int h() { return 3; } }\n",
+        }
+        proc = subprocess.Popen([exe, "--persistent_worker"], cwd=str(root), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdin is not None and proc.stdout is not None
+        ids = [0]
+
+        def ask(base: Path, digests: Optional[dict[str, bytes]], label: str = "") -> tuple[WorkResponse, str]:
+            ids[0] += 1
+            args = ["--verbose", "--release", "21", "-cp", "lib.jar", "--output", "out.jar", *files]
+            inputs = [WorkerInput(path=n, digest=d) for n, d in (digests or {}).items()]
+            sandbox = "" if base == root else str(base.relative_to(root))
+            req = WorkRequest(arguments=args, inputs=inputs, request_id=ids[0], sandbox_dir=sandbox)
+            proc.stdin.write(write_delimited(encode_work_request(req)))
+            proc.stdin.flush()
+            raw = read_delimited_stream(proc.stdout)
+            assert raw is not None, f"the worker went away {label}"
+            res = decode_work_response(raw)
+            assert res.request_id == ids[0]
+            m = re.search(r"compiled=\d+ read=\d+ jars=\d+", res.output)
+            return res, m[0] if m else res.output
+
+        def digests_of(base: Path) -> dict[str, bytes]:
+            return {n: sha256_bytes(base / n) for n in [*files, "lib.jar"]}
+
+        def same_as_cold(base: Path) -> None:
+            with zipfile.ZipFile(base / "out.jar") as z:
+                got = {n: z.read(n) for n in z.namelist() if n.endswith(".class")}
+            assert got == cold(base, list(files), "lib.jar", "cold.jar"), "differs from a cold compile"
+
+        try:
+            write(root, files)
+            first = digests_of(root)
+            res, did = ask(root, first)
+            assert res.exit_code == 0 and did == "compiled=3 read=3 jars=1", did
+            same_as_cold(root)
+
+            # With the same digests nothing is opened: the files are not even there.
+            for n in [*files, "lib.jar"]:
+                (root / n).rename(root / (n + ".away"))
+            (root / "out.jar").unlink()
+            res, did = ask(root, first)
+            assert res.exit_code == 0 and did == "compiled=0 read=0 jars=0", did
+            for n in [*files, "lib.jar"]:
+                (root / (n + ".away")).rename(root / n)
+            same_as_cold(root)
+
+            # A body, then a signature that B looks at.
+            for text, want in [
+                (a.replace("return x", "return 5 * x"), "compiled=1 read=1 jars=0"),
+                (a.replace("int f", "long f"), "compiled=2 read=1 jars=0"),
+            ]:
+                write(root, {"p/A.java": text})
+                res, did = ask(root, digests_of(root))
+                assert res.exit_code == 0 and did == want, did
+                same_as_cold(root)
+
+            # An error is told as often as it is asked for, and does not spoil what follows.
+            for bad in ["package p; class A { int f(int x) { return y; } }\n", "package p; class A { int f(int x) { return x }\n"]:
+                write(root, {"p/A.java": bad})
+                assert ask(root, digests_of(root))[0].exit_code != 0
+                assert ask(root, digests_of(root))[0].exit_code != 0
+                write(root, {"p/A.java": a})
+                assert ask(root, digests_of(root))[0].exit_code == 0
+                same_as_cold(root)
+
+            # Another jar at the same path.
+            write(root, {"lib/Lib.java": "package lib; public class Lib { public static long one() { return 1; } }\n"})
+            cold(root, ["lib/Lib.java"], "", "lib.jar")
+            assert ask(root, digests_of(root))[0].exit_code != 0, "the new jar was not looked at"
+            write(root, {"lib/Lib.java": "package lib; public class Lib { public static short one() { return 1; } }\n"})
+            cold(root, ["lib/Lib.java"], "", "lib.jar")
+            assert ask(root, digests_of(root))[0].exit_code == 0
+            same_as_cold(root)
+
+            # Without digests size and time tell.
+            assert ask(root, None)[0].exit_code == 0
+            write(root, {"p/C.java": files["p/C.java"].replace("3", "44")})
+            assert ask(root, None)[0].exit_code == 0
+            same_as_cold(root)
+
+            # Each request in a directory of its own, as sandboxed and multiplexed workers get them.
+            for k in range(3):
+                box = root / f"box/{k}"
+                write(box, {**files, "p/C.java": files["p/C.java"].replace("3", str(k // 2))})
+                (box / "lib.jar").write_bytes((root / "lib.jar").read_bytes())
+                res, did = ask(box, digests_of(box))
+                assert res.exit_code == 0, res
+                if k == 1:
+                    assert did == "compiled=0 read=0 jars=0", did
+                same_as_cold(box)
+
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+            print("[worker-reuse] unchanged, body, signature, errors, another jar, no digests, sandboxes PASS")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def run_bazel_e2e(repo_root: Path, redeye_bin: Path) -> None:
     bazel_bin = shutil.which("bazel")
     if not bazel_bin:
@@ -597,6 +723,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     java_bin = detect_java_bin()
     run_worker_e2e(redeye_bin, java_bin)
+    run_reuse_e2e(redeye_bin)
 
     if not args.skip_bazel:
         repo_root = Path(__file__).resolve().parent.parent
