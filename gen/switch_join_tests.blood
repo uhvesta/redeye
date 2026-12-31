@@ -1,0 +1,51 @@
+/// Pure cached unit tests for joined pattern switch helpers in `gen/join.blood` and `gen/pattern.blood`.
+namespace redeye.gen
+
+test "gen/case_body_at_skips_labels_and_guard" {
+    let unguarded = langserve.JNode { k: langserve.J_CASE, f: langserve.JF_ARROW, a: 0u32, x: 1u32, n: 2u32 }
+    assert case_body_at(unguarded) == 1
+    let guarded = langserve.JNode { k: langserve.J_CASE, f: langserve.JF_ARROW | langserve.JF_GUARD, a: 0u32, x: 1u32, n: 3u32 }
+    assert case_body_at(guarded) == 2
+    let multi = langserve.JNode { k: langserve.J_CASE, f: 0u8, a: 0u32, x: 3u32, n: 5u32 }
+    assert case_body_at(multi) == 3
+    let def_only = langserve.JNode { k: langserve.J_CASE, f: langserve.JF_DEFAULT | langserve.JF_ARROW, a: 0u32, x: 0u32, n: 1u32 }
+    assert case_body_at(def_only) == 0
+}
+
+test "gen/gen_new_initializes_empty_joined_map" {
+    let g = Gen.new()
+    assert g.joined.lookup(0u32) is .None
+    g.joined.insert(42u32, 99u32)
+    assert g.joined.lookup(42u32) == .Some(99u32)
+}
+
+test "gen/made_by_emits_dynamic_constant_for_enum_desc" {
+    let g = Gen.new()
+    let o = g.w.cp.k_class("java/lang/constant/ClassDesc")
+    let nk = g.w.cp.sym("of")
+    let dk = g.w.cp.sym("(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;")
+    let of = g.w.cp.k_interface_method(o, nk, dk)
+    let args: Vec<u32> = [g.w.cp.k_string(std.bytes.of_str("E"))]
+    let k = g.made_by(of, "java/lang/constant/ClassDesc", args.view_of())
+    assert k != 0u32
+}
+
+test "gen/step_go_on_emits_restart_store_and_back_jump" {
+    let g = Gen.new()
+    g.lines = [0u32]
+    let owner = g.w.cp.k_class("T")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner, desc: dk, major: 65u16 })
+    let from = g.m.new_local(redeye.classfile.V_INT)
+    let again = g.m.entry_point()
+    let before = g.m.pc()
+    let empty_u8: Vec<u8> = []
+    let toks: Vec<langserve.Tok> = [langserve.Tok { at: 0u32, end: 0u32, h: 0u32, kind: 0u8, flags: 0u8 }]
+    let empty_loc: Vec<langserve.Local> = []
+    let empty_u32: Vec<u32> = []
+    let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+    g.go_on(cx, Step { from, again, next: 2i32, set: 0u32, back: 0u32 })
+    // iconst_2 (1) + istore_0 (1) + goto (3) = 5 bytes, and code after goto is dead.
+    assert g.m.pc() == before + 5u32
+    assert !g.m.is_alive()
+}
