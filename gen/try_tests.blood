@@ -1,0 +1,271 @@
+/// Codegen unit tests for try-catch, multi-catch, finally, and try-with-resources.
+/// Expected bytecode, exception tables, lines, and frames are from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/try_catch_basic" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(int x) {
+        try {
+            return 10 / x;
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: bipush 10",
+        "2: iload_0",
+        "3: idiv",
+        "4: ireturn",
+        "5: astore_1",
+        "6: iconst_m1",
+        "7: ireturn",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "0 4 5 java/lang/RuntimeException"
+    assert method_lines(cs, "T", "f") == "0:5 5:6 6:7"
+    assert method_frames(cs, "T", "f") == "same1(5, class java/lang/RuntimeException)"
+}
+
+test "gen/try_multicatch" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(String s) {
+        try {
+            return s.length();
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return -1;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/String.length:()I",
+        "4: ireturn",
+        "5: astore_1",
+        "6: iconst_m1",
+        "7: ireturn",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "0 4 5 java/lang/IllegalArgumentException\n0 4 5 java/lang/NullPointerException"
+    assert method_lines(cs, "T", "f") == "0:5 5:6 6:7"
+    assert method_frames(cs, "T", "f") == "same1(5, class java/lang/RuntimeException)"
+}
+
+test "gen/try_finally_normal" {
+    let cs = gen_compile(r#"
+class T {
+    static int n;
+    static int f() {
+        try {
+            n += 1;
+        } finally {
+            n += 10;
+        }
+        return n;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: getstatic T.n:I",
+        "3: iconst_1",
+        "4: iadd",
+        "5: putstatic T.n:I",
+        "8: getstatic T.n:I",
+        "11: bipush 10",
+        "13: iadd",
+        "14: putstatic T.n:I",
+        "17: goto 32",
+        "20: astore_0",
+        "21: getstatic T.n:I",
+        "24: bipush 10",
+        "26: iadd",
+        "27: putstatic T.n:I",
+        "30: aload_0",
+        "31: athrow",
+        "32: getstatic T.n:I",
+        "35: ireturn",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "0 8 20 any"
+    assert method_lines(cs, "T", "f") == "0:6 8:8 17:9 20:8 30:9 32:10"
+    assert method_frames(cs, "T", "f") == "same1(20, class java/lang/Throwable); same(11)"
+}
+
+test "gen/try_finally_return" {
+    let cs = gen_compile(r#"
+class T {
+    static int g;
+    static int f() {
+        int x = 1;
+        try {
+            return x;
+        } finally {
+            x = 2;
+            g = x;
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iconst_1",
+        "1: istore_0",
+        "2: iload_0",
+        "3: istore_1",
+        "4: iconst_2",
+        "5: istore_0",
+        "6: iload_0",
+        "7: putstatic T.g:I",
+        "10: iload_1",
+        "11: ireturn",
+        "12: astore_2",
+        "13: iconst_2",
+        "14: istore_0",
+        "15: iload_0",
+        "16: putstatic T.g:I",
+        "19: aload_2",
+        "20: athrow",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "2 4 12 any"
+    assert method_lines(cs, "T", "f") == "0:5 2:7 4:9 6:10 10:7 12:9 15:10 19:11"
+    assert method_frames(cs, "T", "f") == "full(12, [int], [class java/lang/Throwable])"
+}
+
+test "gen/try_finally_break" {
+    let cs = gen_compile(r#"
+class T {
+    static int g;
+    static int f() {
+        int i = 0;
+        for (; i < 3; i++) {
+            try {
+                if (i == 1) break;
+            } finally {
+                g += i;
+            }
+        }
+        return g;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iconst_0",
+        "1: istore_0",
+        "2: iload_0",
+        "3: iconst_3",
+        "4: if_icmpge 51",
+        "7: iload_0",
+        "8: iconst_1",
+        "9: if_icmpne 23",
+        "12: getstatic T.g:I",
+        "15: iload_0",
+        "16: iadd",
+        "17: putstatic T.g:I",
+        "20: goto 51",
+        "23: getstatic T.g:I",
+        "26: iload_0",
+        "27: iadd",
+        "28: putstatic T.g:I",
+        "31: goto 45",
+        "34: astore_1",
+        "35: getstatic T.g:I",
+        "38: iload_0",
+        "39: iadd",
+        "40: putstatic T.g:I",
+        "43: aload_1",
+        "44: athrow",
+        "45: iinc 0 1",
+        "48: goto 2",
+        "51: getstatic T.g:I",
+        "54: ireturn",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "7 12 34 any"
+    assert method_lines(cs, "T", "f") == "0:5 2:6 7:8 12:10 20:8 23:10 31:11 34:10 43:11 45:6 51:13"
+    assert method_frames(cs, "T", "f") == "append(2, [int]); same(20); same1(10, class java/lang/Throwable); same(10); same(5)"
+}
+
+test "gen/try_with_resources" {
+    let cs = gen_compile(r#"
+class T {
+    static class R implements AutoCloseable {
+        public void close() {}
+        int val() { return 42; }
+    }
+    static int f() {
+        try (R r = new R()) {
+            return r.val();
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: new T$$R",
+        "3: dup",
+        "4: invokespecial T$$R.<init>:()V",
+        "7: astore_0",
+        "8: aload_0",
+        "9: invokevirtual T$$R.val:()I",
+        "12: istore_1",
+        "13: aload_0",
+        "14: invokevirtual T$$R.close:()V",
+        "17: iload_1",
+        "18: ireturn",
+        "19: astore_1",
+        "20: aload_0",
+        "21: invokevirtual T$$R.close:()V",
+        "24: goto 33",
+        "27: astore_2",
+        "28: aload_1",
+        "29: aload_2",
+        "30: invokevirtual java/lang/Throwable.addSuppressed:(Ljava/lang/Throwable;)V",
+        "33: aload_1",
+        "34: athrow",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "8 13 19 java/lang/Throwable\n20 24 27 java/lang/Throwable"
+    assert method_lines(cs, "T", "f") == "0:8 8:9 13:10 17:9 19:8"
+    assert method_frames(cs, "T", "f") == "full(19, [class T$$R], [class java/lang/Throwable]); full(7, [class T$$R, class java/lang/Throwable], [class java/lang/Throwable]); same(5)"
+}
+
+test "gen/try_with_resources_eff_final" {
+    let cs = gen_compile(r#"
+class T {
+    static class R implements AutoCloseable {
+        public void close() {}
+        int val() { return 7; }
+    }
+    static int f(R r) {
+        try (r) {
+            return r.val();
+        }
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: aload_0",
+        "3: invokevirtual T$$R.val:()I",
+        "6: istore_2",
+        "7: aload_1",
+        "8: ifnull 15",
+        "11: aload_1",
+        "12: invokevirtual T$$R.close:()V",
+        "15: iload_2",
+        "16: ireturn",
+        "17: astore_2",
+        "18: aload_1",
+        "19: ifnull 35",
+        "22: aload_1",
+        "23: invokevirtual T$$R.close:()V",
+        "26: goto 35",
+        "29: astore_3",
+        "30: aload_2",
+        "31: aload_3",
+        "32: invokevirtual java/lang/Throwable.addSuppressed:(Ljava/lang/Throwable;)V",
+        "35: aload_2",
+        "36: athrow",
+    ], "\n")
+    assert method_catches(cs, "T", "f") == "2 7 17 java/lang/Throwable\n22 26 29 java/lang/Throwable"
+    assert method_lines(cs, "T", "f") == "0:8 2:9 7:10 15:9 17:8"
+    assert method_frames(cs, "T", "f") == "append(15, [class T$$R, int]); full(1, [class T$$R, class T$$R], [class java/lang/Throwable]); full(11, [class T$$R, class T$$R, class java/lang/Throwable], [class java/lang/Throwable]); same(5)"
+}
