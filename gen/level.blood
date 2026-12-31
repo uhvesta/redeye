@@ -17,24 +17,24 @@ fn Gen.no_newer(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     for i in 0..cx.toks.len() {
         let t = cx.toks[i]
         if t.kind == langserve.T_IDENT {
-            if t.h == langserve.hash_str("SafeVarargs") { safe = true }
-            if level < 61u16 && t.h == langserve.hash_str("sealed") && i + 1 < cx.toks.len() && cx.toks[i + 1].kind == langserve.T_IDENT { g.newer(t.at); return }
+            if t.h == W_SAFEVARARGS { safe = true }
+            if level < 61u16 && t.h == W_SEALED && i + 1 < cx.toks.len() && cx.toks[i + 1].kind == langserve.T_IDENT { g.newer(t.at); return }
         }
         if level < 59u16 && (t.kind == langserve.T_STR || t.kind == langserve.T_CHAR) && newer_text(cx.src, t.at.to_u64(), if i + 1 < cx.toks.len() { cx.toks[i + 1].at.to_u64() } else { cx.src.len }) { g.newer(t.at); return }
     }
     for i in 0..a.c.tree.nodes.len() {
         let n = a.c.tree.nodes[i]
-        let ks = kids(a, n)
+        let ks = if n.k == langserve.J_NEW || n.k == langserve.J_TRY || n.k == langserve.J_CASE || level < 60u16 && (n.k == langserve.J_CLASS || n.k == langserve.J_BODY) { kids(a, n) } else { [] }
         let up = if g.up[i] == langserve.NONE { n } else { a.c.tree.node(g.up[i]) }
         let least: u16 = 52u16
         if n.k == langserve.J_CALL && n.f & langserve.JF_RECV == 0u8 {
             let h = cx.toks[n.t.to_u64()].h
-            if h == langserve.hash_str("this") || h == langserve.hash_str("super") {
+            if h == W_THIS || h == W_SUPER {
                 let b = g.up[g.up[i].to_u64()]
                 if level < 69u16 && a.c.tree.kid(a.c.tree.node(b), 0) != g.up[i] || a.c.tree.node(g.up[b.to_u64()]).k != langserve.J_METHOD { g.no(cx, n, "constructor call after a statement"); return }
             }
         } else if n.k == langserve.J_TYPE {
-            if cx.toks[n.a.to_u64()].h == langserve.hash_str("var") && (up.k == langserve.J_LOCAL || up.k == langserve.J_PARAM) { least = if up.k == langserve.J_PARAM { 55u16 } else { 54u16 } }
+            if cx.toks[n.a.to_u64()].h == W_VAR && (up.k == langserve.J_LOCAL || up.k == langserve.J_PARAM) { least = if up.k == langserve.J_PARAM { 55u16 } else { 54u16 } }
         } else if n.k == langserve.J_NEW { if n.f & langserve.JF_BODY != 0u8 && open_type(cx, a.c.tree.node(ks[0])) { least = 53u16 } }
         else if n.k == langserve.J_TRY { for k in 0..(n.x >> 16u32).to_u64() { if a.c.tree.node(ks[k]).k != langserve.J_LOCAL { least = 53u16 } } }
         else if n.k == langserve.J_YIELD { least = 58u16 }
@@ -44,13 +44,13 @@ fn Gen.no_newer(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
             if n.f & langserve.JF_ARROW != 0u8 || n.x > 1u32 { least = 58u16 }
             for k in 0..n.x.to_u64() {
                 let l = a.c.tree.node(ks[k])
-                if l.k == langserve.J_LIT && cx.toks[l.a.to_u64()].h == langserve.hash_str("null") || l.k == langserve.J_TYPE { least = 65u16 }
+                if l.k == langserve.J_LIT && cx.toks[l.a.to_u64()].h == W_NULL || l.k == langserve.J_TYPE { least = 65u16 }
                 if l.k == langserve.J_FIELD && level < 65u16 { let r = q.jattr_name(cx, mut a, ks[k]); if r.k == langserve.JN_FIELD && q.w.x.sym(r.r).kind == langserve.K_VARIANT { least = 65u16 } }
             }
         } else if n.k == langserve.J_METHOD {
             let mods = written_mods(cx, n.a, n.t)
-            if mods & 0x0002u16 != 0u16 && up.k == langserve.J_CLASS && (up.x == langserve.hash_str("interface") || safe && mods & 0x0018u16 == 0u16) { least = 53u16 }
-        } else if n.k == langserve.J_CLASS && (n.x == langserve.hash_str("record") || up.k != langserve.J_UNIT && up.k != langserve.J_CLASS && up.k != langserve.J_BODY && n.x != langserve.hash_str("class")) { least = 60u16 }
+            if mods & 0x0002u16 != 0u16 && up.k == langserve.J_CLASS && (up.x == W_INTERFACE || safe && mods & 0x0018u16 == 0u16) { least = 53u16 }
+        } else if n.k == langserve.J_CLASS && (n.x == W_RECORD || up.k != langserve.J_UNIT && up.k != langserve.J_CLASS && up.k != langserve.J_BODY && n.x != W_CLASS) { least = 60u16 }
         if level < 60u16 && (n.k == langserve.J_CLASS || n.k == langserve.J_BODY) {
             let r = g.declared(cx, if n.k == langserve.J_BODY { n.a } else { n.t })
             if n.k == langserve.J_BODY || g.spot_of(r) != 0u8 || g.inner(q, r) { for k in ks { if g.of_class(mut q, cx, mut a, a.c.tree.node(k)) { least = 60u16 } } }
@@ -64,7 +64,7 @@ fn Gen.newer(mut g: Gen, at: u32) { if g.why.is_empty() { g.why = "newer than th
 /// Whether member `m` is static and no constant, which an inner class may have from 16 on.
 fn Gen.of_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, m: langserve.JNode) -> bool needs { langserve.Stop } {
     if m.k == langserve.J_INIT { return m.f & langserve.JF_STATIC != 0u8 }
-    if m.k == langserve.J_CLASS && m.x != langserve.hash_str("class") { return true }
+    if m.k == langserve.J_CLASS && m.x != W_CLASS { return true }
     let ks = kids(a, m)
     let end = if m.k == langserve.J_FIELDS { a.c.tree.node(ks[0]).a } else { m.t }
     if m.k != langserve.J_FIELDS && m.k != langserve.J_METHOD && m.k != langserve.J_CLASS { return false }
@@ -88,7 +88,7 @@ fn newer_text(src: [u8], from: u64, to: u64) -> bool {
 
 /// Where a `_` stands that is not the name of an unnamed variable or pattern (JLS 24 6.1, 14.4.3, 14.30.1), or `NONE`.
 fn unnamed(cx: langserve.Cx, a: langserve.JAttr, up: Vec<u32>, level: u16) -> u32 {
-    let blank = langserve.hash_str("_")
+    let blank = W_BLANK
     let left: Set<u32> = Set.new()
     for i in 0..cx.toks.len() { if cx.toks[i].kind == langserve.T_IDENT && cx.toks[i].h == blank { left.insert(i.to_u32()) } }
     if left.len() == 0 { return langserve.NONE }
