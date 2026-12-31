@@ -1,5 +1,5 @@
 import java.util.*;
-class V { AutoCloseable r() { return null; } boolean q(Object s) { return s == null; } static void c(Object o) { } static class R implements AutoCloseable { public void close() { } }
+class JumpLines { AutoCloseable r() { return null; } boolean q(Object s) { return s == null; } static void c(Object o) { } static class R implements AutoCloseable { public void close() { } }
 sealed interface N permits P, K {} record P(int a) implements N {} record K(int b) implements N {} 
 int t1(List<N> l, N n, int i) throws Exception { // block break
   for (N s : l) {

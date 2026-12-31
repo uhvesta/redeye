@@ -84,6 +84,7 @@ fn Gen.mref_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 fn several(mut q: langserve.Q, t: langserve.Ty) -> bool needs { langserve.Stop } {
     let at = t.clone()
     for i in 0..16 {
+        if at.is_b("&") { return at.args.len() > 1 }
         if at.k != langserve.TY_VAR { return false }
         let bs = q.java_bounds(at)
         if bs.len() != 1 { return bs.len() > 1 }
@@ -218,22 +219,29 @@ fn Gen.lambda(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let bare = g.lams[i].bare
     if !bare { if g.in_static { g.no(cx, n, "lambda without an instance"); return langserve.JT_VOID }; g.m.load(0u32); let me = q.jt.inst(g.c.r, 0, 0); carried.push(desc(mut q, me)) }
     let caps = g.lams[i].caps.clone()
+    let below = g.m.next_local()
     if n.k == langserve.J_MREF {
         let r = q.jattr_mref(cx, mut a, id)
         if r.k == langserve.JR_BOUND {
             let e = a.c.tree.kid(n, 0)
             let t = g.type_of(mut q, cx, mut a, e)
+            let head = g.head_spot(mut q, cx, mut a, e, t)
+            g.line(cx, head)
             g.expr(mut q, cx, mut a, e, t)
             if !g.why.is_empty() { return langserve.JT_VOID }
             let known = !(q.jattr_const(cx, mut a, e) is .None)
             if !known { g.check_null(mut q, cx, mut a, e) }
-            let first = g.m.next_local()
             let v = g.vtype(mut q, t)
             let slot = g.m.new_local(v)
             g.m.store(slot)
+            if g.in_lambda && g.opts.vars {
+                let ty = q.jattr_ty(cx, mut a, e).clone()
+                if has_any(ty, true) { g.no(cx, n, "signature of a variable not certain"); return langserve.JT_VOID }
+                let sig = g.var_sig(mut q, cx, ty, cx.toks[n.a.to_u64()].at)
+                g.show(slot, "rec$$", desc(mut q, t), sig)
+            }
             // A constant is written again where it is used, here and in the body.
             if known { g.expr(mut q, cx, mut a, e, t) } else { g.m.load(slot) }
-            g.m.end_scopes(first)
             carried.push(desc(mut q, t))
         }
     }
@@ -243,7 +251,9 @@ fn Gen.lambda(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let iface = g.c.kind == langserve.K_INTERFACE
     let k = if iface { g.w.cp.k_interface_method(g.cls, nk, dk) } else { g.w.cp.k_method(g.cls, nk, dk) }
     let h = g.w.cp.k_method_handle(if bare { redeye.classfile.REF_INVOKESTATIC } else if iface && g.w.major_version() >= 59u16 { redeye.classfile.REF_INVOKEINTERFACE } else if g.w.major_version() >= 59u16 { redeye.classfile.REF_INVOKEVIRTUAL } else { redeye.classfile.REF_INVOKESPECIAL }, k)
-    g.metafactory(mut q, cx, n, s, h, carried)
+    let made = g.metafactory(mut q, cx, n, s, h, carried)
+    g.m.end_scopes(below)
+    made
 }
 
 fn home_of(q: langserve.Q, r: langserve.Ref) -> langserve.Ref { langserve.Ref { file: r.file, sym: q.w.x.sym(r).parent } }
@@ -433,7 +443,14 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let t = erased(mut q, r.params[j])
         g.m.load(slot)
         slot += redeye.classfile.v_width(g.m.local_type(slot))
-        g.coerce(mut q, cx, n, from[i], t)
+        let k = i - (from.len() - s.params.len())
+        let p = r.params[j].clone()
+        if i + s.params.len() >= from.len() && k < s.params.len() && p.k == langserve.TY_VAR && several(mut q, s.params[k]) {
+            // The argument has several bounds, and only the first is its type here.
+            if p.r != r.site.r || p.ptr.to_u64() >= r.site.args.len() || r.site.args[p.ptr.to_u64()].k != langserve.TY_INST || r.site.args[p.ptr.to_u64()].w != 0u8 { g.no(cx, n, "argument with several bounds"); return }
+            let u = erased(mut q, r.site.args[p.ptr.to_u64()])
+            if q.java_goes_j(u, from[i]) != 1u8 { g.cast_to(mut q, u) } else { g.coerce(mut q, cx, n, from[i], t) }
+        } else { g.coerce(mut q, cx, n, from[i], t) }
         i += 1
     }
     if r.spread {
