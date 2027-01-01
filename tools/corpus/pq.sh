@@ -73,6 +73,7 @@ if [ "$TIMER" = "auto" ]; then
     fi
 fi
 
+mkdir -p "$WORK"
 OUT="$(mktemp -d "${WORK}/pq.XXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
 
@@ -131,7 +132,8 @@ with open(log_path, "wb") as log_fh:
 
     proc = subprocess.Popen(wrapped, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
     _pid, _status, ru = os.wait4(proc.pid, 0)
-    rc = proc.wait()
+    rc = os.waitstatus_to_exitcode(_status)
+    proc.returncode = rc
 
 cpu_s = ru.ru_utime + ru.ru_stime
 rss_mb = ru.ru_maxrss / (1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0)

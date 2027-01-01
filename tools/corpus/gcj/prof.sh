@@ -38,9 +38,13 @@ elif command -v perf >/dev/null 2>&1 && perf stat -e instructions -- true >/dev/
         "$EXE" --verbose -nowarn -proc:none --release 17 "@$CP_ARG" -d "$G/prof/$NAME.o" "@$FILES" > "$G/prof/$NAME.log" 2>&1 || true
     rm -rf "$G/prof/$NAME.o"
     grep -E 'tier=|Normal|native=' "$G/prof/$NAME.log" | cut -c1-200 | head || true
-else
+elif [ -x /usr/bin/time ] && /usr/bin/time --version 2>&1 | grep -qi gnu; then
     REDEYE_TRACE=1 /usr/bin/time -v \
         "$EXE" --verbose -nowarn -proc:none --release 17 "@$CP_ARG" -d "$G/prof/$NAME.o" "@$FILES" > "$G/prof/$NAME.log" 2>&1 || true
     rm -rf "$G/prof/$NAME.o"
     grep -E 'Elapsed|User time|System time|Maximum resident|Normal|tier=' "$G/prof/$NAME.log" | cut -c1-200 | head || true
+else
+    REDEYE_TRACE=1 "$EXE" --verbose -nowarn -proc:none --release 17 "@$CP_ARG" -d "$G/prof/$NAME.o" "@$FILES" > "$G/prof/$NAME.log" 2>&1 || true
+    rm -rf "$G/prof/$NAME.o"
+    grep -E 'tier=|Normal|native=' "$G/prof/$NAME.log" | cut -c1-200 | head || true
 fi
