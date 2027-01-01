@@ -260,8 +260,8 @@ test "extract_module_plan, module_option_fatal, and module_opts_from_plan" {
     // typed_options_refused accepts supported lint and module flags natively.
     assert typed_options_refused(lint_parse(["--release", "17", "-Werror", "-Xlint:deprecation,unchecked,rawtypes", "-d", "out", "A.java"]), 24u16) is .None
     assert typed_options_refused(lint_parse(["-p", "mods", "--add-modules", "ALL-MODULE-PATH", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "--add-reads", "m1=ALL-UNNAMED", "-d", "out", "A.java"]), 24u16) is .None
-    // --module-version deferred until merged with fix/3c3-options gen/module.blood.
-    assert typed_options_refused(lint_parse(["--module-version", "1.0", "-d", "out", "module-info.java"]), 24u16) is .Some(_)
+    // --module-version is now emitted by gen/module.blood and accepted for release >= 9.
+    assert typed_options_refused(lint_parse(["--module-version", "1.0", "-d", "out", "module-info.java"]), 24u16) is .None
 }
 
 test "module_plain_version, module_source_expand, and module_class_refs" {
@@ -304,7 +304,9 @@ test "paths_refused_for_typed allows modular flags >= 9 and typed_options_refuse
     assert paths_refused_for_typed(mod_old, path_opts(filter_javac_extra_flags(mod_old.extra_flags))) is .Some("option --add-modules")
 
     let mod_ver = lint_parse(["--module-version", "1.0", "-d", "out", "module-info.java"])
-    assert paths_refused_for_typed(mod_ver, path_opts(filter_javac_extra_flags(mod_ver.extra_flags))) is .Some("option --module-version")
+    let mod_ver_paths = path_opts(filter_javac_extra_flags(mod_ver.extra_flags))
+    assert paths_refused_for_typed(mod_ver, mod_ver_paths) is .None
+    assert paths_refused(mod_ver, mod_ver_paths) is .Some("option --module-version")
 
     let opens = lint_parse(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
     assert paths_refused_for_typed(opens, path_opts(filter_javac_extra_flags(opens.extra_flags))) is .Some("option --add-opens")
@@ -316,4 +318,46 @@ test "paths_refused_for_typed allows modular flags >= 9 and typed_options_refuse
     let trailing_g = default_opts()
     trailing_g.debug_info = .Custom("lines,")
     assert typed_options_refused(trailing_g, 24u16) is .None
+}
+
+test "module-version accepted >= 9 and refused < 9 or missing value" {
+    let mv9 = lint_parse(["--release", "9", "--module-version", "1.2.3", "-d", "out", "module-info.java"])
+    let mv9_plan = extract_module_plan(mv9)
+    let mv9_paths = path_opts(filter_javac_extra_flags(mv9.extra_flags))
+    assert mv9_plan.module_version == .Some("1.2.3")
+    assert module_flags_refused(mv9, mv9_plan) is .None
+    assert paths_refused_for_typed(mv9, mv9_paths) is .None
+    assert paths_refused(mv9, mv9_paths) is .Some("option --module-version")
+    assert typed_options_refused(mv9, 24u16) is .None
+
+    let mv17_eq = lint_parse(["--release", "17", "--module-version=1.2.3", "-d", "out", "module-info.java"])
+    let mv17_plan = extract_module_plan(mv17_eq)
+    let mv17_paths = path_opts(filter_javac_extra_flags(mv17_eq.extra_flags))
+    assert mv17_plan.module_version == .Some("1.2.3")
+    assert module_flags_refused(mv17_eq, mv17_plan) is .None
+    assert paths_refused_for_typed(mv17_eq, mv17_paths) is .None
+    assert typed_options_refused(mv17_eq, 24u16) is .None
+
+    let mv8 = lint_parse(["--release", "8", "--module-version", "1.2.3", "-d", "out", "module-info.java"])
+    let mv8_plan = extract_module_plan(mv8)
+    let mv8_paths = path_opts(filter_javac_extra_flags(mv8.extra_flags))
+    assert module_flags_refused(mv8, mv8_plan) == .Some("module options before release 9")
+    assert paths_refused_for_typed(mv8, mv8_paths) == .Some("option --module-version")
+    assert typed_options_refused(mv8, 24u16) == .Some("module options before release 9")
+
+    let mv_src8 = lint_parse(["-source", "8", "-target", "8", "--module-version", "1.2.3", "-d", "out", "module-info.java"])
+    let mv_src8_plan = extract_module_plan(mv_src8)
+    let mv_src8_paths = path_opts(filter_javac_extra_flags(mv_src8.extra_flags))
+    assert module_flags_refused(mv_src8, mv_src8_plan) == .Some("module options before release 9")
+    assert paths_refused_for_typed(mv_src8, mv_src8_paths) == .Some("option --module-version")
+    assert typed_options_refused(mv_src8, 24u16) is .Some(_)
+
+    assert parse_flags(["--release", "17", "-d", "out", "module-info.java", "--module-version"]) is .Err(_)
+    assert parse_flags(["--module-version"]) is .Err(_)
+
+    let missing = default_opts()
+    missing.extra_flags = ["--module-version"]
+    assert extract_module_plan(missing).error == "error: --module-version requires an argument\n$MOD_USAGE"
+    assert typed_options_refused(missing, 24u16) == .Some("error: --module-version requires an argument\n$MOD_USAGE")
+    assert path_opts(["--module-version"]).error == "error: --module-version requires an argument\n$USAGE_2"
 }
