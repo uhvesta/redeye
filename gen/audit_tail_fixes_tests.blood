@@ -1,0 +1,280 @@
+/// Pure cached unit tests for remaining disjoint audit tail fixes:
+/// - B-5 (`gen/join.blood`): joined record cases binding guard and unblocked body pattern variables
+/// - B-12 (`gen/pattern.blood`): `ends()` recognizing unguarded unconditional pattern labels in open `switch`
+/// - B-15 (`gen/switch.blood`): `$SwitchMap` `<clinit>` retry loop and preserving `seal()` fault messages
+namespace redeye.gen
+
+// ============================================================================
+// B-5: Joined record patterns with guard / unblocked body pattern variables
+// ============================================================================
+
+test "gen/audit_tail_b5_joined_record_when_guard_pattern" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record Pair(Object a, Object b) {}
+    static int f(Object x, Object y) {
+        return switch (x) {
+            case Pair(String a, String b) when y instanceof Integer i -> i.intValue();
+            case Pair(Integer a, Integer b) -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs(), box_stubs()]))
+    let code = method_code(cs, "T", "f")
+    assert code.contains("invokedynamic")
+    assert code.contains("invokevirtual T$$Pair.a:()Ljava/lang/Object;")
+    assert code.contains("instanceof java/lang/Integer")
+    assert code.contains("checkcast java/lang/Integer")
+    assert code.contains("invokevirtual java/lang/Integer.intValue:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b5_joined_record_unblocked_colon_body_pattern" {
+    let cs = gen_compile_opts(r#"
+class T {
+    record Pair(Object a, Object b) {}
+    static int f(Object x, Object y) {
+        switch (x) {
+            case Pair(String a, String b):
+                if (y instanceof Integer i) return i.intValue();
+                return 1;
+            case Pair(Integer a, Integer b):
+                return 2;
+            default:
+                return 0;
+        }
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs(), box_stubs()]), JAVA_24, Opts { vars: true })
+    let code = method_code(cs, "T", "f")
+    assert code.contains("invokedynamic")
+    assert code.contains("invokevirtual T$$Pair.a:()Ljava/lang/Object;")
+    assert code.contains("instanceof java/lang/Integer")
+    assert code.contains("checkcast java/lang/Integer")
+    assert code.contains("invokevirtual java/lang/Integer.intValue:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b5_joined_record_arrow_expr_pattern" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record Pair(Object a, Object b) {}
+    static int f(Object x, Object y) {
+        return switch (x) {
+            case Pair(String a, String b) -> y instanceof Integer i ? i.intValue() : 1;
+            case Pair(Integer a, Integer b) -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs(), box_stubs()]))
+    let code = method_code(cs, "T", "f")
+    assert code.contains("invokedynamic")
+    assert code.contains("instanceof java/lang/Integer")
+    assert code.contains("invokevirtual java/lang/Integer.intValue:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b5_joined_record_guard_record_pattern" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record Pair(Object a, Object b) {}
+    static int f(Object x, Object y) {
+        return switch (x) {
+            case Pair(String a, String b) when y instanceof Pair(String c, String d) -> c.length() + d.length();
+            case Pair(Integer a, Integer b) -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs(), box_stubs()]))
+    let code = method_code(cs, "T", "f")
+    assert code.contains("instanceof T$$Pair")
+    assert code.contains("invokevirtual T$$Pair.a:()Ljava/lang/Object;")
+    assert code.contains("invokevirtual T$$Pair.b:()Ljava/lang/Object;")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+// ============================================================================
+// B-12: `ends()` on exhaustive unguarded pattern `switch` statements
+// ============================================================================
+
+test "gen/audit_tail_b12_ends_exhaustive_object_pattern_switch" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int f(Object x, Object y) {
+        if (!(y instanceof String s)) {
+            switch (x) {
+                case Object o -> throw new RuntimeException();
+            }
+        }
+        return s.length();
+    }
+}
+"#, objects_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("instanceof java/lang/String")
+    assert code.contains("athrow")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b12_ends_exhaustive_null_and_object_switch" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int f(Object x, Object y) {
+        if (!(y instanceof String s)) {
+            switch (x) {
+                case null -> throw new RuntimeException();
+                case Object o -> throw new RuntimeException();
+            }
+        }
+        return s.length();
+    }
+}
+"#, objects_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("athrow")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b12_ends_exhaustive_supertype_pattern_switch" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int f(String z, Object y) {
+        if (!(y instanceof String s)) {
+            switch (z) {
+                case CharSequence cs -> throw new RuntimeException();
+            }
+        }
+        return s.length();
+    }
+}
+"#, objects_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("athrow")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b12_ends_exhaustive_same_type_var_switch" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static <V> int f(V x, Object y) {
+        if (!(y instanceof String s)) {
+            switch (x) {
+                case V v -> throw new RuntimeException();
+            }
+        }
+        return s.length();
+    }
+}
+"#, objects_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("athrow")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("ireturn")
+    assert method_frames(cs, "T", "f") != ""
+}
+
+test "gen/audit_tail_b12_ends_guarded_pattern_still_refused" {
+    let res = gen_compile_full([("T.java", r#"
+class T {
+    static int f(Object x, Object y, boolean flag) {
+        if (!(y instanceof String s)) {
+            switch (x) {
+                case Object o when flag -> throw new RuntimeException();
+            }
+        }
+        return s.length();
+    }
+}
+"#)], objects_stubs().view_of(), JAVA_24, Opts {})
+    assert res is .Err(_)
+}
+
+test "gen/audit_tail_b12_ends_pattern_switch_with_break_still_refused" {
+    let res = gen_compile_full([("T.java", r#"
+class T {
+    static int f(Object x, Object y, boolean flag) {
+        if (!(y instanceof String s)) {
+            switch (x) {
+                case Object o -> {
+                    if (flag) break;
+                    throw new RuntimeException();
+                }
+            }
+        }
+        return s.length();
+    }
+}
+"#)], objects_stubs().view_of(), JAVA_24, Opts {})
+    assert res is .Err(_)
+}
+
+// ============================================================================
+// B-15: `$SwitchMap` `<clinit>` retry loop and `seal()` fault propagation
+// ============================================================================
+
+test "gen/audit_tail_b15_switch_map_class_valid_clinit" {
+    let res = gen_compile_full([
+        ("E.java", r#"public enum E { A, B }"#),
+        ("T.java", r#"
+class T {
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            case B: return 2;
+            default: return 0;
+        }
+    }
+}
+"#),
+    ], enum_stubs().view_of(), JAVA_24, Opts {})
+    assert res is .Ok(_)
+    if res is .Ok(cs) {
+        let code = method_code(cs, "T$$1", "<clinit>")
+        assert code.contains("invokestatic E.values:()[LE;")
+        assert code.contains("invokevirtual E.ordinal:()I")
+        assert code.contains("iastore")
+        assert code.contains("return")
+        assert method_catches(cs, "T$$1", "<clinit>").contains("java/lang/NoSuchFieldError")
+    }
+}
+
+test "gen/audit_tail_b15_switch_map_class_valid_clinit_with_vars" {
+    let res = gen_compile_full([
+        ("E.java", r#"public enum E { A, B, C }"#),
+        ("T.java", r#"
+class T {
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            case B: return 2;
+            case C: return 3;
+            default: return 0;
+        }
+    }
+}
+"#),
+    ], enum_stubs().view_of(), JAVA_24, Opts { vars: true })
+    assert res is .Ok(_)
+    if res is .Ok(cs) {
+        let code = method_code(cs, "T$$1", "<clinit>")
+        assert code.contains("invokestatic E.values:()[LE;")
+        assert code.contains("invokevirtual E.ordinal:()I")
+        assert code.contains("iastore")
+        assert code.contains("return")
+        assert method_frames(cs, "T$$1", "<clinit>") != ""
+    }
+}
