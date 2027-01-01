@@ -1,0 +1,913 @@
+/// Self-contained pure-Blood core for two-phase annotation processing (Half B):
+/// - Fallback reason taxonomy & deterministic telemetry counters
+/// - Two-phase orchestration state machine (`HalfBState` / `HalfBEvent` / `HalfBAction`)
+/// - `OP_RUN_AP` request argument sanitization & strict protocol framing helpers
+/// - Multi-round orchestration ledger, canonical UTF-8 ordering, and staging/commit planners
+///
+/// Designed as a pure module in `redeye.ap` with zero `std.sys.Host` effects and zero symbol
+/// overlap with `ap/run_ap_codec.blood` (wire codec & path validator) or
+/// `cli/ap_halfb_gate.blood` (eligibility gate & cache-key suffix).
+namespace redeye.ap
+
+/// Default finite upper bound on annotation processing rounds tracked by the orchestrator.
+pub const HALFB_DEFAULT_MAX_ROUNDS: u32 = 32
+
+/// Request sequence number used when contacting an existing warm helper daemon.
+pub const HALFB_SEQ_WARM_START: u32 = 4
+
+/// Request sequence number used after cold-starting a fresh warm helper daemon.
+pub const HALFB_SEQ_COLD_START: u32 = 5
+
+/// Wire flag bit (`0x01`) signaling non-source outputs in an `OP_RUN_AP` response.
+pub const HALFB_FLAG_NON_SOURCE: u8 = 1
+
+/// Maximum argument count accepted in an `OP_RUN_AP` request payload.
+pub const HALFB_MAX_REQ_ARGS: u32 = 1000000
+
+/// Minimum encoded `OP_RUN_AP` response payload size:
+/// `[exit_code: 4][flags: 1][diag_len: 4][gen_count: 4] = 13 bytes`.
+pub const HALFB_MIN_RESP_PAYLOAD_BYTES: u64 = 13
+
+/// Defensive cap on diagnostic UTF-8 bytes returned from an AP round (16 MiB).
+pub const HALFB_MAX_DIAG_BYTES: u64 = 16777216
+
+/// Maximum total generated `.java` content bytes permitted across rounds (32 MiB).
+pub const HALFB_MAX_TOTAL_GEN_BYTES: u64 = 33554432
+
+/// Secondary wire payload cap (60 MiB), leaving headroom below the 64 MiB frame limit.
+pub const HALFB_MAX_WIRE_PAYLOAD_BYTES: u64 = 62914560
+
+// ---------------------------------------------------------------------------
+// Fallback reason taxonomy
+// ---------------------------------------------------------------------------
+
+/// Reasons a two-phase AP build falls back to the full compiler path.
+pub enum HalfBFallbackReason {
+    Disabled
+    UnsupportedFlag
+    MissingSourceOutDir
+    NonEmptySourceOutDir
+    DaemonError
+    NonZeroExit
+    HasNonSourceOutputs
+    InvalidGeneratedPath
+    NativePartly
+    NativeRefused
+    ProtocolError
+    RoundLimitExceeded
+}
+
+/// Stable telemetry label for a fallback reason (aligned with PR B3 reporting).
+pub fn halfb_fallback_label(r: HalfBFallbackReason) -> str {
+    match r {
+        .Disabled => "disabled"
+        .UnsupportedFlag => "unsupported_flag"
+        .MissingSourceOutDir => "missing_s"
+        .NonEmptySourceOutDir => "non_empty_s"
+        .DaemonError => "daemon_err"
+        .NonZeroExit => "exit_code_nonzero"
+        .HasNonSourceOutputs => "has_non_source_outputs"
+        .InvalidGeneratedPath => "invalid_generated_path"
+        .NativePartly => "partly"
+        .NativeRefused => "native_refused"
+        .ProtocolError => "protocol_err"
+        .RoundLimitExceeded => "round_limit_exceeded"
+    }
+}
+
+/// Fixed canonical list of all fallback reasons for deterministic summary output.
+pub fn halfb_all_fallback_reasons() -> Vec<HalfBFallbackReason> {
+    [
+        HalfBFallbackReason.Disabled,
+        HalfBFallbackReason.UnsupportedFlag,
+        HalfBFallbackReason.MissingSourceOutDir,
+        HalfBFallbackReason.NonEmptySourceOutDir,
+        HalfBFallbackReason.DaemonError,
+        HalfBFallbackReason.NonZeroExit,
+        HalfBFallbackReason.HasNonSourceOutputs,
+        HalfBFallbackReason.InvalidGeneratedPath,
+        HalfBFallbackReason.NativePartly,
+        HalfBFallbackReason.NativeRefused,
+        HalfBFallbackReason.ProtocolError,
+        HalfBFallbackReason.RoundLimitExceeded,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Two-phase orchestration state machine
+// ---------------------------------------------------------------------------
+
+/// Lifecycle phase of a single two-phase AP compile attempt.
+pub enum HalfBPhase {
+    Idle
+    AwaitingApWarm
+    AwaitingApCold
+    ValidatingOutputs
+    StagingGenerated
+    RunningNative
+    CommittingSources
+    Done
+    Fallback
+}
+
+/// Complete state of a single two-phase AP compile orchestration.
+pub struct HalfBState {
+    pub phase: HalfBPhase
+    pub seq: u32
+    pub tried_cold_daemon: bool
+    pub has_source_out_dir: bool
+    pub staging_active: bool
+    pub ap_diagnostics: str
+    pub native_diagnostics: str
+    pub generated_count: u64
+    pub round_index: u32
+    pub max_rounds: u32
+    pub fallback_reason: Option<HalfBFallbackReason>
+    pub fallback_detail: str
+}
+
+/// External event fed into `halfb_step`.
+pub enum HalfBEvent {
+    BeginWarm
+    BeginCold
+    WarmAttemptFailed(str)
+    ColdAttemptFailed(str)
+    ApReplyOk(str, u64)
+    ApReplyNonZero(i32, str)
+    ApReplyNonSource(str)
+    ApReplyProtocolError(str)
+    OutputsValidated
+    OutputsInvalid(str)
+    StagingComplete
+    StagingFailed(str)
+    NativeSucceeded(str)
+    NativePartly(str)
+    NativeRefused(str)
+    CommitComplete
+    CommitFailed(str)
+    Abort(HalfBFallbackReason, str)
+}
+
+/// Action returned by `halfb_step` for the host driver to execute.
+pub enum HalfBAction {
+    None
+    SendApRequest(u32)
+    StartColdDaemonAndSend(u32)
+    ValidateGenerated
+    StageGenerated
+    RunNativeCompile
+    CommitSourceOutAndCleanup
+    CleanupStagingOnly
+    EmitDone(str)
+    EmitFallback(HalfBFallbackReason, str, bool)
+}
+
+/// Creates a fresh idle orchestration state.
+/// When `max_rounds == 0`, defaults to `HALFB_DEFAULT_MAX_ROUNDS`.
+pub fn halfb_state_new(has_source_out_dir: bool, max_rounds: u32) -> HalfBState {
+    let limit = if max_rounds == 0 { HALFB_DEFAULT_MAX_ROUNDS } else { max_rounds }
+    HalfBState {
+        phase: .Idle,
+        seq: 0,
+        tried_cold_daemon: false,
+        has_source_out_dir: has_source_out_dir,
+        staging_active: false,
+        ap_diagnostics: "",
+        native_diagnostics: "",
+        generated_count: 0,
+        round_index: 0,
+        max_rounds: limit,
+        fallback_reason: .None,
+        fallback_detail: "",
+    }
+}
+
+/// Returns true once the state machine has reached `.Done` or `.Fallback`.
+pub fn halfb_is_terminal(state: HalfBState) -> bool {
+    match state.phase {
+        .Done => true
+        .Fallback => true
+        _ => false
+    }
+}
+
+/// Concatenates AP-phase diagnostics (notes/warnings from `Messager`) and native-phase output
+/// verbatim without dropping either side.
+pub fn halfb_combined_diagnostics(ap_diag: str, native_diag: str) -> str {
+    if ap_diag.len() == 0 {
+        return native_diag.clone()
+    }
+    if native_diag.len() == 0 {
+        return ap_diag.clone()
+    }
+    let out = ap_diag.clone()
+    out.push(native_diag.clone())
+    out
+}
+
+priv fn halfb_enter_fallback(state: HalfBState, reason: HalfBFallbackReason, detail: str) -> (HalfBState, HalfBAction) {
+    let cleanup = state.staging_active
+    let next = state
+    next.phase = .Fallback
+    next.staging_active = false
+    next.fallback_reason = .Some(reason)
+    next.fallback_detail = detail.clone()
+    (next, .EmitFallback(reason, detail, cleanup))
+}
+
+/// Deterministic, pure transition function for the two-phase AP orchestration state machine.
+///
+/// Guarantees:
+/// - `ApReplyOk` with non-empty diagnostics (notes/warnings at exit code 0) preserves diagnostics
+///   and proceeds to validation rather than falling back.
+/// - Any failure while `staging_active` is true emits `EmitFallback(..., cleanup_staging = true)`
+///   without touching `-s`.
+/// - Terminal states (`.Done`, `.Fallback`) are absorbing and return `.None`.
+pub fn halfb_step(state: HalfBState, ev: HalfBEvent) -> (HalfBState, HalfBAction) {
+    if halfb_is_terminal(state) {
+        return (state, .None)
+    }
+
+    if ev is .Abort(reason, detail) {
+        return halfb_enter_fallback(state, reason, detail)
+    }
+
+    match state.phase {
+        .Idle => match ev {
+            .BeginWarm => {
+                let next = state
+                next.phase = .AwaitingApWarm
+                next.seq = HALFB_SEQ_WARM_START
+                (next, .SendApRequest(HALFB_SEQ_WARM_START))
+            }
+            .BeginCold => {
+                let next = state
+                next.phase = .AwaitingApCold
+                next.tried_cold_daemon = true
+                next.seq = HALFB_SEQ_COLD_START
+                (next, .StartColdDaemonAndSend(HALFB_SEQ_COLD_START))
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in Idle phase")
+        }
+
+        .AwaitingApWarm => match ev {
+            .WarmAttemptFailed(detail) => {
+                if state.tried_cold_daemon {
+                    return halfb_enter_fallback(state, .DaemonError, detail)
+                }
+                let next = state
+                next.phase = .AwaitingApCold
+                next.tried_cold_daemon = true
+                next.seq = HALFB_SEQ_COLD_START
+                (next, .StartColdDaemonAndSend(HALFB_SEQ_COLD_START))
+            }
+            .ApReplyOk(diag, gen_count) => {
+                let next = state
+                next.phase = .ValidatingOutputs
+                next.ap_diagnostics = diag
+                next.generated_count = gen_count
+                (next, .ValidateGenerated)
+            }
+            .ApReplyNonZero(rc, diag) => {
+                let next = state
+                next.ap_diagnostics = diag
+                halfb_enter_fallback(next, .NonZeroExit, "AP round exited with code ${rc}")
+            }
+            .ApReplyNonSource(diag) => {
+                let next = state
+                next.ap_diagnostics = diag
+                halfb_enter_fallback(next, .HasNonSourceOutputs, "AP round produced non-source outputs")
+            }
+            .ApReplyProtocolError(detail) => {
+                if state.tried_cold_daemon {
+                    return halfb_enter_fallback(state, .ProtocolError, detail)
+                }
+                let next = state
+                next.phase = .AwaitingApCold
+                next.tried_cold_daemon = true
+                next.seq = HALFB_SEQ_COLD_START
+                (next, .StartColdDaemonAndSend(HALFB_SEQ_COLD_START))
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in AwaitingApWarm phase")
+        }
+
+        .AwaitingApCold => match ev {
+            .ColdAttemptFailed(detail) => {
+                halfb_enter_fallback(state, .DaemonError, detail)
+            }
+            .ApReplyOk(diag, gen_count) => {
+                let next = state
+                next.phase = .ValidatingOutputs
+                next.ap_diagnostics = diag
+                next.generated_count = gen_count
+                (next, .ValidateGenerated)
+            }
+            .ApReplyNonZero(rc, diag) => {
+                let next = state
+                next.ap_diagnostics = diag
+                halfb_enter_fallback(next, .NonZeroExit, "AP round exited with code ${rc}")
+            }
+            .ApReplyNonSource(diag) => {
+                let next = state
+                next.ap_diagnostics = diag
+                halfb_enter_fallback(next, .HasNonSourceOutputs, "AP round produced non-source outputs")
+            }
+            .ApReplyProtocolError(detail) => {
+                halfb_enter_fallback(state, .ProtocolError, detail)
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in AwaitingApCold phase")
+        }
+
+        .ValidatingOutputs => match ev {
+            .OutputsValidated => {
+                let next = state
+                next.phase = .StagingGenerated
+                (next, .StageGenerated)
+            }
+            .OutputsInvalid(detail) => {
+                halfb_enter_fallback(state, .InvalidGeneratedPath, detail)
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in ValidatingOutputs phase")
+        }
+
+        .StagingGenerated => match ev {
+            .StagingComplete => {
+                let next = state
+                next.phase = .RunningNative
+                next.staging_active = true
+                (next, .RunNativeCompile)
+            }
+            .StagingFailed(detail) => {
+                let next = state
+                next.staging_active = true
+                halfb_enter_fallback(next, .DaemonError, detail)
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in StagingGenerated phase")
+        }
+
+        .RunningNative => match ev {
+            .NativeSucceeded(native_diag) => {
+                let next = state
+                next.native_diagnostics = native_diag
+                if next.has_source_out_dir {
+                    next.phase = .CommittingSources
+                    (next, .CommitSourceOutAndCleanup)
+                } else {
+                    let combined = halfb_combined_diagnostics(next.ap_diagnostics, next.native_diagnostics)
+                    next.phase = .Done
+                    next.staging_active = false
+                    (next, .EmitDone(combined))
+                }
+            }
+            .NativePartly(detail) => {
+                halfb_enter_fallback(state, .NativePartly, detail)
+            }
+            .NativeRefused(detail) => {
+                halfb_enter_fallback(state, .NativeRefused, detail)
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in RunningNative phase")
+        }
+
+        .CommittingSources => match ev {
+            .CommitComplete => {
+                let next = state
+                let combined = halfb_combined_diagnostics(next.ap_diagnostics, next.native_diagnostics)
+                next.phase = .Done
+                next.staging_active = false
+                (next, .EmitDone(combined))
+            }
+            .CommitFailed(detail) => {
+                halfb_enter_fallback(state, .DaemonError, detail)
+            }
+            _ => halfb_enter_fallback(state, .ProtocolError, "unexpected event in CommittingSources phase")
+        }
+
+        .Done => (state, .None)
+        .Fallback => (state, .None)
+    }
+}
+
+/// Allocates the next non-zero request sequence number, wrapping past `0`.
+pub fn halfb_next_seq(seq: u32) -> u32 {
+    let n = seq.wrapping_add(1)
+    if n == 0 { 1 } else { n }
+}
+
+// ---------------------------------------------------------------------------
+// Argument sanitization & OP_RUN_AP protocol framing
+// ---------------------------------------------------------------------------
+
+priv fn halfb_arg_takes_value(a: str) -> bool {
+    a == "-d"
+        || a == "-s"
+        || a == "-h"
+        || a == "-cp"
+        || a == "-classpath"
+        || a == "--class-path"
+        || a == "-sourcepath"
+        || a == "--source-path"
+        || a == "-processorpath"
+        || a == "--processor-path"
+        || a == "--processor-module-path"
+        || a == "-processor"
+        || a == "-encoding"
+        || a == "--release"
+        || a == "-source"
+        || a == "-target"
+        || a == "-Xmaxerrs"
+        || a == "-Xmaxwarns"
+        || a == "-Xbootclasspath"
+        || a == "--module-path"
+        || a == "-p"
+        || a == "--module-source-path"
+        || a == "--patch-module"
+        || a == "--add-exports"
+        || a == "--add-opens"
+        || a == "--add-reads"
+        || a == "--add-modules"
+        || a == "--limit-modules"
+        || a == "--system"
+        || a == "--upgrade-module-path"
+        || a == "--default-module-for-created-files"
+        || a == "-Xstdout"
+}
+
+priv fn halfb_is_stripped_dir_opt(a: str) -> bool {
+    a == "-d" || a == "-s" || a == "-h"
+}
+
+/// Prepares compiler arguments for an `OP_RUN_AP` (`-proc:only`) round:
+/// - Rejects unexpanded `@argfile` tokens
+/// - Rejects dangling two-argument options
+/// - Rejects `-proc:none`, unknown `-proc:*` modes, and `-Xstdout`
+/// - Strips `-d <dir>`, `-s <dir>`, `-h <dir>`, `-proc:full`, and duplicate `-proc:only`
+/// - Appends exactly one `-proc:only`
+pub fn halfb_build_ap_args(raw_args: Vec<str>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let a = raw_args[i].clone()
+        if a.starts_with("@") {
+            return .Err("unexpanded @argfile: $a")
+        }
+        if a == "-Xstdout" {
+            return .Err("unsupported option for AP round: -Xstdout")
+        }
+        if a == "-proc:none" {
+            return .Err("annotation processing disabled via -proc:none")
+        }
+        if a == "-proc:full" || a == "-proc:only" {
+            i += 1
+            continue
+        }
+        if a.starts_with("-proc:") {
+            return .Err("unknown -proc option: $a")
+        }
+        if halfb_is_stripped_dir_opt(a) {
+            if i + 1 >= raw_args.len() {
+                return .Err("missing value for option: $a")
+            }
+            i += 2
+            continue
+        }
+        if halfb_arg_takes_value(a) {
+            if i + 1 >= raw_args.len() {
+                return .Err("missing value for option: $a")
+            }
+            let val = raw_args[i + 1].clone()
+            out.push(a)
+            out.push(val)
+            i += 2
+            continue
+        }
+        out.push(a)
+        i += 1
+    }
+    out.push("-proc:only")
+    .Ok(out)
+}
+
+/// Returns true if `args` contains any positional (non-option) argument that does not end in `.java`.
+pub fn halfb_has_non_java_positional(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            let j = i + 1
+            while j < args.len() {
+                if !args[j].ends_with(".java") {
+                    return true
+                }
+                j += 1
+            }
+            return false
+        }
+        if a.starts_with("-") {
+            if halfb_arg_takes_value(a) && i + 1 < args.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if !a.ends_with(".java") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn halfb_read_u32_be(bytes: [u8], pos: u64) -> Result<u32, str> {
+    if pos > bytes.len() || bytes.len() - pos < 4 {
+        return .Err("truncated u32")
+    }
+    let b0 = bytes[pos].to_u32() << 24
+    let b1 = bytes[pos + 1].to_u32() << 16
+    let b2 = bytes[pos + 2].to_u32() << 8
+    let b3 = bytes[pos + 3].to_u32()
+    .Ok(b0 | b1 | b2 | b3)
+}
+
+priv fn halfb_read_str_strict(bytes: [u8], pos: u64) -> Result<(str, u64), str> {
+    let len = halfb_read_u32_be(bytes, pos)?.to_u64()
+    let start = pos + 4
+    if start > bytes.len() || len > bytes.len() - start {
+        return .Err("truncated string")
+    }
+    let end = start + len
+    let out: Vec<u8> = Vec.new()
+    let i = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1
+    }
+    try {
+        let s = std.bytes.to_str(out.view_of())?
+        .Ok((s, end))
+    } catch {
+        std.Malformed { .. } => .Err("invalid utf8 string")
+    }
+}
+
+/// Encodes an `OP_RUN_AP` request frame reusing `ap/live.blood` payload layout and
+/// `ap/shm.blood` framing, enforcing `HALFB_MAX_REQ_ARGS` and `HALFB_MAX_WIRE_PAYLOAD_BYTES`.
+pub fn halfb_encode_op_run_ap_frame(seq: u32, cwd: str, args: Vec<str>) -> Result<Vec<u8>, str> {
+    if seq == 0 {
+        return .Err("OP_RUN_AP sequence number must be non-zero")
+    }
+    if args.len() > HALFB_MAX_REQ_ARGS.to_u64() {
+        return .Err("OP_RUN_AP argc exceeds limit: ${args.len()}")
+    }
+    let payload = encode_javac_request(cwd, args)
+    if payload.len() > HALFB_MAX_WIRE_PAYLOAD_BYTES {
+        return .Err("OP_RUN_AP request payload exceeds wire cap")
+    }
+    .Ok(encode_frame(OP_RUN_AP, seq, payload.view_of()))
+}
+
+/// Strictly decodes an `OP_RUN_AP` request frame into `(seq, cwd, args)`.
+/// Verifies frame magic/version/length/FNV-1a checksum, `OP_RUN_AP` opcode, non-zero seq,
+/// strict UTF-8, `argc <= HALFB_MAX_REQ_ARGS`, and zero trailing bytes.
+pub fn halfb_decode_op_run_ap_request_frame(frame_bytes: [u8]) -> Result<(u32, str, Vec<str>), str> {
+    let frame = decode_frame(frame_bytes)?
+    if frame.opcode != OP_RUN_AP {
+        let got = frame.opcode
+        return .Err("unexpected request opcode: $got")
+    }
+    if frame.seq == 0 {
+        return .Err("OP_RUN_AP sequence number must be non-zero")
+    }
+    let payload = frame.payload.view_of()
+    if payload.len() < 8 {
+        return .Err("OP_RUN_AP request payload too short")
+    }
+    if payload.len() > HALFB_MAX_WIRE_PAYLOAD_BYTES {
+        return .Err("OP_RUN_AP request payload exceeds wire cap")
+    }
+    let (cwd, pos0) = halfb_read_str_strict(payload, 0)?
+    let argc = halfb_read_u32_be(payload, pos0)?
+    if argc > HALFB_MAX_REQ_ARGS {
+        return .Err("OP_RUN_AP argc exceeds limit: $argc")
+    }
+    let cur = pos0 + 4
+    let remaining = payload.len() - cur
+    if argc.to_u64() > remaining / 4 {
+        return .Err("OP_RUN_AP argc exceeds remaining bytes")
+    }
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < argc.to_u64() {
+        let (a, next_pos) = halfb_read_str_strict(payload, cur)?
+        args.push(a)
+        cur = next_pos
+        i += 1
+    }
+    if cur != payload.len() {
+        let extra = payload.len() - cur
+        return .Err("trailing bytes in OP_RUN_AP request payload: $extra")
+    }
+    .Ok((frame.seq, cwd, args))
+}
+
+/// Validates an incoming `OP_RUN_AP` response frame header and payload length bounds
+/// before handing `frame.payload` to the wire codec decoder.
+pub fn halfb_validate_response_frame_header(frame: ShmFrame, expected_seq: u32) -> Result<(), str> {
+    if frame.magic != SHM_MAGIC {
+        return .Err("invalid SHM_MAGIC")
+    }
+    if frame.version != SHM_VERSION {
+        return .Err("unsupported SHM_VERSION")
+    }
+    if frame.opcode != OP_RUN_AP {
+        let got = frame.opcode
+        return .Err("unexpected response opcode: $got")
+    }
+    if frame.seq != expected_seq {
+        let got = frame.seq
+        return .Err("unexpected response seq: $got")
+    }
+    if frame.payload.len() < HALFB_MIN_RESP_PAYLOAD_BYTES {
+        return .Err("OP_RUN_AP response payload too short")
+    }
+    if frame.payload.len() > HALFB_MAX_WIRE_PAYLOAD_BYTES {
+        return .Err("OP_RUN_AP response payload exceeds wire cap")
+    }
+    .Ok(())
+}
+
+/// Truncates `diag` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
+/// Returns `(result, was_truncated)`.
+pub fn halfb_truncate_diag_utf8(diag: str, max_bytes: u64) -> (str, bool) {
+    let bytes = std.bytes.of_str(diag.clone())
+    if bytes.len() <= max_bytes {
+        return (diag, false)
+    }
+    let cut = max_bytes
+    while cut > 0 && (bytes[cut] & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < cut {
+        out.push(bytes[i])
+        i += 1
+    }
+    try {
+        let s = std.bytes.to_str(out.view_of())?
+        (s, true)
+    } catch {
+        std.Malformed { .. } => ("", true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-round orchestration ledger, ordering, staging plans & telemetry
+// ---------------------------------------------------------------------------
+
+/// Summary of one completed annotation processing round.
+pub struct HalfBRoundSnapshot {
+    pub round: u32
+    pub new_sources: Vec<GeneratedSource>
+    pub non_source_emitted: bool
+    pub diagnostics: str
+    pub error_raised: bool
+}
+
+/// Pure ledger tracking multi-round AP convergence, cumulative outputs, and safety limits.
+pub struct HalfBRoundLedger {
+    pub max_rounds: u32
+    pub current_round: u32
+    pub processing_over: bool
+    pub failed: bool
+    pub non_source_seen: bool
+    pub seen_paths: Set<str>
+    pub collected: Vec<GeneratedSource>
+    pub diagnostics: str
+    pub total_generated_bytes: u64
+}
+
+/// Initializes a new round ledger. Passing `max_rounds == 0` uses `HALFB_DEFAULT_MAX_ROUNDS`.
+pub fn halfb_ledger_new(max_rounds: u32) -> HalfBRoundLedger {
+    let limit = if max_rounds == 0 { HALFB_DEFAULT_MAX_ROUNDS } else { max_rounds }
+    HalfBRoundLedger {
+        max_rounds: limit,
+        current_round: 0,
+        processing_over: false,
+        failed: false,
+        non_source_seen: false,
+        seen_paths: Set.new(),
+        collected: [],
+        diagnostics: "",
+        total_generated_bytes: 0,
+    }
+}
+
+/// Records the outcome of a non-final AP round.
+///
+/// Returns:
+/// - `.Ok(true)` when new `.java` sources were generated and another round should run.
+/// - `.Ok(false)` when no new sources were generated (ready for final round / completion).
+/// - `.Err(reason)` on non-source output, error, duplicate path, byte-cap overflow, or round limit.
+pub fn halfb_ledger_record_round(mut ledger: HalfBRoundLedger, snap: HalfBRoundSnapshot) -> Result<bool, HalfBFallbackReason> {
+    if ledger.processing_over || ledger.failed {
+        return .Err(.ProtocolError)
+    }
+    if snap.diagnostics.len() > 0 {
+        ledger.diagnostics.push(snap.diagnostics.clone())
+    }
+    if snap.non_source_emitted {
+        ledger.non_source_seen = true
+        ledger.failed = true
+        return .Err(.HasNonSourceOutputs)
+    }
+    if snap.error_raised {
+        ledger.failed = true
+        return .Err(.NonZeroExit)
+    }
+    if snap.round != ledger.current_round {
+        ledger.failed = true
+        return .Err(.ProtocolError)
+    }
+    let has_new = snap.new_sources.len() > 0
+    if has_new && ledger.current_round >= ledger.max_rounds {
+        ledger.failed = true
+        return .Err(.RoundLimitExceeded)
+    }
+    let i: u64 = 0
+    while i < snap.new_sources.len() {
+        let path = snap.new_sources[i].path.clone()
+        let content = snap.new_sources[i].content.clone()
+        let content_bytes = std.bytes.of_str(content.clone()).len()
+        if content_bytes > HALFB_MAX_TOTAL_GEN_BYTES || ledger.total_generated_bytes > HALFB_MAX_TOTAL_GEN_BYTES - content_bytes {
+            ledger.non_source_seen = true
+            ledger.failed = true
+            return .Err(.HasNonSourceOutputs)
+        }
+        if !ledger.seen_paths.insert(path.clone()) {
+            ledger.failed = true
+            return .Err(.InvalidGeneratedPath)
+        }
+        ledger.total_generated_bytes += content_bytes
+        ledger.collected.push(GeneratedSource { path: path, content: content })
+        i += 1
+    }
+    ledger.current_round += 1
+    .Ok(has_new)
+}
+
+/// Records the final (`processingOver() == true`) AP round and seals the ledger.
+pub fn halfb_ledger_finish_final_round(
+    mut ledger: HalfBRoundLedger,
+    final_diag: str,
+    non_source_emitted: bool,
+    error_raised: bool,
+) -> Result<(), HalfBFallbackReason> {
+    if ledger.processing_over || ledger.failed {
+        return .Err(.ProtocolError)
+    }
+    ledger.processing_over = true
+    if final_diag.len() > 0 {
+        ledger.diagnostics.push(final_diag)
+    }
+    if non_source_emitted {
+        ledger.non_source_seen = true
+        ledger.failed = true
+        return .Err(.HasNonSourceOutputs)
+    }
+    if error_raised {
+        ledger.failed = true
+        return .Err(.NonZeroExit)
+    }
+    .Ok(())
+}
+
+priv fn halfb_utf8_bytes_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1
+    }
+    ab.len() < bb.len()
+}
+
+/// Deterministically sorts generated sources by unsigned UTF-8 byte order on `path`
+/// (matching `UTF8_PATH_ORDER` in the Java `RedeyeHelper` specification).
+pub fn halfb_canonical_sort_generated(items: Vec<GeneratedSource>) -> Vec<GeneratedSource> {
+    let out: Vec<GeneratedSource> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(GeneratedSource { path: item.path.clone(), content: item.content.clone() })
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let key_path = out[i].path.clone()
+        let key_content = out[i].content.clone()
+        let j = i
+        while j > 0 {
+            let prev_path = out[j - 1].path.clone()
+            let prev_content = out[j - 1].content.clone()
+            if !halfb_utf8_bytes_lt(key_path.clone(), prev_path.clone()) {
+                break
+            }
+            out[j] = GeneratedSource { path: prev_path, content: prev_content }
+            j -= 1
+        }
+        out[j] = GeneratedSource { path: key_path, content: key_content }
+        i += 1
+    }
+    out
+}
+
+priv fn halfb_join_rel(root: str, rel: str) -> str {
+    if root.len() == 0 {
+        return rel.clone()
+    }
+    if root.ends_with("/") {
+        return "${root}${rel}"
+    }
+    "${root}/${rel}"
+}
+
+/// Plans `(rel_path, staged_path)` pairs for staging generated `.java` sources under `stage_root`.
+pub fn halfb_plan_stage_paths(stage_root: str, generated: Vec<GeneratedSource>) -> Vec<(str, str)> {
+    let sorted = halfb_canonical_sort_generated(generated)
+    let plan: Vec<(str, str)> = Vec.with_capacity(sorted.len())
+    for g in sorted {
+        let rel = g.path.clone()
+        plan.push((rel.clone(), halfb_join_rel(stage_root.clone(), rel)))
+    }
+    plan
+}
+
+/// Plans `(rel_path, target_path)` writes for `-s` commit; returns empty when `source_out_dir` is `.None`.
+pub fn halfb_plan_source_out_writes(source_out_dir: Option<str>, generated: Vec<GeneratedSource>) -> Vec<(str, str)> {
+    match source_out_dir {
+        .None => []
+        .Some(dir) => halfb_plan_stage_paths(dir, generated)
+    }
+}
+
+/// Telemetry counters for Phase 1 (AP-only), Phase 2 (native), and fallbacks by reason.
+pub struct HalfBMetrics {
+    pub attempts: u64
+    pub successes: u64
+    pub fallbacks: u64
+    pub ap_phase_ms: u64
+    pub native_phase_ms: u64
+    pub fallback_counts: Map<str, u64>
+}
+
+/// Creates zeroed telemetry counters.
+pub fn halfb_metrics_new() -> HalfBMetrics {
+    HalfBMetrics {
+        attempts: 0,
+        successes: 0,
+        fallbacks: 0,
+        ap_phase_ms: 0,
+        native_phase_ms: 0,
+        fallback_counts: Map.new(),
+    }
+}
+
+/// Records a completed two-phase AP build with both phase durations in milliseconds.
+pub fn halfb_metrics_record_success(mut m: HalfBMetrics, ap_ms: u64, native_ms: u64) {
+    m.attempts += 1
+    m.successes += 1
+    m.ap_phase_ms += ap_ms
+    m.native_phase_ms += native_ms
+}
+
+/// Records a fallback to the full compiler path, incrementing the counter for `reason`.
+pub fn halfb_metrics_record_fallback(mut m: HalfBMetrics, reason: HalfBFallbackReason, ap_ms: u64) {
+    m.attempts += 1
+    m.fallbacks += 1
+    m.ap_phase_ms += ap_ms
+    let key = halfb_fallback_label(reason)
+    let prev = m.fallback_counts.lookup(key.clone()) ?? 0
+    m.fallback_counts.insert(key, prev + 1)
+}
+
+/// Reads the fallback count for a specific reason.
+pub fn halfb_metrics_fallback_count(m: HalfBMetrics, reason: HalfBFallbackReason) -> u64 {
+    let key = halfb_fallback_label(reason)
+    m.fallback_counts.lookup(key) ?? 0
+}
+
+/// Formats a deterministic single-line telemetry summary using the canonical reason order.
+pub fn halfb_metrics_format_summary(m: HalfBMetrics) -> str {
+    let out = "attempts=${m.attempts} ok=${m.successes} fallback=${m.fallbacks} ap_ms=${m.ap_phase_ms} native_ms=${m.native_phase_ms}"
+    let reasons = halfb_all_fallback_reasons()
+    for r in reasons {
+        let key = halfb_fallback_label(r)
+        let cnt = m.fallback_counts.lookup(key.clone()) ?? 0
+        if cnt > 0 {
+            out.push(" ${key}=${cnt}")
+        }
+    }
+    out
+}
