@@ -15,8 +15,10 @@ fn Gen.meet(mut g: Gen, mut q: langserve.Q, chain: u32) needs { langserve.Stop }
 
 /// The least upper bound of two types on the stack; `V_TOP` when it is not certain.
 fn Gen.join(mut g: Gen, mut q: langserve.Q, a: u32, b: u32) -> u32 needs { langserve.Stop } {
-    if a == b || b == redeye.classfile.V_NULL { return a }
-    if a == redeye.classfile.V_NULL { return b }
+    if a == b { return a }
+    if b == redeye.classfile.V_NULL { return if a & 0xFu32 == redeye.classfile.V_OBJECT { a } else { redeye.classfile.V_TOP } }
+    if a == redeye.classfile.V_NULL { return if b & 0xFu32 == redeye.classfile.V_OBJECT { b } else { redeye.classfile.V_TOP } }
+    if a & 0xFu32 != redeye.classfile.V_OBJECT || b & 0xFu32 != redeye.classfile.V_OBJECT { return redeye.classfile.V_TOP }
     let s = g.join_names(mut q, g.v_name(a), g.v_name(b)) ?? return redeye.classfile.V_TOP
     g.w.cp.v_class(std.bytes.of_str(s))
 }
@@ -42,9 +44,14 @@ fn Gen.join_names(mut g: Gen, mut q: langserve.Q, a: str, b: str) -> Option<str>
         if o == "java/lang/Cloneable" || o == "java/io/Serializable" { return .Some(o.clone()) }
         let s = g.raw(mut q, "java/io/Serializable")?
         let t = g.raw(mut q, o)?
-        // Of those that arrays have, `Cloneable` could be the other one.
         let c = g.raw(mut q, "java/lang/Cloneable")?
-        if q.java_goes(s, t) == langserve.FITS && q.java_goes(c, t) == langserve.MISFIT { return .Some("java/io/Serializable") }
+        let sf = q.java_goes(s, t)
+        let cf = q.java_goes(c, t)
+        if sf == langserve.UNSURE || cf == langserve.UNSURE { return .None }
+        if sf == langserve.FITS && cf == langserve.MISFIT { return .Some("java/io/Serializable") }
+        if cf == langserve.FITS && sf == langserve.MISFIT { return .Some("java/lang/Cloneable") }
+        if sf == langserve.MISFIT && cf == langserve.MISFIT { return .Some(object) }
+        // Both `Cloneable` and `Serializable` fit: refuse until the StackMapTable interface order is confirmed.
         return .None
     }
     let (t, u) = (g.raw(mut q, a)?, g.raw(mut q, b)?)
