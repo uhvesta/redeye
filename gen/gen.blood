@@ -538,15 +538,24 @@ fn Gen.member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref, owner: u32) -> u
     g.w.cp.k_method(owner, n, d)
 }
 
-/// Whether the constructor body `b` starts with `this(...)` (2), `super(...)` (1) or neither (0).
+/// Whether the constructor body `b` contains an explicit `this(...)` (2), `super(...)` (1), or neither (0), and at which
+/// top-level statement index (`0` when absent).
+fn ctor_call_at(cx: langserve.Cx, a: langserve.JAttr, b: langserve.JNode) -> (u8, u64) {
+    for i in 0..b.n.to_u64() {
+        let s = a.c.tree.node(a.c.tree.kid(b, i))
+        if s.k != langserve.J_EXPR { continue }
+        let e = a.c.tree.node(a.c.tree.kid(s, 0))
+        if e.k != langserve.J_CALL { continue }
+        let h = cx.toks[e.t.to_u64()].h
+        if h == langserve.hash_str("this") { return (2u8, i) }
+        if h == langserve.hash_str("super") { return (1u8, i) }
+    }
+    (0u8, 0u64)
+}
+
+/// Whether the constructor body `b` has `this(...)` (2), `super(...)` (1) or neither (0).
 fn starts_with(cx: langserve.Cx, a: langserve.JAttr, b: langserve.JNode) -> u8 {
-    if b.n == 0u32 { return 0u8 }
-    let s = a.c.tree.node(a.c.tree.kid(b, 0))
-    if s.k != langserve.J_EXPR { return 0u8 }
-    let e = a.c.tree.node(a.c.tree.kid(s, 0))
-    if e.k != langserve.J_CALL { return 0u8 }
-    let h = cx.toks[e.t.to_u64()].h
-    if h == langserve.hash_str("this") { 2u8 } else if h == langserve.hash_str("super") { 1u8 } else { 0u8 }
+    ctor_call_at(cx, a, b).0
 }
 
 fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
@@ -700,14 +709,15 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
             .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } else if g.ran { g.trail_line(mut q, cx, mut a) } }
             .Some(b) => {
                 let bn = a.c.tree.node(b)
-                let how = if ctor { starts_with(cx, a, bn) } else { 2u8 }
+                let (how, call_at) = if ctor { ctor_call_at(cx, a, bn) } else { (2u8, 0u64) }
                 if how == 0u8 { g.line(cx, cls.t - 1u32); if node is .Some(n) { g.line(cx, bn.a) }; g.keep(mut q, cx, mut a); g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false) }
-                if how == 1u8 { g.line(cx, bn.a); g.keep(mut q, cx, mut a) }
+                if how == 1u8 && call_at == 0u64 { g.line(cx, bn.a); g.keep(mut q, cx, mut a) }
                 let ss = kids(a, bn)
                 let state = if how == 1u8 { 0u32 } else { g.open_records() }
                 for i in 0..ss.len() {
+                    if how == 1u8 && call_at > 0u64 && i == call_at { if node is .Some(n) { g.line(cx, n.t) } else { g.line(cx, cls.t - 1u32) }; g.keep(mut q, cx, mut a) }
                     g.stmt(mut q, cx, mut a, ss[i])
-                    if i == 0 && how == 1u8 { g.inits(mut q, cx, mut a, ks, false); state = g.open_records() }
+                    if i == call_at && how == 1u8 { g.inits(mut q, cx, mut a, ks, false); state = g.open_records() }
                 }
                 if compact {
                     if g.m.is_alive() { if node is .Some(n) { g.line(cx, n.t) }; g.comp_inits(mut q) }

@@ -1,0 +1,238 @@
+/// Pure in-memory unit tests reconciling multi-erasure `altMetafactory` bridge selection (`9bff0f33`)
+/// with `Serializable` lambdas, intersection cast markers (`FLAG_MARKERS | FLAG_BRIDGES`),
+/// and `own` return types (`960472b`).
+/// Expected bytecode, descriptors, and bootstrap methods verified black-box against `javac 24` (`javap -c -v`).
+namespace redeye.gen
+
+priv fn sb_find_lambda(classes: Vec<ClassOut>, cls: str, prefix: str, suffix: str) -> str {
+    let pc = find_parsed(classes, cls)
+    for m in pc.methods {
+        if m.name.starts_with(prefix) && m.name.ends_with(suffix) { return m.name.clone() }
+    }
+    assert false
+    ""
+}
+
+test "gen/serial_bridge_reversed_order_c1b" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface C1a extends A, B {}
+    interface C1b extends B, A {}
+    static C1a a() { return () -> "hi"; }
+    static C1b b() { return () -> "hi"; }
+}
+"#)
+    assert method_code(cs.clone(), "T", "a") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$C1a;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "b") == std.text.join([
+        "0: invokedynamic bsm#1:f:()LT$$C1b;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$a$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$b$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/serial_bridge_three_level_d2b" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface A { Object f(); }
+    interface B { Number f(); }
+    interface C { Integer f(); }
+    interface D2b extends C, B, A {}
+    static D2b d() { return () -> 1; }
+}
+"#, box_stubs())
+    assert method_code(cs.clone(), "T", "d") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$D2b;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Integer;, invokeStatic T.lambda$$d$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 2, ()Ljava/lang/Object;, ()Ljava/lang/Number;]"
+}
+
+test "gen/serial_bridge_redundant_super_c_ba" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(); }
+    interface B extends A { @Override String f(); }
+    interface C_AB extends A, B {}
+    interface C_BA extends B, A {}
+    static C_AB ab() { return () -> "a"; }
+    static C_BA ba() { return () -> "a"; }
+}
+"#)
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$ab$$0:()Ljava/lang/String;, ()Ljava/lang/String;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$ba$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/serial_bridge_generic_narrower_return_h3" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface H1<U> { U f(); }
+    interface H2 { Number f(); }
+    interface H3 extends H1<Integer>, H2 {}
+    static H3 h3() { return () -> 1; }
+}
+"#, box_stubs())
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Object;, invokeStatic T.lambda$$h3$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 1, ()Ljava/lang/Number;]"
+}
+
+test "gen/serial_bridge_default_overload_m3" {
+    let cs = gen_compile(r#"
+class T {
+    interface M1 { Object f(Object x); default Object f(CharSequence c) { return c; } }
+    interface M2 { String f(Object x); }
+    interface M3 extends M1, M2 {}
+    static M3 m3() { return o -> "s"; }
+}
+"#)
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.lambda$$m3$$0:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;)Ljava/lang/Object;]"
+}
+
+test "gen/serial_bridge_serializable_and_intersection_c1b" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface M {}
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface C1a extends A, B {}
+    interface C1b extends B, A {}
+    interface Sub extends C1b {}
+    interface SC1b extends C1b, Serializable {}
+    static Object sc1a() { return (C1a & Serializable) () -> "hi"; }
+    static Object sc1b() { return (C1b & Serializable) () -> "hi"; }
+    static Object sc1bm() { return (C1b & M & Serializable) () -> "hi"; }
+    static Object sc1bMarkerOnly() { return (C1b & M) () -> "hi"; }
+    static Object sc1bSub() { return (Sub & M & Serializable) () -> "hi"; }
+    static SC1b sc1bIface() { return () -> "hi"; }
+}
+"#, func_stubs())
+    let l_sc1a = sb_find_lambda(cs.clone(), "T", "lambda$$sc1a$$", "$$1")
+    let l_sc1b = sb_find_lambda(cs.clone(), "T", "lambda$$sc1b$$", "$$1")
+    let l_sc1bm = sb_find_lambda(cs.clone(), "T", "lambda$$sc1bm$$", "$$1")
+    let l_sub = sb_find_lambda(cs.clone(), "T", "lambda$$sc1bSub$$", "$$1")
+    let l_iface = sb_find_lambda(cs.clone(), "T", "lambda$$sc1bIface$$", "$$1")
+    assert method_code(cs.clone(), "T", "sc1a") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$B;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$C1a",
+        "11: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sc1b") == std.text.join([
+        "0: invokedynamic bsm#1:f:()LT$$B;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$C1b",
+        "11: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sc1bm") == std.text.join([
+        "0: invokedynamic bsm#2:f:()LT$$B;",
+        "5: checkcast T$$M",
+        "8: checkcast java/io/Serializable",
+        "11: checkcast T$$C1b",
+        "14: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sc1bMarkerOnly") == std.text.join([
+        "0: invokedynamic bsm#3:f:()LT$$B;",
+        "5: checkcast T$$M",
+        "8: checkcast T$$C1b",
+        "11: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sc1bSub") == std.text.join([
+        "0: invokedynamic bsm#4:f:()LT$$B;",
+        "5: checkcast T$$M",
+        "8: checkcast java/io/Serializable",
+        "11: checkcast T$$Sub",
+        "14: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sc1bIface") == std.text.join([
+        "0: invokedynamic bsm#5:f:()LT$$SC1b;",
+        "5: areturn",
+    ], "\n")
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert class_bsms(cs.clone(), "T") == std.text.join([
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_sc1a:()Ljava/lang/String;, ()Ljava/lang/String;, 7, 1, T$$C1a, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_sc1b:()Ljava/lang/String;, ()Ljava/lang/String;, 7, 1, T$$C1b, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_sc1bm:()Ljava/lang/String;, ()Ljava/lang/String;, 7, 2, T$$C1b, T$$M, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.lambda$$sc1bMarkerOnly$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 6, 2, T$$C1b, T$$M, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_sub:()Ljava/lang/String;, ()Ljava/lang/String;, 7, 2, T$$Sub, T$$M, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_iface:()Ljava/lang/String;, ()Ljava/lang/String;, 5, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+    let deser = method_code(cs, "T", "$$deserializeLambda$$")
+    assert deser.contains("ldc \"T$$B\"")
+    assert deser.contains("ldc \"T$$SC1b\"")
+}
+
+test "gen/serial_bridge_serializable_d2b_cba_h3_m3" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface M {}
+    interface D0 { Object f(); }
+    interface D1 { Number f(); }
+    interface D2 { Integer f(); }
+    interface D2b extends D2, D1, D0 {}
+    interface BA_A { Object f(); }
+    interface BA_B extends BA_A { @Override String f(); }
+    interface C_BA extends BA_B, BA_A {}
+    interface H1<U> { U f(); }
+    interface H2 { Number f(); }
+    interface H3 extends H1<Integer>, H2 {}
+    interface M1 { Object f(Object x); default Object f(CharSequence c) { return c; } }
+    interface M2 { String f(Object x); }
+    interface M3 extends M1, M2 {}
+    static Object sd2bm() { return (D2b & M & Serializable) () -> 1; }
+    static Object scba() { return (C_BA & Serializable) () -> "a"; }
+    static Object sh3() { return (H3 & Serializable) () -> 1; }
+    static Object sm3() { return (M3 & Serializable) o -> "s"; }
+}
+"#, concat_stubs([func_stubs(), box_stubs()]))
+    let l_d2 = sb_find_lambda(cs.clone(), "T", "lambda$$sd2bm$$", "$$1")
+    let l_cba = sb_find_lambda(cs.clone(), "T", "lambda$$scba$$", "$$1")
+    let l_h3 = sb_find_lambda(cs.clone(), "T", "lambda$$sh3$$", "$$1")
+    let l_m3 = sb_find_lambda(cs.clone(), "T", "lambda$$sm3$$", "$$1")
+    assert method_code(cs.clone(), "T", "sd2bm") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$D2;",
+        "5: checkcast T$$M",
+        "8: checkcast java/io/Serializable",
+        "11: checkcast T$$D2b",
+        "14: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "scba") == std.text.join([
+        "0: invokedynamic bsm#1:f:()LT$$BA_B;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$C_BA",
+        "11: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sh3") == std.text.join([
+        "0: invokedynamic bsm#2:f:()LT$$H1;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$H3",
+        "11: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "sm3") == std.text.join([
+        "0: invokedynamic bsm#3:f:()LT$$M2;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$M3",
+        "11: areturn",
+    ], "\n")
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert class_bsms(cs.clone(), "T") == std.text.join([
+        "$alt [()Ljava/lang/Integer;, invokeStatic T.$l_d2:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 7, 2, T$$D2b, T$$M, 2, ()Ljava/lang/Object;, ()Ljava/lang/Number;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.$l_cba:()Ljava/lang/String;, ()Ljava/lang/String;, 7, 1, T$$C_BA, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/Object;, invokeStatic T.$l_h3:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 7, 1, T$$H3, 1, ()Ljava/lang/Number;]",
+        "$alt [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.$l_m3:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 7, 1, T$$M3, 1, (Ljava/lang/Object;)Ljava/lang/Object;]",
+    ], "\n")
+    let deser = method_code(cs, "T", "$$deserializeLambda$$")
+    assert deser.contains("ldc \"T$$D2\"")
+    assert deser.contains("ldc \"T$$BA_B\"")
+    assert deser.contains("ldc \"T$$H1\"")
+    assert deser.contains("ldc \"T$$M2\"")
+}
