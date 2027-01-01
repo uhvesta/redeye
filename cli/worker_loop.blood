@@ -1324,6 +1324,36 @@ priv fn handle_work_request_fs(
             }
         }
     }
+    if tier is .Hotish {
+        if state.detected_java_home is .Some(java_home) {
+            let sdir_safe = match opts.source_out_dir {
+                .None => true
+                .Some(d) => resolve_sandbox_path(req.sandbox_dir, d) is .Ok(_)
+            }
+            if sdir_safe {
+                match run_halfb_two_phase(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}", input_digests(req.inputs)) {
+                    .Done(classes, combined_diag, generated) => {
+                        if write_worker_outputs(opts, req, target_key, classes) is .Ok(_) {
+                            if commit_halfb_source_out(req.sandbox_dir, opts.source_out_dir, generated) is .Ok(_) {
+                                let output = if is_worker_verbose(opts.verbose, req.verbosity) {
+                                    "[redeye] tier=Hotish two-phase=ok classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$combined_diag"
+                                } else {
+                                    combined_diag.clone()
+                                }
+                                return redeye.worker.WorkResponse { exit_code: 0, output, request_id: req.request_id, was_cancelled: false }
+                            }
+                        }
+                    }
+                    .Fallback(why_kind, detail) => {
+                        if !(why_kind is .Disabled) {
+                            let lbl = redeye.ap.halfb_fallback_label(why_kind)
+                            return compile_worker_via_helper(opts, req, target_key, "halfb fallback ($lbl): $detail")
+                        }
+                    }
+                }
+            }
+        }
+    }
     compile_worker_via_helper(opts, req, target_key, refused)
 }
 
