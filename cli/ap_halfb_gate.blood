@@ -1,0 +1,323 @@
+/// Pure gating and cache-key helpers for two-phase annotation processing (PR B2).
+///
+/// Kept in a standalone file on `work/merge` so existing driver files remain untouched
+/// until PR B2 wiring integrates these predicates and cache keys.
+namespace redeye
+
+/// Inputs to the two-phase AP gate that are not stored directly on `CompileOpts` on `work/merge`.
+/// Callers populate these from `REDEYE_AP_HALFB=1`, `-proc:full`, processor discovery,
+/// and the `-s` directory check (F8).
+pub struct ApHalfBGateCtx {
+    pub halfb_enabled: bool = false
+    pub proc_full: bool = false
+    pub found_any: bool = false
+    pub found_lombok: bool = false
+    pub found_claims_len: u64 = 0u64
+    pub found_why: str = ""
+    /// F8: true when `opts.source_out_dir` is `.None` or names an existing directory.
+    pub source_out_dir_ok: bool = true
+}
+
+/// Returns true only when `REDEYE_AP_HALFB` is explicitly set to `"1"`.
+pub fn ap_halfb_env_enabled(val: Option<str>) -> bool {
+    (val ?? "") == "1"
+}
+
+/// Returns true for `-A<key>` / `-A<key>=<val>` annotation processor options.
+/// Rejects bare `-A` and empty-key `-A=...`.
+pub fn is_ap_keyval_option(a: str) -> bool {
+    a.starts_with("-A") && std.bytes.of_str(a).len() > 2u64 && !a.starts_with("-A=")
+}
+
+/// Returns true for annotation processing flags whose value is the next argument token.
+pub fn ap_option_takes_value(a: str) -> bool {
+    a == "-processor"
+        || a == "-processorpath"
+        || a == "--processor-path"
+        || a == "--processor-module-path"
+        || a == "-s"
+}
+
+/// Recognizes standard `javax.annotation.processing` command-line options:
+/// `-proc:none|only|full`, `-processor`, `-processorpath`, `--processor-path[=...]`,
+/// `--processor-module-path[=...]`, `-A<key>[=<val>]`, and `-s`.
+///
+/// Non-AP `harmless()` intentionally continues to reject these so pure non-AP builds
+/// remain unchanged.
+pub fn is_ap_option(a: str) -> bool {
+    if is_ap_keyval_option(a) { return true }
+    if a == "-proc:none" || a == "-proc:only" || a == "-proc:full" { return true }
+    if a == "-processor" || a == "-processorpath" || a == "--processor-path" || a == "-s" { return true }
+    if a == "--processor-module-path" { return true }
+    if a.starts_with("--processor-path=") && std.bytes.of_str(a).len() > 17u64 { return true }
+    if a.starts_with("--processor-module-path=") && std.bytes.of_str(a).len() > 24u64 { return true }
+    false
+}
+
+/// Whether annotation processors run for `opts` under `jdk_version`.
+pub fn ap_halfb_processors_run(opts: CompileOpts, jdk_version: u16, proc_full: bool) -> bool {
+    if opts.proc_mode is .None { return false }
+    jdk_version < 23u16 || proc_full || opts.processors.len() > 0u64 || opts.processor_path.len() > 0u64 || opts.proc_mode is .Only
+}
+
+/// F6 invariant: on JDK < 23, implicit processor discovery without `-proc:full`,
+/// `-processor`, or `-processorpath` must refuse even when a discovered processor
+/// claims zero annotation types.
+pub fn ap_halfb_implicit_refused(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGateCtx) -> bool {
+    (ctx.found_any || ctx.found_lombok || ctx.found_claims_len > 0u64)
+        && jdk_version < 23u16
+        && !ctx.proc_full
+        && opts.processors.len() == 0u64
+        && opts.processor_path.len() == 0u64
+}
+
+/// Returns `.None` when `opts` is eligible for two-phase annotation processing,
+/// or `.Some(reason)` explaining why the request must fall back or be refused.
+///
+/// Enforces:
+/// - `REDEYE_AP_HALFB=1` feature gate (`ctx.halfb_enabled`)
+/// - `-proc:none` and `-proc:only` refused (including raw occurrences in `extra_flags`)
+/// - `-Werror`, `-Xplugin:*`, `--module-path`, and non-suppressed `-Xlint:*` refused
+/// - extra flags must pass `harmless(flag, next)` or `is_ap_option(flag)` with required values
+/// - `jdk_version >= 22` and `compared(source)` / `compared(release)`
+/// - F6 implicit-processor guard on JDK < 23 (even with zero claimed annotations)
+/// - mixed Lombok + AP runs refused (any `ctx.found_lombok`)
+/// - F8 missing or non-directory `-s` refused
+pub fn can_run_ap_two_phase(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGateCtx) -> Option<str> {
+    if !ctx.halfb_enabled { return .Some("two-phase AP disabled") }
+    if opts.proc_mode is .None { return .Some("-proc:none") }
+    if opts.proc_mode is .Only { return .Some("-proc:only") }
+    if !ap_halfb_processors_run(opts, jdk_version, ctx.proc_full) { return .Some("annotation processors do not run") }
+    if opts.module_path.len() > 0u64 { return .Some("module path") }
+    if opts.xplugins.len() > 0u64 { return .Some("-Xplugin") }
+    if opts.werror { return .Some("-Werror") }
+    for x in opts.xlint {
+        if x != "none" && !x.starts_with("-") { return .Some("-Xlint:$x") }
+    }
+    let extra = filter_javac_extra_flags(opts.extra_flags)
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let flag = extra[i]
+        if flag == "-proc:none" || flag == "-proc:only" { return .Some(flag.clone()) }
+        if ap_option_takes_value(flag) {
+            if i + 1u64 >= extra.len() { return .Some("missing value for $flag") }
+            i += 2u64
+            continue
+        }
+        let next: Option<str> = if takes_value(flag) && i + 1u64 < extra.len() {
+            Option.Some(extra[i + 1u64].clone())
+        } else {
+            Option.None
+        }
+        if !harmless(flag, next) && !is_ap_option(flag) {
+            return .Some("option $flag")
+        }
+        i += if next is .Some(_) { 2u64 } else { 1u64 }
+    }
+    if opts.debug_info is .Custom(s) {
+        for x in s.split(",") {
+            if x != "lines" && x != "vars" && x != "source" { return .Some("-g:$s") }
+        }
+    }
+    if opts.release is .Some(_) && (opts.source_ver is .Some(_) || opts.target_ver is .Some(_)) {
+        return .Some("-source or -target with --release")
+    }
+    if jdk_version < 22u16 { return .Some("JDK $jdk_version is older than 22") }
+    let source = opts.source_ver ?? opts.release ?? jdk_version
+    if source > (opts.target_ver ?? opts.release ?? jdk_version) {
+        return .Some("-target is older than -source")
+    }
+    if !compared(source) { return .Some("-source $source has not been compared yet") }
+    let release = opts.release ?? opts.target_ver ?? jdk_version
+    if release > jdk_version { return .Some("release $release is newer than the JDK") }
+    if !compared(release) { return .Some("release $release has not been compared yet") }
+    if ap_halfb_implicit_refused(opts, jdk_version, ctx) {
+        return .Some("processors on the class path without an option")
+    }
+    if ctx.found_why != "" { return .Some(ctx.found_why.clone()) }
+    if ctx.found_lombok { return .Some("Lombok with two-phase AP is unsupported") }
+    if !ctx.found_any && ctx.found_claims_len == 0u64 {
+        return .Some("no annotation processors discovered")
+    }
+    if opts.source_out_dir is .Some(_) && !ctx.source_out_dir_ok {
+        return .Some("-s names no directory")
+    }
+    .None
+}
+
+priv fn halfb_hex_nibble(n: u64) -> str {
+    if n == 0u64 { "0" }
+    else if n == 1u64 { "1" }
+    else if n == 2u64 { "2" }
+    else if n == 3u64 { "3" }
+    else if n == 4u64 { "4" }
+    else if n == 5u64 { "5" }
+    else if n == 6u64 { "6" }
+    else if n == 7u64 { "7" }
+    else if n == 8u64 { "8" }
+    else if n == 9u64 { "9" }
+    else if n == 10u64 { "a" }
+    else if n == 11u64 { "b" }
+    else if n == 12u64 { "c" }
+    else if n == 13u64 { "d" }
+    else if n == 14u64 { "e" }
+    else { "f" }
+}
+
+priv fn halfb_u64_hex(v: u64) -> str {
+    let out = ""
+    let shift: i32 = 60
+    while shift >= 0 {
+        let nib = (v >> shift.to_u64()) & 0xF
+        out.push(halfb_hex_nibble(nib))
+        shift -= 4
+    }
+    out
+}
+
+priv fn halfb_push_u64_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 32) & 0xFF).to_u8())
+    buf.push(((v >> 40) & 0xFF).to_u8())
+    buf.push(((v >> 48) & 0xFF).to_u8())
+    buf.push(((v >> 56) & 0xFF).to_u8())
+}
+
+priv fn halfb_str_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i += 1u64
+    }
+    ab.len() < bb.len()
+}
+
+priv fn halfb_len_field(tag: str, val: str) -> str {
+    let n = std.bytes.of_str(val).len()
+    "$tag:$n:$val;"
+}
+
+priv fn halfb_len_list(tag: str, items: Vec<str>) -> str {
+    let out = "$tag:${items.len()}["
+    for item in items {
+        let n = std.bytes.of_str(item).len()
+        out.push("$n:$item;")
+    }
+    out.push("]")
+    out
+}
+
+/// Computes a deterministic, order-independent `wyhash` digest over generated sources
+/// by sorting `(path, wyhash(content))` pairs and folding with length prefixes.
+pub fn ap_generated_digest(generated: Vec<redeye.ap.GeneratedSource>) -> u64 {
+    let content_seed: u64 = 0x415047454E434F4E
+    let pairs: Vec<(str, u64)> = Vec.with_capacity(generated.len())
+    for g in generated {
+        let cb = std.bytes.of_str(g.content)
+        let ch = redeye.ap.wyhash(cb.view_of(), content_seed)
+        pairs.push((g.path.clone(), ch))
+    }
+    let i: u64 = 1u64
+    while i < pairs.len() {
+        let key_path = pairs[i].0.clone()
+        let key_hash = pairs[i].1
+        let j = i
+        while j > 0u64 {
+            let prev_path = pairs[j - 1u64].0.clone()
+            let prev_hash = pairs[j - 1u64].1
+            let move_right = halfb_str_lt(key_path, prev_path) || (key_path == prev_path && key_hash < prev_hash)
+            if !move_right { break }
+            pairs[j] = (prev_path, prev_hash)
+            j -= 1u64
+        }
+        pairs[j] = (key_path, key_hash)
+        i += 1u64
+    }
+    let h: u64 = 0x415047454E444947
+    let count_buf: Vec<u8> = []
+    halfb_push_u64_le(mut count_buf, pairs.len())
+    h = redeye.ap.wyhash(count_buf.view_of(), h)
+    for pair in pairs {
+        let pb = std.bytes.of_str(pair.0)
+        let rec: Vec<u8> = []
+        halfb_push_u64_le(mut rec, pb.len())
+        for b in pb { rec.push(b) }
+        halfb_push_u64_le(mut rec, pair.1)
+        h = redeye.ap.wyhash(rec.view_of(), h)
+    }
+    h
+}
+
+/// Extracts `--processor-module-path` values and `-A*` flags in argument order
+/// without misclassifying values consumed by preceding options.
+priv fn halfb_extract_extra_ap_flags(extra_flags: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let extra = filter_javac_extra_flags(extra_flags)
+    let pmp: Vec<str> = []
+    let a_opts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let flag = extra[i]
+        if flag == "--processor-module-path" {
+            if i + 1u64 < extra.len() {
+                pmp.push(extra[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if flag.starts_with("--processor-module-path=") && std.bytes.of_str(flag).len() > 24u64 {
+            pmp.push(flag[24..flag.len()].clone())
+            i += 1u64
+            continue
+        }
+        if ap_option_takes_value(flag) || takes_value(flag) {
+            i += if i + 1u64 < extra.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        if is_ap_keyval_option(flag) {
+            a_opts.push(flag.clone())
+        }
+        i += 1u64
+    }
+    (pmp, a_opts)
+}
+
+/// Builds a deterministic, collision-free, order-sensitive length-prefixed cache-key suffix
+/// covering `proc_mode`, `proc_full`, `source_out_dir`, `processors`, `processor_path`,
+/// `proc_cp_key`, `proc_cp_complete`, `--processor-module-path`, `-A*`, and `gen_digest`.
+pub fn ap_cache_key_suffix(
+    opts: CompileOpts,
+    proc_full: bool,
+    proc_cp_key: u64,
+    proc_cp_complete: bool,
+    gen_digest: u64,
+) -> str {
+    let mode = match opts.proc_mode {
+        .Full => "full"
+        .Only => "only"
+        .None => "none"
+    }
+    let out = "|ap2|"
+    out.push(halfb_len_field("pm", mode))
+    out.push(halfb_len_field("pf", if proc_full { "1" } else { "0" }))
+    match opts.source_out_dir {
+        .None => out.push("s:0;")
+        .Some(d) => out.push(halfb_len_field("s1", d))
+    }
+    out.push(halfb_len_list("p", opts.processors))
+    out.push(halfb_len_list("pp", opts.processor_path))
+    out.push(halfb_len_field("pck", halfb_u64_hex(proc_cp_key)))
+    out.push(halfb_len_field("pcc", if proc_cp_complete { "1" } else { "0" }))
+    let (pmp, a_opts) = halfb_extract_extra_ap_flags(opts.extra_flags)
+    out.push(halfb_len_list("pmp", pmp))
+    out.push(halfb_len_list("a", a_opts))
+    out.push(halfb_len_field("gd", halfb_u64_hex(gen_digest)))
+    out
+}
