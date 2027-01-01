@@ -16,7 +16,7 @@ _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import check_gp_cp_limit, detect_java_home, empty_dir, gcj_dir, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
+from common import check_gp_cp_limit, detect_java_home, empty_dir, gcj_dir, quote_argfile_arg, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
 
 G = str(gcj_dir())
 REPO = str(repo_dir())
@@ -87,7 +87,7 @@ def sources(m, r):
             cp = cpath(m, r)
             cp_arg = write_cp_argfile(OUT + "/cp.arg", cp)
             pp = [jar(x[1:], r) if x[0] == "@" else x for x in p["pp"]] or cp.split(":")
-            pp_arg = write_files_argfile(OUT + "/pp.arg", ["-processorpath", ":".join(pp)])
+            pp_arg = write_files_argfile(OUT + "/pp.arg", ["-processorpath", quote_argfile_arg(":".join(pp))])
             rc, e, _o, _t = timed(
                 [J + "/bin/javac", "-nowarn", "-proc:only", "--release", str(r), cp_arg, pp_arg, "-s", t, "-d", t, files_arg],
                 G,
