@@ -1,0 +1,96 @@
+namespace redeye
+
+// ============================================================================
+// Pure Cached Unit Tests for -implicit:* Forwarding and -Xmaxerrs/-Xmaxwarns
+// ============================================================================
+
+priv fn imp_must_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+test "implicit flag forwarding preserves none/class and refuses unknown values" {
+    // Normal fallback with -implicit:none and -proc:none alongside classpath.
+    let opts_none = imp_must_parse([
+        "--release", "21",
+        "-cp", "lib/gwt-user.jar",
+        "-proc:none",
+        "-implicit:none",
+        "-d", "out",
+        "src/App.java",
+    ])
+    assert opts_none.implicit_mode is .None
+    assert typed_options_refused(opts_none, 24u16) is .None
+    let args_none = build_javac_args_for_helper(opts_none, "out")
+    assert args_none.contains("-implicit:none")
+    assert !args_none.contains("-implicit:class")
+    assert args_none.contains("-cp")
+    assert args_none.contains("lib/gwt-user.jar")
+
+    // -implicit:class is forwarded verbatim and accepted natively.
+    let opts_class = imp_must_parse(["--release", "17", "-implicit:class", "-d", "out", "src/App.java"])
+    assert opts_class.implicit_mode is .Class
+    assert typed_options_refused(opts_class, 24u16) is .None
+    let args_class = build_javac_args_for_helper(opts_class, "out")
+    assert args_class.contains("-implicit:class")
+    assert !args_class.contains("-implicit:none")
+
+    // Last valid -implicit:* wins.
+    let opts_last = imp_must_parse(["-implicit:none", "-implicit:class", "src/App.java"])
+    assert opts_last.implicit_mode is .Class
+    let args_last = build_javac_args_for_helper(opts_last, "out")
+    assert args_last.contains("-implicit:class")
+    assert !args_last.contains("-implicit:none")
+
+    // Unknown -implicit:* value stays in extra_flags so native mode refuses and fallback rejects it.
+    let opts_bad = imp_must_parse(["--release", "21", "-implicit:none", "-implicit:bogus", "-d", "out", "src/App.java"])
+    assert opts_bad.implicit_mode is .None
+    assert opts_bad.extra_flags.contains("-implicit:bogus")
+    assert typed_options_refused(opts_bad, 24u16) is .Some(_)
+    let args_bad = build_javac_args_for_helper(opts_bad, "out")
+    assert args_bad.contains("-implicit:bogus")
+
+    // Invalid value before valid flag is still forwarded and refused.
+    let opts_bad_first = imp_must_parse(["--release", "21", "-implicit:bogus", "-implicit:none", "-d", "out", "src/App.java"])
+    assert opts_bad_first.implicit_mode is .None
+    assert typed_options_refused(opts_bad_first, 24u16) is .Some(_)
+    assert build_javac_args_for_helper(opts_bad_first, "out").contains("-implicit:bogus")
+}
+
+test "is_valid_diag_limit and -Xmaxerrs/-Xmaxwarns native gating" {
+    assert is_valid_diag_limit("0")
+    assert is_valid_diag_limit("1")
+    assert is_valid_diag_limit("100")
+    assert is_valid_diag_limit("2147483647")
+    assert is_valid_diag_limit("000100")
+
+    assert !is_valid_diag_limit("")
+    assert !is_valid_diag_limit("-1")
+    assert !is_valid_diag_limit("+10")
+    assert !is_valid_diag_limit("abc")
+    assert !is_valid_diag_limit("100a")
+    assert !is_valid_diag_limit("2147483648")
+    assert !is_valid_diag_limit("999999999999999999999")
+
+    // Valid values pass native gating and are forwarded to helper args.
+    let ok_errs = imp_must_parse(["--release", "21", "-Xmaxerrs", "100", "-Xmaxwarns", "0", "-d", "out", "A.java"])
+    assert typed_options_refused(ok_errs, 24u16) is .None
+    let ok_args = build_javac_args_for_helper(ok_errs, "out")
+    assert ok_args.contains("-Xmaxerrs")
+    assert ok_args.contains("100")
+    assert ok_args.contains("-Xmaxwarns")
+    assert ok_args.contains("0")
+
+    // Invalid values are refused so the fallback compiler emits the exact error and exit code 2.
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxerrs", "abc", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxerrs", "-1", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxerrs", "2147483648", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxwarns", "xyz", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxwarns", "", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(imp_must_parse(["--release", "21", "-Xmaxwarns", "-d", "out", "A.java"]), 24u16) is .Some(_)
+}
