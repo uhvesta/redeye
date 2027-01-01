@@ -1,0 +1,194 @@
+namespace redeye.classfile
+
+fn make_ascii_path(ch: u8, count: u64) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        buf.push(ch)
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+fn make_utf8_3byte_path(repeat: u64) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(repeat * 3)
+    let i: u64 = 0
+    while i < repeat {
+        // U+20AC (EURO SIGN): 3-byte UTF-8 sequence E2 82 AC.
+        buf.push(0xE2u8)
+        buf.push(0x82u8)
+        buf.push(0xACu8)
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+fn jar_read_u2_le(buf: Vec<u8>, off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8u16)
+}
+
+fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "J-1: check_zip_entry_count guards u16 EOCD boundary" {
+    assert check_zip_entry_count(0u64).is_ok()
+    assert check_zip_entry_count(1u64).is_ok()
+    assert check_zip_entry_count(0xFFFFu64).is_ok()
+    assert check_zip_entry_count(0x1_0000u64) is .Err(e) && e == .TooManyEntries
+    assert check_zip_entry_count(0x10_0000u64) is .Err(e) && e == .TooManyEntries
+}
+
+test "J-2: check_zip_name_len guards u16 filename length boundary" {
+    assert check_zip_name_len(0u64).is_ok()
+    assert check_zip_name_len(0xFFFFu64).is_ok()
+    assert check_zip_name_len(0x1_0000u64) is .Err(e) && e == .PathTooLong
+}
+
+test "J-2: try_finish accepts 65535-byte path and rejects 65536-byte path" {
+    let ok_name = make_ascii_path(0x61u8, ZIP_MAX_NAME_BYTES)
+    let jb_ok = JarBuilder.new()
+    jb_ok.add_entry(ok_name, std.bytes.of_str("ok"))
+    let .Ok(jar) = jb_ok.try_finish() else {
+        assert false
+        return
+    }
+    // LFH filename length at offset 26 must equal 0xFFFF.
+    assert jar_read_u2_le(jar, 26) == 0xFFFFu16
+    let entries = list_jar_entries(jar)
+    assert entries.len() == 1
+    assert entries[0].name == ok_name
+    let .Some(payload) = read_jar_entry_bytes(jar, entries[0]) else {
+        assert false
+        return
+    }
+    assert bytes_equal(payload, std.bytes.of_str("ok"))
+
+    let bad_name = make_ascii_path(0x61u8, ZIP_MAX_NAME_BYTES + 1)
+    let jb_bad = JarBuilder.new()
+    jb_bad.add_entry(bad_name, std.bytes.of_str("nope"))
+    assert jb_bad.try_finish() is .Err(e) && e == .PathTooLong
+}
+
+test "J-2: try_finish measures filename length in UTF-8 bytes" {
+    // 21845 * 3 = 65535 bytes (valid); 21846 * 3 = 65538 bytes (too long).
+    let ok_utf8 = make_utf8_3byte_path(21845u64)
+    let jb_ok = JarBuilder.new()
+    jb_ok.add_entry(ok_utf8, std.bytes.of_str("x"))
+    let .Ok(jar) = jb_ok.try_finish() else {
+        assert false
+        return
+    }
+    assert jar_read_u2_le(jar, 26) == 0xFFFFu16
+
+    let bad_utf8 = make_utf8_3byte_path(21846u64)
+    let jb_bad = JarBuilder.new()
+    jb_bad.add_entry(bad_utf8, std.bytes.of_str("x"))
+    assert jb_bad.try_finish() is .Err(e) && e == .PathTooLong
+}
+
+test "J-3: check_zip_entry_size guards u32 entry size boundary" {
+    assert check_zip_entry_size(0u64).is_ok()
+    assert check_zip_entry_size(0xFFFF_FFFFu64).is_ok()
+    assert check_zip_entry_size(0x1_0000_0000u64) is .Err(e) && e == .EntryTooLarge
+    assert check_zip_entry_size(0x2_0000_0000u64) is .Err(e) && e == .EntryTooLarge
+}
+
+test "J-4: check_zip_offset and check_zip_cd_span guard u32 offsets and underflow" {
+    assert check_zip_offset(0u64).is_ok()
+    assert check_zip_offset(0xFFFF_FFFFu64).is_ok()
+    assert check_zip_offset(0x1_0000_0000u64) is .Err(e) && e == .ArchiveTooLarge
+
+    assert check_zip_cd_span(0u64, 0u64) is .Ok(z) && z == 0u32
+    assert check_zip_cd_span(100u64, 164u64) is .Ok(s) && s == 64u32
+    // CD starts at u32::MAX and spans exactly u32::MAX bytes.
+    assert check_zip_cd_span(0xFFFF_FFFFu64, 0x1_FFFF_FFFEu64) is .Ok(m) && m == 0xFFFF_FFFFu32
+    // CD size overflows u32 by 1 byte.
+    assert check_zip_cd_span(0xFFFF_FFFFu64, 0x1_FFFF_FFFFu64) is .Err(e) && e == .ArchiveTooLarge
+    // CD offset overflows u32 by 1 byte.
+    assert check_zip_cd_span(0x1_0000_0000u64, 0x1_0000_0010u64) is .Err(e) && e == .ArchiveTooLarge
+    // Underflow guard: end_offset < cd_offset.
+    assert check_zip_cd_span(100u64, 99u64) is .Err(e) && e == .ArchiveTooLarge
+}
+
+test "J-5: duplicate entry paths deduplicate deterministically with last write wins" {
+    let jb = JarBuilder.new()
+    jb.add_entry("com/example/A.class", std.bytes.of_str("v1"))
+    jb.add_entry("com/example/B.class", std.bytes.of_str("b1"))
+    jb.add_entry("com/example/A.class", std.bytes.of_str("v2"))
+    jb.add_entry("com/example/A.class", std.bytes.of_str("v3"))
+    let .Ok(jar) = jb.try_finish() else {
+        assert false
+        return
+    }
+
+    let eocd_off = jar.len() - 22
+    assert read_u4_le(jar, eocd_off) == ZIP_EOCD_SIG
+    assert jar_read_u2_le(jar, eocd_off + 8) == 2u16
+    assert jar_read_u2_le(jar, eocd_off + 10) == 2u16
+
+    let entries = list_jar_entries(jar)
+    assert entries.len() == 2
+    assert entries[0].name == "com/example/A.class"
+    assert entries[1].name == "com/example/B.class"
+
+    let .Some(a_bytes) = read_jar_entry_bytes(jar, entries[0]) else {
+        assert false
+        return
+    }
+    assert bytes_equal(a_bytes, std.bytes.of_str("v3"))
+
+    let .Some(b_bytes) = read_jar_entry_bytes(jar, entries[1]) else {
+        assert false
+        return
+    }
+    assert bytes_equal(b_bytes, std.bytes.of_str("b1"))
+}
+
+test "J-5: calling set_manifest twice keeps only the latest manifest first" {
+    let jb = JarBuilder.new()
+    jb.set_manifest("FirstMain", [])
+    jb.add_entry("Hello.class", std.bytes.of_str("cls"))
+    jb.set_manifest("SecondMain", [])
+    let jar = jb.finish()
+
+    let entries = list_jar_entries(jar)
+    assert entries.len() == 2
+    assert entries[0].name == "META-INF/MANIFEST.MF"
+    assert entries[1].name == "Hello.class"
+
+    let .Some(mf_bytes) = read_jar_entry_bytes(jar, entries[0]) else {
+        assert false
+        return
+    }
+    let mf_text = std.text.from_utf8_lossy(mf_bytes)
+    assert mf_text.contains("Main-Class: SecondMain")
+    assert !mf_text.contains("FirstMain")
+}
+
+test "J-5: try_finish and finish produce identical bytes" {
+    let jb1 = JarBuilder.new()
+    jb1.add_entry("x.class", std.bytes.of_str("old"))
+    jb1.add_entry("x.class", std.bytes.of_str("new"))
+    let .Ok(a) = jb1.try_finish() else {
+        assert false
+        return
+    }
+
+    let jb2 = JarBuilder.new()
+    jb2.add_entry("x.class", std.bytes.of_str("old"))
+    jb2.add_entry("x.class", std.bytes.of_str("new"))
+    let b = jb2.finish()
+
+    assert bytes_equal(a, b)
+}
