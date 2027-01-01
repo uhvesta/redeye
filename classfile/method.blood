@@ -721,20 +721,54 @@ pub fn MethodBuilder.agree(mut m: MethodBuilder, chain: u32, v: u32) {
 /// The jumps of `chain` arrive with `v` on top of the stack in place of the reference that they had there.
 pub fn MethodBuilder.retop(mut m: MethodBuilder, chain: u32, v: u32) {
     if chain == 0u32 { return }
+    let remapped: Map<u32, u32> = Map.new()
+    let last_old = NOWHERE
+    let last_new = NOWHERE
+    let has_more = false
     let j = chain
     loop {
         j = m.jumps[j.to_u64()].next
-        let s = m.snaps[m.jumps[j.to_u64()].snap.to_u64()]
+        let old_snap = m.jumps[j.to_u64()].snap
+        let s = m.snaps[old_snap.to_u64()]
         let n = (s.n_locals + s.n_stack).to_u64()
-        if s.n_stack == 0u32 || !v_is_ref(m.snap_types[s.at.to_u64() + n - 1]) { m.fail(.OperandType); return }
-        if m.snap_types[s.at.to_u64() + n - 1] != v {
-            if m.jumps[j.to_u64()].left == 0u32 { m.jumps[j.to_u64()].left = m.snap_types[s.at.to_u64() + n - 1] }
-            // Others may have the same snapshot.
-            let at = m.snap_types.len()
-            for i in 0..n - 1 { m.snap_types.push(m.snap_types[s.at.to_u64() + i]) }
-            m.snap_types.push(v)
-            m.jumps[j.to_u64()].snap = m.snaps.len().to_u32()
-            m.snaps.push(Snapshot { at: at.to_u32(), n_locals: s.n_locals, n_stack: s.n_stack, depth: s.depth, pc: s.pc })
+        if s.n_stack == 0u32 { m.fail(.OperandType); return }
+        let top = m.snap_types[s.at.to_u64() + n - 1]
+        if !v_is_ref(top) { m.fail(.OperandType); return }
+        if top != v {
+            if m.jumps[j.to_u64()].left == 0u32 { m.jumps[j.to_u64()].left = top }
+            let cached = if old_snap == last_old {
+                last_new
+            } else if has_more {
+                remapped.lookup(old_snap) ?? NOWHERE
+            } else {
+                NOWHERE
+            }
+            if cached != NOWHERE {
+                m.jumps[j.to_u64()].snap = cached
+            } else {
+                // Others may have the same snapshot.
+                let at = m.snap_types.len()
+                for i in 0..n - 1 {
+                    let t = m.snap_types[s.at.to_u64() + i]
+                    m.snap_types.push(t)
+                }
+                m.snap_types.push(v)
+                let new_snap = m.snaps.len().to_u32()
+                m.snaps.push(Snapshot { at: at.to_u32(), n_locals: s.n_locals, n_stack: s.n_stack, depth: s.depth, pc: s.pc })
+                m.jumps[j.to_u64()].snap = new_snap
+                if last_old == NOWHERE {
+                    last_old = old_snap
+                    last_new = new_snap
+                } else {
+                    if !has_more {
+                        remapped.insert(last_old, last_new)
+                        has_more = true
+                    }
+                    remapped.insert(old_snap, new_snap)
+                    last_old = old_snap
+                    last_new = new_snap
+                }
+            }
         }
         if j == chain { return }
     }
