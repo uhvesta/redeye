@@ -1,0 +1,214 @@
+/// Pure cached unit tests for F-1..F-9 in `gen/lambda.blood` and `gen/local.blood`.
+namespace redeye.gen
+
+// ============================================================================
+// F-1: `const_known` excludes `JConst.Unknown` on bound method references
+// ============================================================================
+
+test "gen/llf_f1_const_known_rejects_none_and_unknown" {
+    assert !const_known(langserve.JConst.None)
+    assert !const_known(langserve.JConst.Unknown)
+    assert const_known(langserve.JConst.Str("abc"))
+    assert const_known(langserve.JConst.Int(1i32))
+    assert const_known(langserve.JConst.Bool(true))
+}
+
+test "gen/llf_f1_bound_mref_constant_vs_non_constant_receiver" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.Supplier;
+class T {
+    static final String K = "hi";
+    static String make() { return "hi"; }
+    static Supplier<Integer> knownConst() {
+        return K::length;
+    }
+    static Supplier<Integer> nonConst() {
+        return make()::length;
+    }
+}
+"#, concat_stubs([func_stubs(), objects_stubs(), box_stubs()]))
+    let c_known = method_code(cs, "T", "knownConst")
+    assert !c_known.contains("requireNonNull")
+    let c_non = method_code(cs, "T", "nonConst")
+    assert c_non.contains("invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;")
+}
+
+// ============================================================================
+// F-2: `scan_ctor_lambda` handles `J_SUPER` qualifier kid directly
+// ============================================================================
+
+test "gen/llf_f2_ctor_lambda_outer_super_captures_outer_as_static" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.IntUnaryOperator;
+class Base {
+    int m() { return 7; }
+}
+class T extends Base {
+    static int run(IntUnaryOperator f) { return 0; }
+    class Inner {
+        Inner(int x) {}
+        Inner(boolean b) {
+            this(run(y -> T.super.m() + y));
+        }
+    }
+}
+"#, concat_stubs([func_stubs(), objects_stubs()]))
+    let pc = find_parsed(cs, "T$$Inner")
+    let lam = find_method(pc, "lambda$$new$$0", "(LT;I)I")
+    assert lam.flags & 0x0008u16 != 0u16
+}
+
+test "gen/llf_f2_ctor_lambda_interface_super_refused_conservatively" {
+    let res = gen_compile_full([("T.java", r#"
+import java.util.function.IntUnaryOperator;
+interface I { default int m() { return 1; } }
+class T {
+    static int run(IntUnaryOperator f) { return 0; }
+    class Inner implements I {
+        Inner(int x) {}
+        Inner(boolean b) {
+            this(run(y -> I.super.m() + y));
+        }
+    }
+}
+"#)], concat_stubs([func_stubs(), objects_stubs()]).view_of(), JAVA_24, Opts {})
+    match res {
+        .Err(msg) => assert msg.contains("qualified super in constructor lambda not certain"),
+        .Ok(_) => assert false,
+    }
+}
+
+// ============================================================================
+// F-4: `mref_body` emits `invokespecial` for private interface methods on major < 55
+// ============================================================================
+
+test "gen/llf_f4_mref_body_private_interface_method_major_54_vs_55" {
+    let src = r#"
+import java.util.function.IntUnaryOperator;
+interface T {
+    private int priv(int... xs) { return xs.length; }
+    default IntUnaryOperator f() { return this::priv; }
+}
+"#
+    let cs54 = gen_compile_opts(src, concat_stubs([func_stubs(), objects_stubs()]), 54u16, Opts {})
+    let c54 = method_code(cs54, "T", "lambda$$f$$0")
+    assert c54.contains("invokespecial")
+    assert !c54.contains("invokeinterface T.priv:")
+
+    let cs55 = gen_compile_opts(src, concat_stubs([func_stubs(), objects_stubs()]), 55u16, Opts {})
+    let c55 = method_code(cs55, "T", "lambda$$f$$0")
+    assert c55.contains("invokeinterface T.priv:")
+    assert !c55.contains("invokespecial")
+}
+
+// ============================================================================
+// F-8: Nested anonymous-class initialiser exceptions in outer `anon_ctor`
+// ============================================================================
+
+test "gen/llf_f8_nested_anon_class_init_checked_throw_refused" {
+    let res = gen_compile_full([("T.java", r#"
+class Base {}
+class T {
+    static Base make() {
+        return new Base() {
+            {
+                new Base() {
+                    { throw new Exception(); }
+                };
+            }
+        };
+    }
+}
+"#)], [], JAVA_24, Opts {})
+    match res {
+        .Err(msg) => assert msg.contains("exceptions of an anonymous class in an initialiser"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "gen/llf_f8_nested_anon_iface_init_checked_throw_refused" {
+    let res = gen_compile_full([("T.java", r#"
+import java.lang.Runnable;
+class Base {}
+class T {
+    static Base make() {
+        return new Base() {
+            {
+                new Runnable() {
+                    { throw new Exception(); }
+                    public void run() {}
+                };
+            }
+        };
+    }
+}
+"#)], func_stubs().view_of(), JAVA_24, Opts {})
+    match res {
+        .Err(msg) => assert msg.contains("exceptions of an anonymous class in an initialiser"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "gen/llf_f8_nested_anon_field_init_checked_throw_refused" {
+    let res = gen_compile_full([("T.java", r#"
+class Base {}
+class T {
+    static int boom() throws Exception { throw new Exception(); }
+    static Base make() {
+        return new Base() {
+            {
+                new Base() {
+                    int x = boom();
+                };
+            }
+        };
+    }
+}
+"#)], [], JAVA_24, Opts {})
+    match res {
+        .Err(msg) => assert msg.contains("exceptions of an anonymous class in an initialiser"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "gen/llf_f8_nested_anon_unchecked_or_method_throw_allowed" {
+    let cs = gen_compile(r#"
+class Base {
+    void f() throws Exception {}
+}
+class T {
+    static Base make() {
+        return new Base() {
+            {
+                new Base() {
+                    { throw new RuntimeException(); }
+                    void g() throws Exception { throw new Exception(); }
+                };
+            }
+        };
+    }
+}
+"#)
+    assert class_methods(cs, "T$$1").contains("<init>()V")
+}
+
+// ============================================================================
+// F-9: `Gen.throws_of` refuses when `java_throws` returns `([], false)`
+// ============================================================================
+
+test "gen/llf_f9_throws_of_refuses_unsure_empty_throws_list" {
+    let res = gen_compile_full([("T.java", r#"
+class Base {
+    Base() throws NoSuchException {}
+}
+class T {
+    static Base make() {
+        return new Base() {};
+    }
+}
+"#)], [], JAVA_24, Opts {})
+    match res {
+        .Err(msg) => assert msg.contains("throws clause"),
+        .Ok(_) => assert false,
+    }
+}
