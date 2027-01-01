@@ -243,6 +243,7 @@ public final class ClassParity {
                     if (jc[0].equals(mc[0])) sameCode++;
                     else if (dumpCode) sink.accept("CODE " + n + " " + key + "\n--- redeye\n" + mc[0] + "--- javac\n" + jc[0]);
                     if (jc[1].equals(mc[1])) sameLines++;
+                    else if (dumpCode) sink.accept("LINE " + n + " " + key + " redeye{" + mc[1].stripTrailing() + "} javac{" + jc[1].stripTrailing() + "}");
                 }
             } catch (IllegalArgumentException | IllegalStateException x) { o.out("VERIFY", e.getKey(), "unparsable " + x); }
         }

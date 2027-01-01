@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """incfuzz.py EXE TARGET EDITS [SEED]: fuzz the persistent worker with random source edits.
 
 Applies one or more edits per round to a copy of TARGET's sources, then compares

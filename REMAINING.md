@@ -120,6 +120,11 @@ These have no branch and mostly no test, so their size is unknown.
    - `MAX_ARG_STRLEN` (128 KiB per single argv element): long `-cp` must be passed via `@argfile` (fixed in `tools/corpus/corpus.py`).
    - `/var/empty` does not exist on Ubuntu (fixed in `tools/corpus/corpus.py` by using `$REDEYE_WORK/empty`).
    - `tools/parity.py` `StubHelper` wrote `--serve` port to the trailing `<pid>` arg instead of `<port_file>`, causing a 3s timeout per fallback (fixed).
+   - `tools/harness/incbench.py` and `tools/harness/incfuzz.py` used `#!/usr/bin/env python3 -I`, which fails direct execution on Linux (`/usr/bin/env: 'python3 -I': No such file or directory`; fixed with `#!/usr/bin/env -S python3 -I`).
+   - `tools/corpus/gcj/prof.sh` unconditionally ran `/usr/bin/time -v` when `perf` is unavailable, failing silently if GNU `time` is not installed (fixed with GNU `time` check and plain fallback).
+   - `tools/corpus/pq.sh` called `proc.wait()` after `os.wait4()`, masking non-zero exit codes as `0`, and did not `mkdir -p "$WORK"` before `mktemp -d` (fixed).
+   - `tools/parity.py` `find_jdks()` did not fall back to `javac` on `PATH` when `JAVA_HOME` is unset and the JDK lives outside standard directories (fixed).
+   - Remaining caveats: `tools/corpus/gcj/run.py`, `run2.py`, `red.py`, and `case.sh` pass `cp` as a single argv element to external `gp-f` (can hit Linux 128 KiB `MAX_ARG_STRLEN` on large classpaths); `tools/corpus/corpus.py` `write_cp_argfile()` does not quote spaces or substitute an empty dir when `cp` is empty; `tools/corpus/gcj/sana.py` parses macOS `sample` output only (no Linux `perf report` analyzer); `corpus.py`, `incbench.py`, and `gcj/common.py` parse `JAVA_VERSION="1.8..."` as major version `1` instead of `8`.
    - Windows not yet tested.
 2. The compiler API: tools that call javac inside a JVM (`javax.tools`, `JavacTask`, `-Xplugin`) and not as a command.
    Decide which of them redeye serves, and how.
