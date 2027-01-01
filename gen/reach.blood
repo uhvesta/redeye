@@ -79,6 +79,7 @@ fn Gen.hop(mut g: Gen, cx: langserve.Cx, id: u32, h: Hop) -> str {
     let o = h.clone()
     if g.single { o.name = "$BLANK${g.hops.len()}"; o.fresh = true }
     let name = o.name.clone()
+    g.hop_hosts.insert(o.host)
     g.hops.push(o)
     name
 }
@@ -116,14 +117,19 @@ fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32
         if num == next { next += 1u32; if !fresh { nums.insert(h.r.sym, num) } }
         let code = h.code + if h.is_sup { 1u32 } else { 0u32 }
         g.hops[i.to_u64()].name = if h.code == H_CTOR { "<init>" } else if code < 10u32 { "access$$${num}0$code" } else { "access$$$num$code" }
+        let key = "${h.host}:${h.r.file}:${h.r.sym}:${g.hops[i.to_u64()].name}"
         let seen = false
-        if !fresh { for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } } }
-        if !seen { g.hop_order.push(i) }
+        if !fresh { seen = g.hop_seen.contains(key) }
+        if !seen {
+            g.hop_seen.insert(key)
+            g.hop_order.push(i)
+        }
     }
 }
 
 fn Gen.number_all(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr) {
     g.hop_order.clear()
+    g.hop_seen.clear()
     for k in kids(a, a.c.tree.node(a.c.tree.root)) {
         let nums: Map<u32, u32> = Map.new()
         let next: u32 = 0u32
@@ -153,8 +159,10 @@ fn Gen.in_one(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         for h in g.hops { if h.code == H_CTOR || h.is_sup || q.w.x.sym(langserve.Ref { file: g.file_id, sym: h.host }).kind == langserve.K_ENUM { odd = true } }
         if odd || g.opened.len() > 0 || g.marked.len() > 0 {
             g.hops.clear()
+            g.hop_hosts.clear()
             g.hop_at.clear()
             g.hop_order.clear()
+            g.hop_seen.clear()
             g.hop_mark.clear()
             g.outer_used.clear()
             g.opened.clear()
@@ -183,9 +191,8 @@ fn Gen.inside_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         let id = g.todo[i]
         let r = langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }
         g.hop_order.clear()
-        let any = false
-        for h in g.hops { if h.host == r.sym { any = true } }
-        if any {
+        g.hop_seen.clear()
+        if g.hop_hosts.contains(r.sym) {
             g.host_of = r.sym
             let nums: Map<u32, u32> = Map.new()
             let next: u32 = 0u32
@@ -247,7 +254,12 @@ fn renamed(b: Vec<u8>, hops: Vec<Hop>) -> Option<Vec<u8>> {
 fn Gen.marker(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> str needs { langserve.Stop } {
     let top = top_of(q, r)
     let name = "${q.jattr_binary(top)}$$1"
-    for s in g.decl.keys() { if q.jattr_binary(langserve.Ref { file: g.file_id, sym: s }) == name { return name } }
+    if !g.decl_bins_ready {
+        g.decl_bins.clear()
+        for s in g.decl.keys() { g.decl_bins.insert(q.jattr_binary(langserve.Ref { file: g.file_id, sym: s })) }
+        g.decl_bins_ready = true
+    }
+    if g.decl_bins.contains(name) { return name }
     if !g.marked.contains(top.sym) { g.marked.insert(top.sym, true) }
     name
 }
@@ -349,10 +361,39 @@ fn Gen.hop_update(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     h
 }
 
-/// Whether the uses at `i` and `j` of the order are of one member with one number.
-fn Gen.same_member(g: Gen, i: u64, j: u64) -> bool {
-    let (x, y) = (g.hops[g.hop_order[i].to_u64()].clone(), g.hops[g.hop_order[j].to_u64()].clone())
-    i == j || x.host == y.host && x.r.sym == y.r.sym && x.r.file == y.r.file && !x.fresh && !y.fresh
+/// Orders the `(code, hop_order_idx)` entries of one hop bucket by `code` descending.
+/// When duplicate codes share a bucket (e.g. non-fresh entries from separate top-level classes),
+/// replays the exact swap-remove selection order so constant-pool order stays byte-identical.
+fn hop_bucket_order(bucket: Vec<(u32, u64)>) -> Vec<u64> {
+    if bucket.len() <= 1 {
+        let res: Vec<u64> = []
+        if bucket.len() == 1 { res.push(bucket[0].1) }
+        return res
+    }
+    let sorted = bucket.clone()
+    sorted.sort_unstable_by { x, y => y.0.cmp(x.0) }
+    let tied = false
+    for k in 1..sorted.len() {
+        if sorted[k - 1].0 == sorted[k].0 { tied = true; break }
+    }
+    if !tied {
+        let res: Vec<u64> = Vec.with_capacity(sorted.len())
+        for e in sorted { res.push(e.1) }
+        return res
+    }
+    let left = bucket.clone()
+    let res: Vec<u64> = Vec.with_capacity(left.len())
+    while left.len() > 0 {
+        let top: u64 = 0
+        for k in 1..left.len() {
+            if left[k].0 > left[top].0 { top = k }
+        }
+        res.push(left[top].1)
+        let tail = left[left.len() - 1]
+        left[top] = tail
+        left.truncate(left.len() - 1)
+    }
+    res
 }
 
 /// Writes the methods and constructors that others need of the class. javac generates the code for the last member first, but
@@ -362,26 +403,34 @@ fn Gen.hop_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     if !g.hops_known && !g.single { return out }
     let kept = redeye.classfile.Blob.new()
     g.shelve(mut kept)
-    // The first use of each member.
-    let firsts: Vec<u64> = []
+    // Group hop indices in first-seen order: each fresh hop is its own bucket; non-fresh hops share a bucket per member Ref.
+    let buckets: Vec<Vec<(u32, u64)>> = []
+    let bucket_of: Map<u64, u64> = Map.new()
     for i in 0..g.hop_order.len() {
         out.push(redeye.classfile.Blob.new())
-        let seen = false
-        for j in firsts { if g.same_member(j, i) { seen = true } }
-        if !seen && g.hops[g.hop_order[i].to_u64()].host == g.c.r.sym { firsts.push(i) }
+        let hi = g.hop_order[i].to_u64()
+        let h_host = g.hops[hi].host
+        if h_host != g.c.r.sym { continue }
+        let entry = (g.hops[hi].code, i)
+        if g.hops[hi].fresh {
+            buckets.push([entry])
+        } else {
+            let k = ref_key(g.hops[hi].r)
+            if bucket_of.lookup(k) is .Some(bi) {
+                buckets[bi].push(entry)
+            } else {
+                bucket_of.insert(k, buckets.len())
+                buckets.push([entry])
+            }
+        }
     }
-    let f = firsts.len()
-    while f > 0 {
+    let f = buckets.len()
+    while f > 0 && g.why.is_empty() {
         f -= 1
-        // Of one member, the highest code first.
-        let left: Vec<u64> = []
-        for i in firsts[f]..g.hop_order.len() { if g.same_member(firsts[f], i) { left.push(i) } }
-        while left.len() > 0 && g.why.is_empty() {
-            let top: u64 = 0
-            for i in 1..left.len() { if g.hops[g.hop_order[left[i]].to_u64()].code > g.hops[g.hop_order[left[top]].to_u64()].code { top = i } }
-            let i = left[top]
-            left[top] = left[left.len() - 1]
-            left.truncate(left.len() - 1)
+        // Of one member, the highest code first (preserving exact tie-breaking order).
+        let order = hop_bucket_order(buckets[f])
+        for i in order {
+            if !g.why.is_empty() { break }
             let h = g.hops[g.hop_order[i].to_u64()].clone()
             g.hop_method(mut q, cx, mut a, n, h, line, major)
             g.shelve(mut out[i])
