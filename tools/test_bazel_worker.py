@@ -7,7 +7,7 @@ stdin/stdout to `./build/redeye --persistent_worker`, verifying:
   2. JVM execution of emitted `.jar`
   3. Body-only incremental rebuild with updated input digest
   4. Multiplexed request batch (cancel request + compile request back-to-back)
-  5. Optional real `bazel build` in `bazel/` if `bazel` is installed
+  5. Optional real `bazel test` in `bazel/` if `bazel` is installed
 """
 
 from __future__ import annotations
@@ -675,6 +675,42 @@ def run_reuse_e2e(redeye_bin: Path) -> None:
                 proc.wait()
 
 
+def build_bazel_test_cmd(bazel_bin: str, env: dict[str, str]) -> list[str]:
+    cmd = [
+        bazel_bin,
+        "test",
+        "//...",
+        "--strategy=RedeyeJavac=worker",
+        "--action_env=REDEYE_BIN",
+        "--action_env=HOME",
+    ]
+    if env.get("JAVA_HOME"):
+        cmd.append("--test_env=JAVA_HOME")
+    if env.get("HOME"):
+        cmd.append("--test_env=HOME")
+    cmd.append("--test_output=errors")
+    return cmd
+
+
+def run_bazel_cmd_self_test() -> None:
+    cmd_both = build_bazel_test_cmd("bazel", {"JAVA_HOME": "/jdk", "HOME": "/home/u"})
+    assert "--test_env=JAVA_HOME" in cmd_both
+    assert "--test_env=HOME" in cmd_both
+    assert "--action_env=REDEYE_BIN" in cmd_both
+    assert "--action_env=HOME" in cmd_both
+    assert "--strategy=RedeyeJavac=worker" in cmd_both
+    assert cmd_both[:3] == ["bazel", "test", "//..."]
+
+    cmd_home_only = build_bazel_test_cmd("bazel", {"HOME": "/home/u"})
+    assert "--test_env=JAVA_HOME" not in cmd_home_only
+    assert "--test_env=HOME" in cmd_home_only
+
+    cmd_neither = build_bazel_test_cmd("bazel", {})
+    assert "--test_env=JAVA_HOME" not in cmd_neither
+    assert "--test_env=HOME" not in cmd_neither
+    print("[self-test] bazel test env propagation PASS")
+
+
 def run_bazel_e2e(repo_root: Path, redeye_bin: Path) -> None:
     bazel_bin = shutil.which("bazel")
     if not bazel_bin:
@@ -687,15 +723,7 @@ def run_bazel_e2e(repo_root: Path, redeye_bin: Path) -> None:
 
     env = os.environ.copy()
     env["REDEYE_BIN"] = str(redeye_bin.resolve())
-    cmd = [
-        bazel_bin,
-        "test",
-        "//...",
-        "--strategy=RedeyeJavac=worker",
-        "--action_env=REDEYE_BIN",
-        "--action_env=HOME",
-        "--test_output=errors",
-    ]
+    cmd = build_bazel_test_cmd(bazel_bin, env)
     print(f"[bazel-e2e] running: {' '.join(cmd)} in {bazel_dir}")
     res = subprocess.run(cmd, cwd=str(bazel_dir), env=env, capture_output=True, text=True)
     if res.returncode != 0:
@@ -713,6 +741,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     run_codec_self_test()
+    run_bazel_cmd_self_test()
     if args.self_test:
         return 0
 

@@ -1,10 +1,12 @@
 """Bazel Starlark rules for compiling Java with redeye as a persistent worker."""
 
+_DEFAULT_JAVA_RELEASE = "17"
+
 RedeyeToolchainInfo = provider(
-    doc = "Toolchain info exposing the redeye compiler and JavaBuilder drop-in wrapper.",
+    doc = "Toolchain info exposing the redeye compiler and legacy JavaBuilder wrapper.",
     fields = {
         "compiler": "Executable redeye binary or wrapper.",
-        "javabuilder": "Drop-in JavaBuilder wrapper script forwarding to redeye.",
+        "javabuilder": "Legacy JavaBuilder wrapper script (not wired into rules_java).",
         "release": "Default Java --release version.",
     },
 )
@@ -35,18 +37,13 @@ redeye_java_toolchain = rule(
             allow_single_file = True,
             mandatory = True,
         ),
-        "release": attr.string(default = "17"),
+        "release": attr.string(default = _DEFAULT_JAVA_RELEASE),
     },
-    doc = """Defines a redeye Java toolchain for Bazel.
+    doc = """Defines a standalone redeye toolchain provider (`RedeyeToolchainInfo`).
 
-To use redeye as a drop-in JavaBuilder with rules_java `java_library` / `java_test`:
-    java_toolchain(
-        name = "redeye_rules_java_toolchain",
-        javabuilder = ["//bazel:redeye_javabuilder"],
-        source_version = "17",
-        target_version = "17",
-    )
-    bazel build //... --extra_toolchains=//bazel:redeye_java_toolchain
+This rule registers under the custom toolchain type `//bazel:redeye_java_toolchain_type`
+rather than `@rules_java//toolchains:toolchain_type`. `redeye_java_library` currently
+takes its `compiler` attribute directly and does not consume `ctx.toolchains`.
 """,
 )
 
@@ -87,6 +84,13 @@ def _redeye_java_library_impl(ctx):
     worker_args.add("--target_label=" + str(ctx.label))
     worker_args.add_all(ctx.files.srcs)
 
+    # Note: Bazel strips @<paramfile> arguments into WorkRequest.arguments when
+    # running with --strategy=RedeyeJavac=worker, leaving --persistent_worker as
+    # the worker startup flag. Under --strategy=RedeyeJavac=local/sandboxed,
+    # Bazel passes both --persistent_worker and @<paramfile> to the executable;
+    # cli/main.blood currently enters run_worker_stdio() whenever
+    # --persistent_worker is set, so non-worker fallback requires a separate
+    # cli/main.blood guard to ignore --persistent_worker when sources are given.
     ctx.actions.run(
         mnemonic = "RedeyeJavac",
         progress_message = "Compiling Java (redeye worker) %s" % ctx.label,
@@ -123,7 +127,7 @@ redeye_java_library = rule(
         "deps": attr.label_list(
             providers = [RedeyeJavaInfo],
         ),
-        "release": attr.string(default = "21"),
+        "release": attr.string(default = _DEFAULT_JAVA_RELEASE),
         "compiler": attr.label(
             executable = True,
             cfg = "exec",
@@ -131,34 +135,77 @@ redeye_java_library = rule(
             mandatory = True,
         ),
     },
-    doc = "Compiles Java sources using redeye as a Bazel persistent worker.",
+    doc = """Compiles Java sources using redeye as a Bazel persistent worker.
+
+Requires `--strategy=RedeyeJavac=worker` until `cli/main.blood` handles
+one-shot fallback when `--persistent_worker` is accompanied by `@<paramfile>`.
+""",
 )
+
+def _rlocation_path(ctx, file):
+    # Bazel's File provider has no .rlocation_path field in Starlark; derive it
+    # from short_path (stripping "../" for external repos) and workspace_name.
+    if file.short_path.startswith("../"):
+        return file.short_path[3:]
+    workspace = ctx.workspace_name if ctx.workspace_name else "_main"
+    return workspace + "/" + file.short_path
+
+def _sh_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
 
 def _redeye_java_test_impl(ctx):
     runtime_jars = depset(
         transitive = [dep[RedeyeJavaInfo].runtime_jars for dep in ctx.attr.deps],
     )
     jar_files = runtime_jars.to_list()
-    cp_entries = ["$RUNFILES_DIR/_main/" + f.short_path for f in jar_files]
+    rloc_args = " ".join([_sh_quote(_rlocation_path(ctx, f)) for f in jar_files])
 
     runner = ctx.actions.declare_file(ctx.label.name + "_runner.sh")
     script = """#!/usr/bin/env bash
 set -euo pipefail
-RUNFILES_DIR="${{TEST_SRCDIR:-$0.runfiles}}"
+RUNFILES_DIR="${{RUNFILES_DIR:-${{TEST_SRCDIR:-$0.runfiles}}}}"
+_rloc_lookup() {{
+    local rloc="$1"
+    if [ -e "${{RUNFILES_DIR}}/${{rloc}}" ]; then
+        printf '%s' "${{RUNFILES_DIR}}/${{rloc}}"
+        return 0
+    fi
+    if [ -n "${{RUNFILES_MANIFEST_FILE:-}}" ] && [ -f "${{RUNFILES_MANIFEST_FILE}}" ]; then
+        local k v
+        while IFS=' ' read -r k v || [ -n "$k" ]; do
+            if [ "$k" = "$rloc" ]; then
+                printf '%s' "$v"
+                return 0
+            fi
+        done < "${{RUNFILES_MANIFEST_FILE}}"
+    fi
+    printf '%s' "${{RUNFILES_DIR}}/${{rloc}}"
+}}
+CP=""
+for rloc in {rloc_args}; do
+    resolved="$(_rloc_lookup "$rloc")"
+    if [ -n "$CP" ]; then
+        CP="${{CP}}:${{resolved}}"
+    else
+        CP="${{resolved}}"
+    fi
+done
 JAVA_BIN="java"
 if [ -n "${{JAVA_HOME:-}}" ] && [ -x "${{JAVA_HOME}}/bin/java" ]; then
     JAVA_BIN="${{JAVA_HOME}}/bin/java"
 fi
-OUT="$("$JAVA_BIN" -cp "{cp}" "{main_class}")"
-echo "$OUT"
-if [ -n "{expected}" ] && [ "$OUT" != "{expected}" ]; then
-    echo "Expected '{expected}', got '$OUT'" >&2
+MAIN_CLASS={main_class}
+EXPECTED={expected}
+OUT="$("$JAVA_BIN" -cp "$CP" "$MAIN_CLASS")"
+printf '%s\\n' "$OUT"
+if [ -n "$EXPECTED" ] && [ "$OUT" != "$EXPECTED" ]; then
+    printf "Expected '%s', got '%s'\\n" "$EXPECTED" "$OUT" >&2
     exit 1
 fi
 """.format(
-        cp = ":".join(cp_entries),
-        main_class = ctx.attr.main_class,
-        expected = ctx.attr.expected_output,
+        rloc_args = rloc_args,
+        main_class = _sh_quote(ctx.attr.main_class),
+        expected = _sh_quote(ctx.attr.expected_output),
     )
     ctx.actions.write(output = runner, content = script, is_executable = True)
 
