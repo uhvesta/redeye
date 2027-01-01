@@ -244,14 +244,41 @@ pub fn paths_refused(opts: CompileOpts, p: PathOpts) -> Option<str> {
     .None
 }
 
+/// Like `options_lint`, but honors the order of `-Xlint` tokens (e.g., `-Xlint:-options,options` stays on).
+fn options_lint_ordered(opts: CompileOpts) -> bool {
+    if opts.nowarn { return false }
+    let on = true
+    for raw in opts.xlint {
+        for x in raw.split(",") {
+            match x {
+                "options" | "all" => on = true
+                "-options" | "none" => on = false
+                _ => {}
+            }
+        }
+    }
+    on
+}
+
+/// Whether `--add-opens` can be safely ignored natively: target/source >= 9, no `--release`,
+/// and `options` lint is unambiguously off so javac emits no warning.
+pub fn add_opens_allowed(opts: CompileOpts) -> bool {
+    if opts.release is .Some(_) { return false }
+    if (opts.source_ver ?? 9u16) < 9u16 { return false }
+    if (opts.target_ver ?? 9u16) < 9u16 { return false }
+    !options_lint_ordered(opts)
+}
+
 /// Same as `paths_refused`, except module flags handled by `module_flags_refused` and `compile_modular`
 /// on release >= 9 are allowed. `--module-version` and unported path options remain refused.
 pub fn paths_refused_for_typed(opts: CompileOpts, p: PathOpts) -> Option<str> {
     let old = (opts.release ?? (opts.source_ver ?? 9u16)) < 9u16
+    let allow_opens = add_opens_allowed(opts)
     for o in p.given.items() {
         if o == "--source-path" || o == "-h" { continue }
         if !old && opts.release is .None && o == "--system" && p.system != .Some("none") { continue }
         if o == "--processor-module-path" && opts.proc_mode is .None { continue }
+        if allow_opens && o == "--add-opens" { continue }
         if !old && (o == "--add-modules" || o == "--add-exports" || o == "--add-reads" || o == "--limit-modules" || o == "--patch-module" || o == "--module-source-path" || o == "--module") {
             continue
         }
