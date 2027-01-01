@@ -120,11 +120,22 @@ def resolve_maven_mirror(settings_path: Optional[Path] = None, override: Optiona
     return base if base.endswith("/") else base + "/"
 
 
+def _jdk_major(jdk: Path) -> Optional[int]:
+    rel = jdk / "release"
+    if not rel.is_file():
+        return None
+    m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
+    return int(m.group(1)) if m else None
+
+
 def detect_jdk() -> Path:
-    """Locate JDK 24 if present, otherwise newest installed JDK across Linux and macOS."""
+    """Locate JDK 24 if installed (even if JAVA_HOME is another version), else JAVA_HOME or newest JDK."""
+    env_jdk: Optional[Path] = None
     env = os.environ.get("JAVA_HOME")
     if env and (Path(env) / "bin/javac").is_file():
-        return Path(env)
+        env_jdk = Path(env)
+        if _jdk_major(env_jdk) == 24:
+            return env_jdk
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
@@ -141,18 +152,17 @@ def detect_jdk() -> Path:
                 rp = p.resolve()
             except OSError:
                 continue
-            if rp in seen:
+            if rp in seen or not (p / "bin/javac").is_file():
                 continue
-            rel = p / "release"
-            if not rel.is_file() or not (p / "bin/javac").is_file():
+            ver = _jdk_major(p)
+            if ver is None:
                 continue
             seen.add(rp)
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-            if m:
-                ver = int(m.group(1))
-                if ver == 24:
-                    return p
-                found.append((ver, p))
+            if ver == 24:
+                return p
+            found.append((ver, p))
+    if env_jdk is not None:
+        return env_jdk
     if found:
         found.sort(key=lambda x: x[0], reverse=True)
         return found[0][1]
@@ -385,6 +395,33 @@ public final class Tuple1<T1> {
   }
 }
 """,
+            "io/vavr/API.java": """\
+package io.vavr;
+
+import java.util.function.Function;
+
+public final class API {
+  public static final class Match {
+    public interface Pattern<T, R> {}
+
+    public static final class Pattern1<T, _1> {
+      public final Class<T> type;
+      public final Pattern<_1, ?> p1;
+      public final Function<? super T, ? extends Tuple1<?>> unapply;
+
+      private Pattern1(Class<T> type, Pattern<_1, ?> p1, Function<? super T, ? extends Tuple1<?>> unapply) {
+        this.type = type;
+        this.p1 = p1;
+        this.unapply = unapply;
+      }
+
+      public static <T, _1> Pattern1<T, _1> of(Class<T> type, Pattern<_1, ?> p1, Function<? super T, ? extends Tuple1<?>> unapply) {
+        return new Pattern1<>(type, p1, unapply);
+      }
+    }
+  }
+}
+""",
             "demo/Box.java": """\
 package demo;
 
@@ -536,11 +573,18 @@ public final class Main {
             "com.google.dagger:dagger:2.51.1",
             "com.google.dagger:dagger-spi:2.51.1",
             "com.google.auto:auto-common:1.2.1",
-            "com.squareup:javapoet:1.13.0",
-            "javax.inject:javax.inject:1",
-            "jakarta.inject:jakarta.inject-api:2.0.1",
+            "com.google.code.findbugs:jsr305:3.0.2",
+            "com.google.devtools.ksp:symbol-processing-api:1.9.20-1.0.14",
+            "com.google.googlejavaformat:google-java-format:1.5",
             "com.google.guava:guava:33.3.1-jre",
             "com.google.guava:failureaccess:1.0.2",
+            "com.squareup:javapoet:1.13.0",
+            "com.squareup:kotlinpoet:1.11.0",
+            "javax.inject:javax.inject:1",
+            "jakarta.inject:jakarta.inject-api:2.0.1",
+            "net.ltgt.gradle.incap:incap:0.2",
+            "org.checkerframework:checker-compat-qual:2.5.5",
+            "org.jetbrains.kotlin:kotlin-stdlib:1.9.20",
         ),
         cp_coords=(
             "com.google.dagger:dagger:2.51.1",
@@ -549,7 +593,7 @@ public final class Main {
         processors=("dagger.internal.codegen.ComponentProcessor",),
         release=17,
         main_class="demo.Main",
-        notes="dagger/dagger-compiler/dagger-spi are NOT pre-cached in the standard corpus cache; use --fetch-missing or supply local JARs.",
+        notes="Use --fetch-missing if dagger/ksp/google-java-format/kotlinpoet/incap/kotlin-stdlib JARs are not cached.",
         sources={
             "demo/Greeter.java": """\
 package demo;

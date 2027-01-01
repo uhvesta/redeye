@@ -73,11 +73,22 @@ def parse_m2_local_repo(settings_path: Optional[Path] = None) -> Optional[Path]:
     return Path(_expand_m2_expr(lr)) if lr and lr.strip() else None
 
 
+def _jdk_major(jdk: Path) -> Optional[int]:
+    rel = jdk / "release"
+    if not rel.is_file():
+        return None
+    m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
+    return int(m.group(1)) if m else None
+
+
 def detect_jdk() -> Path:
-    """Locate JDK 24 if installed, otherwise newest JDK across Linux and macOS layouts."""
+    """Locate JDK 24 if installed (even if JAVA_HOME is another version), else JAVA_HOME or newest JDK."""
+    env_jdk: Optional[Path] = None
     env = os.environ.get("JAVA_HOME")
     if env and (Path(env) / "bin/javac").is_file():
-        return Path(env)
+        env_jdk = Path(env)
+        if _jdk_major(env_jdk) == 24:
+            return env_jdk
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
@@ -94,18 +105,17 @@ def detect_jdk() -> Path:
                 rp = p.resolve()
             except OSError:
                 continue
-            if rp in seen:
+            if rp in seen or not (p / "bin/javac").is_file():
                 continue
-            rel = p / "release"
-            if not rel.is_file() or not (p / "bin/javac").is_file():
+            ver = _jdk_major(p)
+            if ver is None:
                 continue
             seen.add(rp)
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-            if m:
-                ver = int(m.group(1))
-                if ver == 24:
-                    return p
-                found.append((ver, p))
+            if ver == 24:
+                return p
+            found.append((ver, p))
+    if env_jdk is not None:
+        return env_jdk
     if found:
         found.sort(key=lambda x: x[0], reverse=True)
         return found[0][1]
