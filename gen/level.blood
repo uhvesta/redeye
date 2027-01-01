@@ -27,17 +27,19 @@ fn Gen.no_newer(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         let ks = kids(a, n)
         let up = if g.up[i] == langserve.NONE { n } else { a.c.tree.node(g.up[i]) }
         let least: u16 = 52u16
-        if n.k == langserve.J_CALL && n.f & langserve.JF_RECV == 0u8 {
+        if n.k == langserve.J_CALL {
             let h = cx.toks[n.t.to_u64()].h
-            if h == langserve.hash_str("this") || h == langserve.hash_str("super") {
+            if h == langserve.hash_str("super") || n.f & langserve.JF_RECV == 0u8 && h == langserve.hash_str("this") {
                 let b = g.up[g.up[i].to_u64()]
                 if level < 69u16 && a.c.tree.kid(a.c.tree.node(b), 0) != g.up[i] || a.c.tree.node(g.up[b.to_u64()]).k != langserve.J_METHOD { g.no(cx, n, "constructor call after a statement"); return }
             }
         } else if n.k == langserve.J_TYPE {
-            if cx.toks[n.a.to_u64()].h == langserve.hash_str("var") && (up.k == langserve.J_LOCAL || up.k == langserve.J_PARAM) { least = if up.k == langserve.J_PARAM { 55u16 } else { 54u16 } }
+            let ta = past_annos(cx, n.a.to_u64())
+            if ta + 1 == n.b.to_u64() && ta < cx.toks.len() && cx.toks[ta].kind == langserve.T_IDENT && cx.toks[ta].h == langserve.hash_str("var") && (up.k == langserve.J_LOCAL || up.k == langserve.J_PARAM) { least = if up.k == langserve.J_PARAM { 55u16 } else { 54u16 } }
         } else if n.k == langserve.J_NEW { if n.f & langserve.JF_BODY != 0u8 && open_type(cx, a.c.tree.node(ks[0])) { least = 53u16 } }
         else if n.k == langserve.J_TRY { for k in 0..(n.x >> 16u32).to_u64() { if a.c.tree.node(ks[k]).k != langserve.J_LOCAL { least = 53u16 } } }
         else if n.k == langserve.J_YIELD { least = 58u16 }
+        else if n.k == langserve.J_SWITCH { if switch_as_expr(a, up, i.to_u32()) { least = 58u16 } }
         else if n.k == langserve.J_PAT { least = if up.k == langserve.J_INSTOF { 60u16 } else { 65u16 } }
         else if n.k == langserve.J_RECPAT { least = 65u16 }
         else if n.k == langserve.J_CASE {
@@ -60,6 +62,23 @@ fn Gen.no_newer(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
 }
 
 fn Gen.newer(mut g: Gen, at: u32) { if g.why.is_empty() { g.why = "newer than the source level"; g.why_at = at } }
+
+/// Whether `J_SWITCH` node `id` sits in expression position inside parent `up`.
+fn switch_as_expr(a: langserve.JAttr, up: langserve.JNode, id: u32) -> bool {
+    match up.k {
+        langserve.J_BLOCK | langserve.J_LABEL => false,
+        langserve.J_CASE => {
+            if up.f & langserve.JF_ARROW != 0u8 { return true }
+            let k = case_body_at(up)
+            while k < up.n.to_u64() { if a.c.tree.kid(up, k) == id { return false }; k += 1 }
+            true
+        }
+        langserve.J_IF | langserve.J_WHILE => up.n > 0u32 && id == a.c.tree.kid(up, 0),
+        langserve.J_DO => up.n == 0u32 || id != a.c.tree.kid(up, 0),
+        langserve.J_FOR | langserve.J_FOREACH => up.n == 0u32 || id != a.c.tree.kid(up, up.n.to_u64() - 1),
+        _ => true,
+    }
+}
 
 /// Whether member `m` is static and no constant, which an inner class may have from 16 on.
 fn Gen.of_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, m: langserve.JNode) -> bool needs { langserve.Stop } {
