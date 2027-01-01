@@ -374,13 +374,56 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
             let r = langserve.Ref { file: x.file, sym: x.sym }
             g.settled(q, r)
             if holder(q, r).sym != langserve.NONE {
-                let c = if e == t { s.clone() } else { class_name(mut q, e) }
-                if !c.is_empty() && !g.mentioned.contains(c) { g.mentioned.insert(c, r) }
+                if e == t {
+                    if !g.mentioned.contains(s) { g.mentioned.insert(s.clone(), r) }
+                } else {
+                    let c = class_name(mut q, e)
+                    if !c.is_empty() && !g.mentioned.contains(c) { g.mentioned.insert(c, r) }
+                }
             }
         }
         break
     }
     s
+}
+
+/// Notes the nested classes of an erased type without allocating its class name unless needed.
+fn Gen.note_erased(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
+    if t == langserve.JT_UNK {
+        if g.why.is_empty() { g.why = "class not certain" }
+        return
+    }
+    let e = t
+    let depth: u32 = 0u32
+    while depth <= 300u32 {
+        let x = q.jt.g(e)
+        if x.k == langserve.JK_ARRAY { e = x.list; depth += 1u32; continue }
+        if x.k == langserve.JK_INTER {
+            if q.jt.len_of(x.list) == 0u32 { break }
+            e = q.jt.at(x.list, 0u32)
+            depth += 1u32
+            continue
+        }
+        if x.k == langserve.JK_PRIM { return }
+        if x.k == langserve.JK_INST || x.k == langserve.JK_TYPE {
+            if x.k == langserve.JK_INST && (x.w == langserve.W_SUPER || x.w == langserve.W_MIXED) { return }
+            if x.file == langserve.NONE || x.sym == langserve.NONE {
+                if g.why.is_empty() { g.why = "class not certain" }
+                return
+            }
+            let r = langserve.Ref { file: x.file, sym: x.sym }
+            g.settled(q, r)
+            let b = q.jattr_binary(r)
+            if b.is_empty() {
+                if g.why.is_empty() { g.why = "class not certain" }
+                return
+            }
+            if holder(q, r).sym != langserve.NONE && !g.mentioned.contains(b) { g.mentioned.insert(b, r) }
+            return
+        }
+        break
+    }
+    if g.why.is_empty() && class_name(mut q, t).is_empty() { g.why = "class not certain" }
 }
 
 /// Notes the nested classes in the type of a member someone uses.
@@ -390,11 +433,11 @@ fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { lan
     let (ps, _) = q.java_params_erased(r)
     for i in 0..q.jt.len_of(ps) {
         let pt = q.jt.at(ps, i)
-        let _ = g.cname(mut q, pt)
+        g.note_erased(mut q, pt)
     }
     if !is_ctor {
         let e = q.java_sig_erased(r)
-        if e != langserve.JT_VOID { let _ = g.cname(mut q, e) }
+        if e != langserve.JT_VOID { g.note_erased(mut q, e) }
     }
 }
 
