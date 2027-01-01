@@ -18,3 +18,147 @@ test "straight constructors are quiet and calls are not" {
     assert k.says("Ljava/lang/annotation/Inherited;") is .None
     }
 }
+
+fn push_u2(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn push_u4(mut out: Vec<u8>, v: u64) {
+    push_u2(mut out, (v >> 16) & 0xFFFF)
+    push_u2(mut out, v & 0xFFFF)
+}
+
+fn push_cp_utf8(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push(1u8)
+    push_u2(mut out, b.len())
+    for x in b { out.push(x) }
+}
+
+fn make_min_class(class_flags: u64, ctor_flags: u64) -> Vec<u8> {
+    let c: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    // CP: 1=Utf8 Object, 2=Class 1, 3=Utf8 A, 4=Class 3, 5=Utf8 <init>, 6=Utf8 ()V
+    push_u2(mut c, 7)
+    push_cp_utf8(mut c, "java/lang/Object")
+    c.push(7u8); push_u2(mut c, 1)
+    push_cp_utf8(mut c, "A")
+    c.push(7u8); push_u2(mut c, 3)
+    push_cp_utf8(mut c, "<init>")
+    push_cp_utf8(mut c, "()V")
+    push_u2(mut c, class_flags)
+    push_u2(mut c, 4) // this_class
+    push_u2(mut c, 2) // super_class
+    push_u2(mut c, 0) // interfaces_count
+    push_u2(mut c, 0) // fields_count
+    push_u2(mut c, 1) // methods_count
+    push_u2(mut c, ctor_flags)
+    push_u2(mut c, 5) // <init>
+    push_u2(mut c, 6) // ()V
+    push_u2(mut c, 0) // method attrs
+    push_u2(mut c, 0) // class attrs
+    c
+}
+
+fn make_repeatable_class(target_desc: str) -> Vec<u8> {
+    let c: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    // CP: 1=Object, 2=Class 1, 3=pkg/Item, 4=Class 3, 5=RVA, 6=Repeatable, 7=value, 8=target_desc
+    push_u2(mut c, 9)
+    push_cp_utf8(mut c, "java/lang/Object")
+    c.push(7u8); push_u2(mut c, 1)
+    push_cp_utf8(mut c, "pkg/Item")
+    c.push(7u8); push_u2(mut c, 3)
+    push_cp_utf8(mut c, "RuntimeVisibleAnnotations")
+    push_cp_utf8(mut c, "Ljava/lang/annotation/Repeatable;")
+    push_cp_utf8(mut c, "value")
+    push_cp_utf8(mut c, target_desc)
+    push_u2(mut c, 0x2601) // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION
+    push_u2(mut c, 4)
+    push_u2(mut c, 2)
+    push_u2(mut c, 0) // interfaces
+    push_u2(mut c, 0) // fields
+    push_u2(mut c, 0) // methods
+    push_u2(mut c, 1) // class attrs
+    push_u2(mut c, 5) // RuntimeVisibleAnnotations
+    push_u4(mut c, 11) // 2 + 2 + 2 + 2 + 1 + 2
+    push_u2(mut c, 1) // num_annotations
+    push_u2(mut c, 6) // type_index
+    push_u2(mut c, 1) // num_element_value_pairs
+    push_u2(mut c, 7) // element_name_index ("value")
+    c.push(99u8)      // tag 'c' (class literal)
+    push_u2(mut c, 8) // class_info_index
+    c
+}
+
+test "jdk claims include sun and com.sun prefixes" {
+    assert is_jdk_claim("java.lang.Deprecated")
+    assert is_jdk_claim("javax.annotation.Generated")
+    assert is_jdk_claim("jdk.internal.vm.annotation.Stable")
+    assert is_jdk_claim("sun.misc.Contended")
+    assert is_jdk_claim("com.sun.tools.javac.Main")
+    assert !is_jdk_claim("com.example.MyAnno")
+    assert !is_jdk_claim("sunday.MyAnno")
+    assert !is_jdk_claim("com.sunday.MyAnno")
+    assert !is_jdk_claim("javaxx.MyAnno")
+}
+
+test "public concrete class and public ctor checks" {
+    if peek(make_min_class(0x0021, 0x0001)) is .Some(k) {
+        assert is_public_concrete(k) && has_public_ctor(k)
+    } else { assert false }
+    if peek(make_min_class(0x0020, 0x0001)) is .Some(k) {
+        assert !is_public_concrete(k)
+    } else { assert false }
+    if peek(make_min_class(0x0421, 0x0001)) is .Some(k) {
+        assert !is_public_concrete(k)
+    } else { assert false }
+    if peek(make_min_class(0x0601, 0x0001)) is .Some(k) {
+        assert !is_public_concrete(k)
+    } else { assert false }
+    if peek(make_min_class(0x0021, 0x0000)) is .Some(k) {
+        assert is_public_concrete(k) && !has_public_ctor(k)
+    } else { assert false }
+    if peek(make_min_class(0x0021, 0x0002)) is .Some(k) {
+        assert is_public_concrete(k) && !has_public_ctor(k)
+    } else { assert false }
+    if peek(make_min_class(0x0021, 0x0004)) is .Some(k) {
+        assert is_public_concrete(k) && !has_public_ctor(k)
+    } else { assert false }
+}
+
+test "repeatable annotation descriptor matching and class names" {
+    assert repeatable_matches("Lpkg/Container;", "pkg.Container", false)
+    assert !repeatable_matches("Lpkg/Other;", "pkg.Container", false)
+    assert repeatable_matches("Lpkg/Outer$$Container;", "pkg.Outer.Container", false)
+    assert repeatable_matches("Lpkg/Outer$$Container;", "pkg.Outer$$Container", false)
+    assert repeatable_matches("Lpkg/Container;", "pkg", true)
+    assert repeatable_matches("Lpkg/sub/Container;", "pkg", true)
+    assert repeatable_matches("Lpkg/Outer$$Container;", "pkg.Outer", true)
+    assert !repeatable_matches("Lpkg2/Container;", "pkg", true)
+    assert repeatable_matches("bad", "pkg.Container", false)
+    assert repeatable_matches("L;", "pkg.Container", false)
+    assert class_names("a/b/Item.class") == ["Item"]
+    assert class_names("a/b/Outer$$Item.class") == ["Outer$$Item", "Item"]
+    assert class_names("Item") == ["Item"]
+}
+
+test "has_bytes matches raw substrings" {
+    let b: Vec<u8> = []
+    for x in std.bytes.of_str("xxLjava/lang/annotation/Repeatable;yy") { b.push(x) }
+    assert has_bytes(b, std.bytes.of_str("Ljava/lang/annotation/Repeatable;"))
+    assert !has_bytes(b, std.bytes.of_str("Ljava/lang/annotation/Inherited;"))
+    assert !has_bytes(b, std.bytes.of_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+}
+
+test "peek decodes @Repeatable class literal value" {
+    let raw = make_repeatable_class("Lpkg/Container;")
+    assert has_bytes(raw, std.bytes.of_str("Ljava/lang/annotation/Repeatable;"))
+    let got = peek(raw)
+    assert got is .Some(_)
+    if got is .Some(k) {
+        assert (k.flags & 0x2000) != 0
+        if k.says("Ljava/lang/annotation/Repeatable;") is .Some(vs) {
+            assert vs == ["Lpkg/Container;"]
+        } else { assert false }
+    }
+}
