@@ -1,0 +1,204 @@
+namespace redeye.worker
+
+// ---------------------------------------------------------------------------
+// WB-19: O(n) amortized cursor-based byte buffer for persistent worker framing
+// ---------------------------------------------------------------------------
+
+/// Default consumed-byte threshold before `FrameBuf.compact` shifts unread
+/// bytes down to index 0.
+pub const DEFAULT_COMPACT_THRESHOLD: u64 = 4096
+
+/// Cursor-based byte buffer that avoids O(n²) shifting when draining pipelined
+/// length-delimited `WorkRequest` bursts.
+///
+/// Unread bytes always occupy `buf[off..buf.len()]`. Draining all bytes resets
+/// immediately in O(1); partial drains advance `off` in O(1) and only compact
+/// when `off` reaches both `compact_threshold` and at least half of `buf`.
+pub struct FrameBuf {
+    pub buf: Vec<u8>
+    pub off: u64
+    pub compact_threshold: u64
+}
+
+pub fn FrameBuf.new() -> FrameBuf {
+    FrameBuf.with_threshold(DEFAULT_COMPACT_THRESHOLD)
+}
+
+pub fn FrameBuf.with_threshold(compact_threshold: u64) -> FrameBuf {
+    FrameBuf {
+        buf: Vec.new(),
+        off: 0,
+        compact_threshold: compact_threshold,
+    }
+}
+
+pub fn FrameBuf.with_capacity(cap: u64, compact_threshold: u64) -> FrameBuf {
+    FrameBuf {
+        buf: Vec.with_capacity(cap),
+        off: 0,
+        compact_threshold: compact_threshold,
+    }
+}
+
+/// Number of unread bytes currently buffered.
+pub fn FrameBuf.len(fb: FrameBuf) -> u64 {
+    let n = fb.buf.len()
+    if fb.off >= n { 0 } else { n - fb.off }
+}
+
+pub fn FrameBuf.is_empty(fb: FrameBuf) -> bool {
+    fb.off >= fb.buf.len()
+}
+
+/// Total backing vector length including already-consumed prefix bytes.
+pub fn FrameBuf.raw_len(fb: FrameBuf) -> u64 {
+    fb.buf.len()
+}
+
+/// Current read cursor offset within the backing vector.
+pub fn FrameBuf.offset(fb: FrameBuf) -> u64 {
+    fb.off
+}
+
+/// Resets the buffer to empty while retaining backing capacity.
+pub fn FrameBuf.clear(mut fb: FrameBuf) {
+    fb.buf.clear()
+    fb.off = 0
+}
+
+/// Appends a chunk of incoming bytes in bulk. If the buffer was already fully
+/// consumed, resets the cursor to 0 first so storage is reused without growth.
+pub fn FrameBuf.push_bytes(mut fb: FrameBuf, data: [u8]) {
+    if fb.off >= fb.buf.len() && fb.off > 0 {
+        fb.clear()
+    }
+    if data.len() > 0 {
+        fb.buf.push_bytes(data)
+    }
+}
+
+/// Returns a zero-copy view of all unread bytes (`buf[off..buf.len()]`).
+pub fn FrameBuf.peek_slice(fb: FrameBuf) -> [u8] {
+    let n = fb.buf.len()
+    let start = if fb.off >= n { n } else { fb.off }
+    fb.buf[start..n]
+}
+
+/// Shifts unread bytes to index 0 only when the consumed prefix is at least
+/// `compact_threshold` bytes and at least half of the backing buffer
+/// (`off >= buf.len() - off`, written without multiplying to avoid overflow).
+/// Fully drained buffers clear immediately in O(1).
+pub fn FrameBuf.compact(mut fb: FrameBuf) {
+    if fb.off == 0 {
+        return
+    }
+    let n = fb.buf.len()
+    if fb.off >= n {
+        fb.clear()
+        return
+    }
+    let rem = n - fb.off
+    if fb.off < fb.compact_threshold || fb.off < rem {
+        return
+    }
+    let i: u64 = 0
+    while i < rem {
+        let b = fb.buf[fb.off + i]
+        fb.buf[i] = b
+        i += 1
+    }
+    fb.buf.truncate(rem)
+    fb.off = 0
+}
+
+/// Advances the read cursor by `n` bytes (clamped to `len()`), clearing in
+/// O(1) when fully drained or compacting lazily when the threshold is met.
+pub fn FrameBuf.consume(mut fb: FrameBuf, n: u64) {
+    if n == 0 {
+        return
+    }
+    let avail = fb.len()
+    if n >= avail {
+        fb.clear()
+        return
+    }
+    fb.off += n
+    fb.compact()
+}
+
+/// Decodes a protobuf base-128 varint starting at `start` from a byte slice.
+/// Returns `.Some((value, next_pos))`, or `.None` if truncated or wider than
+/// 64 bits.
+pub fn decode_varint_slice(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let pos = start
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        result = result | (((b & 0x7Fu8).to_u64()) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some((result, pos))
+        }
+        shift += 7u64
+        if shift >= 64u64 {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Attempts to pop one length-delimited protobuf frame from the front of the
+/// buffer, leaving incomplete frames buffered without copying or shifting.
+pub fn FrameBuf.pop_frame(mut fb: FrameBuf) -> Option<Vec<u8>> {
+    let avail = fb.len()
+    if avail == 0 {
+        return .None
+    }
+    let hdr = decode_varint_slice(fb.peek_slice(), 0)
+    let (frame_len, payload_off) = match hdr {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if frame_len > avail - payload_off {
+        return .None
+    }
+    let total = payload_off + frame_len
+    let out: Vec<u8> = Vec.with_capacity(frame_len)
+    let base = fb.off + payload_off
+    let i: u64 = 0
+    while i < frame_len {
+        out.push(fb.buf[base + i])
+        i += 1
+    }
+    fb.consume(total)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// WB-20: Sorted deduplication for reverse-dependency path lists
+// ---------------------------------------------------------------------------
+
+/// Returns a new lexicographically sorted `Vec<str>` containing each unique
+/// path from `paths` once. Useful for deduplicating dependent path lists built
+/// from `FileEntry.refs` without modifying `TargetCache` directly.
+pub fn dedup_paths_sorted(paths: [str]) -> Vec<str> {
+    if paths.len() == 0 {
+        return Vec.new()
+    }
+    let sorted: Vec<str> = Vec.with_capacity(paths.len())
+    let i: u64 = 0
+    while i < paths.len() {
+        sorted.push(paths[i].clone())
+        i += 1
+    }
+    sorted.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = Vec.with_capacity(sorted.len())
+    for p in sorted {
+        let is_dup = out.len() > 0 && out[out.len() - 1] == p
+        if !is_dup {
+            out.push(p.clone())
+        }
+    }
+    out
+}
