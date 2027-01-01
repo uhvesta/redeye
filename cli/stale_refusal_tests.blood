@@ -1,0 +1,177 @@
+/// Pure unit tests for 3C stale CLI refusal audit: modular `-Xprefer:` unblocking
+/// and regression assertions for still-unimplemented / must-keep refusals.
+namespace redeye
+
+priv fn sr_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn sr_paths(opts: CompileOpts) -> PathOpts {
+    path_opts(filter_javac_extra_flags(opts.extra_flags))
+}
+
+test "Xprefer accepted on modular release >= 9 builds" {
+    // Named module with module-info.java (bare and nested path).
+    let mi_src = sr_parse(["--release", "17", "-Xprefer:source", "-d", "out", "module-info.java", "pkg/A.java"])
+    let mi_src_p = sr_paths(mi_src)
+    assert mi_src_p.prefer_source
+    assert extract_module_plan(mi_src).prefer_source
+    assert paths_refused_for_typed(mi_src, mi_src_p) is .None
+    assert typed_options_refused(mi_src, 24u16) is .None
+    assert paths_refused(mi_src, mi_src_p) == .Some("option -Xprefer:")
+
+    let mi_nested = sr_parse(["--release", "9", "-Xprefer:newer", "-d", "out", "src/app/module-info.java"])
+    let mi_nested_p = sr_paths(mi_nested)
+    assert !mi_nested_p.prefer_source
+    assert !extract_module_plan(mi_nested).prefer_source
+    assert paths_refused_for_typed(mi_nested, mi_nested_p) is .None
+    assert typed_options_refused(mi_nested, 24u16) is .None
+
+    // Last -Xprefer: wins in both path_opts and extract_module_plan.
+    let repeat_newer = sr_parse(["--release", "17", "-Xprefer:source", "-Xprefer:newer", "-d", "out", "module-info.java"])
+    assert !sr_paths(repeat_newer).prefer_source
+    assert !extract_module_plan(repeat_newer).prefer_source
+    assert typed_options_refused(repeat_newer, 24u16) is .None
+
+    let repeat_src = sr_parse(["--release", "17", "-Xprefer:newer", "-Xprefer:source", "-d", "out", "module-info.java"])
+    assert sr_paths(repeat_src).prefer_source
+    assert extract_module_plan(repeat_src).prefer_source
+    assert typed_options_refused(repeat_src, 24u16) is .None
+
+    // Unnamed module entering compile_modular via mod_opts flags.
+    let add_m = sr_parse(["--release", "17", "--add-modules", "java.sql", "-Xprefer:source", "-cp", "lib", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(add_m, sr_paths(add_m)) is .None
+    assert typed_options_refused(add_m, 24u16) is .None
+
+    let add_r = sr_parse(["--release", "17", "--add-reads", "m1=ALL-UNNAMED", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(add_r, sr_paths(add_r)) is .None
+    assert typed_options_refused(add_r, 24u16) is .None
+
+    let lim_m = sr_parse(["--release", "17", "--limit-modules", "java.base", "-Xprefer:newer", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(lim_m, sr_paths(lim_m)) is .None
+    assert typed_options_refused(lim_m, 24u16) is .None
+
+    let patch_m = sr_parse(["--release", "17", "--patch-module", "m1=src", "-Xprefer:source", "-d", "out", "src/A.java"])
+    assert paths_refused_for_typed(patch_m, sr_paths(patch_m)) is .None
+    assert typed_options_refused(patch_m, 24u16) is .None
+
+    let add_e = sr_parse(["-source", "17", "-target", "17", "-nowarn", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(add_e, sr_paths(add_e)) is .None
+    assert typed_options_refused(add_e, 24u16) is .None
+
+    // Single-module --module-source-path + -m.
+    let msp = sr_parse(["--release", "17", "--module-source-path", "src", "-m", "m1", "-Xprefer:source", "-d", "out"])
+    assert paths_refused_for_typed(msp, sr_paths(msp)) is .None
+    assert typed_options_refused(msp, 24u16) is .None
+}
+
+test "Xprefer stays refused on non-modular builds, release < 9, and invalid values" {
+    // Non-modular compile_typed does not use JavaPlaces/prefer_source.
+    let nonmod_src = sr_parse(["--release", "17", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(nonmod_src, sr_paths(nonmod_src)) == .Some("option -Xprefer:")
+    assert typed_options_refused(nonmod_src, 24u16) == .Some("option -Xprefer:")
+
+    let nonmod_new = sr_parse(["--release", "17", "-Xprefer:newer", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(nonmod_new, sr_paths(nonmod_new)) == .Some("option -Xprefer:")
+    assert typed_options_refused(nonmod_new, 24u16) == .Some("option -Xprefer:")
+
+    // Filename suffix lookalike is not module-info.java.
+    let lookalike = sr_parse(["--release", "17", "-Xprefer:source", "-d", "out", "my-module-info.java"])
+    assert paths_refused_for_typed(lookalike, sr_paths(lookalike)) == .Some("option -Xprefer:")
+    assert typed_options_refused(lookalike, 24u16) == .Some("option -Xprefer:")
+
+    // --module-version alone does not enter compile_modular.
+    let ver_only = sr_parse(["--release", "17", "--module-version", "1.0", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(ver_only, sr_paths(ver_only)) == .Some("option -Xprefer:")
+    assert typed_options_refused(ver_only, 24u16) == .Some("option -Xprefer:")
+
+    // -p alone does not enter compile_modular because ModuleOpts.is_empty() ignores path.
+    let mp_only = sr_parse(["--release", "17", "-p", "mods", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(mp_only, sr_paths(mp_only)) == .Some("option -Xprefer:")
+    assert typed_options_refused(mp_only, 24u16) == .Some("option -Xprefer:")
+
+    // Release < 9 stays refused even with module-info.java or --add-modules.
+    let rel8 = sr_parse(["--release", "8", "-Xprefer:source", "-d", "out", "module-info.java"])
+    assert paths_refused_for_typed(rel8, sr_paths(rel8)) == .Some("option -Xprefer:")
+    assert typed_options_refused(rel8, 24u16) == .Some("option -Xprefer:")
+
+    let src8 = sr_parse(["-source", "8", "-target", "8", "-nowarn", "--add-modules", "java.sql", "-Xprefer:source", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(src8, sr_paths(src8)) is .Some(_)
+    assert typed_options_refused(src8, 24u16) is .Some(_)
+
+    // Invalid -Xprefer: values fail parse_flags and injected extra_flags.
+    assert parse_flags(["--release", "17", "-Xprefer:bogus", "module-info.java"]) is .Err(_)
+    assert parse_flags(["--release", "17", "-Xprefer:", "module-info.java"]) is .Err(_)
+    let bad = default_opts()
+    bad.release = .Some(17u16)
+    bad.sources = ["module-info.java"]
+    bad.extra_flags = ["-Xprefer:bogus"]
+    assert extract_module_plan(bad).error == "error: invalid flag: -Xprefer:bogus\n$MOD_USAGE"
+    assert typed_options_refused(bad, 24u16) == .Some("error: invalid flag: -Xprefer:bogus\n$MOD_USAGE")
+    assert path_opts(["-Xprefer:bogus"]).error == "error: invalid flag: -Xprefer:bogus\n$USAGE_2"
+}
+
+test "still-unimplemented and must-keep CLI refusals remain enforced" {
+    // Multi-module --patch-module is not supported by langserve.ModuleOpts (single patch).
+    let multi_patch = sr_parse(["--release", "17", "--patch-module", "m1=d1", "--patch-module", "m2=d2", "-d", "out", "d1/A.java"])
+    assert module_opts_from_plan(multi_patch, extract_module_plan(multi_patch), "out") is .Err(e_mp) && e_mp == "--patch-module for several modules"
+
+    // --add-opens stays refused (option warning path and unverified warning-suppressed / pre-9 rules).
+    let opens = sr_parse(["--release", "17", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(opens, sr_paths(opens)) == .Some("option --add-opens")
+    assert typed_options_refused(opens, 24u16) == .Some("option --add-opens")
+
+    let opens_nw = sr_parse(["--release", "17", "-nowarn", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(opens_nw, sr_paths(opens_nw)) == .Some("option --add-opens")
+    assert typed_options_refused(opens_nw, 24u16) == .Some("option --add-opens")
+
+    // --default-module-for-created-files is not implemented anywhere in cli/ or langserve.
+    let def_mod = sr_parse(["--release", "17", "--default-module-for-created-files", "m1", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(def_mod, sr_paths(def_mod)) == .Some("option --default-module-for-created-files")
+    assert typed_options_refused(def_mod, 24u16) == .Some("option --default-module-for-created-files")
+
+    // --system none and --system "" stay refused; --system with --release is fatal.
+    let sys_none = sr_parse(["-source", "17", "-target", "17", "--system", "none", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_none, sr_paths(sys_none)) == .Some("option --system")
+    assert typed_options_refused(sys_none, 24u16) == .Some("option --system")
+
+    let sys_empty = sr_parse(["-source", "17", "-target", "17", "--system", "", "-d", "out", "A.java"])
+    assert typed_options_refused(sys_empty, 24u16) == .Some("option --system")
+
+    let sys_rel = sr_parse(["--release", "17", "--system", "jdk17", "-d", "out", "A.java"])
+    let sys_rel_said = options_said(sys_rel, sr_paths(sys_rel), 24u16)
+    assert sys_rel_said is .Some(s) && s.fatal
+
+    // --system <jdk> with release unset and source >= 9 stays accepted.
+    let sys_ok = sr_parse(["-source", "17", "-target", "17", "--system", "/opt/jdk17", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_ok, sr_paths(sys_ok)) is .None
+    assert typed_options_refused(sys_ok, 24u16) is .None
+
+    // --upgrade-module-path stays refused.
+    let ump = sr_parse(["-source", "17", "-target", "17", "--upgrade-module-path", "up", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(ump, sr_paths(ump)) == .Some("option --upgrade-module-path")
+
+    // --processor-module-path allowed only with -proc:none.
+    let pmp_none = sr_parse(["--release", "17", "-proc:none", "--processor-module-path", "pm", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(pmp_none, sr_paths(pmp_none)) is .None
+    let pmp_full = sr_parse(["--release", "17", "--processor-module-path", "pm", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(pmp_full, sr_paths(pmp_full)) == .Some("option --processor-module-path")
+
+    // --add-exports with --release stays refused (ct.sym stubs lack unexported internals).
+    let ae_rel = sr_parse(["--release", "17", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert module_opts_from_plan(ae_rel, extract_module_plan(ae_rel), "out") is .Err(e_ae) && e_ae == "--add-exports with --release"
+
+    // Unported -Xlint categories and -Xmaxwarns 0 stay refused.
+    assert lint_ask(sr_parse(["-Xlint:serial", "A.java"])) is .Err(e_ser) && e_ser == "-Xlint:serial"
+    assert lint_ask(sr_parse(["-Xlint:cast", "A.java"])) is .Err(e_cast) && e_cast == "-Xlint:cast"
+    assert lint_ask(sr_parse(["-Xlint:options", "A.java"])) is .Err(e_opt) && e_opt == "-Xlint:options"
+    assert lint_ask(sr_parse(["-Xlint:all", "A.java"])) is .Err(_)
+    assert lint_ask(sr_parse(["-Xlint:all", "-Xlint:none", "A.java"])) is .Err(e_an) && e_an == "-Xlint:all with -Xlint:none"
+    assert lint_ask(sr_parse(["-Xmaxwarns", "0", "A.java"])) is .Err(e_mw) && e_mw == "-Xmaxwarns 0"
+}
