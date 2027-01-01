@@ -13,11 +13,11 @@ The Blood workspace (`workspace.blood`) is organized into the following packages
 | `classfile` | JVM `.class` binary reader/writer, constant pool, `StackMapTable`, attributes, opcodes, JDK metadata, `.jar` and header-jar (`ijar`) writers. | _(none)_ |
 | `gen` | Typed JVM bytecode generator that lowers `langserve`'s attributed Java tree (`JAttr`) into `.class` bytes. Refuses any construct it is uncertain about with a reason. | `redeye.classfile`, `langserve` |
 | `ir` | Java desugaring definitions and partial built-in native transforms for Lombok annotations and Error Prone / NullAway static checks. | `redeye.classfile` |
-| `ap` | Warm helper JVM bridge (`live.blood`, `pool.blood`, `shm.blood`, `helper_java.blood`) for standard `javax.annotation.processing` and `javac` fallback. Uses mmap/shared-memory framing (`REDA` header, `u32` handle table) and daemon lifecycle management (idle GC/exit, recycle thresholds). | `redeye.classfile`, `redeye.ir` |
-| `worker` | Bazel JavaBuilder protobuf persistent worker protocol (`proto.blood`), `.jdeps` emitter, and AST-incremental target cache (`target_cache.blood`). | `redeye.classfile`, `redeye.ir`, `redeye.ap` |
-| `cli` | Entry point (`redeye.main`), flag/`@argfile` parsing, 4-tier fast-path router (`router.blood`), typed compilation driver (`typed.blood`), Turbine-style header stripping (`strip_class_to_header`), and persistent worker loop (`worker_loop.blood`). | `redeye.classfile`, `redeye.gen`, `redeye.ir`, `redeye.ap`, `redeye.worker`, `langserve`, `java_frontend` |
+| `ap` | Warm helper JVM bridge (`live.blood`, `pool.blood`, `shm.blood`, `helper_java.blood`) for standard `javax.annotation.processing` and `javac` fallback. Uses mmap/shared-memory framing (`REDA` header, `u32` handle table) and daemon lifecycle management (idle GC/exit, recycle thresholds). | `redeye.classfile` |
+| `worker` | Bazel JavaBuilder protobuf persistent worker protocol (`proto.blood`), `.jdeps` emitter, and AST-incremental target cache (`target_cache.blood`). | `redeye.classfile`, `redeye.ap` |
+| `cli` | Entry point (`redeye.main`), flag/`@argfile` parsing, 4-tier fast-path router (`router.blood`), typed compilation driver (`typed.blood`), Turbine-style header stripping (`strip_class_to_header`), and persistent worker loop (`worker_loop.blood`). | `redeye.classfile`, `redeye.gen`, `redeye.ap`, `redeye.worker`, `langserve`, `java_frontend` |
 
-> **Legacy `emit` package:** The old untyped emitter package (`emit/`) is still listed in `workspace.blood` on this branch, and `worker`/`cli` still reference it, but it is superseded by `gen/` and **removed on `fix/3g-emit-cleanup`**. New code should target `gen/`.
+> **Legacy `emit` package:** The old untyped emitter package (`emit/`) is still listed in `workspace.blood` on this branch, and only `cli/` still references it (`worker/` no longer depends on or references `redeye.emit`), but it is superseded by `gen/` and **removed on `fix/3g-emit-cleanup`**. New code should target `gen/`.
 
 Additional top-level directories:
 - `bazel/`: Bazel integration (`MODULE.bazel`, `BUILD.bazel`, `redeye_rules.bzl`).
