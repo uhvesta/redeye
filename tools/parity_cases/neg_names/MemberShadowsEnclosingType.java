@@ -1,0 +1,3 @@
+class MemberShadowsEnclosingType {
+    class MemberShadowsEnclosingType {}
+}

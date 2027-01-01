@@ -1,0 +1,1 @@
+class ClassExtendsRecord extends Record {}

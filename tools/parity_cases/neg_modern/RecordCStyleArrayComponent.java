@@ -1,0 +1,1 @@
+record RecordCStyleArrayComponent(int x[]) {}
