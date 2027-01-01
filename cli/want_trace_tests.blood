@@ -1,0 +1,83 @@
+namespace redeye
+
+test "want_trace_parse accepts only trimmed 1" {
+    assert want_trace_parse(.Some("1"))
+    assert want_trace_parse(.Some(" 1 "))
+    assert want_trace_parse(.Some("1\n"))
+    assert want_trace_parse(.Some("\t1\r\n"))
+
+    assert !want_trace_parse(.None)
+    assert !want_trace_parse(.Some(""))
+    assert !want_trace_parse(.Some("   "))
+    assert !want_trace_parse(.Some("0"))
+    assert !want_trace_parse(.Some("2"))
+    assert !want_trace_parse(.Some("true"))
+    assert !want_trace_parse(.Some("yes"))
+    assert !want_trace_parse(.Some("10"))
+}
+
+test "format_want_report returns empty string for no entries" {
+    let empty: Vec<(u32, str)> = []
+    assert format_want_report("app.jar", empty) == ""
+    let empty2: Vec<(u32, str)> = []
+    assert format_want_report("", empty2) == ""
+}
+
+test "format_want_report sorts rounds and names with preload and retry counts" {
+    let entries: Vec<(u32, str)> = [
+        (2u32, "com/example/Z"),
+        (1u32, "java/lang/Object"),
+        (2u32, "com/example/A"),
+        (1u32, "com/example/Base"),
+        (3u32, "com/example/Deep"),
+    ]
+    let got = format_want_report("target.jar", entries)
+    let want = "[redeye:wants] target=target.jar total=5 preload=2 retry=3 rounds=3\n  round=1 (preload) count=2\n    com/example/Base\n    java/lang/Object\n  round=2 (retry) count=2\n    com/example/A\n    com/example/Z\n  round=3 (retry) count=1\n    com/example/Deep"
+    assert got == want
+}
+
+test "format_want_report omits empty target label and collapses duplicates" {
+    let entries: Vec<(u32, str)> = [
+        (2u32, "pkg/Dup"),
+        (2u32, ""),
+        (2u32, "pkg/Dup"),
+        (2u32, "pkg/Dup"),
+    ]
+    let got = format_want_report("", entries)
+    let want = "[redeye:wants] total=4 preload=0 retry=4 rounds=2\n  round=2 (retry) count=4\n    <unknown>\n    pkg/Dup (x3)"
+    assert got == want
+}
+
+test "format_want_report respects max_per_round cap and zero means unlimited" {
+    let entries: Vec<(u32, str)> = [
+        (2u32, "p/C"),
+        (2u32, "p/A"),
+        (2u32, "p/B"),
+        (2u32, "p/C"),
+        (2u32, "p/D"),
+    ]
+    let capped = format_want_report("cap", entries, 2u64)
+    let want_capped = "[redeye:wants] target=cap total=5 preload=0 retry=5 rounds=2\n  round=2 (retry) count=5\n    p/A\n    p/B\n    ... (+3 more)"
+    assert capped == want_capped
+
+    let entries2: Vec<(u32, str)> = [
+        (2u32, "p/C"),
+        (2u32, "p/A"),
+        (2u32, "p/B"),
+        (2u32, "p/C"),
+        (2u32, "p/D"),
+    ]
+    let full = format_want_report("cap", entries2, 0u64)
+    let want_full = "[redeye:wants] target=cap total=5 preload=0 retry=5 rounds=2\n  round=2 (retry) count=5\n    p/A\n    p/B\n    p/C (x2)\n    p/D"
+    assert full == want_full
+}
+
+test "format_want_report labels round zero as unknown" {
+    let entries: Vec<(u32, str)> = [
+        (0u32, "p/Weird"),
+        (1u32, "p/Init"),
+    ]
+    let got = format_want_report("r0", entries)
+    let want = "[redeye:wants] target=r0 total=2 preload=1 retry=0 rounds=1\n  round=0 (unknown) count=1\n    p/Weird\n  round=1 (preload) count=1\n    p/Init"
+    assert got == want
+}
