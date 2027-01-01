@@ -65,22 +65,17 @@ priv fn worker_parent_dir(path: str) -> str {
     path[0..last_slash.to_u64()].clone()
 }
 
-priv fn worker_join_path(dir: str, rel: str) -> str {
-    if dir == "" || dir == "." {
-        return rel.clone()
-    }
-    if dir.ends_with("/") {
-        "${dir}${rel}"
-    } else {
-        "${dir}/${rel}"
+priv fn resolve_sandbox_path(sandbox_dir: str, path: str) -> Result<str, str> {
+    match redeye.worker.resolve_contained_sandbox_path(sandbox_dir, path) {
+        .Some(resolved) => .Ok(resolved),
+        .None => .Err("path escapes sandbox_dir: ${path}"),
     }
 }
 
-priv fn resolve_sandbox_path(sandbox_dir: str, path: str) -> str {
-    if sandbox_dir == "" || path.starts_with("/") || path.starts_with(sandbox_dir) {
-        return path.clone()
-    }
-    worker_join_path(sandbox_dir, path)
+/// Returns `true` when worker debug logging is enabled via CLI `--verbose` or
+/// `WorkRequest.verbosity > 0` (WB-09).
+pub fn is_worker_verbose(opts_verbose: bool, req_verbosity: i32) -> bool {
+    opts_verbose || req_verbosity > 0
 }
 
 priv fn unit_exported_symbols(unit: redeye.emit.ParsedUnit) -> Vec<str> {
@@ -227,6 +222,7 @@ priv fn finalize_incremental_compile(
     unchanged_header_units: Vec<redeye.emit.ParsedUnit>,
     body_only_hits: u32,
     request_id: i32,
+    verbosity: i32,
     cp_idx: redeye.classfile.ClasspathIndex,
 ) -> WorkerHandleResult {
     let major = effective_major_version(opts)
@@ -366,7 +362,7 @@ priv fn finalize_incremental_compile(
         body_only_hits: body_only_hits,
     }
 
-    let out_msg = if opts.verbose {
+    let out_msg = if is_worker_verbose(opts.verbose, verbosity) {
         "[redeye] tier=Hottest compiled=${stats.recompiled_files} reused=${stats.reused_files} classes=${stats.emitted_classes}\n"
     } else {
         ""
@@ -575,6 +571,7 @@ pub fn handle_work_request_pure(
         unchanged_header_units,
         body_only_hits,
         req.request_id,
+        req.verbosity,
         redeye.classfile.ClasspathIndex.new(),
     )
 }
@@ -602,7 +599,11 @@ pub fn run_worker_stream_pure(
                         argfile_resolver,
                         source_resolver,
                     ),
-                    .None => make_error_result(0, 1, "failed to decode WorkRequest protobuf"),
+                    .None => make_error_result(
+                        redeye.worker.extract_work_request_id(payload),
+                        1,
+                        "failed to decode WorkRequest protobuf",
+                    ),
                 }
                 let wire = redeye.worker.encode_work_response_delimited(res.response)
                 for b in wire {
@@ -634,7 +635,7 @@ priv fn expand_argfiles_worker_fs(
         let a = args[i].clone()
         if a.starts_with("@") && a.len() > 1 {
             let raw_path = a[1..a.len()].clone()
-            let full_path = resolve_sandbox_path(sandbox_dir, raw_path)
+            let full_path = resolve_sandbox_path(sandbox_dir, raw_path)?
             let content = std.sys.Fs.read_text(full_path) ?? {
                 return .Err("could not read argfile: $full_path")
             }
@@ -712,11 +713,24 @@ priv fn compile_worker_via_helper(
 
     let using_staging = (opts.output_dir is .None) && (opts.output_jar is .Some(_) || opts.ijar_path is .Some(_))
     let work_out_dir = match opts.output_dir {
-        .Some(d) => resolve_sandbox_path(req.sandbox_dir, d),
+        .Some(d) => match resolve_sandbox_path(req.sandbox_dir, d) {
+            .Ok(resolved) => resolved,
+            .Err(msg) => return redeye.worker.WorkResponse {
+                exit_code: 2,
+                output: "redeye: ${msg}\n",
+                request_id: req.request_id,
+                was_cancelled: false,
+            },
+        },
         .None => {
             if using_staging {
-                let pid = std.sys.Process.pid()
-                "/tmp/redeye-worker-out-${pid}-${req.request_id}"
+                let tmpdir = std.sys.Env.var("TMPDIR") ?? ""
+                redeye.worker.staging_dir_for_worker_request(
+                    req.sandbox_dir,
+                    tmpdir,
+                    std.sys.Process.pid().to_u64(),
+                    req.request_id,
+                )
             } else {
                 cwd.clone()
             }
@@ -737,7 +751,7 @@ priv fn compile_worker_via_helper(
         }
         return redeye.worker.WorkResponse {
             exit_code: rc,
-            output: if opts.verbose { "[redeye] tier=Normal reason=${fallback_reason}\n$diag" } else { diag },
+            output: if is_worker_verbose(opts.verbose, req.verbosity) { "[redeye] tier=Normal reason=${fallback_reason}\n$diag" } else { diag },
             request_id: req.request_id,
             was_cancelled: false,
         }
@@ -756,7 +770,18 @@ priv fn compile_worker_via_helper(
             jb.add_entry(pair.0, pair.1)
         }
         let jar_bytes = jb.finish()
-        let dst = resolve_sandbox_path(req.sandbox_dir, jar_path)
+        let dst = match resolve_sandbox_path(req.sandbox_dir, jar_path) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
         match write_worker_file(dst, jar_bytes) {
             .Ok(_) => {},
             .Err(msg) => {
@@ -780,7 +805,18 @@ priv fn compile_worker_via_helper(
             jb.add_entry(pair.0, hdr_bytes)
         }
         let ijar_bytes = jb.finish()
-        let dst = resolve_sandbox_path(req.sandbox_dir, ijar_path)
+        let dst = match resolve_sandbox_path(req.sandbox_dir, ijar_path) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
         match write_worker_file(dst, ijar_bytes) {
             .Ok(_) => {},
             .Err(msg) => {
@@ -798,7 +834,18 @@ priv fn compile_worker_via_helper(
     // 3. Encode --jdeps / --output_deps_proto <jdeps> if requested
     if opts.jdeps_path is .Some(jdeps_path) {
         let jdeps_bytes = build_jdeps_bytes(opts, req.inputs, target_key)
-        let dst = resolve_sandbox_path(req.sandbox_dir, jdeps_path)
+        let dst = match resolve_sandbox_path(req.sandbox_dir, jdeps_path) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                if using_staging { let _ = try std.sys.Fs.remove_tree(work_out_dir) }
+                return redeye.worker.WorkResponse {
+                    exit_code: 1,
+                    output: "redeye: ${msg}\n",
+                    request_id: req.request_id,
+                    was_cancelled: false,
+                }
+            }
+        }
         match write_worker_file(dst, jdeps_bytes) {
             .Ok(_) => {},
             .Err(msg) => {
@@ -817,7 +864,7 @@ priv fn compile_worker_via_helper(
         let _ = try std.sys.Fs.remove_tree(work_out_dir)
     }
 
-    let out_msg = if opts.verbose {
+    let out_msg = if is_worker_verbose(opts.verbose, req.verbosity) {
         "[redeye] tier=Normal reason=${fallback_reason}\n${diag}"
     } else {
         diag
@@ -897,7 +944,7 @@ priv fn handle_work_request_fs(
                 let failed = write_worker_outputs(opts, req, target_key, classes)
                 let output = match failed {
                     .Err(msg) => "redeye: $msg\n"
-                    .Ok(_) => if opts.verbose { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$said" } else { said.clone() }
+                    .Ok(_) => if is_worker_verbose(opts.verbose, req.verbosity) { "[redeye] tier=${if by_javac == 0u64 { "Hottest" } else { "Hottest+Normal javac=$by_javac" }} classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$said" } else { said.clone() }
                 }
                 return redeye.worker.WorkResponse { exit_code: if failed is .Err(_) { 1 } else { 0 }, output, request_id: req.request_id, was_cancelled: false }
             }
@@ -915,11 +962,11 @@ fn input_digests(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, Vec<u8>> {
 
 priv fn write_worker_outputs(opts: CompileOpts, req: redeye.worker.WorkRequest, target_key: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     if opts.output_dir is .Some(d) {
-        write_classes(resolve_sandbox_path(req.sandbox_dir, d), classes)?
+        write_classes(resolve_sandbox_path(req.sandbox_dir, d)?, classes)?
     }
-    if opts.output_jar is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar), jar_of(classes, false))? }
-    if opts.ijar_path is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar), jar_of(classes, true))? }
-    if opts.jdeps_path is .Some(p) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, p), build_jdeps_bytes(opts, req.inputs, target_key))? }
+    if opts.output_jar is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar)?, jar_of(classes, false))? }
+    if opts.ijar_path is .Some(jar) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, jar)?, jar_of(classes, true))? }
+    if opts.jdeps_path is .Some(p) { write_worker_file(resolve_sandbox_path(req.sandbox_dir, p)?, build_jdeps_bytes(opts, req.inputs, target_key))? }
     .Ok(())
 }
 
@@ -958,7 +1005,7 @@ pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs 
                         .None => redeye.worker.WorkResponse {
                             exit_code: 1,
                             output: "redeye: failed to decode WorkRequest protobuf\n",
-                            request_id: 0,
+                            request_id: redeye.worker.extract_work_request_id(payload),
                             was_cancelled: false,
                         },
                     }

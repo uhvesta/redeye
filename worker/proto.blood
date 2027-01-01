@@ -352,6 +352,61 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
     })
 }
 
+/// Best-effort extraction of `WorkRequest.request_id` (field 3, varint) from
+/// raw protobuf bytes when full `decode_work_request` fails (WB-08).
+/// Scans wire framing without validating UTF-8, nested messages, or wire types
+/// of other fields. Returns the last readable field 3 value, or `0` if none
+/// can be decoded.
+pub fn extract_work_request_id(data: Vec<u8>) -> i32 {
+    let request_id: i32 = 0
+    let pos: u64 = 0
+    while pos < data.len() {
+        let (tag, after_tag) = match decode_varint_u64(data, pos) {
+            .Some(v) => v,
+            .None => return request_id,
+        }
+        let field_num = tag >> 3u64
+        if field_num == 0u64 {
+            return request_id
+        }
+        let wire_type = (tag & 7u64).to_u32()
+        pos = after_tag
+        if field_num == 3u64 && wire_type == WIRE_VARINT {
+            let (val, next) = match decode_varint_u64(data, pos) {
+                .Some(v) => v,
+                .None => return request_id,
+            }
+            request_id = val.to_i64().to_i32()
+            pos = next
+        } else {
+            let next_pos: Option<u64> = match wire_type {
+                0 => match decode_varint_u64(data, pos) {
+                    .Some((_, next)) => .Some(next),
+                    .None => .None,
+                },
+                1 => {
+                    if data.len() - pos >= 8u64 { .Some(pos + 8u64) } else { .None }
+                },
+                2 => match decode_varint_u64(data, pos) {
+                    .Some((len, next)) => {
+                        if len <= data.len() - next { .Some(next + len) } else { .None }
+                    },
+                    .None => .None,
+                },
+                5 => {
+                    if data.len() - pos >= 4u64 { .Some(pos + 4u64) } else { .None }
+                },
+                _ => .None,
+            }
+            pos = match next_pos {
+                .Some(next) => next,
+                .None => return request_id,
+            }
+        }
+    }
+    request_id
+}
+
 pub fn encode_work_response(resp: WorkResponse) -> Vec<u8> {
     let buf: Vec<u8> = Vec.new()
     if resp.exit_code != 0 {
