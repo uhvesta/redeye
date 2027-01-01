@@ -264,10 +264,42 @@ test "worker pure cancel request and delimited stream multiplexing" {
 }
 
 test "strip_class_to_header strips method Code while preserving ABI signatures and ConstantValue" {
-    let unit = redeye.emit.parse_java(
-        "package demo;\npublic class Calc {\n    public static final int MAGIC = 42;\n    public static int add(int a, int b) { int s = a + b; return s; }\n}\n"
+    let m = redeye.classfile.ClassModel.new(
+        redeye.classfile.JAVA_17,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_SUPER,
+        "demo/Calc",
+        "java/lang/Object",
     )
-    let full_bytes = redeye.emit.emit_class(unit, 61u16)
+    let magic_const = m.cp.integer(42)
+    m.fields.push(redeye.classfile.FieldModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC | redeye.classfile.ACC_FINAL,
+        name: "MAGIC",
+        descriptor: "I",
+        attributes: [redeye.classfile.Attr.ConstantValue(magic_const)],
+    })
+    let desc = m.cp.sym("(II)I")
+    let owner = m.cp.k_class("demo/Calc")
+    let mb = redeye.classfile.MethodBuilder.new()
+    mb.begin(mut m.cp, redeye.classfile.MethodShape { is_static: true, owner: owner, desc: desc, major: redeye.classfile.JAVA_17 })
+    let s = mb.new_local(redeye.classfile.V_INT)
+    mb.line(4u32)
+    mb.load(0u32)
+    mb.load(1u32)
+    mb.emit(redeye.classfile.OP_IADD)
+    mb.store(s)
+    mb.load(s)
+    mb.emit(redeye.classfile.OP_IRETURN)
+    let code = redeye.classfile.Blob.new()
+    assert mb.finish(mut m.cp, mut code, .{}).is_ok()
+    m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "add",
+        descriptor: "(II)I",
+        code: .Some(code),
+        attributes: [],
+    })
+    m.attributes.push(redeye.classfile.Attr.SourceFile("Calc.java"))
+    let full_bytes = redeye.classfile.emit_class(mut m)
     assert full_bytes.len() > 0
 
     let hdr_bytes = strip_class_to_header(full_bytes)
