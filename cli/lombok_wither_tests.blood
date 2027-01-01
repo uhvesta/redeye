@@ -1,0 +1,74 @@
+/// Pure unit tests for class-level `@Wither`/`@With` interaction with field-level `@Wither`/`@With`.
+namespace redeye
+
+fn wither_run(java: str) -> Unlombok {
+    unlombok("import lombok.*;\nimport lombok.experimental.*;\n$java")
+}
+
+test "class @Wither with field @With overrides cleanly without blurring" {
+    let cls_wither = wither_run("@Wither class A { int a; @With(AccessLevel.NONE) int b; @With(AccessLevel.PRIVATE) int c; @With(AccessLevel.PACKAGE) int d; A(int a, int b, int c, int d) { } }")
+    assert cls_wither.left == ""
+    assert cls_wither.blur == ""
+    assert cls_wither.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b, this.c, this.d); }")
+    assert !cls_wither.text.contains("withB(")
+    assert cls_wither.text.contains("private A withC(final int c) { return this.c == c ? this : new A(this.a, this.b, c, this.d); }")
+    assert cls_wither.text.contains("@java.lang.SuppressWarnings(\"all\") @lombok.Generated A withD(final int d) { return this.d == d ? this : new A(this.a, this.b, this.c, d); }")
+
+    let widen = wither_run("@Wither(AccessLevel.PRIVATE) class A { int a; @With(AccessLevel.PUBLIC) int b; A(int a, int b) { } }")
+    assert widen.left == ""
+    assert widen.blur == ""
+    assert widen.text.contains("private A withA(final int a) { return this.a == a ? this : new A(a, this.b); }")
+    assert widen.text.contains("public A withB(final int b) { return this.b == b ? this : new A(this.a, b); }")
+
+    let cls_with = wither_run("@With class A { int a; @With(AccessLevel.NONE) int b; @With(AccessLevel.PRIVATE) int c; A(int a, int b, int c) { } }")
+    assert cls_with.left == ""
+    assert cls_with.blur == ""
+    assert cls_with.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b, this.c); }")
+    assert !cls_with.text.contains("withB(")
+    assert cls_with.text.contains("private A withC(final int c) { return this.c == c ? this : new A(this.a, this.b, c); }")
+}
+
+test "class @Wither or @With combined with field @Wither blurs consistently" {
+    let why = "@Wither on a field of a class with @With or @Wither"
+
+    let ww_default = wither_run("@Wither class A { int a; @Wither int b; A(int a, int b) { } }")
+    assert ww_default.left == why
+    assert ww_default.blur == why
+
+    let ww_none = wither_run("@Wither class A { int a; @Wither(AccessLevel.NONE) int b; A(int a, int b) { } }")
+    assert ww_none.left == why
+    assert ww_none.blur == why
+
+    let ww_priv = wither_run("@Wither class A { int a; @Wither(AccessLevel.PRIVATE) int b; A(int a, int b) { } }")
+    assert ww_priv.left == why
+    assert ww_priv.blur == why
+
+    let with_wither_none = wither_run("@With class A { int a; @Wither(AccessLevel.NONE) int b; A(int a, int b) { } }")
+    assert with_wither_none.left == why
+    assert with_wither_none.blur == why
+
+    let with_wither_priv = wither_run("@With class A { int a; @Wither(AccessLevel.PRIVATE) int b; A(int a, int b) { } }")
+    assert with_wither_priv.left == why
+    assert with_wither_priv.blur == why
+
+    let mixed_fields = wither_run("@Wither class A { int a; @With(AccessLevel.PRIVATE) int b; @Wither(AccessLevel.NONE) int c; A(int a, int b, int c) { } }")
+    assert mixed_fields.left == why
+    assert mixed_fields.blur == why
+
+    let both_on_field = wither_run("@Wither class A { @With(AccessLevel.NONE) @Wither(AccessLevel.PRIVATE) int a; A(int a) { } }")
+    assert both_on_field.left == why
+    assert both_on_field.blur == why
+
+    let cls_none_fld_wither = wither_run("@Wither(AccessLevel.NONE) class A { int a; @Wither int b; A(int a, int b) { } }")
+    assert cls_none_fld_wither.left == why
+    assert cls_none_fld_wither.blur == why
+}
+
+test "standalone field @Wither works without class @With or @Wither" {
+    let standalone = wither_run("class A { @Wither int a; @Wither(AccessLevel.PRIVATE) int b; @Wither(AccessLevel.NONE) int c; A(int a, int b, int c) { } }")
+    assert standalone.left == ""
+    assert standalone.blur == ""
+    assert standalone.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b, this.c); }")
+    assert standalone.text.contains("private A withB(final int b) { return this.b == b ? this : new A(this.a, b, this.c); }")
+    assert !standalone.text.contains("withC(")
+}
