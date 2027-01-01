@@ -17,7 +17,7 @@ redeye a JAVA_HOME whose `java` is a stub: a request to the helper JVM comes bac
 a result is counted as `fallback`, whatever the tier lines say. --real-fallback runs those cases again with the real JDK.
 
 Results of a release that no installed JDK can compile for (25 with JDK 24) are UNVERIFIED: they are compared with
-`javac 24 --release 24 --enable-preview`, listed apart, and never counted as a pass or a failure.
+`javac <newest> --release <newest> --enable-preview`, listed apart, and never counted as a pass or a failure.
 
 Cases: tools/parity_cases/<group>/<Name>.java, or a directory <Name>/ with several files. Group javaN or javaN_topic:
 javac accepts from release N on. neg_*: javac rejects. neg_release: javac rejects at some release and accepts at 25.
@@ -86,8 +86,11 @@ def find_jdks() -> dict[int, Path]:
     javac = shutil.which("javac")
     path_home = [str(Path(javac).resolve().parent.parent)] if javac else []
     for home in [os.environ.get("JAVA_HOME", "")] + path_home + [p for q in pats for p in sorted(glob.glob(os.path.expanduser(q)))]:
-        rel = Path(home) / "release"
-        if not home or not rel.is_file() or not (Path(home) / "bin/javac").exists():
+        if not home:
+            continue
+        hp = Path(home).resolve()
+        rel = hp / "release"
+        if not rel.is_file() or not (hp / "bin/javac").exists():
             continue
         m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(), re.M)
         if not m:
@@ -95,7 +98,7 @@ def find_jdks() -> dict[int, Path]:
         v = tuple(int(x) for x in re.findall(r"\d+", m[1]))
         feature = v[1] if v[0] == 1 else v[0]
         if feature not in found or found[feature][0] < v:
-            found[feature] = (v, Path(home))
+            found[feature] = (v, hp)
     return {k: found[k][1] for k in sorted(found)}
 
 
@@ -632,7 +635,7 @@ def table(title, results, key, order=None):
         print(f"  {k:<14}{sum(c.values()):>8}" + "".join(f"{c[x] or '.':>13}" for x in cols))
 
 
-def report(results, a):
+def report(results, a, newest):
     done = [r for r in results if not r["unverified"]]
     for mode in a.mode:
         rs = [r for r in done if r["mode"] == mode]
@@ -641,7 +644,7 @@ def report(results, a):
             table(f"{mode}, by group", rs, "group")
         u = [r for r in results if r["unverified"] and r["mode"] == mode]
         if u:
-            table(f"{mode}, UNVERIFIED releases (no JDK; compared with javac 24 --enable-preview, not counted)", u, "release")
+            table(f"{mode}, UNVERIFIED releases (no JDK; compared with javac {newest} --enable-preview, not counted)", u, "release")
     acc = [r for r in done if r["tier"] == "native" and "code" in r]
     if acc:
         s = [sum(r[k][i] for r in acc) for k in ("code", "lines") for i in (0, 1)]
@@ -816,7 +819,7 @@ def main() -> int:
         }, indent=1)
         print(blob) if str(a.json) == "-" else a.json.write_text(blob)
     if str(a.json) != "-":
-        report(results, a)
+        report(results, a, newest)
     failed = [r for r in results if not r["unverified"] and (r["verdict"] in FAILS or "real_fallback" in r or a.require_native and r["verdict"] == "fallback")]
     worker = drivers.get("worker")
     n = sum(not r["unverified"] for r in results)

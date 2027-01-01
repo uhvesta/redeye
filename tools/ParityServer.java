@@ -15,11 +15,12 @@ import javax.tools.*;
  *                                      then `MAIN class` and the RUN answer when a class has a main method
  *   CHECK redeyeJar refJar proxy code main  ClassParity lines, then the RUN answer of redeye's classes when main is not empty
  * RUN answer:  `RUN outcome base64(stdout)`; outcome is `0`, `1 exception` or `timeout`.
- * proxy=1: compile with --release 24 --enable-preview and ignore class file versions (stand-in for a release this JDK lacks).
+ * proxy=1: compile with --release <release> --enable-preview and ignore class file versions (stand-in for a release this JDK lacks).
  */
 public final class ParityServer {
     static final long RUN_LIMIT_MS = 10_000;
     static final int OUT_LIMIT = 1 << 22;
+    static final int MAX_MAJOR = 44 + Runtime.version().feature();
     static final PrintStream REAL_OUT = System.out;
     static final InheritableThreadLocal<ByteArrayOutputStream> CAPTURE = new InheritableThreadLocal<>();
 
@@ -104,11 +105,11 @@ public final class ParityServer {
         return sb.toString();
     }
 
-    /** Lets this JVM load a class of a newer release or a preview class: same instructions, version 68.0. */
+    /** Lets this JVM load a class of a newer release or a preview class: same instructions, capped at MAX_MAJOR.0. */
     static byte[] version(byte[] b) {
         int major = (b[6] & 255) << 8 | b[7] & 255;
         b[4] = b[5] = 0;
-        if (major > 68) { b[6] = 0; b[7] = 68; }
+        if (major > MAX_MAJOR) { b[6] = (byte) (MAX_MAJOR >>> 8); b[7] = (byte) MAX_MAJOR; }
         return b;
     }
 
@@ -117,7 +118,9 @@ public final class ParityServer {
             for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass())
                 try {
                     Method m = k.getDeclaredMethod("main", p);
-                    if (m.getReturnType() == void.class && !Modifier.isPrivate(m.getModifiers())) return m;
+                    int mods = m.getModifiers();
+                    if (m.getReturnType() == void.class && !Modifier.isPrivate(mods) && !Modifier.isAbstract(mods)
+                            && (Modifier.isStatic(mods) || !Modifier.isAbstract(c.getModifiers()))) return m;
                 } catch (NoSuchMethodException | LinkageError e) { }
         return null;
     }
