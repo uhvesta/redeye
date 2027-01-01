@@ -51,23 +51,115 @@ fn Gen.unwrap(mut g: Gen, mut q: langserve.Q, t: u32) needs { langserve.Stop } {
     for x in BOXES { if x.0 == t { g.virtual_(c, "${x.2}Value", "()$p") } }
 }
 
-/// Collects the operands of a string concatenation, left to right.
-fn Gen.parts(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) needs { langserve.Stop } {
-    let n = a.c.tree.node(id)
-    if n.k == langserve.J_PAREN {
+struct PartItem {
+    id: u32,
+    l: u32,
+    r: u32,
+    l_idx: u32,
+    r_idx: u32,
+    l_str: bool,
+    r_str: bool,
+    is_ref: bool,
+}
+
+fn unwrap_part(a: langserve.JAttr, id: u32) -> u32 {
+    let cur = id
+    loop {
+        let n = a.c.tree.node(cur)
+        if n.k != langserve.J_PAREN { return cur }
         let i = a.c.tree.kid(n, 0)
         let ik = a.c.tree.node(i)
-        if ik.k == langserve.J_PAREN || ik.k == langserve.J_BIN { g.parts(mut q, cx, mut a, i, mut out); return }
+        if ik.k == langserve.J_PAREN || ik.k == langserve.J_BIN { cur = i } else { return cur }
     }
-    if n.k == langserve.J_BIN && n.x == 43u32 && q.jattr_const(cx, mut a, id) is .None {
-        if is_ref(g.type_of(mut q, cx, mut a, id)) {
-            let ks = kids(a, n)
-            g.parts(mut q, cx, mut a, ks[0], mut out)
-            g.parts(mut q, cx, mut a, ks[1], mut out)
-            return
+}
+
+/// Classifies leaf `id` for string concatenation: `1` = `String`, `0` = known non-`String`, `2` = fallback.
+fn part_is_str(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, str_j: u32) -> u8 needs { langserve.Stop } {
+    if str_j == langserve.JT_UNK { return 2u8 }
+    let ty = q.jattr_ty(cx, mut a, id)
+    let t = if ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, ty) }
+    if t == str_j { return 1u8 }
+    if t == langserve.JT_UNK || t == langserve.JT_NULL { return 2u8 }
+    0u8
+}
+
+/// Collects the operands of a string concatenation, left to right.
+fn Gen.parts(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, mut out: Vec<u32>) needs { langserve.Stop } {
+    let root = unwrap_part(a, id)
+    let rn = a.c.tree.node(root)
+    if !(rn.k == langserve.J_BIN && rn.x == 43u32) { out.push(root); return }
+    let rc = q.jattr_const(cx, mut a, root)
+    if !(rc is .None) { out.push(root); return }
+    let items: Vec<PartItem> = []
+    let work: Vec<(u32, bool, u32)> = [(langserve.NONE, false, root)]
+    while work.len() > 0 {
+        let top = work.len() - 1
+        let e = work[top]
+        work.truncate(top)
+        let u = unwrap_part(a, e.2)
+        let n = a.c.tree.node(u)
+        if n.k == langserve.J_BIN && n.x == 43u32 {
+            let c = if e.0 == langserve.NONE { langserve.JConst.None } else { q.jattr_const(cx, mut a, u) }
+            if c is .None {
+                let my_idx = items.len().to_u32()
+                let l = a.c.tree.kid(n, 0)
+                let r = a.c.tree.kid(n, 1)
+                items.push(PartItem { id: u, l: l, r: r, l_idx: langserve.NONE, r_idx: langserve.NONE, l_str: false, r_str: false, is_ref: false })
+                if e.0 != langserve.NONE {
+                    if e.1 { items[e.0.to_u64()].r_idx = my_idx } else { items[e.0.to_u64()].l_idx = my_idx }
+                }
+                work.push((my_idx, true, r))
+                work.push((my_idx, false, l))
+                continue
+            }
+            if c is .Str(_) && e.0 != langserve.NONE {
+                if e.1 { items[e.0.to_u64()].r_str = true } else { items[e.0.to_u64()].l_str = true }
+            }
         }
     }
-    out.push(id)
+    let str_j = q.java_lang_j("String")
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let it = items[i]
+        let ref_ok = false
+        let need_fb = false
+        if it.l_idx != langserve.NONE {
+            if items[it.l_idx.to_u64()].is_ref { ref_ok = true }
+        } else if it.l_str {
+            ref_ok = true
+        }
+        if !ref_ok {
+            if it.r_idx != langserve.NONE {
+                if items[it.r_idx.to_u64()].is_ref { ref_ok = true }
+            } else if it.r_str {
+                ref_ok = true
+            }
+        }
+        if !ref_ok && it.l_idx == langserve.NONE && !it.l_str {
+            let lk = part_is_str(mut q, cx, mut a, it.l, str_j)
+            if lk == 1u8 { ref_ok = true } else if lk == 2u8 { need_fb = true }
+        }
+        if !ref_ok && it.r_idx == langserve.NONE && !it.r_str {
+            let rk = part_is_str(mut q, cx, mut a, it.r, str_j)
+            if rk == 1u8 { ref_ok = true } else if rk == 2u8 { need_fb = true }
+        }
+        if !ref_ok && need_fb {
+            ref_ok = is_ref(g.type_of(mut q, cx, mut a, it.id))
+        }
+        items[i].is_ref = ref_ok
+    }
+    let emit_stack: Vec<(u8, u32)> = [(0u8, 0u32)]
+    while emit_stack.len() > 0 {
+        let top = emit_stack.len() - 1
+        let e = emit_stack[top]
+        emit_stack.truncate(top)
+        if e.0 == 1u8 { out.push(unwrap_part(a, e.1)); continue }
+        let it = items[e.1.to_u64()]
+        if !it.is_ref { out.push(it.id); continue }
+        if it.r_idx != langserve.NONE { emit_stack.push((0u8, it.r_idx)) } else { emit_stack.push((1u8, it.r)) }
+        if it.l_idx != langserve.NONE { emit_stack.push((0u8, it.l_idx)) } else { emit_stack.push((1u8, it.l)) }
+    }
 }
 
 /// Joins `ids` into a string, which is returned as a `to`; with `first` one is already on the stack.
