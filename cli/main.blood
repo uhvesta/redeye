@@ -349,7 +349,7 @@ pub fn build_javac_args_for_helper(opts: CompileOpts, work_out_dir: str) -> Vec<
         match opts.proc_mode {
             .None => jargs.push("-proc:none")
             .Only => jargs.push("-proc:only")
-            .Full => {}
+            .Full => if opts.proc_full { jargs.push("-proc:full") }
         }
         if opts.processors.len() > 0 {
             jargs.push("-processor")
@@ -499,38 +499,39 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         std.sys.Stdio.eprintln("[redeye] ${format_tier_explanation(opts)}")
     }
 
-    match tier {
-        .Hottest => {
-            let warm = TypedKeep.new()
-            let refused = match compile_request(mut warm, opts, java_home, "", "0") {
-                .Done(classes, by_javac, said) => {
-                    if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {
-                        std.sys.Stdio.eprintln("[redeye] tier=Hottest+Normal native=${opts.sources.len() - by_javac} javac=$by_javac")
-                    }
-                    // javac says what is wrong with a place that cannot be written to.
-                    if write_typed_classes(opts, classes) is .Err(msg) {
-                        if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $msg") }
-                        return compile_via_helper(opts, .Normal)
-                    }
-                    say_all(first, out, "", "")
-                    if said.len() > 0 { tell(opts.log(), said) }
-                    if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
-                    return 0
+    if native_first(opts, tier) {
+        let warm = TypedKeep.new()
+        let refused = match compile_request(mut warm, opts, java_home, "", "0") {
+            .Done(classes, by_javac, said) => {
+                if by_javac == 0u64 { emit_tier_trace(.Hottest) } else if trace_enabled() {
+                    std.sys.Stdio.eprintln("[redeye] tier=Hottest+Normal native=${opts.sources.len() - by_javac} javac=$by_javac")
                 }
-                .Rejected(diags) => {
-                    emit_tier_trace(.Hottest)
-                    return emit_diagnostics(diags, diag_opts_from_compile_opts(opts))
+                // javac says what is wrong with a place that cannot be written to.
+                if write_typed_classes(opts, classes) is .Err(msg) {
+                    if opts.verbose { std.sys.Stdio.eprintln("[redeye] ${tier_name(tier)} -> Normal: $msg") }
+                    return compile_via_helper(opts, .Normal)
                 }
-                .Fatal(text) => {
-                    say_all(first, out, "", "")
-                    tell(opts.log(), text)
-                    return 2
-                }
-                .Refused(why) => why
+                say_all(first, out, "", "")
+                if said.len() > 0 { tell(opts.log(), said) }
+                if opts.verbose { std.sys.Stdio.eprintln("[redeye] emitted ${classes.len()} class file(s)") }
+                return 0
             }
-            if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hottest -> Normal: $refused") }
-            compile_via_helper(opts, .Normal)
+            .Rejected(diags) => {
+                emit_tier_trace(.Hottest)
+                return emit_diagnostics(diags, diag_opts_from_compile_opts(opts))
+            }
+            .Fatal(text) => {
+                say_all(first, out, "", "")
+                tell(opts.log(), text)
+                return 2
+            }
+            .Refused(why) => why
         }
+        if opts.verbose { std.sys.Stdio.eprintln("[redeye] ${tier_name(tier)} -> Normal: $refused") }
+        if tier is .Hottest { return compile_via_helper(opts, .Normal) }
+    }
+    match tier {
+        .Hottest => compile_via_helper(opts, .Normal)
         .Hot => {
             // The native checks are only a part of what Lombok and ErrorProne do, so javac compiles the target.
             if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hot -> Normal: Lombok and ErrorProne run in javac") }

@@ -1,0 +1,500 @@
+/// Edge-case unit tests for native Lombok lowering, digest allowlisting, and pure helpers.
+namespace redeye
+
+priv fn edge_lombok_digest_allowed(sum: str) -> bool {
+    for x in LOMBOKS { if x == sum { return true } }
+    false
+}
+
+priv fn edge_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn edge_field(name: str, ty: str, fluent: i32) -> LField {
+    LField { name, ty, dims: 0, mods: 0u16, line: 1u32, annos: [], set: false, old: false, at_type: 0, eq: 0, stop: 0, way: LWay { fluent, chain: -1 }, single: true }
+}
+
+priv fn edge_anno(name: str, args: Vec<(str, u64, u64)>) -> LAnno {
+    LAnno { name, a: 0, b: 0, line: 1u32, args }
+}
+
+test "jacksonized wildcard and unsupported builder shapes are refused" {
+    let en = unlombok("import lombok.extern.jackson.*;\n@Jacksonized enum E { A }")
+    assert en.left == "lombok.extern.jackson.Jacksonized"
+    assert en.blur == ""
+
+    let iface = unlombok("import lombok.extern.jackson.*;\n@Jacksonized interface I { }")
+    assert iface.left == "lombok.extern.jackson.Jacksonized"
+    assert iface.blur == ""
+
+    let ctor = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass A { @Builder @Jacksonized A(int a) { } }")
+    assert ctor.left == "lombok.extern.jackson.Jacksonized"
+    assert ctor.blur == ""
+
+    let nested = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass Outer { @Builder @Jacksonized static class Inner { int x; } }")
+    assert nested.left == "lombok.extern.jackson.Jacksonized"
+    assert nested.blur == ""
+
+    let with_args = unlombok("import lombok.extern.jackson.*;\n@Jacksonized(foo = 1) class A { int a; }")
+    assert with_args.left == "lombok.extern.jackson.Jacksonized"
+    assert with_args.blur == ""
+
+    let fqn = unlombok("@lombok.extern.jackson.Jacksonized class A { int a; }")
+    assert fqn.left == "lombok.extern.jackson.Jacksonized"
+    assert fqn.blur == ""
+
+    // Wildcard lombok.* does not claim Jacksonized; lombok.extern.jackson.* does not claim unrelated annotations.
+    let star_lombok = unlombok("import lombok.*;\n@Jacksonized class A { int a; }")
+    assert star_lombok.left == ""
+    assert star_lombok.blur == ""
+
+    let other_anno = unlombok("import lombok.extern.jackson.*;\n@Other class A { int a; }")
+    assert other_anno.left == ""
+    assert other_anno.blur == ""
+
+    // Static imports are ignored, and a locally declared class shadows the wildcard import.
+    let static_imp = unlombok("import static lombok.extern.jackson.Jacksonized;\n@Jacksonized class A { int a; }")
+    assert static_imp.left == ""
+    assert static_imp.blur == ""
+
+    let shadowed = unlombok("import lombok.extern.jackson.*;\nclass A { class Jacksonized { } @Jacksonized int x; }")
+    assert shadowed.left == ""
+    assert shadowed.blur == ""
+
+    // Ordering between @Jacksonized and @SuperBuilder still refuses cleanly.
+    let jack_first = unlombok("import lombok.experimental.SuperBuilder;\nimport lombok.extern.jackson.*;\n@Jacksonized @SuperBuilder class A { int a; }")
+    assert jack_first.left == "lombok.extern.jackson.Jacksonized"
+    assert jack_first.blur == "lombok.experimental.SuperBuilder"
+
+    let sb_first = unlombok("import lombok.experimental.SuperBuilder;\nimport lombok.extern.jackson.*;\n@SuperBuilder @Jacksonized class A { int a; }")
+    assert sb_first.left == "lombok.experimental.SuperBuilder"
+    assert sb_first.blur == "lombok.experimental.SuperBuilder"
+
+    // Combining @Slf4j and wildcard @Jacksonized refuses without blurring.
+    let slf_first = unlombok("import lombok.extern.slf4j.Slf4j;\nimport lombok.extern.jackson.*;\n@Slf4j @Jacksonized class A { int a; }")
+    assert slf_first.left == "two logs"
+    assert slf_first.blur == ""
+
+    let jack_log = unlombok("import lombok.extern.slf4j.Slf4j;\nimport lombok.extern.jackson.*;\n@Jacksonized @Slf4j class A { int a; }")
+    assert jack_log.left == "lombok.extern.jackson.Jacksonized"
+    assert jack_log.blur == ""
+
+    // Unsupported @Builder shapes (with and without wildcard @Jacksonized) blur and refuse.
+    let b_enum = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\n@Builder @Jacksonized enum E { A }")
+    assert b_enum.left != ""
+    assert b_enum.blur != ""
+
+    let b_iface = unlombok("import lombok.Builder;\n@Builder interface I { }")
+    assert b_iface.left != ""
+    assert b_iface.blur != ""
+
+    let b_inner = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass Outer { @Builder @Jacksonized class Inner { int x; } }")
+    assert b_inner.left != ""
+    assert b_inner.blur != ""
+
+    let b_inst_method = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass A { @Builder @Jacksonized A of(int a) { return null; } }")
+    assert b_inst_method.left != ""
+    assert b_inst_method.blur != ""
+
+    let b_prim = unlombok("import lombok.Builder;\nclass A { @Builder static int of(int a) { return a; } }")
+    assert b_prim.left != ""
+    assert b_prim.blur != ""
+
+    let b_void = unlombok("import lombok.Builder;\nclass A { @Builder static void of(int a) { } }")
+    assert b_void.left != ""
+    assert b_void.blur != ""
+
+    let b_gen_ctor = unlombok("import lombok.Builder;\nclass A { @Builder <T> A(T x) { } }")
+    assert b_gen_ctor.left != ""
+    assert b_gen_ctor.blur != ""
+
+    let b_priv = unlombok("import lombok.Builder;\nimport lombok.AccessLevel;\n@Builder(access = AccessLevel.PRIVATE) class A { int a; }")
+    assert b_priv.left != ""
+    assert b_priv.blur != ""
+
+    let b_clash = unlombok("import lombok.Builder;\n@Builder(builderClassName = \"A\") class A { int a; }")
+    assert b_clash.left != ""
+    assert b_clash.blur != ""
+}
+
+test "qualified lombok.val and var edge cases" {
+    // Nested, static nested, and anonymous classes without imports.
+    let inner = unlombok("class Outer { class Inner { void f() { lombok.val x = 1; } } }")
+    assert inner.left == "lombok.val"
+    assert inner.blur == ""
+
+    let static_nested = unlombok("class Outer { static class Inner { void f() { lombok.var x = 1; } } }")
+    assert static_nested.left == "lombok.var"
+    assert static_nested.blur == ""
+
+    let anon = unlombok("class A { Object o = new Object() { void f() { lombok.experimental.var x = 1; } }; }")
+    assert anon.left == "lombok.experimental.var"
+    assert anon.blur == ""
+
+    // Spaces around dots still resolve back to the lombok qualifier.
+    let spaced = unlombok("class A { void f() { lombok . val x = 1; } }")
+    assert spaced.left == "lombok.val"
+    assert spaced.blur == ""
+
+    let other_sub = unlombok("class A { void f() { lombok.other.val x = 1; } }")
+    assert other_sub.left == "lombok.other.val"
+    assert other_sub.blur == ""
+
+    // Unqualified val/var depend on imports; experimental.* does not contain var.
+    let star_val = unlombok("import lombok.*;\nclass A { void f() { val x = 1; } }")
+    assert star_val.left == "lombok.val"
+    assert star_val.blur == ""
+
+    let star_var = unlombok("import lombok.*;\nclass A { void f() { var x = 1; } }")
+    assert star_var.left == "lombok.var"
+    assert star_var.blur == ""
+
+    let imp_evar = unlombok("import lombok.experimental.var;\nclass A { void f() { var x = 1; } }")
+    assert imp_evar.left == "lombok.experimental.var"
+    assert imp_evar.blur == ""
+
+    let star_exp = unlombok("import lombok.experimental.*;\nclass A { void f() { var x = 1; } }")
+    assert star_exp.left == ""
+    assert star_exp.blur == ""
+
+    // Shadowing by declared inner class or explicit single import.
+    let decl_val = unlombok("import lombok.*;\nclass A { class val { } void f() { val x = 1; } }")
+    assert decl_val.left == ""
+    assert decl_val.blur == ""
+
+    let decl_var = unlombok("import lombok.*;\nclass A { class var { } void f() { var x = 1; } }")
+    assert decl_var.left == ""
+    assert decl_var.blur == ""
+
+    let single_val = unlombok("import lombok.*;\nimport other.val;\nclass A { void f() { val x = 1; } }")
+    assert single_val.left == ""
+    assert single_val.blur == ""
+
+    let single_var = unlombok("import lombok.*;\nimport other.var;\nclass A { void f() { var x = 1; } }")
+    assert single_var.left == ""
+    assert single_var.blur == ""
+
+    // Qualified lombok.val is conservatively refused even if a class named lombok is declared.
+    let decl_lombok = unlombok("import lombok.*;\nclass A { class lombok { } void f() { lombok.val x = 1; } }")
+    assert decl_lombok.left == "lombok.val"
+    assert decl_lombok.blur == ""
+
+    // Unrelated qualifiers, fields named val/var, static imports, strings, and comments stay clean.
+    let other_pkg = unlombok("import lombok.Getter;\nclass A { void f() { com.example.val x = 1; com.example.var y = 2; foo.lombok.val z = 3; } }")
+    assert other_pkg.left == ""
+    assert other_pkg.blur == ""
+
+    let field_use = unlombok("import lombok.*;\nclass A { int val = 1; int var = 2; int f() { this.val = 3; return var; } }")
+    assert field_use.left == ""
+    assert field_use.blur == ""
+
+    let static_val = unlombok("import static lombok.val;\nclass A { void f() { val x = 1; } }")
+    assert static_val.left == ""
+    assert static_val.blur == ""
+
+    let static_other = unlombok("import static java.util.Collections.emptyList;\nclass A { static class Inner { void f() { lombok.val x = emptyList(); } } }")
+    assert static_other.left == "lombok.val"
+    assert static_other.blur == ""
+
+    let in_str = unlombok("class A { String s = \"lombok.val x = 1;\"; /* lombok.var y = 2; */ }")
+    assert in_str.left == ""
+    assert in_str.blur == ""
+}
+
+test "wither access levels, guards, and annotation interactions" {
+    let star_exp = unlombok("import lombok.experimental.*;\n@Wither class A { int a; A(int a) { } }")
+    assert star_exp.left == ""
+    assert star_exp.blur == ""
+    assert star_exp.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a); }")
+
+    let fqn = unlombok("@lombok.experimental.Wither class A { int a; A(int a) { } }")
+    assert fqn.left == ""
+    assert fqn.blur == ""
+    assert fqn.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a); }")
+
+    // AccessLevel.NONE at class level emits nothing cleanly.
+    let cls_none = unlombok("import lombok.AccessLevel;\nimport lombok.experimental.Wither;\n@Wither(AccessLevel.NONE) class A { int a; A(int a) { } }")
+    assert cls_none.left == ""
+    assert cls_none.blur == ""
+    assert !cls_none.text.contains("withA(")
+
+    // Field-level access levels.
+    let levels = unlombok("import lombok.AccessLevel;\nimport lombok.experimental.Wither;\nclass A { @Wither(AccessLevel.PUBLIC) int a; @Wither(AccessLevel.PROTECTED) int b; @Wither(AccessLevel.PACKAGE) int c; @Wither(AccessLevel.MODULE) int d; @Wither(AccessLevel.PRIVATE) int e; @Wither(AccessLevel.NONE) int f; A(int a, int b, int c, int d, int e, int f) { } }")
+    assert levels.left == ""
+    assert levels.blur == ""
+    assert levels.text.contains("public A withA(final int a)")
+    assert levels.text.contains("protected A withB(final int b)")
+    assert levels.text.contains("@lombok.Generated A withC(final int c)")
+    assert levels.text.contains("@lombok.Generated A withD(final int d)")
+    assert levels.text.contains("private A withE(final int e)")
+    assert !levels.text.contains("withF(")
+
+    // Class-level @Wither skips static and initialized final fields.
+    let skips = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; static int s; final int c = 1; A(int a) { } }")
+    assert skips.left == ""
+    assert skips.blur == ""
+    assert skips.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a); }")
+    assert !skips.text.contains("withS(")
+    assert !skips.text.contains("withC(")
+
+    // Existing exact method skips generation; case-variant blurs.
+    let existing = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; A withA(int x) { return this; } A(int a) { } }")
+    assert existing.left == ""
+    assert existing.blur == ""
+    assert !existing.text.contains("withA(final int a)")
+
+    let case_clash = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; A witha(int x) { return this; } A(int a) { } }")
+    assert case_clash.left != ""
+    assert case_clash.blur != ""
+
+    // Unsupported class kinds and arguments.
+    let abs_cls = unlombok("import lombok.experimental.Wither;\n@Wither abstract class A { int a; }")
+    assert abs_cls.left != ""
+    assert abs_cls.blur != ""
+
+    let on_enum = unlombok("import lombok.experimental.Wither;\n@Wither enum E { A }")
+    assert on_enum.left != ""
+    assert on_enum.blur != ""
+
+    let on_iface = unlombok("import lombok.experimental.Wither;\n@Wither interface I { }")
+    assert on_iface.left != ""
+    assert on_iface.blur != ""
+
+    let bad_acc = unlombok("import lombok.experimental.Wither;\nclass A { @Wither(getAccess()) int a; A(int a) { } }")
+    assert bad_acc.left != ""
+    assert bad_acc.blur != ""
+
+    let bad_arg = unlombok("import lombok.experimental.Wither;\nclass A { @Wither(foo = 1) int a; A(int a) { } }")
+    assert bad_arg.left != ""
+    assert bad_arg.blur != ""
+
+    let on_method = unlombok("import lombok.experimental.Wither;\nclass A { @Wither(onMethod_ = @Deprecated) int a; A(int a) { } }")
+    assert on_method.left != ""
+    assert on_method.blur == ""
+
+    // @Accessors(fluent = true) blurs boolean @Wither and allows int @Wither.
+    let fluent_bool = unlombok("import lombok.experimental.Accessors;\nimport lombok.experimental.Wither;\n@Accessors(fluent = true) @Wither class A { boolean ok; A(boolean ok) { } }")
+    assert fluent_bool.left != ""
+    assert fluent_bool.blur != ""
+
+    let fluent_int = unlombok("import lombok.experimental.Accessors;\nimport lombok.experimental.Wither;\n@Accessors(fluent = true) @Wither class A { int count; A(int count) { } }")
+    assert fluent_int.left == ""
+    assert fluent_int.blur == ""
+    assert fluent_int.text.contains("public A withCount(final int count)")
+
+    // Deprecated fields (annotation or javadoc tag) are refused without blurring.
+    let depr_anno = unlombok("import lombok.experimental.Wither;\nclass A { @Deprecated @Wither int a; A(int a) { } }")
+    assert depr_anno.left != ""
+    assert depr_anno.blur == ""
+
+    let depr_doc = unlombok("import lombok.experimental.Wither;\nclass A { /** @deprecated */ @Wither int a; A(int a) { } }")
+    assert depr_doc.left != ""
+    assert depr_doc.blur == ""
+
+    // Class @Wither + field @Wither (default access) blurs; class @Wither + field @With(NONE) omits cleanly.
+    let cls_and_fld = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; @Wither int b; A(int a, int b) { } }")
+    assert cls_and_fld.left != ""
+    assert cls_and_fld.blur != ""
+
+    let non_null_prim = unlombok("import lombok.NonNull;\nimport lombok.experimental.Wither;\nclass A { @Wither @NonNull int a; A(int a) { } }")
+    assert non_null_prim.left != ""
+    assert non_null_prim.blur == ""
+
+    // Locally declared Wither shadows wildcard import.
+    let shadowed = unlombok("import lombok.experimental.*;\nclass A { class Wither { } @Wither int a; }")
+    assert shadowed.left == ""
+    assert shadowed.blur == ""
+    assert !shadowed.text.contains("withA(")
+}
+
+test "lombok version allowlist digests accept verified jars and reject others" {
+    let seen: Set<str> = Set.new()
+    let count: u64 = 0
+    for d in LOMBOKS {
+        assert edge_is_lower_hex64(d)
+        assert seen.insert(d.clone())
+        count += 1
+    }
+    assert count == 5
+
+    // Accepted verified versions: 1.18.34, 1.18.36, 1.18.38, 1.18.42, 1.18.48.
+    assert edge_lombok_digest_allowed("efa733af44e0112aac63c41aee799340a70505030be77adcdee74f795cd385a4")
+    assert edge_lombok_digest_allowed("6a9f0945d973adedc4c79d1451ae95ab6d28ad67db228f5106e97d9a90785fa7")
+    assert edge_lombok_digest_allowed("b5424f3a0db86b8a3be183b955193a05423bd3bf0df6def25f2b1488750f7213")
+    assert edge_lombok_digest_allowed("1d1f2bac1652dc073e2800d1f10fc231918517d9db13dde9f52f2a1cd40665ec")
+    assert edge_lombok_digest_allowed("209eb298f2f6fd6f78255bd7b378376e5c9f0f45a1f6661528c9d7d353e097eb")
+
+    // Rejected versions: 1.18.30, 1.18.32, and malformed/unknown digests.
+    assert !edge_lombok_digest_allowed("4b19cf7e118d4bf4d9a8028c740a724ff493714505acdf3a4fd10f5cf532b8a8")
+    assert !edge_lombok_digest_allowed("01921c69913f892f22a17d0160919a88da6f0a984c0aa99cf420a9f8f6f4cb59")
+    assert !edge_lombok_digest_allowed("0000000000000000000000000000000000000000000000000000000000000000")
+    assert !edge_lombok_digest_allowed("")
+    assert !edge_lombok_digest_allowed("b5424f3a0db86b8a3be183b955193a05423bd3bf0df6def25f2b1488750f721")
+    assert !edge_lombok_digest_allowed("B5424F3A0DB86B8A3BE183B955193A05423BD3BF0DF6DEF25F2B1488750F7213")
+}
+
+test "pure lombok config helper edge cases" {
+    assert plain_config("")
+    assert plain_config("  \t \r\n\n\t")
+    assert plain_config("   # comment\n\t# another\r\n")
+    assert plain_config("  config.stopBubbling \t=\t true  \r\n  lombok.addLombokGeneratedAnnotation  =  true\n")
+
+    assert !plain_config("config.stopBubbling = false\n")
+    assert !plain_config("lombok.addLombokGeneratedAnnotation = false\n")
+    assert !plain_config("config.stopBubbling = true # note\n")
+    assert !plain_config("config.stopBubbling = true\nlombok.log.fieldName = LOG\n")
+    assert !plain_config("lombok.addLombokGeneratedAnnotation = TRUE\n")
+    assert !plain_config("lombok.anyConstructor.addConstructorProperties = false\n")
+    assert !plain_config("lombok.extern.findbugs.addSuppressFBWarnings = true\n")
+    assert !plain_config("lombok.copyableAnnotations -= org.example.Foo\n")
+}
+
+test "pure singular and utility class preprocessor helpers" {
+    // Too short, non-trailing-s, capital S, and lens variants.
+    for w in ["", "a", "as", "ids", "item", "namesS", "lens", "LENS", "myLens"] {
+        assert singular(w) == ""
+    }
+
+    // Explicit suffix table.
+    assert singular("names") == "name"
+    assert singular("types") == "type"
+    assert singular("values") == "value"
+    assert singular("roles") == "role"
+    assert singular("nodes") == "node"
+    assert singular("files") == "file"
+    assert singular("pages") == "page"
+    assert singular("rules") == "rule"
+
+    // Consonant-before-s set ("rntdgkmpl").
+    assert singular("bars") == "bar"
+    assert singular("runs") == "run"
+    assert singular("cats") == "cat"
+    assert singular("beds") == "bed"
+    assert singular("tags") == "tag"
+    assert singular("asks") == "ask"
+    assert singular("arms") == "arm"
+    assert singular("maps") == "map"
+    assert singular("vals") == "val"
+
+    // Unhandled endings stay empty.
+    for w in ["series", "boxes", "cities", "buses", "sheep", "status"] {
+        assert singular(w) == ""
+    }
+
+    // UtilityClass preprocessor hides only annotation tokens.
+    assert without_utility_class("@UtilityClass class A { }") == "@ UtilityClass class A { }"
+    assert without_utility_class("@lombok.experimental.UtilityClass class A { }") == "@ lombok.experimental.UtilityClass class A { }"
+    assert without_utility_class("@lombok . experimental . UtilityClass class A { }") == "@ lombok . experimental . UtilityClass class A { }"
+    assert without_utility_class("class UtilityClass { }") == "class UtilityClass { }"
+    assert without_utility_class("class A { String s = \"@UtilityClass\"; /* @UtilityClass */ }") == "class A { String s = \"@UtilityClass\"; /* @UtilityClass */ }"
+    assert without_utility_class("@UtilityClass class A {} @lombok.experimental.UtilityClass class B {}") == "@ UtilityClass class A {} @ lombok.experimental.UtilityClass class B {}"
+}
+
+test "pure lombok annotation and field naming helpers" {
+    for p in ["int", "long", "boolean", "byte", "char", "short", "float", "double"] {
+        assert is_primitive(p)
+        assert !is_boxed(p)
+    }
+    for np in ["String", "Integer", "void", "Object", ""] {
+        assert !is_primitive(np)
+    }
+
+    for b in ["Integer", "Long", "Boolean", "Byte", "Character", "Short", "Float", "Double", "java.lang.Integer", "java.lang.Boolean"] {
+        assert is_boxed(b)
+    }
+    for nb in ["String", "other.Integer", ""] {
+        assert !is_boxed(nb)
+    }
+
+    assert upper("foo") == "Foo"
+    assert upper("a") == "A"
+    assert upper("Foo") == "Foo"
+    assert upper("_x") == "_x"
+    assert upper("$$d") == "$$d"
+    assert upper("aB") == "AB"
+
+    assert boxed("int") == "java.lang.Integer"
+    assert boxed("char") == "java.lang.Character"
+    assert boxed("boolean") == "java.lang.Boolean"
+    assert boxed("long") == "java.lang.Long"
+    assert boxed("byte") == "java.lang.Byte"
+    assert boxed("short") == "java.lang.Short"
+    assert boxed("float") == "java.lang.Float"
+    assert boxed("double") == "java.lang.Double"
+
+    assert zero("boolean") == "false"
+    assert zero("char") == "'\\000'"
+    assert zero("long") == "0L"
+    assert zero("float") == "0.0F"
+    assert zero("double") == "0.0"
+    assert zero("int") == "0"
+    assert zero("short") == "0"
+    assert zero("byte") == "0"
+    assert zero("String") == "null"
+
+    assert null_check("x") == "if (x == null) { throw new java.lang.NullPointerException(\"x is marked non-null but is null\"); } "
+
+    assert one_of("lombok.NonNull", NOT_NULL)
+    assert !one_of("NonNull", NOT_NULL)
+    assert !one_of("lombok.Non", NOT_NULL)
+    assert one_of("lombok.extern.jackson.Jacksonized", LOGS)
+    assert !one_of("lombok.extern.jackson.Other", LOGS)
+
+    assert !may_copy(edge_anno("lombok.NonNull", []))
+    assert !may_copy(edge_anno("org.jetbrains.annotations.NotNull", []))
+    assert !may_copy(edge_anno("org.jetbrains.annotations.Nullable", []))
+    assert !may_copy(edge_anno("javax.validation.constraints.NotNull", []))
+    assert !may_copy(edge_anno("jakarta.validation.constraints.NotNull", []))
+    assert may_copy(edge_anno("org.checkerframework.checker.nullness.qual.NonNull", []))
+    assert may_copy(edge_anno("?Nullable", []))
+    assert may_copy(edge_anno("com.example.CheckForNull", []))
+    assert !may_copy(edge_anno("com.example.Deprecated", []))
+
+    assert only(edge_anno("lombok.Getter", []), [])
+    assert only(edge_anno("lombok.Getter", [("value", 0u64, 1u64)]), ["value"])
+    assert !only(edge_anno("lombok.Getter", [("value", 0u64, 1u64), ("lazy", 2u64, 3u64)]), ["value"])
+    assert only(edge_anno("lombok.Getter", [("value", 0u64, 1u64)]), ["value", "lazy"])
+
+    let w_default = LWay { fluent: -1, chain: -1 }
+    let w_fluent = LWay { fluent: 1, chain: -1 }
+    let w_fluent_no_chain = LWay { fluent: 1, chain: 0 }
+    let w_chain = LWay { fluent: 0, chain: 1 }
+    assert !w_default.chains()
+    assert w_fluent.chains()
+    assert !w_fluent_no_chain.chains()
+    assert w_chain.chains()
+
+    let f_bool_ok = edge_field("isOk", "boolean", -1)
+    assert property(f_bool_ok) == "Ok"
+    assert getter_name(f_bool_ok) == "isOk"
+    assert setter_name(f_bool_ok) == "setOk"
+
+    let f_bool_short = edge_field("is", "boolean", -1)
+    assert property(f_bool_short) == "is"
+    assert getter_name(f_bool_short) == "isIs"
+    assert setter_name(f_bool_short) == "setIs"
+
+    let f_bool_lower = edge_field("iso", "boolean", -1)
+    assert property(f_bool_lower) == "iso"
+    assert getter_name(f_bool_lower) == "isIso"
+    assert setter_name(f_bool_lower) == "setIso"
+
+    let f_bool_under = edge_field("is_ok", "boolean", -1)
+    assert property(f_bool_under) == "_ok"
+    assert getter_name(f_bool_under) == "is_ok"
+    assert setter_name(f_bool_under) == "set_ok"
+
+    let f_boxed = edge_field("isOk", "Boolean", -1)
+    assert property(f_boxed) == "isOk"
+    assert getter_name(f_boxed) == "getIsOk"
+    assert setter_name(f_boxed) == "setIsOk"
+
+    let f_fluent = edge_field("x", "int", 1)
+    assert getter_name(f_fluent) == "x"
+    assert setter_name(f_fluent) == "x"
+}

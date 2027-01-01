@@ -1,0 +1,1559 @@
+/// Java sources as Lombok leaves them for javac: the members its annotations make are written into the text, each on the line
+/// that Lombok gives it. What these rules do not cover is said, never guessed: such a file is left to javac with Lombok.
+/// The rules come from the output of Lombok 1.18.38 (javac's class files and `delombok`).
+namespace redeye
+
+/// The parser takes the members of a class for static where `@UtilityClass` is written, which holds only when Lombok runs.
+/// A space behind the `@` hides the name from it and keeps the lines and the meaning.
+pub fn without_utility_class(source: str) -> str {
+    let src = std.bytes.of_str(source)
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let h = langserve.hash_str("UtilityClass")
+    let out = ""
+    let from: u64 = 0
+    for i in 1..toks.len() {
+        if toks[i].h != h || toks[i].kind != langserve.T_IDENT { continue }
+        // Back over a qualified name.
+        let k = i
+        while k >= 2 && src[toks[k - 1].at.to_u64()] == 46u8 && toks[k - 2].kind == langserve.T_IDENT { k -= 2 }
+        if k == 0 || src[toks[k - 1].at.to_u64()] != 64u8 { continue }
+        let at = toks[k].at.to_u64()
+        out.push(source[from..at])
+        out.push(" ")
+        from = at
+    }
+    out.push(source[from..source.len()])
+    out
+}
+
+/// A source after Lombok.
+pub struct Unlombok {
+    pub text: str
+    /// What Lombok wrote in `text`: where it starts, its length and the line it is on.
+    pub spans: Vec<(u32, u32, u32)>
+    /// Those of `spans` that end a method whose end has a line all the same.
+    pub closes: Set<u32>
+    /// Why the classes have to come from javac with Lombok; empty when those of `text` are the same.
+    pub left: str
+    /// Why `text` may lack members, or have others than Lombok makes; empty when it has all but private ones.
+    pub blur: str
+}
+
+struct LEdit { at: u64, cut: u64, text: str, line: u32, close: bool = false }
+
+/// An annotation: its name in full when the imports tell it, and its arguments as token ranges.
+struct LAnno { name: str, a: u64, b: u64, line: u32, args: Vec<(str, u64, u64)> }
+
+/// `eq` and `stop` are the tokens of its `=` and of what follows its value.
+struct LField { name: str, ty: str, dims: u64, mods: u16, line: u32, annos: Vec<LAnno>, set: bool, old: bool, at_type: u64, eq: u64, stop: u64, way: LWay, single: bool }
+
+struct LMethod { name: str, n: u64, open: bool, node: u32, ctor: bool, annos: Vec<LAnno>, mods: u16, at: u64 }
+
+struct LClass {
+    name: str
+    /// Its name with those of the classes around, as text shows it, and as a type with wildcards.
+    path: str
+    wild: str
+    kind: str
+    /// `<T extends A>` and `<T>`, or empty.
+    tps: str
+    tas: str
+    mods: u16
+    line: u32
+    annos: Vec<LAnno>
+    fields: Vec<LField>
+    methods: Vec<LMethod>
+    ctors: u64
+    above: bool
+    /// Where its body starts and ends, and its first modifier or keyword.
+    open: u64
+    end: u64
+    head: u64
+    /// It has no instance of a class around it.
+    alone: bool
+    /// What `@Accessors` says here.
+    way: LWay
+}
+
+/// How accessors look: 1 for yes, 0 for no, -1 when nobody said.
+struct LWay { fluent: i32, chain: i32 }
+
+const LM_PUBLIC: u16 = 1u16
+const LM_PRIVATE: u16 = 2u16
+const LM_PROTECTED: u16 = 4u16
+const LM_STATIC: u16 = 8u16
+const LM_FINAL: u16 = 16u16
+const LM_TRANSIENT: u16 = 32u16
+
+struct Un {
+    src: str
+    toks: Vec<langserve.Tok>
+    tree: langserve.JTree
+    starts: Vec<u32>
+    singles: Map<str, str>
+    stars: Vec<str>
+    declared: Set<str>
+    edits: Vec<LEdit>
+    /// The annotations that a rule took care of, by the token of their `@`.
+    done: Set<u64>
+    quiet: bool
+    /// The builders so far.
+    made: Set<str>
+    /// The classes that are dealt with.
+    seen: Set<u32>
+    left: str
+    blur: str
+}
+
+/// What Lombok makes of `source`. A file without its name is as it was.
+/// `quiet` is `-nowarn`: without it Lombok has something to say about some classes, and javac has to say it.
+pub fn unlombok(source: str, quiet: bool = false) -> Unlombok {
+    if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "" } }
+    let src = std.bytes.of_str(source)
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let tree = langserve.java_tree(toks.view_of())
+    let starts: Vec<u32> = [0u32]
+    for i in 0..src.len() { if src[i] == 10u8 || src[i] == 13u8 && !(i + 1 < src.len() && src[i + 1] == 10u8) { starts.push((i + 1).to_u32()) } }
+    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new() }
+    if u.tree.bad.len() > 0 || u.tree.bad_semi.len() > 0 || u.tree.bad_syn.len() > 0 { u.no("the source cannot be read"); return u.finish() }
+    u.imports()
+    for n in u.tree.nodes { if n.k == langserve.J_CLASS { let s = u.word(n.t.to_u64()); u.declared.insert(s) } }
+    let root = u.tree.node(u.tree.root)
+    for i in 0..root.n.to_u64() { let k = u.tree.kid(root, i); u.class(k, "", "", true, LWay { fluent: -1, chain: -1 }) }
+    u.loose()
+    u.rest()
+    u.finish()
+}
+
+fn Un.no(mut u: Un, why: str) { if u.left == "" { u.left = why.clone() } }
+
+/// Lombok makes the class and warns.
+fn Un.warn(mut u: Un, why: str) { if !u.quiet { u.no("warning: $why") } }
+
+fn Un.vague(mut u: Un, why: str) {
+    if u.blur == "" { u.blur = why.clone() }
+    u.no(why)
+}
+
+fn Un.word(u: Un, i: u64) -> str { u.src[u.toks[i].at.to_u64()..u.toks[i].end.to_u64()].clone() }
+
+fn Un.is(u: Un, i: u64, s: str) -> bool { i < u.toks.len() && u.toks[i].kind != langserve.T_EOF && u.toks[i].kind != langserve.T_STR && u.src[u.toks[i].at.to_u64()..u.toks[i].end.to_u64()] == s }
+
+fn Un.name_at(u: Un, i: u64) -> bool { i < u.toks.len() && u.toks[i].kind == langserve.T_IDENT }
+
+/// Tokens `[a, b)` with a space where one needs it.
+fn Un.words(u: Un, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..b {
+        if i > a && u.name_at(i) && !(u.is(i - 1, ".") || u.is(i - 1, "<") || u.is(i - 1, "@") || u.is(i - 1, "(")) { out.push(" ") }
+        out.push(u.word(i))
+    }
+    out
+}
+
+fn Un.line_of(u: Un, at: u32) -> u32 {
+    let (lo, hi): (u64, u64) = (0, u.starts.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if u.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    (lo + 1).to_u32()
+}
+
+/// The token behind the group that opens at `i`.
+fn Un.past(u: Un, i: u64) -> u64 {
+    let (depth, k): (u64, u64) = (0, i)
+    while k < u.toks.len() {
+        if u.is(k, "(") || u.is(k, "{") || u.is(k, "[") { depth += 1 }
+        if u.is(k, ")") || u.is(k, "}") || u.is(k, "]") { depth -= 1; if depth == 0 { return k + 1 } }
+        k += 1
+    }
+    k
+}
+
+fn Un.imports(mut u: Un) {
+    let i: u64 = 0
+    let deep: u64 = 0
+    while i < u.toks.len() {
+        if u.is(i, "{") { break }
+        if u.is(i, "import") && !u.is(i + 1, "static") {
+            let k = i + 1
+            while u.name_at(k) && u.is(k + 1, ".") { k += 2 }
+            if u.is(k, "*") { let s = u.words(i + 1, k - 1); u.stars.push(s) } else if u.name_at(k) { let last = u.word(k); let s = u.words(i + 1, k + 1); u.singles.insert(last, s) }
+            i = k
+        }
+        i += 1
+        deep += 1
+    }
+}
+
+/// Lombok's annotations and types by the package they are in.
+const IN_LOMBOK: [str; 24] = ["AllArgsConstructor", "Builder", "Cleanup", "CustomLog", "Data", "EqualsAndHashCode", "Generated", "Getter", "Locked", "NoArgsConstructor", "NonNull", "RequiredArgsConstructor", "Setter", "Singular", "SneakyThrows", "Synchronized", "ToString", "Value", "With", "val", "var", "AccessLevel", "Lombok", "ConfigurationKeys"]
+const IN_EXPERIMENTAL: [str; 14] = ["Accessors", "Delegate", "ExtensionMethod", "FieldDefaults", "FieldNameConstants", "Helper", "NonFinal", "PackagePrivate", "StandardException", "SuperBuilder", "Tolerate", "UtilityClass", "WithBy", "Wither"]
+
+const LOGS: str = " lombok.extern.slf4j.Slf4j lombok.extern.slf4j.XSlf4j lombok.extern.log4j.Log4j lombok.extern.log4j.Log4j2 lombok.extern.apachecommons.CommonsLog lombok.extern.jbosslog.JBossLog lombok.extern.java.Log lombok.extern.flogger.Flogger lombok.extern.jackson.Jacksonized "
+
+/// The full name of the class that `name` (with dots, perhaps) means where Lombok's have to be told from others: `?` and the name
+/// when the imports do not say.
+fn Un.full(u: Un, name: str) -> str {
+    let parts = std.text.split(name, ".")
+    let first = parts[0].clone()
+    let rest = if parts.len() > 1 { name[first.len()..name.len()].clone() } else { "" }
+    if first == "lombok" { return name.clone() }
+    if u.declared.contains(first) { return "?$name" }
+    if u.singles.lookup(first) is .Some(f) { return "$f$rest" }
+    for s in u.stars {
+        if s == "lombok" { for x in IN_LOMBOK { if x == first { return "lombok.$name" } } }
+        if s == "lombok.experimental" { for x in IN_EXPERIMENTAL { if x == first { return "lombok.experimental.$name" } } }
+        if s.starts_with("lombok.extern.") && LOGS.contains(" $s.$first ") { return "$s.$name" }
+    }
+    if parts.len() > 1 && first.byte(0) >= 97u8 && first.byte(0) <= 122u8 { return name.clone() }
+    "?$name"
+}
+
+/// Reads the annotation whose `@` is token `i`.
+fn Un.anno(u: Un, i: u64) -> LAnno {
+    let k = i + 1
+    while u.is(k + 1, ".") && u.name_at(k + 2) { k += 2 }
+    let written = u.words(i + 1, k + 1)
+    let name = u.full(written)
+    let args: Vec<(str, u64, u64)> = []
+    let b = k + 1
+    if u.is(b, "(") {
+        let end = u.past(b) - 1
+        let j = b + 1
+        while j < end {
+            let key = "value"
+            if u.name_at(j) && u.is(j + 1, "=") && !u.is(j + 2, "=") { key = u.word(j); j += 2 }
+            let from = j
+            while j < end && !u.is(j, ",") { j = if u.is(j, "(") || u.is(j, "{") || u.is(j, "[") { u.past(j) } else { j + 1 } }
+            args.push((key, from, j))
+            j += 1
+        }
+        b = end + 1
+    }
+    LAnno { name, a: i, b, line: u.line_of(u.toks[i].at), args }
+}
+
+/// The annotations and modifiers from token `i` on, and where they end.
+fn Un.head(u: Un, i0: u64, mut annos: Vec<LAnno>) -> (u16, u64) {
+    let (mods, i): (u16, u64) = (0u16, i0)
+    loop {
+        if u.is(i, "@") && !u.is(i + 1, "interface") { let a = u.anno(i); i = a.b; annos.push(a); continue }
+        if !u.name_at(i) { break }
+        let w = u.word(i)
+        let m = match w {
+            "public" => LM_PUBLIC
+            "private" => LM_PRIVATE
+            "protected" => LM_PROTECTED
+            "static" => LM_STATIC
+            "final" => LM_FINAL
+            "transient" => LM_TRANSIENT
+            "volatile" | "abstract" | "synchronized" | "native" | "strictfp" | "default" => 0u16
+            _ => break
+        }
+        mods |= m
+        i += 1
+    }
+    (mods, i)
+}
+
+/// The way of accessors with the annotations `annos`, in a class or field where it was `was`.
+fn Un.way_of(mut u: Un, annos: Vec<LAnno>, was: LWay) -> LWay {
+    let i = find(annos, "lombok.experimental.Accessors") ?? return LWay { fluent: was.fluent, chain: was.chain }
+    let a = annos[i].clone()
+    u.done.insert(a.a)
+    if !only(a, ["fluent", "chain"]) { u.vague("argument of @Accessors") }
+    if a.args.len() == 0 { u.no("@Accessors that says nothing") }
+    let (f, c) = (u.flag(a, "fluent"), u.flag(a, "chain"))
+    LWay { fluent: if f == -1 { was.fluent } else { f }, chain: if c == -1 { was.chain } else { c } }
+}
+
+fn LWay.chains(w: LWay) -> bool { if w.chain == -1 { w.fluent == 1 } else { w.chain == 1 } }
+
+fn find(annos: Vec<LAnno>, name: str) -> Option<u64> {
+    for i in 0..annos.len() { if annos[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reads a class with what it has, writes what Lombok adds, and goes on with the classes in it.
+fn Un.class(mut u: Un, id: u32, path: str, wild: str, outer: bool, around: LWay) {
+    let n = u.tree.node(id)
+    if n.k != langserve.J_CLASS { return }
+    let annos: Vec<LAnno> = []
+    let (mods, k) = u.head(n.a.to_u64(), mut annos)
+    let name = u.word(n.t.to_u64())
+    let kind = u.word(n.t.to_u64() - 1)
+    let i = n.t.to_u64() + 1
+    let (tps, tas) = ("", "")
+    if u.is(i, "<") {
+        let (deep, j, fresh): (i64, u64, bool) = (0, i, true)
+        loop {
+            if u.is(j, "<") { deep += 1 } else if u.is(j, ">") { deep -= 1 } else if u.is(j, ">>") { deep -= 2 } else if u.is(j, ">>>") { deep -= 3 }
+            else if deep == 1 && u.is(j, ",") { fresh = true }
+            else if fresh && u.name_at(j) { if tas != "" { tas.push(", ") }; tas.push(u.word(j)); fresh = false }
+            if u.is(j, "@") { u.no("annotated type parameter") }
+            j += 1
+            if deep <= 0 || j >= u.toks.len() { break }
+        }
+        tps = u.words(i, j)
+        i = j
+    }
+    let above = false
+    let open = i
+    while !u.is(open, "{") && open < n.b.to_u64() {
+        if u.is(open, "extends") && kind == "class" { above = !(u.is(open + 1, "Object") && u.is(open + 2, "{")) }
+        open = if u.is(open, "(") { u.past(open) } else { open + 1 }
+    }
+    let ks: Vec<u32> = []
+    for j in 0..n.n.to_u64() { ks.push(u.tree.kid(n, j)) }
+    let args = ""
+    if tas != "" { for j in 0..std.text.split(tas, ",").len() { args.push(if j == 0 { "?" } else { ", ?" }) }; args = "<$args>" }
+    let alone = outer || kind != "class" || mods & LM_STATIC != 0u16
+    let way = u.way_of(annos, around)
+    let c = LClass {
+        name: name.clone(), path: if path == "" { name.clone() } else { "$path.$name" }, wild: if path == "" { "$name$args" } else { "${if mods & LM_STATIC != 0u16 || kind != "class" || outer { path } else { wild }}.$name$args" },
+        kind, tps, tas: if tas == "" { "" } else { "<$tas>" }, mods, line: u.line_of(u.toks[n.t.to_u64() - 1].at), annos, fields: [], methods: [], ctors: 0, above,
+        open: u.toks[open].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: k, alone, way,
+    }
+    let last = open + 1
+    for m in ks {
+        let x = u.tree.node(m)
+        if x.k == langserve.J_ECONST { last = x.b.to_u64() }
+        if x.k == langserve.J_FIELDS { u.fields(x, mut c) }
+        if x.k == langserve.J_METHOD {
+            let (np, open_end): (u64, bool) = (0, false)
+            for j in 0..x.n.to_u64() { let p = u.tree.node(u.tree.kid(x, j)); if p.k == langserve.J_PARAM { np += 1; if p.f & langserve.JF_VARARGS != 0u8 { open_end = true } } }
+            let ctor = x.f & langserve.JF_CTOR != 0u8
+            if ctor { c.ctors += 1 }
+            let on: Vec<LAnno> = []
+            let (ms, at) = u.head(x.a.to_u64(), mut on)
+            c.methods.push(LMethod { name: if ctor { "<init>" } else { u.word(x.t.to_u64()) }, n: np, open: open_end, node: m, ctor, annos: on, mods: ms, at })
+        }
+    }
+    if c.kind == "enum" && u.has_any(c) {
+        // Members come behind the semicolon after the constants, which may be missing.
+        if u.is(last, ",") { last += 1 }
+        if u.is(last, ";") { c.open = u.toks[last].end.to_u64() } else { u.edits.push(LEdit { at: c.end, cut: 0, text: " ;", line: 0u32 }); c.open = c.end }
+    }
+    u.defaults(mut c, ks)
+    u.members(c)
+    u.locks(c, ks)
+    u.seen.insert(id)
+    for m in ks { u.class(m, c.path, c.wild, c.kind == "interface" || c.kind == "@interface", c.way) }
+}
+
+fn Un.fields(mut u: Un, x: langserve.JNode, mut c: LClass) {
+    let annos: Vec<LAnno> = []
+    let (mods, at) = u.head(x.a.to_u64(), mut annos)
+    if x.n < 2u32 { return }
+    let first = u.tree.node(u.tree.kid(x, 1))
+    let base = u.words(at, first.t.to_u64())
+    let old = false
+    // A `@deprecated` in the comment before it counts as the annotation.
+    let before = if x.a == 0u32 { 0u64 } else { u.toks[x.a.to_u64() - 1].end.to_u64() }
+    let gap = u.src[before..u.toks[first.t.to_u64()].at.to_u64()].clone()
+    if gap.contains("@deprecated") { old = true }
+    for m in annos { if m.name == "?Deprecated" || m.name == "java.lang.Deprecated" { old = true } }
+    for j in 1..x.n.to_u64() {
+        let v = u.tree.node(u.tree.kid(x, j))
+        let ty = base.clone()
+        for _ in 0..v.x.to_u64() { ty.push("[]") }
+        let dims: u64 = 0
+        let bare = ty.clone()
+        while bare.ends_with("[]") { dims += 1; bare = bare[0..bare.len() - 2].clone() }
+        let list: Vec<LAnno> = []
+        for m in annos { list.push(m.clone()) }
+        let fname = u.word(v.t.to_u64())
+        let fline = u.line_of(u.toks[v.t.to_u64()].at)
+        let fway = u.way_of(annos, c.way)
+        c.fields.push(LField { name: fname, ty, dims, mods, line: fline, annos: list, set: v.n > 0u32, old, at_type: at, eq: v.t.to_u64() + 1 + 2 * v.x.to_u64(), stop: v.b.to_u64(), way: fway, single: x.n == 2u32 })
+    }
+}
+
+/// `@Generated`, before every member.
+const LG: str = "@java.lang.SuppressWarnings(\"all\") @lombok.Generated "
+
+fn is_primitive(t: str) -> bool { t == "int" || t == "long" || t == "boolean" || t == "byte" || t == "char" || t == "short" || t == "float" || t == "double" }
+
+fn is_boxed(t0: str) -> bool {
+    let t = if t0.starts_with("java.lang.") { t0[10..t0.len()].clone() } else { t0.clone() }
+    t == "Integer" || t == "Long" || t == "Boolean" || t == "Byte" || t == "Character" || t == "Short" || t == "Float" || t == "Double"
+}
+
+/// `foo` as in `getFoo`.
+fn upper(s: str) -> str {
+    let b = s.byte(0)
+    if b < 97u8 || b > 122u8 { return s.clone() }
+    let o = ""
+    o.push_byte(b - 32u8)
+    o.push(s[1..s.len()])
+    o
+}
+
+/// The property a field stands for: a `boolean isGood` is `good`.
+fn property(f: LField) -> str {
+    if f.ty == "boolean" && f.name.len() > 2 && f.name.starts_with("is") && !(f.name.byte(2) >= 97u8 && f.name.byte(2) <= 122u8) { return f.name[2..f.name.len()].clone() }
+    f.name.clone()
+}
+
+fn getter_name(f: LField) -> str { if f.way.fluent == 1 { return f.name.clone() }; "${if f.ty == "boolean" { "is" } else { "get" }}${upper(property(f))}" }
+fn setter_name(f: LField) -> str { if f.way.fluent == 1 { return f.name.clone() }; "set${upper(property(f))}" }
+
+/// The modifier for the access level an annotation asks for; `none` when it asks for no member, `?` when it cannot be told.
+fn Un.access(u: Un, a: LAnno, key: str) -> str {
+    for x in a.args {
+        if x.0 != key { continue }
+        return match u.word(x.2 - 1) {
+            "PUBLIC" => "public "
+            "PROTECTED" => "protected "
+            "PRIVATE" => "private "
+            "PACKAGE" => ""
+            "MODULE" => ""
+            "NONE" => "none"
+            _ => "?"
+        }
+    }
+    "public "
+}
+
+/// The text of a string argument, empty without it; `?` when it is no plain string.
+fn Un.text_arg(u: Un, a: LAnno, key: str) -> str {
+    for x in a.args {
+        if x.0 != key { continue }
+        if x.2 != x.1 + 1 || u.toks[x.1].kind != langserve.T_STR { return "?" }
+        let s = u.word(x.1)
+        if s.contains("\\") || s.starts_with("\"\"\"") { return "?" }
+        return s[1..s.len() - 1].clone()
+    }
+    ""
+}
+
+/// The strings of an argument that is one or an array of them.
+fn Un.list_arg(u: Un, a: LAnno, key: str) -> Option<Vec<str>> {
+    for x in a.args {
+        if x.0 != key { continue }
+        let out: Vec<str> = []
+        for i in x.1..x.2 { if u.toks[i].kind == langserve.T_STR { let s = u.word(i); out.push(s[1..s.len() - 1].clone()) } }
+        return .Some(out)
+    }
+    .None
+}
+
+/// `1` or `0` for a boolean argument, `-1` without it.
+fn Un.flag(u: Un, a: LAnno, key: str) -> i32 {
+    for x in a.args { if x.0 == key { return if u.is(x.1, "true") { 1 } else { 0 } } }
+    -1
+}
+
+/// Whether the annotation has only arguments of `keys`.
+fn only(a: LAnno, keys: Vec<str>) -> bool {
+    for x in a.args { if !keys.contains(x.0) { return false } }
+    true
+}
+
+fn Un.put(mut u: Un, c: LClass, line: u32, text: str) { u.edits.push(LEdit { at: c.end, cut: 0, text: " $text", line }) }
+
+/// Annotations for which Lombok checks what is given to a method that it makes.
+const NOT_NULL: str = " lombok.NonNull org.jetbrains.annotations.NotNull javax.annotation.Nonnull org.springframework.lang.NonNull "
+
+/// Annotations that it copies from a field, too, without a check.
+const CAN_NULL: str = " org.jetbrains.annotations.Nullable javax.annotation.Nullable org.springframework.lang.Nullable "
+
+/// Those of Jackson that a setter takes from its field.
+const OF_SETTER: str = " JacksonInject JsonAlias JsonFormat JsonIgnore JsonIgnoreProperties JsonProperty JsonSetter JsonSubTypes JsonTypeInfo JsonUnwrapped JsonView "
+
+/// Names of annotations that Lombok knows in packages that these rules do not list.
+const COPIED: str = " NonNull NotNull Nonnull RecentlyNonNull Nullable CheckForNull RecentlyNullable PossiblyNull UnknownNullness UnknownNullability NullAllowed NullUnknown "
+
+fn is_null_mark(a: LAnno) -> bool { a.name == "lombok.NonNull" }
+
+fn one_of(name: str, list: str) -> bool { list.contains(" $name ") }
+
+/// Whether annotation `a` of a field may be one that Lombok copies, and it is not known.
+fn may_copy(a: LAnno) -> bool {
+    if a.name.starts_with("lombok.") || one_of(a.name, NOT_NULL) || one_of(a.name, CAN_NULL) { return false }
+    if a.name.starts_with("javax.validation.") || a.name.starts_with("jakarta.validation.") { return false }
+    if a.name.contains("checkerframework") { return true }
+    let parts = std.text.split(a.name, ".")
+    let last = parts[parts.len() - 1].clone()
+    if last.starts_with("?") { last = last[1..last.len()].clone() }
+    COPIED.contains(" $last ")
+}
+
+fn non_null(f: LField) -> bool { for a in f.annos { if one_of(a.name, NOT_NULL) { return true } }; false }
+
+/// The annotations of `f` that go on a getter or a parameter.
+fn Un.copies(mut u: Un, f: LField) -> str {
+    let out = ""
+    for a in f.annos {
+        if one_of(a.name, NOT_NULL) || one_of(a.name, CAN_NULL) {
+            if is_primitive(f.ty) { u.no("${a.name} on a primitive field") }
+            if a.args.len() > 0 { u.no("arguments of ${a.name}") }
+            out.push("${u.words(a.a, a.b)} ")
+        } else if may_copy(a) { u.vague("annotation ${a.name} may be copied to what Lombok makes") }
+    }
+    if f.ty.contains("@") { u.no("annotated field type") }
+    out
+}
+
+/// Those that go on a setter.
+fn Un.setter_marks(mut u: Un, f: LField) -> str {
+    let out = ""
+    for a in f.annos {
+        let parts = std.text.split(a.name, ".")
+        let last = parts[parts.len() - 1].clone()
+        if a.name == "com.fasterxml.jackson.annotation.$last" { if OF_SETTER.contains(" $last ") { out.push("${u.spaced(a.a, a.b)} ") } }
+        else if last.starts_with("?Json") || last.starts_with("?Jackson") || a.name.contains(".jackson.") { u.no("annotation ${a.name} may be copied to a setter") }
+    }
+    out
+}
+
+/// Tokens `[a, b)` as text on one line; what holds a line end is refused.
+fn Un.spaced(mut u: Un, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..b {
+        let w = u.word(i)
+        if w.contains("\n") || w.contains("\r") { u.no("a text block moves") }
+        if i > a && u.toks[i - 1].end != u.toks[i].at { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+/// Adds the expression of tokens `[a, b)` to the end of the class, each token on its line.
+fn Un.put_value(mut u: Un, c: LClass, a: u64, b: u64) {
+    let i = a
+    while i < b {
+        let l = u.line_of(u.toks[i].at)
+        let j = i + 1
+        while j < b && u.line_of(u.toks[j].at) == l { j += 1 }
+        let w = u.spaced(i, j)
+        u.put(c, l, w)
+        i = j
+    }
+}
+
+/// The line ends of the source from `p` to `q`, for text that goes.
+fn Un.ends(u: Un, p: u64, q: u64) -> str {
+    let gone = ""
+    for i in p..q { let b = u.src.byte(i); if b == 10u8 || b == 13u8 { gone.push_byte(b) } }
+    gone
+}
+
+fn null_check(name: str) -> str { "if ($name == null) { throw new java.lang.NullPointerException(\"$name is marked non-null but is null\"); } " }
+
+/// Whether the class has a method that Lombok takes for `name` with `n` parameters: 0 none, 1 that very one, 2 one that is close.
+fn has_method(c: LClass, names: Vec<str>, name: str, n: u64) -> u8 {
+    let out = 0u8
+    for m in c.methods {
+        if m.name == name && m.n == n && !m.open { return 1u8 }
+        for x in names { if m.name.lower() == x.lower() && (m.n == n || m.open) { out = 2u8 } }
+    }
+    out
+}
+
+fn getter_names(f: LField) -> Vec<str> {
+    if f.way.fluent == 1 { return if property(f) == f.name { [f.name.clone()] } else { [f.name.clone(), property(f)] } }
+    let p = upper(property(f))
+    if f.ty != "boolean" { return ["get$p"] }
+    let w = upper(f.name)
+    ["is$p", "get$p", "is$w", "get$w"]
+}
+
+fn setter_names(f: LField) -> Vec<str> { if f.way.fluent == 1 { return getter_names(f) }; if f.ty == "boolean" { ["set${upper(property(f))}", "set${upper(f.name)}"] } else { ["set${upper(f.name)}"] } }
+
+/// The access of the getter Lombok makes of `f`, or `none`.
+fn Un.getter_of(u: Un, c: LClass, f: LField) -> str {
+    if find(f.annos, "lombok.Getter") is .Some(i) { return u.access(f.annos[i], "value") }
+    if f.mods & LM_STATIC != 0u16 || f.name.starts_with("$$") { return "none" }
+    if find(c.annos, "lombok.Getter") is .Some(i) { return u.access(c.annos[i], "value") }
+    if find(c.annos, "lombok.Data") is .Some(_) { return "public " }
+    if find(c.annos, "lombok.Value") is .Some(_) { return "public " }
+    "none"
+}
+
+/// How the made methods read `f` of `this` or `other`.
+fn Un.read(u: Un, c: LClass, f: LField, of: str, plain: bool) -> str {
+    let g = getter_name(f)
+    if !plain && (u.getter_of(c, f) != "none" || has_method(c, getter_names(f), g, 0) == 1u8) { "$of.$g()" } else { "$of.${f.name}" }
+}
+
+fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+    if acc == "none" { return }
+    if acc == "?" { u.vague("access level of a getter"); return }
+    let g = getter_name(f)
+    let had = has_method(c, getter_names(f), g, 0)
+    if had == 1u8 { return }
+    if had == 2u8 { u.vague("a method like ${g}"); return }
+    let marks = u.copies(f)
+    let st = f.mods & LM_STATIC != 0u16
+    if g == "getClass" { u.vague("a field named class"); return }
+    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$LG$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
+}
+
+fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+    if acc == "none" { return }
+    if acc == "?" { u.vague("access level of a setter"); return }
+    let g = setter_name(f)
+    let had = has_method(c, setter_names(f), g, 1)
+    if had == 1u8 { return }
+    if had == 2u8 { u.vague("a method like ${g}"); return }
+    let marks = u.copies(f)
+    let st = f.mods & LM_STATIC != 0u16
+    let chain = f.way.chains()
+    if chain && st { u.no("a static setter in a chain"); return }
+    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$LG$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+}
+
+/// Marks an annotation as dealt with, or its file as not, for arguments beyond `keys`.
+fn Un.take(mut u: Un, a: LAnno, keys: Vec<str>) -> bool {
+    u.done.insert(a.a)
+    if only(a, keys) { return true }
+    // Annotations for what is made change no signature.
+    for x in a.args {
+        if keys.contains(x.0) || x.0.starts_with("on") && x.0 != "onlyExplicitlyIncluded" { continue }
+        u.vague("argument ${x.0} of ${a.name}")
+        return false
+    }
+    u.no("annotations for what ${a.name} makes")
+    true
+}
+
+/// What Lombok makes in class `c`.
+/// Classes in the bodies of methods, and those without a name: only accessors and constructors.
+fn Un.loose(mut u: Un) {
+    let todo: Vec<u32> = []
+    for i in 0..u.tree.nodes.len() { let k = u.tree.nodes[i].k; if k == langserve.J_BODY || k == langserve.J_CLASS { todo.push(i.to_u32()) } }
+    // Those outside come before those in them.
+    todo.reverse()
+    for id in todo {
+        if u.seen.contains(id) { continue }
+        let n = u.tree.node(id)
+        let ks: Vec<u32> = []
+        for j in 0..n.n.to_u64() { ks.push(u.tree.kid(n, j)) }
+        let none = LWay { fluent: -1, chain: -1 }
+        if n.k == langserve.J_CLASS {
+            let annos: Vec<LAnno> = []
+            let _ = u.head(n.a.to_u64(), mut annos)
+            for a in annos { if a.name.starts_with("lombok.") && a.name != "lombok.Getter" && a.name != "lombok.Setter" && !a.name.ends_with("ArgsConstructor") { u.no("${a.name} on a class in a method") } }
+            u.class(id, "", "", false, none)
+            continue
+        }
+        u.seen.insert(id)
+        let c = LClass {
+            name: "", path: "", wild: "", kind: "class", tps: "", tas: "", mods: 0u16, line: 0u32, annos: [], fields: [], methods: [], ctors: 0, above: true,
+            open: u.toks[n.a.to_u64()].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: n.a.to_u64(), alone: false, way: none,
+        }
+        for m in ks {
+            let x = u.tree.node(m)
+            if x.k == langserve.J_FIELDS { u.fields(x, mut c) }
+            if x.k == langserve.J_METHOD { c.methods.push(LMethod { name: u.word(x.t.to_u64()), n: x.n.to_u64() - (if x.f & langserve.JF_BODY != 0u8 { 1 } else { 0 }), open: false, node: m, ctor: false, annos: [], mods: 0u16, at: 0 }) }
+        }
+        for f in c.fields { for a in f.annos {
+            if a.name.starts_with("lombok.") && a.name != "lombok.Getter" && a.name != "lombok.NonNull" && a.name != "lombok.Setter" { u.no("${a.name} in a class without a name") }
+            if a.name == "lombok.Setter" && f.way.chains() || f.mods & LM_STATIC != 0u16 && a.name.starts_with("lombok.") { u.no("${a.name} in a class without a name") }
+        } }
+        u.members(c)
+        u.locks(c, ks)
+        for m in ks { if u.tree.node(m).k == langserve.J_CLASS { u.class(m, "", "", false, LWay { fluent: -1, chain: -1 }) } }
+    }
+}
+
+fn Un.has_any(u: Un, c: LClass) -> bool {
+    for a in c.annos { if a.name.starts_with("lombok.") { return true } }
+    for f in c.fields { for a in f.annos { if a.name.starts_with("lombok.") { return true } } }
+    for m in c.methods { for a in m.annos { if a.name == "lombok.Builder" { return true } } }
+    false
+}
+
+fn Un.members(mut u: Un, c: LClass) {
+    if !u.has_any(c) { return }
+    // Two fields whose accessors have the same name but for case are told apart by none.
+    for i in 0..c.fields.len() { for j in 0..i {
+        for x in getter_names(c.fields[i]) { for y in getter_names(c.fields[j]) { if x.lower() == y.lower() && c.fields[i].name != c.fields[j].name { u.vague("fields ${c.fields[j].name} and ${c.fields[i].name} have accessors of one name") } } }
+    } }
+    // The members of a builder come before all others, but for what @Value does to the class itself.
+    let whole = c.clone()
+    if find(c.annos, "lombok.Value") is .Some(i) { whole = u.close(c, c.annos[i]) }
+    if find(c.annos, "lombok.Builder") is .Some(i) { u.builder(whole, c.annos[i]); for i in 0..whole.fields.len() { if defaulted(whole.fields[i]) { whole.fields[i].set = false } } }
+    let built: Set<str> = Set.new()
+    if find(c.annos, "lombok.Builder") is .Some(i) { built.insert(u.text_arg(c.annos[i], "builderMethodName")) }
+    for m in c.methods { if find(m.annos, "lombok.Builder") is .Some(i) { if !built.insert(u.text_arg(m.annos[i], "builderMethodName")) { u.vague("two builders with one name") }; u.builder_of(whole, m, m.annos[i]) } }
+    if find(c.annos, "lombok.Value") is .Some(i) { u.value(whole, c.annos[i]) }
+    u.members_of(whole)
+}
+
+fn defaulted(f: LField) -> bool { !(find(f.annos, "lombok.Builder.Default") is .None) }
+
+fn Un.members_of(mut u: Un, c: LClass) {
+    for a in c.annos {
+        match a.name {
+            "lombok.Data" => u.data(c, a)
+            "lombok.Getter" => if u.take(a, ["value"]) { u.getters(c, u.access(a, "value")) }
+            "lombok.Setter" => if u.take(a, ["value"]) { u.setters(c, u.access(a, "value"), a.line) }
+            "lombok.ToString" => u.to_string(c, .Some(a.clone()), a.line)
+            "lombok.EqualsAndHashCode" => u.equals(c, .Some(a.clone()), a.line)
+            "lombok.NoArgsConstructor" | "lombok.AllArgsConstructor" | "lombok.RequiredArgsConstructor" => u.ctor_for(c, a)
+            "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) { for f in c.fields { if wants(f, "lombok.With") && !(f.set && f.mods & LM_FINAL != 0u16) { u.wither(c, f, u.access(a, "value"), f.line) } } }
+            "lombok.experimental.UtilityClass" => u.utility(c, a)
+            _ => if a.name.starts_with("lombok.extern.") { u.log(c, a) }
+        }
+    }
+    for f in c.fields {
+        for a in f.annos {
+            match a.name {
+                "lombok.Getter" => if u.take(a, ["value", "lazy"]) { if u.flag(a, "lazy") == 1 { u.lazy(c, f, a) } else { u.getter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) { if a.name == "lombok.experimental.Wither" && (find(c.annos, "lombok.With") is .Some(_) || find(c.annos, "lombok.experimental.Wither") is .Some(_)) { u.vague("@Wither on a field of a class with @With or @Wither") } else { u.wither(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Setter" => if u.take(a, ["value"]) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Builder.Default" => if find(c.annos, "lombok.Builder") is .None { u.vague("@Builder.Default without @Builder") } else { let _ = u.done.insert(a.a) }
+                "lombok.NonNull" | "lombok.ToString.Exclude" | "lombok.EqualsAndHashCode.Exclude" => { let _ = u.done.insert(a.a) }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The fields for which the class as a whole asks for accessors.
+fn wants(f: LField, own: str) -> bool { f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && find(f.annos, own) is .None }
+
+fn Un.getters(mut u: Un, c: LClass, acc: str) {
+    if c.kind != "class" && c.kind != "enum" { u.vague("@Getter on ${c.kind}"); return }
+    for f in c.fields { if wants(f, "lombok.Getter") { u.getter(c, f, acc, f.line) } }
+}
+
+fn Un.setters(mut u: Un, c: LClass, acc: str, line: u32) {
+    if c.kind != "class" { u.vague("@Setter on ${c.kind}"); return }
+    for f in c.fields { if wants(f, "lombok.Setter") && f.mods & LM_FINAL == 0u16 { u.setter(c, f, acc, line) } }
+}
+
+fn asks_ctor(c: LClass) -> bool {
+    if find(c.annos, "lombok.Builder") is .Some(_) { return true }
+    asks_args(c)
+}
+
+fn asks_args(c: LClass) -> bool {
+    for x in ["lombok.NoArgsConstructor", "lombok.AllArgsConstructor", "lombok.RequiredArgsConstructor"] { if find(c.annos, x) is .Some(_) { return true } }
+    false
+}
+
+fn Un.data(mut u: Un, c: LClass, a: LAnno) {
+    if c.kind != "class" { u.vague("@Data on ${c.kind}"); return }
+    if !u.take(a, ["staticConstructor"]) { return }
+    let st = u.text_arg(a, "staticConstructor")
+    if st == "?" { u.vague("static constructor"); return }
+    if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, required(c), "public ", st, a.line, false) }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
+    if find(c.annos, "lombok.Setter") is .None { u.setters(c, "public ", a.line) }
+    if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
+    if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
+}
+
+/// `@Value` makes the class final and its fields private and final before anything else.
+fn Un.close(mut u: Un, c0: LClass, a: LAnno) -> LClass {
+    let c = c0.clone()
+    if c.kind != "class" { u.vague("@Value on ${c.kind}"); return c }
+    if c.mods & LM_FINAL == 0u16 {
+        if u.is_abstract(c) { u.vague("@Value on an abstract class"); return c }
+        u.edits.push(LEdit { at: u.toks[c.head].at.to_u64(), cut: 0, text: "final ", line: 0u32 })
+        c.mods |= LM_FINAL
+    }
+    let last: u64 = 0
+    for i in 0..c.fields.len() {
+        let f = c.fields[i].clone()
+        if f.mods & LM_STATIC != 0u16 { continue }
+        let (free, open) = (u.freed(f, "lombok.experimental.NonFinal"), u.freed(f, "lombok.experimental.PackagePrivate"))
+        let more = ""
+        if f.mods & (LM_PUBLIC | LM_PRIVATE | LM_PROTECTED) == 0u16 && !open { more.push("private ") }
+        if f.mods & LM_FINAL == 0u16 && !free { more.push("final ") }
+        if more != "" && f.at_type != last { u.edits.push(LEdit { at: u.toks[f.at_type].at.to_u64(), cut: 0, text: more, line: 0u32 }) }
+        last = f.at_type
+        if !free { c.fields[i].mods |= LM_FINAL }
+    }
+    c
+}
+
+fn Un.value(mut u: Un, c: LClass, a: LAnno) {
+    if c.kind != "class" || !u.take(a, ["staticConstructor"]) { return }
+    let st = u.text_arg(a, "staticConstructor")
+    if st == "?" { u.vague("static constructor"); return }
+    if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, every(c), "public ", st, a.line, false) }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
+    if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
+    if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
+}
+
+fn Un.is_abstract(u: Un, c: LClass) -> bool {
+    let i = c.head
+    while i > 0 && u.name_at(i - 1) { i -= 1; if u.is(i, "abstract") { return true } }
+    false
+}
+
+/// The fields that a constructor has to set, and all that it can.
+fn required(c: LClass) -> Vec<LField> {
+    let v: Vec<LField> = []
+    for f in c.fields { if f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && !f.set && (f.mods & LM_FINAL != 0u16 || non_null(f)) { v.push(f.clone()) } }
+    v
+}
+
+fn every(c: LClass) -> Vec<LField> {
+    let v: Vec<LField> = []
+    for f in c.fields { if f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && !(f.set && f.mods & LM_FINAL != 0u16) { v.push(f.clone()) } }
+    v
+}
+
+fn Un.ctor_for(mut u: Un, c: LClass, a: LAnno) {
+    if c.kind != "class" && c.kind != "enum" { u.vague("constructor of ${c.kind}"); return }
+    if !u.take(a, ["access", "staticName", "force"]) { return }
+    let acc = u.access(a, "access")
+    let st = u.text_arg(a, "staticName")
+    if acc == "?" || st == "?" { u.vague("arguments of ${a.name}"); return }
+    if acc == "none" { return }
+    if u.flag(a, "force") == 1 && a.name != "lombok.NoArgsConstructor" { u.vague("argument force"); return }
+    for f in c.fields { if defaulted(f) && a.name != "lombok.AllArgsConstructor" { u.no("@Builder.Default with ${a.name}") } }
+    match a.name {
+        "lombok.NoArgsConstructor" => {
+            let force = u.flag(a, "force") == 1
+            if !force { for f in required(c) { if f.mods & LM_FINAL != 0u16 { u.no("final fields without a value") } } }
+            u.ctor(c, [], acc, st, a.line, force)
+        }
+        "lombok.AllArgsConstructor" => u.ctor(c, every(c), acc, st, a.line, false)
+        _ => u.ctor(c, required(c), acc, st, a.line, false)
+    }
+}
+
+fn zero(ty: str) -> str {
+    match ty {
+        "boolean" => "false"
+        "char" => "'\\000'"
+        "long" => "0L"
+        "float" => "0.0F"
+        "double" => "0.0"
+        "int" | "short" | "byte" => "0"
+        _ => "null"
+    }
+}
+
+fn Un.ctor(mut u: Un, c: LClass, fields: Vec<LField>, acc: str, st: str, line: u32, force: bool) {
+    let (params, sets, checks, names) = ("", "", "", "")
+    for f in fields {
+        let marks = u.copies(f)
+        if params != "" { params.push(", "); names.push(", ") }
+        params.push("${marks}final ${f.ty} ${f.name}")
+        names.push(f.name)
+        if non_null(f) { checks.push(null_check(f.name)) }
+        sets.push("this.${f.name} = ${f.name}; ")
+    }
+    if force { for f in required(c) { if f.mods & LM_FINAL != 0u16 { sets.push("this.${f.name} = ${zero(f.ty)}; ") } } }
+    for f in c.fields { for a in f.annos { if may_copy(a) { u.vague("annotation ${a.name} may be one that Lombok knows") } } }
+    let own = if c.kind == "enum" || st != "" { "private " } else { acc.clone() }
+    u.put(c, line, "$LG$own${c.name}($params) { $checks$sets}")
+    if st == "" { return }
+    if c.kind == "enum" { u.vague("static constructor of an enum"); return }
+    if !c.alone { u.vague("static constructor of an inner class"); return }
+    if fields.len() > 0 { for f in fields { if non_null(f) { u.no("static constructor with @NonNull") } } }
+    u.put(c, line, "$LG${acc}static ${if c.tps != "" { "${c.tps} " } else { "" }}${c.name}${c.tas} $st($params) { return new ${c.name}${c.tas}($names); }")
+}
+
+/// The fields for `toString`, or for `equals` and `hashCode`. None when the arguments are beyond these rules.
+fn Un.chosen(mut u: Un, c: LClass, a: Option<LAnno>, equals: bool) -> Option<Vec<LField>> {
+    let kind = if equals { "lombok.EqualsAndHashCode" } else { "lombok.ToString" }
+    let (of, without, picked): (Option<Vec<str>>, Vec<str>, bool) = (.None, [], false)
+    if a is .Some(x) {
+        picked = u.flag(x, "onlyExplicitlyIncluded") == 1
+        of = u.list_arg(x, "of")
+        without = u.list_arg(x, "exclude") ?? []
+        if of is .Some(_) && without.len() > 0 { u.no("both of and exclude"); return .None }
+    }
+    let v: Vec<LField> = []
+    for f in c.fields {
+        if find(f.annos, "$kind.Include") is .Some(i) {
+            let x = f.annos[i].clone()
+            u.done.insert(x.a)
+            if equals && x.args.len() > 0 || of is .Some(_) || f.mods & LM_STATIC != 0u16 { u.no("arguments of $kind.Include"); return .None }
+            if equals && f.mods & LM_TRANSIENT != 0u16 { u.no("$kind.Include on a transient field"); return .None }
+            v.push(f.clone())
+            continue
+        }
+        if picked { continue }
+        let out = find(f.annos, "$kind.Exclude") is .Some(_)
+        if of is .Some(l) { if l.contains(f.name) { if out || f.mods & LM_STATIC != 0u16 { u.no("a field both chosen and not"); return .None }; v.push(f.clone()) }; continue }
+        if out || without.contains(f.name) || f.mods & LM_STATIC != 0u16 || f.name.starts_with("$$") || equals && f.mods & LM_TRANSIENT != 0u16 { continue }
+        v.push(f.clone())
+    }
+    // Lombok warns about names that are no field.
+    if of is .Some(l) { if l.len() != v.len() { u.no("names that are no fields"); return .None } }
+    for n in without { let is_one = false; for f in c.fields { if f.name == n && !(f.mods & LM_STATIC != 0u16) { is_one = true } }; if !is_one { u.no("names that are no fields"); return .None } }
+    .Some(v)
+}
+
+/// The rank and the name that `@Include` gives.
+fn Un.included(mut u: Un, a: LAnno, name: str) -> (i64, str) {
+    if !only(a, ["name", "rank"]) { u.no("arguments of ${a.name}") }
+    let n = u.text_arg(a, "name")
+    if n == "?" { u.no("arguments of ${a.name}") }
+    let rank: i64 = 0
+    for x in a.args {
+        if x.0 != "rank" { continue }
+        let w = u.words(x.1, x.2)
+        rank = std.num.parse_i64(w) ?? { u.no("arguments of ${a.name}"); 0 }
+    }
+    (rank, if n == "" { name.clone() } else { n })
+}
+
+fn Un.to_string(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
+    if has_method(c, ["toString"], "toString", 0) != 0u8 { if a is .Some(x) { u.done.insert(x.a); u.no("@ToString with a method toString") }; return }
+    let (sup, names, plain) = (false, true, false)
+    if a is .Some(x) {
+        u.done.insert(x.a)
+        if !only(x, ["callSuper", "exclude", "of", "includeFieldNames", "doNotUseGetters", "onlyExplicitlyIncluded"]) { u.no("arguments of @ToString"); return }
+        sup = u.flag(x, "callSuper") == 1
+        names = u.flag(x, "includeFieldNames") != 0
+        plain = u.flag(x, "doNotUseGetters") == 1
+    }
+    if c.kind != "class" { u.no("@ToString on ${c.kind}"); return }
+    let fields = u.chosen(c, a, false) ?? return
+    // What is shown: the highest rank first, then as it is written.
+    let shown: Vec<(i64, u64, str, str)> = []
+    for f in fields {
+        let (rank, label): (i64, str) = (0, f.name.clone())
+        if find(f.annos, "lombok.ToString.Include") is .Some(i) { let x = f.annos[i].clone(); let r = u.included(x, f.name); rank = r.0; label = r.1.clone() }
+        let r = u.read(c, f, "this", plain)
+        shown.push((-rank, f.eq, label, if f.dims == 0 { r } else if f.dims == 1 && is_primitive(f.ty[0..f.ty.len() - 2]) { "java.util.Arrays.toString($r)" } else { "java.util.Arrays.deepToString($r)" }))
+    }
+    for m in c.methods {
+        let i = find(m.annos, "lombok.ToString.Include") ?? continue
+        let x = m.annos[i].clone()
+        u.done.insert(x.a)
+        let ty = u.words(m.at, u.tree.node(m.node).t.to_u64())
+        if m.n > 0 || m.mods & LM_STATIC != 0u16 || ty.contains("]") || ty == "void" || ty.starts_with("<") || a is .Some(y) && u.flag(y, "of") != -1 { u.no("@ToString.Include on method ${m.name}"); return }
+        let (rank, label) = u.included(x, m.name)
+        shown.push((-rank, m.at, label, "this.${m.name}()"))
+    }
+    shown.sort()
+    let s = "\"${c.path}("
+    let first = true
+    if sup { s.push("super=\" + super.toString()"); first = false }
+    for x in shown {
+        s.push("${if first { "" } else { " + \", " }}${if names { "${x.2}=" } else { "" }}\" + ${x.3}")
+        first = false
+    }
+    if first { s.push(")\"") } else { s.push(" + \")\"") }
+    u.put(c, line, "@java.lang.Override ${LG}public java.lang.String toString() { return $s; }")
+}
+
+fn Un.equals(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
+    let (e, h) = (has_method(c, ["equals"], "equals", 1) != 0u8, has_method(c, ["hashCode"], "hashCode", 0) != 0u8)
+    let can = has_method(c, ["canEqual"], "canEqual", 1) != 0u8
+    let (sup, plain): (i32, bool) = (-1, false)
+    if a is .Some(x) {
+        u.done.insert(x.a)
+        if !only(x, ["callSuper", "exclude", "of", "doNotUseGetters", "onlyExplicitlyIncluded"]) { u.no("arguments of @EqualsAndHashCode"); return }
+        sup = u.flag(x, "callSuper")
+        plain = u.flag(x, "doNotUseGetters") == 1
+    }
+    if e || h { if a is .Some(_) { u.no("only some of equals and hashCode are written") } else if !(e && h) { u.warn("only one of equals and hashCode is written") }; return }
+    if can && a is .Some(_) { u.no("a method canEqual"); return }
+    if c.kind != "class" { u.no("@EqualsAndHashCode on ${c.kind}"); return }
+    // Lombok warns, or refuses.
+    if c.above && sup == -1 { u.warn("equals does not say whether it calls that of the superclass") }
+    if !c.above && sup == 1 { u.no("callSuper without a superclass") }
+    let all = u.chosen(c, a, true) ?? return
+    let fields: Vec<LField> = []
+    for rank in 0..3 { for f in all { let r = if is_primitive(f.ty) { 0 } else if is_boxed(f.ty) { 1 } else { 2 }; if r == rank { fields.push(f.clone()) } } }
+    let needs = !(c.mods & LM_FINAL != 0u16 && !c.above)
+    
+    let s = "@java.lang.Override ${LG}public boolean equals(final java.lang.Object o) { if (o == this) return true; if (!(o instanceof ${c.path})) return false; "
+    if fields.len() > 0 || needs { s.push("final ${c.wild} other = (${c.wild}) o; ") }
+    if needs { s.push("if (!other.canEqual((java.lang.Object) this)) return false; ") }
+    if sup == 1 { s.push("if (!super.equals(o)) return false; ") }
+    let k = "@java.lang.Override ${LG}public int hashCode() { "
+    if fields.len() == 0 { if sup == 1 { u.no("hashCode with nothing but that of the superclass") }; k.push("final int result = 1; ") } else { k.push("final int PRIME = 59; int result = ${if sup == 1 { "super.hashCode()" } else { "1" }}; ") }
+    for f in fields {
+        let (n, x, y) = (f.name.clone(), u.read(c, f, "this", plain), u.read(c, f, "other", plain))
+        let add = "result = result * PRIME + "
+        match f.ty {
+            "float" => { s.push("if (java.lang.Float.compare($x, $y) != 0) return false; "); k.push("${add}java.lang.Float.floatToIntBits($x); ") }
+            "double" => { s.push("if (java.lang.Double.compare($x, $y) != 0) return false; "); k.push("final long $$$n = java.lang.Double.doubleToLongBits($x); $add(int) ($$$n >>> 32 ^ $$$n); ") }
+            "long" => { s.push("if ($x != $y) return false; "); k.push("final long $$$n = $x; $add(int) ($$$n >>> 32 ^ $$$n); ") }
+            "boolean" => { s.push("if ($x != $y) return false; "); k.push("$add($x ? 79 : 97); ") }
+            "int" | "short" | "byte" | "char" => { s.push("if ($x != $y) return false; "); k.push("$add$x; ") }
+            _ => if f.dims > 0 {
+                let deep = if f.dims == 1 && is_primitive(f.ty[0..f.ty.len() - 2]) { ("equals", "hashCode") } else { ("deepEquals", "deepHashCode") }
+                s.push("if (!java.util.Arrays.${deep.0}($x, $y)) return false; ")
+                k.push("${add}java.util.Arrays.${deep.1}($x); ")
+            } else {
+                s.push("final java.lang.Object this$$$n = $x; final java.lang.Object other$$$n = $y; if (this$$$n == null ? other$$$n != null : !this$$$n.equals(other$$$n)) return false; ")
+                k.push("final java.lang.Object $$$n = $x; $add($$$n == null ? 43 : $$$n.hashCode()); ")
+            }
+        }
+    }
+    u.put(c, line, "${s}return true; }")
+    if needs && !can { u.put(c, line, "${LG}protected boolean canEqual(final java.lang.Object other) { return other instanceof ${c.path}; }") }
+    u.put(c, line, "${k}return result; }")
+}
+
+/// `@Builder` on a class: the builder in it, the way to one, and the constructor it calls.
+fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
+    if c.kind != "class" { u.vague("@Builder on ${c.kind}"); return }
+    if !c.alone { u.vague("@Builder on an inner class"); return }
+    if !u.take(a, ["toBuilder", "builderMethodName", "buildMethodName", "builderClassName", "access"]) { return }
+    let (make, done, own) = (u.text_arg(a, "builderMethodName"), u.text_arg(a, "buildMethodName"), u.text_arg(a, "builderClassName"))
+    if make == "" { make = "builder" }
+    if done == "" { done = "build" }
+    if own == "" { own = "${c.name}Builder" }
+    let acc = u.access(a, "access")
+    if make == "?" || done == "?" || own == "?" || acc == "?" || acc == "none" || acc == "private " { u.vague("arguments of @Builder"); return }
+    if u.declared.contains(own) { u.vague("a class $own"); return }
+    if has_method(c, [make.clone(), "toBuilder"], make, 0) != 0u8 { u.vague("a method like $make"); return }
+    let fields = every(c)
+    for f in fields { if f.set && !defaulted(f) { u.warn("@Builder leaves out the value of field ${f.name}") } }
+    for f in c.fields {
+        if defaulted(f) && (!f.set || f.mods & LM_STATIC != 0u16) { u.vague("@Builder.Default on ${f.name}"); return }
+    }
+    // The values of fields move to methods.
+    for f in c.fields {
+        if !defaulted(f) { continue }
+        if f.mods & LM_FINAL != 0u16 { fields = with_default(c) }
+        if c.tps != "" { u.no("@Builder.Default in a generic class") }
+        let (p, q) = (u.toks[f.eq].at.to_u64(), u.toks[f.stop - 1].end.to_u64())
+        if u.is(f.eq + 1, "{") { u.no("@Builder.Default with an array") }
+        u.edits.push(LEdit { at: p, cut: q - p, text: u.ends(p, q), line: 0u32 })
+        u.put(c, a.line, "${LG}private static ${f.ty} $$default$$${f.name}() { return")
+        u.put_value(c, f.eq + 1, f.stop)
+        u.put(c, a.line, "; }")
+    }
+    if c.ctors == 0 && !asks_args(c) { u.ctor(c, fields, "", "", a.line, false) }
+    u.make_builder(c, a.line, fields, acc, make, done, own, c.tps, c.tas, "${c.path}${c.tas}", "new ${c.path}${c.tas}", "")
+    if u.flag(a, "toBuilder") == 1 {
+        let whole = ""
+        for f in fields { if defaulted(f) || c.tps != "" || find(f.annos, "lombok.Singular") is .Some(_) { u.no("toBuilder with these fields") }; whole.push(".${f.name}(this.${f.name})") }
+        let me = "${c.path}.$own${c.tas}"
+        u.put(c, a.line, "$LG$acc$me toBuilder() { return new $me()$whole; }")
+    }
+}
+
+/// `@Builder` on a method or constructor.
+fn Un.builder_of(mut u: Un, c: LClass, m: LMethod, a: LAnno) {
+    if !u.take(a, ["builderMethodName", "buildMethodName", "builderClassName", "access"]) { return }
+    if !c.alone && m.ctor || !m.ctor && m.mods & LM_STATIC == 0u16 || c.kind != "class" { u.vague("@Builder on such a method"); return }
+    let n = u.tree.node(m.node)
+    // `<T> List<T> of(`
+    let (tps, tas, k) = u.type_params(m.at)
+    let kind = u.words(k, n.t.to_u64())
+    if m.ctor { if tps != "" { u.vague("@Builder on a generic constructor"); return }; tps = c.tps.clone(); tas = c.tas.clone(); kind = "${c.path}${c.tas}" }
+    let simple = if m.ctor { c.name.clone() } else { std.text.split(std.text.split(kind, "<")[0], ".")[0].clone() }
+    if kind.contains("[") || kind.contains("@") || kind.contains(".") && !m.ctor || is_primitive(kind) || kind == "void" || c.tps != "" && !m.ctor { u.vague("@Builder on a method with this result"); return }
+    let (make, done, own) = (u.text_arg(a, "builderMethodName"), u.text_arg(a, "buildMethodName"), u.text_arg(a, "builderClassName"))
+    if make == "" { make = "builder" }
+    if done == "" { done = "build" }
+    if own == "" { own = "${simple}Builder" }
+    let acc = u.access(a, "access")
+    if make == "?" || done == "?" || own == "?" || acc == "?" || acc == "none" || acc == "private " { u.vague("arguments of @Builder"); return }
+    if u.declared.contains(own) || has_method(c, [make.clone()], make, 0) != 0u8 { u.vague("a class $own or a method $make"); return }
+    let fields: Vec<LField> = []
+    let k = n.t.to_u64() + 1
+    for j in 0..n.n.to_u64() {
+        let p = u.tree.node(u.tree.kid(n, j))
+        if p.k != langserve.J_PARAM { continue }
+        let on: Vec<LAnno> = []
+        let (_, at) = u.head(p.a.to_u64(), mut on)
+        if p.t == langserve.NONE || p.x > 0 { u.vague("a parameter of @Builder"); return }
+        for x in on { if x.name.starts_with("lombok.") && !is_null_mark(x) { u.vague("${x.name} on a parameter"); return } }
+        let ty = u.words(at, p.t.to_u64()).replace("...", "[]")
+        let dims: u64 = 0
+        let bare = ty.clone()
+        while bare.ends_with("[]") { dims += 1; bare = bare[0..bare.len() - 2].clone() }
+        fields.push(LField { name: u.word(p.t.to_u64()), ty, dims, mods: 0u16, line: a.line, annos: on, set: false, old: false, at_type: at, eq: 0, stop: 0, way: LWay { fluent: -1, chain: -1 }, single: true })
+        k = p.b.to_u64()
+    }
+    while !u.is(k, ")") { k += 1 }
+    let fails = ""
+    if u.is(k + 1, "throws") { let e = k + 1; while !u.is(e, "{") { e += 1 }; fails = "${u.words(k + 1, e)} " }
+    let call = if m.ctor { "new ${c.path}${c.tas}" } else { "${c.path}.$tas${m.name}" }
+    u.make_builder(c, a.line, fields, acc, make, done, own, tps, tas, kind, call, fails)
+}
+
+/// The type parameters at token `i`: with their bounds, their names, and what follows them.
+fn Un.type_params(mut u: Un, i: u64) -> (str, str, u64) {
+    if !u.is(i, "<") { return ("", "", i) }
+    let (deep, j, fresh, tas): (i64, u64, bool, str) = (0, i, true, "")
+    loop {
+        if u.is(j, "<") { deep += 1 } else if u.is(j, ">") { deep -= 1 } else if u.is(j, ">>") { deep -= 2 } else if u.is(j, ">>>") { deep -= 3 }
+        else if deep == 1 && u.is(j, ",") { fresh = true }
+        else if fresh && u.name_at(j) { if tas != "" { tas.push(", ") }; tas.push(u.word(j)); fresh = false }
+        if u.is(j, "@") { u.no("annotated type parameter") }
+        j += 1
+        if deep <= 0 || j >= u.toks.len() { break }
+    }
+    let tps = u.words(i, j)
+    (tps, "<$tas>", j)
+}
+
+/// How a collection field is built up: `kind` is 0 for a list, 1 for a set, 2 for a map; `one` the name of one element.
+struct LMany { kind: u8, one: str, k: str, v: str }
+
+/// What `@Singular` makes of `f`.
+fn Un.many(mut u: Un, f: LField) -> Option<LMany> {
+    let i = find(f.annos, "lombok.Singular") ?? return .None
+    let a = f.annos[i].clone()
+    u.done.insert(a.a)
+    if !only(a, ["value"]) { u.vague("arguments of @Singular"); return .None }
+    let at = f.ty.find("<") ?? { u.vague("@Singular on type ${f.ty}"); return .None }
+    let raw = f.ty[0..at].clone()
+    let whole = if raw.starts_with("java.util.") { raw.clone() } else { u.full(raw) }
+    let bare = if whole.starts_with("java.util.") { whole[10..whole.len()].clone() } else if whole.starts_with("?") && u.stars.contains("java.util") { raw.clone() } else { "" }
+    let kind = match bare { "List" | "Collection" | "Iterable" => 0u8, "Set" => 1u8, "Map" => 2u8, _ => { u.vague("@Singular on type ${f.ty}"); return .None } }
+    // The arguments of the type, without wildcards.
+    let args: Vec<str> = []
+    let (deep, part): (i64, str) = (0, "")
+    for i in at + 1..f.ty.len() - 1 {
+        let c = f.ty.byte(i)
+        if c == 44u8 && deep == 0 { args.push(part); part = ""; continue }
+        if c == 60u8 { deep += 1 } else if c == 62u8 { deep -= 1 }
+        part.push_byte(c)
+    }
+    args.push(part)
+    if args.len() != (if kind == 2u8 { 2 } else { 1 }) || f.ty.contains("@") { u.vague("@Singular on type ${f.ty}"); return .None }
+    for j in 0..args.len() {
+        let t = args[j].trim().clone()
+        if t.starts_with("?extends ") { t = t[9..t.len()].clone() } else if t.starts_with("? extends ") { t = t[10..t.len()].clone() } else if t.starts_with("?") { u.vague("@Singular on type ${f.ty}"); return .None }
+        args[j] = t
+    }
+    let one = u.text_arg(a, "value")
+    if one == "" { one = singular(f.name) }
+    if one == "" || one == "?" || one == f.name { u.vague("the singular of ${f.name}"); return .None }
+    .Some(LMany { kind, one, k: args[0].clone(), v: if kind == 2u8 { args[1].clone() } else { "" } })
+}
+
+/// The singular that Lombok finds, for the endings that have been tried; empty for others.
+fn singular(name: str) -> str {
+    let n = name.len()
+    if n < 4 || name.byte(n - 1) != 115u8 || name.lower().ends_with("lens") { return "" }
+    for e in ["ames", "ypes", "alues", "oles", "odes", "iles", "ages", "ules"] { if name.ends_with(e) { return name[0..n - 1].clone() } }
+    let b = name.byte(n - 2)
+    for x in std.bytes.of_str("rntdgkmpl") { if x == b { return name[0..n - 1].clone() } }
+    ""
+}
+
+/// The class `own` with a method for each of `fields`, and the method that makes one. `kind` is what it builds, with `call`.
+fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: str, make: str, done: str, own: str, tps: str, tas: str, kind: str, call: str, fails: str) {
+    let me = "${c.path}.$own$tas"
+    if !u.made.insert("${c.path}.$own") { u.vague("two builders with one name"); return }
+    let s = "$LG${acc}static class $own$tps { "
+    let many: Vec<Option<LMany>> = []
+    for f in fields { let m = u.many(f); many.push(m) }
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        if many[i] is .Some(m) {
+            if m.kind == 2u8 { s.push("${LG}private java.util.ArrayList<${m.k}> ${f.name}$$key; ${LG}private java.util.ArrayList<${m.v}> ${f.name}$$value; ") } else { s.push("${LG}private java.util.ArrayList<${m.k}> ${f.name}; ") }
+        } else if defaulted(f) { s.push("${LG}private boolean ${f.name}$$set; ${LG}private ${f.ty} ${f.name}$$value; ") } else { s.push("${LG}private ${f.ty} ${f.name}; ") }
+    }
+    s.push("$LG$own() { } ")
+    let (pass, show, first) = ("", "", "")
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let n = f.name.clone()
+        if pass != "" { pass.push(", ") }
+        if many[i] is .Some(m) {
+            let marks = u.copies(f)
+            if marks != "" || f.old { u.no("@Singular with an annotation that is copied") }
+            let _ = u.setter_marks(f)
+            let up = upper(n)
+            let head = "$LG$acc$me "
+            let gone = "if ($n == null) { throw new java.lang.NullPointerException(\"$n cannot be null\"); } "
+            pass.push(n)
+            if m.kind == 2u8 {
+                let (a, b) = ("this.$n$$key", "this.$n$$value")
+                let fresh = "if ($a == null) { $a = new java.util.ArrayList<${m.k}>(); $b = new java.util.ArrayList<${m.v}>(); } "
+                s.push("$head${m.one}(final ${m.k} ${m.one}Key, final ${m.v} ${m.one}Value) { $fresh$a.add(${m.one}Key); $b.add(${m.one}Value); return this; } ")
+                s.push("$head$n(final java.util.Map<? extends ${m.k}, ? extends ${m.v}> $n) { $gone${fresh}for (final java.util.Map.Entry<? extends ${m.k}, ? extends ${m.v}> $$lombokEntry : $n.entrySet()) { $a.add($$lombokEntry.getKey()); $b.add($$lombokEntry.getValue()); } return this; } ")
+                s.push("${head}clear$up() { if ($a != null) { $a.clear(); $b.clear(); } return this; } ")
+                first.push("java.util.Map<${m.k}, ${m.v}> $n; switch ($a == null ? 0 : $a.size()) { case 0: $n = java.util.Collections.emptyMap(); break; case 1: $n = java.util.Collections.singletonMap($a.get(0), $b.get(0)); break; default: $n = new java.util.LinkedHashMap<${m.k}, ${m.v}>($a.size() < 1073741824 ? 1 + $a.size() + ($a.size() - 3) / 3 : java.lang.Integer.MAX_VALUE); for (int $$i = 0; $$i < $a.size(); $$i++) $n.put($a.get($$i), (${m.v}) $b.get($$i)); $n = java.util.Collections.unmodifiableMap($n); } ")
+                show.push("${if show == "" { "" } else { " + \", " }}$n$$key=\" + $a + \", $n$$value=\" + $b")
+                continue
+            }
+            let fresh = "if (this.$n == null) this.$n = new java.util.ArrayList<${m.k}>(); "
+            s.push("$head${m.one}(final ${m.k} ${m.one}) { ${fresh}this.$n.add(${m.one}); return this; } ")
+            s.push("$head$n(final java.util.Collection<? extends ${m.k}> $n) { $gone${fresh}this.$n.addAll($n); return this; } ")
+            s.push("${head}clear$up() { if (this.$n != null) this.$n.clear(); return this; } ")
+            let size = "this.$n.size()"
+            let sort = if m.kind == 1u8 { "Set" } else { "List" }
+            first.push("java.util.$sort<${m.k}> $n; switch (this.$n == null ? 0 : $size) { case 0: $n = java.util.Collections.empty$sort(); break; case 1: $n = java.util.Collections.singleton${if m.kind == 1u8 { "" } else { "List" }}(this.$n.get(0)); break; default: ")
+            first.push(if m.kind == 1u8 { "$n = new java.util.LinkedHashSet<${m.k}>($size < 1073741824 ? 1 + $size + ($size - 3) / 3 : java.lang.Integer.MAX_VALUE); $n.addAll(this.$n); $n = java.util.Collections.unmodifiableSet($n); } " } else { "$n = java.util.Collections.unmodifiableList(new java.util.ArrayList<${m.k}>(this.$n)); } " })
+            show.push("${if show == "" { "" } else { " + \", " }}$n=\" + this.$n")
+            continue
+        }
+        let marks = "${u.copies(f)}"
+        if f.old { s.push("@java.lang.Deprecated ") }
+        let to = if defaulted(f) { "this.$n$$value = $n; $n$$set = true; " } else { "this.$n = $n; " }
+        s.push("${u.setter_marks(f)}$LG$acc$me $n(${marks}final ${f.ty} $n) { ${if non_null(f) { null_check(n) } else { "" }}${to}return this; } ")
+        let v = if defaulted(f) { "$n$$value" } else { n.clone() }
+        pass.push(if defaulted(f) { v.clone() } else { "this.$v" })
+        if defaulted(f) { first.push("${f.ty} $v = this.$v; if (!this.$n$$set) $v = ${c.path}.$$default$$$n(); ") }
+        let r = if f.dims == 0 { "this.$v" } else if f.dims == 1 && is_primitive(f.ty[0..f.ty.len() - 2]) { "java.util.Arrays.toString(this.$v)" } else { "java.util.Arrays.deepToString(this.$v)" }
+        show.push("${if show == "" { "" } else { " + \", " }}$v=\" + $r")
+    }
+    s.push("$LG$acc$kind $done() $fails{ ${first}return $call($pass); } ")
+    s.push("@java.lang.Override ${LG}public java.lang.String toString() { return \"${c.path}.$own($show${if show == "" { ")\"" } else { " + \")\"" }}; } }")
+    u.put(c, line, s)
+    u.put(c, line, "$LG${acc}static ${if tps != "" { "$tps " } else { "" }}$me $make() { return new $me(); }")
+}
+
+/// All fields a constructor can set, those with `@Builder.Default` too though they are final and have a value.
+fn with_default(c: LClass) -> Vec<LField> {
+    let v: Vec<LField> = []
+    for f in c.fields { if f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && (defaulted(f) || !(f.set && f.mods & LM_FINAL != 0u16)) { v.push(f.clone()) } }
+    v
+}
+
+/// `withX`: a copy with another value.
+fn Un.wither(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+    if acc == "none" { return }
+    if acc == "?" || f.way.fluent == 1 && f.ty == "boolean" { u.vague("@With with these arguments"); return }
+    if c.kind != "class" || u.is_abstract(c) { u.vague("@With on ${c.kind}"); return }
+    if f.mods & LM_STATIC != 0u16 || f.set && f.mods & LM_FINAL != 0u16 { u.no("@With on a field that no copy can change"); return }
+    let g = "with${upper(property(f))}"
+    if f.old { u.no("@With on a deprecated field") }
+    let had = has_method(c, [g.clone(), "with${upper(f.name)}"], g, 1)
+    if had == 1u8 { return }
+    if had == 2u8 { u.vague("a method like ${g}"); return }
+    let marks = u.copies(f)
+    let args = ""
+    for x in every(c) { if args != "" { args.push(", ") }; args.push(if x.name == f.name { x.name.clone() } else { "this.${x.name}" }) }
+    let me = "${c.path}${c.tas}"
+    u.put(c, line, "$LG$acc$me $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}return this.${f.name} == ${f.name} ? this : new $me($args); }")
+}
+
+/// `@Getter(lazy = true)`: the value is made at the first call and kept in a reference.
+fn Un.lazy(mut u: Un, c: LClass, f: LField, a: LAnno) {
+    let acc = u.access(a, "value")
+    if acc == "?" || acc == "none" || f.mods & LM_PRIVATE == 0u16 || f.mods & LM_FINAL == 0u16 || !f.set || !f.single { u.vague("@Getter(lazy = true) here"); return }
+    let g = getter_name(f)
+    if has_method(c, getter_names(f), g, 0) != 0u8 { u.vague("a method like ${g}"); return }
+    let marks = u.copies(f)
+    if f.old || u.is(f.eq + 1, "{") { u.no("@Getter(lazy = true) on such a field") }
+    let st = f.mods & LM_STATIC != 0u16
+    let at = "${if st { c.name.clone() } else { "this" }}.${f.name}"
+    let (p, q) = (u.toks[f.at_type].at.to_u64(), u.toks[f.stop - 1].end.to_u64())
+    let kind = "java.util.concurrent.atomic.AtomicReference<java.lang.Object>"
+    u.edits.push(LEdit { at: p, cut: q - p, text: u.ends(p, q), line: 0u32 })
+    u.edits.push(LEdit { at: q, cut: 0, text: " $kind ${f.name} = new $kind()", line: if st { f.line } else { a.line } })
+    u.put(c, a.line, "$marks@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) @lombok.Generated $acc${if st { "static " } else { "" }}${f.ty} $g() { java.lang.Object $$value = $at.get(); if ($$value == null) { synchronized ($at) { $$value = $at.get(); if ($$value == null) { final ${f.ty} actualValue =")
+    u.put_value(c, f.eq + 1, f.stop)
+    let prim = is_primitive(f.ty)
+    let back = if prim { "($$BOX) $$value".replace("$$BOX", boxed(f.ty)) } else { "(${f.ty}) ($$value == $at ? null : $$value)" }
+    u.put(c, a.line, "; $$value = ${if prim { "actualValue" } else { "actualValue == null ? $at : actualValue" }}; $at.set($$value); } } } return $back; }")
+}
+
+fn boxed(t: str) -> str { if t == "int" { "java.lang.Integer" } else if t == "char" { "java.lang.Character" } else { "java.lang.${upper(t)}" } }
+
+/// `@UtilityClass`: a final class of static members that nobody can make.
+fn Un.utility(mut u: Un, c: LClass, a: LAnno) {
+    u.done.insert(a.a)
+    if c.kind != "class" || !c.alone || c.ctors > 0 || a.args.len() > 0 { u.vague("@UtilityClass here"); return }
+    for x in c.annos { if x.name.starts_with("lombok.") && !x.name.starts_with("lombok.extern.") && x.name != a.name { u.vague("@UtilityClass with ${x.name}"); return } }
+    u.put(c, c.line, "${LG}private ${c.name}() { throw new java.lang.UnsupportedOperationException(\"This is a utility class and cannot be instantiated\"); }")
+}
+
+/// Makes the members of a utility class static, and gives the fields of `@FieldDefaults` their modifiers.
+fn Un.defaults(mut u: Un, mut c: LClass, ks: Vec<u32>) {
+    if find(c.annos, "lombok.experimental.UtilityClass") is .Some(_) {
+        if c.mods & LM_FINAL == 0u16 { u.edits.push(LEdit { at: u.toks[c.head].at.to_u64(), cut: 0, text: "final ", line: 0u32 }); c.mods |= LM_FINAL }
+        for k in ks {
+            let x = u.tree.node(k)
+            if x.k != langserve.J_FIELDS && x.k != langserve.J_METHOD && x.k != langserve.J_CLASS { continue }
+            let skip: Vec<LAnno> = []
+            let (mods, at) = u.head(x.a.to_u64(), mut skip)
+            if mods & LM_STATIC != 0u16 || x.k == langserve.J_CLASS && !u.is(at, "class") { continue }
+            u.edits.push(LEdit { at: u.toks[at].at.to_u64(), cut: 0, text: "static ", line: 0u32 })
+        }
+        for i in 0..c.fields.len() { c.fields[i].mods |= LM_STATIC }
+    }
+    let i = find(c.annos, "lombok.experimental.FieldDefaults") ?? return
+    let a = c.annos[i].clone()
+    if !u.take(a, ["level", "makeFinal"]) { return }
+    if find(c.annos, "lombok.Value") is .Some(_) || c.kind != "class" && c.kind != "enum" { u.vague("@FieldDefaults here"); return }
+    let level = ""
+    for x in a.args { if x.0 == "level" { level = u.access(a, "level"); if level == "none" { level = "" } } }
+    if level == "?" { u.vague("the level of @FieldDefaults"); return }
+    let all = u.flag(a, "makeFinal") == 1
+    let last: u64 = 0
+    for i in 0..c.fields.len() {
+        let f = c.fields[i].clone()
+        if f.name.starts_with("$$") { u.vague("@FieldDefaults with a field ${f.name}"); return }
+        let more = ""
+        let open = u.freed(f, "lombok.experimental.PackagePrivate")
+        let free = u.freed(f, "lombok.experimental.NonFinal")
+        if f.mods & LM_STATIC != 0u16 { continue }
+        if !open && f.mods & (LM_PUBLIC | LM_PRIVATE | LM_PROTECTED) == 0u16 { more.push(level); if level == "private " { c.fields[i].mods |= LM_PRIVATE } }
+        if all && !free && f.mods & LM_FINAL == 0u16 { more.push("final "); c.fields[i].mods |= LM_FINAL }
+        if more != "" && f.at_type != last { u.edits.push(LEdit { at: u.toks[f.at_type].at.to_u64(), cut: 0, text: more, line: 0u32 }) }
+        last = f.at_type
+    }
+}
+
+/// Whether field `f` has the annotation `name`, which is then dealt with.
+fn Un.freed(mut u: Un, f: LField, name: str) -> bool {
+    let i = find(f.annos, name) ?? return false
+    u.done.insert(f.annos[i].a)
+    true
+}
+
+fn Un.log(mut u: Un, c: LClass, a: LAnno) {
+    u.done.insert(a.a)
+    let topic = u.text_arg(a, "topic")
+    let of = if topic == "" { "${c.name}.class" } else { "\"$topic\"" }
+    let (kind, get) = match a.name {
+        "lombok.extern.slf4j.Slf4j" => ("org.slf4j.Logger", "org.slf4j.LoggerFactory.getLogger($of)")
+        "lombok.extern.log4j.Log4j2" => ("org.apache.logging.log4j.Logger", "org.apache.logging.log4j.LogManager.getLogger($of)")
+        "lombok.extern.log4j.Log4j" => ("org.apache.log4j.Logger", "org.apache.log4j.Logger.getLogger($of)")
+        "lombok.extern.apachecommons.CommonsLog" => ("org.apache.commons.logging.Log", "org.apache.commons.logging.LogFactory.getLog($of)")
+        "lombok.extern.jbosslog.JBossLog" => ("org.jboss.logging.Logger", "org.jboss.logging.Logger.getLogger($of)")
+        "lombok.extern.java.Log" => ("java.util.logging.Logger", "java.util.logging.Logger.getLogger(${if topic == "" { "$of.getName()" } else { of.clone() }})")
+        _ => { u.no(a.name); return }
+    }
+    if !only(a, ["topic"]) || topic == "?" { u.no("arguments of ${a.name}"); return }
+    let logs: u64 = 0
+    for x in c.annos { if x.name.starts_with("lombok.extern.") { logs += 1 } }
+    if logs > 1 { u.no("two logs"); return }
+    if c.kind != "class" && c.kind != "enum" { u.no("${a.name} on ${c.kind}"); return }
+    for f in c.fields { if f.name == "log" { u.no("a field log"); return } }
+    u.edits.push(LEdit { at: c.open, cut: 0, text: " ${LG}private static final $kind log = $get;", line: a.line })
+}
+
+/// The null checks of parameters, and everything of Lombok's that no rule above took.
+fn Un.rest(mut u: Un) {
+    let nodes: Vec<langserve.JNode> = []
+    for n in u.tree.nodes { if n.k == langserve.J_METHOD { nodes.push(n) } }
+    // What closes last is written last where two end at one place.
+    u.cleanups()
+    for n in nodes { u.sneaky(n) }
+    for n in nodes { u.params(n) }
+    for i in 0..u.toks.len() {
+        if u.name_at(i) && u.name_at(i + 1) && (u.is(i, "val") || u.is(i, "var")) {
+            let k = i
+            while k >= 2 && u.is(k - 1, ".") && u.name_at(k - 2) { k -= 2 }
+            let f = u.full(u.words(k, i + 1))
+            if f.starts_with("lombok.") { u.no(f) }
+        }
+        if !u.is(i, "@") || u.is(i + 1, "interface") || u.done.contains(i) { continue }
+        let a = u.anno(i)
+        if !a.name.starts_with("lombok.") { continue }
+        match a.name {
+            "lombok.Generated" => {}
+            "lombok.NonNull" => { let on = u.on_method(i); if !on { u.no(a.name) } }
+            // These change bodies or make private members only.
+            "lombok.SneakyThrows" | "lombok.Cleanup" | "lombok.Synchronized" | "lombok.CustomLog" | "lombok.Getter" | "lombok.Setter" => if a.name.ends_with("etter") { u.vague("${a.name} where these rules do not look") } else { u.no(a.name) }
+            _ => if a.name.starts_with("lombok.extern.") { u.no(a.name) } else { u.vague(a.name) }
+        }
+    }
+}
+
+/// `@Synchronized`: the body in a lock on a field that is made for it.
+fn Un.locks(mut u: Un, c: LClass, ks: Vec<u32>) {
+    let (one, all) = (false, false)
+    for k in ks {
+        let m = u.tree.node(k)
+        if m.k != langserve.J_METHOD || m.f & langserve.JF_BODY == 0u8 { continue }
+        let annos: Vec<LAnno> = []
+        let (mods, _) = u.head(m.a.to_u64(), mut annos)
+        let i = find(annos, "lombok.Synchronized") ?? continue
+        let a = annos[i].clone()
+        u.done.insert(a.a)
+        if c.kind != "class" { u.no("@Synchronized on ${c.kind}"); continue }
+        for x in annos { if x.name == "lombok.SneakyThrows" { u.no("@Synchronized with @SneakyThrows") } }
+       
+        let st = mods & LM_STATIC != 0u16
+        let lock = if st { "${c.name}.$$LOCK" } else { "this.$$lock" }
+        if a.args.len() > 0 {
+            let n = u.text_arg(a, "value")
+            let ok = false
+            for f in c.fields { if f.name == n && f.mods & LM_STATIC == 0u16 && !st { ok = true } }
+            if !ok { u.no("the lock of @Synchronized"); continue }
+            lock = "this.$n"
+        } else if !(if st { all } else { one }) {
+            for f in c.fields { if f.name == "$$lock" || f.name == "$$LOCK" { u.no("a field ${f.name}") } }
+            u.edits.push(LEdit { at: c.open, cut: 0, text: " ${LG}private ${if st { "static " } else { "" }}final java.lang.Object ${if st { "$$LOCK" } else { "$$lock" }} = new java.lang.Object[0];", line: a.line })
+            if st { all = true } else { one = true }
+        }
+        let e = u.toks[m.b.to_u64() - 1].end.to_u64()
+        let b = u.tree.node(u.tree.kid(m, m.n.to_u64() - 1))
+        if b.k != langserve.J_BLOCK || u.toks[b.b.to_u64() - 1].end.to_u64() != e { u.no("the body of a method with @Synchronized"); continue }
+        u.edits.push(LEdit { at: u.toks[b.a.to_u64()].end.to_u64(), cut: 0, text: " synchronized ($lock) {", line: a.line })
+        u.edits.push(LEdit { at: e, cut: 0, text: " }", line: a.line, close: true })
+    }
+}
+
+/// `@Cleanup`: what follows in the block in a `try` that closes the variable.
+fn Un.cleanups(mut u: Un) {
+    let blocks: Vec<langserve.JNode> = []
+    for n in u.tree.nodes { if n.k == langserve.J_BLOCK { blocks.push(n) } }
+    for b in blocks {
+        let ends: Vec<(str, u32)> = []
+        for j in 0..b.n.to_u64() {
+            let s = u.tree.node(u.tree.kid(b, j))
+            let annos: Vec<LAnno> = []
+            let (_, at) = u.head(s.a.to_u64(), mut annos)
+            let i = find(annos, "lombok.Cleanup") ?? continue
+            let a = annos[i].clone()
+            u.done.insert(a.a)
+            // `T name = value;`
+            let k = at
+            while !u.is(k, "=") && !u.is(k, ";") && k < s.b.to_u64() { k += 1 }
+            let end = s.b.to_u64()
+            if !u.is(end - 1, ";") { end += 1 }
+            let deep = u.flat_comma(k, end)
+            if !u.is(k, "=") || !u.name_at(k - 1) || !u.is(end - 1, ";") || deep || j + 1 == b.n.to_u64() { u.no("@Cleanup on such a variable"); continue }
+            let how = u.text_arg(a, "value")
+            if how == "" { how = "close" }
+            if how == "?" { u.no("arguments of @Cleanup"); continue }
+            let name = u.word(k - 1)
+            u.edits.push(LEdit { at: u.toks[end - 1].end.to_u64(), cut: 0, text: " try {", line: a.line })
+            ends.push(("} finally { if (java.util.Collections.singletonList($name).get(0) != null) { $name.$how(); } }", a.line))
+        }
+        while ends.len() > 0 { let e = ends.pop() ?? break; u.edits.push(LEdit { at: u.toks[b.b.to_u64() - 1].at.to_u64(), cut: 0, text: " ${e.0}", line: e.1 }) }
+    }
+}
+
+/// Whether a comma stands between tokens `a` and `b` outside of all brackets.
+fn Un.flat_comma(u: Un, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b { if u.is(i, ",") { return true }; i = if u.is(i, "(") || u.is(i, "{") || u.is(i, "[") { u.past(i) } else { i + 1 } }
+    false
+}
+
+fn Un.params(mut u: Un, n: langserve.JNode) {
+    let checks: Vec<(str, u32)> = []
+    let body = langserve.NONE
+    for j in 0..n.n.to_u64() {
+        let k = u.tree.kid(n, j)
+        let p = u.tree.node(k)
+        if p.k == langserve.J_BLOCK { body = k }
+        if p.k != langserve.J_PARAM { continue }
+        let annos: Vec<LAnno> = []
+        let (_, at) = u.head(p.a.to_u64(), mut annos)
+        for a in annos {
+            if !is_null_mark(a) { continue }
+            u.done.insert(a.a)
+            if p.t == langserve.NONE { u.no("@NonNull on a parameter without a name"); continue }
+            if u.name_at(at) { let w = u.word(at); if is_primitive(w) && u.name_at(at + 1) { u.no("@NonNull on a primitive parameter"); continue } }
+            let name = u.word(p.t.to_u64())
+            checks.push((name, a.line))
+        }
+    }
+    if checks.len() == 0 { return }
+    if n.f & langserve.JF_BODY == 0u8 || body == langserve.NONE { return }
+    let b = u.tree.node(body)
+    // A check that is written already is not made again.
+    let first: u64 = if u.body_start(n, b) is .Some(x) && x != u.toks[b.a.to_u64()].end.to_u64() { 1 } else { 0 }
+    let has: Set<str> = Set.new()
+    for j in first..b.n.to_u64() {
+        let t = u.tree.node(u.tree.kid(b, j))
+        let (p, q) = (t.a.to_u64(), t.b.to_u64())
+        if u.checks(p, q) is .Some(x) { has.insert(x); continue }
+        // The first statement that is none ends them. Some that look like one have not been tried.
+        let odd = u.is(p, "try") || u.is(p, "synchronized") || u.is(p, "{")
+        for k in p..q { if u.name_at(k) && u.is(k + 1, "(") { let w = u.word(k).lower(); if w.contains("nonnull") || w.contains("notnull") { u.no("a null check of a parameter with @NonNull"); return } } else if odd && u.is(k, "null") { u.no("a null check of a parameter with @NonNull"); return } }
+        break
+    }
+    let at = u.body_start(n, b) ?? { u.no("@NonNull with a qualified constructor call"); return }
+    for c in checks { if !has.contains(c.0) { u.edits.push(LEdit { at, cut: 0, text: " ${null_check(c.0)}", line: c.1 }) } }
+}
+
+/// The variable that the statement of tokens `[p, q)` checks as Lombok would: `if (x == null) throw`, `assert x != null` or
+/// `requireNonNull(x)`.
+fn Un.checks(u: Un, p: u64, q: u64) -> Option<str> {
+    if u.is(p, "if") && u.is(p + 1, "(") && u.name_at(p + 2) && u.is(p + 3, "==") && u.is(p + 4, "null") && u.is(p + 5, ")") {
+        if u.is(p + 6, "throw") { let k = p + 6; while k < q { if u.is(k, "else") { return .None }; k += 1 }; return .Some(u.word(p + 2)) }
+        if u.is(p + 6, "{") && u.is(p + 7, "throw") && u.past(p + 6) >= q { return .Some(u.word(p + 2)) }
+        return .None
+    }
+    if u.is(p, "assert") && u.name_at(p + 1) && u.is(p + 2, "!=") && u.is(p + 3, "null") && u.is(p + 4, ";") { return .Some(u.word(p + 1)) }
+    let k = p
+    while u.name_at(k) && u.is(k + 1, ".") { k += 2 }
+    if (u.is(k, "requireNonNull") || u.is(k, "checkNotNull")) && u.is(k + 1, "(") && u.name_at(k + 2) && u.is(k + 3, ")") && u.is(k + 4, ";") { return .Some(u.word(k + 2)) }
+    .None
+}
+
+/// Where the statements start that Lombok can put others before: behind a call of another constructor.
+fn Un.body_start(u: Un, n: langserve.JNode, b: langserve.JNode) -> Option<u64> {
+    if n.f & langserve.JF_CTOR != 0u8 && b.n > 0u32 {
+        let s = u.tree.node(u.tree.kid(b, 0))
+        let i = s.a.to_u64()
+        if (u.is(i, "this") || u.is(i, "super")) && u.is(i + 1, "(") { return .Some(u.toks[s.b.to_u64() - 1].end.to_u64()) }
+        if u.is(i, "<") || u.has_outer_super(s) { return .None }
+    }
+    .Some(u.toks[b.a.to_u64()].end.to_u64())
+}
+
+/// `@SneakyThrows`: the body in a `try` for each kind of exception. `after_lombok` takes the call out of the class.
+fn Un.sneaky(mut u: Un, n: langserve.JNode) {
+    let annos: Vec<LAnno> = []
+    let _ = u.head(n.a.to_u64(), mut annos)
+    let i = find(annos, "lombok.SneakyThrows") ?? return
+    let a = annos[i].clone()
+    u.done.insert(a.a)
+    if n.f & langserve.JF_BODY == 0u8 || n.f & langserve.JF_COMPACT != 0u8 { u.no("@SneakyThrows here"); return }
+    let b = u.tree.node(u.tree.kid(n, n.n.to_u64() - 1))
+    if b.k != langserve.J_BLOCK || b.n == 0u32 { u.warn("@SneakyThrows on an empty body"); return }
+    let at = u.body_start(n, b) ?? { u.no("@SneakyThrows with a qualified constructor call"); return }
+    let end = u.toks[b.b.to_u64() - 1].at.to_u64()
+    if at > u.toks[b.a.to_u64()].end.to_u64() && b.n == 1u32 { u.warn("@SneakyThrows on an empty body"); return }
+    let kinds: Vec<str> = []
+    if a.args.len() > 1 { u.no("arguments of @SneakyThrows"); return }
+    for x in a.args {
+        let k = x.1
+        while k < x.2 {
+            if !u.name_at(k) { k += 1; continue }
+            let from = k
+            while u.name_at(k) && u.is(k + 1, ".") && !u.is(k + 2, "class") { k += 2 }
+            if !u.is(k + 1, ".") || !u.is(k + 2, "class") { u.no("arguments of @SneakyThrows"); return }
+            let w = u.words(from, k + 1)
+            kinds.push(w)
+            k += 3
+        }
+    }
+    if kinds.len() == 0 { if a.args.len() > 0 { u.no("arguments of @SneakyThrows"); return }; kinds.push("java.lang.Throwable") }
+    let (tries, ends) = ("", "")
+    for k in kinds { tries.push(" try {"); ends.push("} catch (final $k $$ex) { throw lombok.Lombok.sneakyThrow($$ex); } ") }
+    u.edits.push(LEdit { at, cut: 0, text: tries, line: a.line })
+    u.edits.push(LEdit { at: end, cut: 0, text: ends, line: a.line })
+}
+
+/// Whether the annotation at token `i` is one of a method, which makes nothing.
+fn Un.on_method(u: Un, i: u64) -> bool {
+    for n in u.tree.nodes {
+        if n.k != langserve.J_METHOD || n.a.to_u64() > i || n.t.to_u64() <= i { continue }
+        let on: Vec<LAnno> = []
+        let _ = u.head(n.a.to_u64(), mut on)
+        for a in on { if a.a == i { return true } }
+    }
+    false
+}
+
+fn Un.has_outer_super(u: Un, s: langserve.JNode) -> bool {
+    for i in s.a.to_u64()..s.b.to_u64() { if u.is(i, ".") && u.is(i + 1, "super") && u.is(i + 2, "(") { return true } }
+    false
+}
+
+/// Puts the edits into the text.
+fn Un.finish(u: Un) -> Unlombok {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..u.edits.len() { order.push((u.edits[i].at, i)) }
+    order.sort()
+    let (text, spans, from): (str, Vec<(u32, u32, u32)>, u64) = ("", [], 0)
+    let closes: Set<u32> = Set.new()
+    for o in order {
+        let e = u.edits[o.1]
+        text.push(u.src[from..e.at])
+        from = e.at + e.cut
+        if e.close { closes.insert(text.len().to_u32()) }
+        if e.line != 0u32 { spans.push((text.len().to_u32(), e.text.len().to_u32(), e.line)) }
+        text.push(e.text)
+    }
+    text.push(u.src[from..u.src.len()])
+    Unlombok { text, spans, closes, left: u.left.clone(), blur: u.blur.clone() }
+}
