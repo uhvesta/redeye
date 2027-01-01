@@ -1,4 +1,22 @@
-"""sana.py SAMPLE [K]: self time, callers of memmove/alloc, inclusive time per function (excludes waits)."""
+"""sana.py SAMPLE [K]: self time, callers of memmove/alloc, inclusive time per function (excludes waits).
+
+macOS only: parses text output from `sample(1)`.
+Linux `perf` equivalent (e.g. from `prof.sh` writing `$NAME.perf.data`):
+  - Flat self/inclusive summary:
+      `perf report -i FILE.perf.data --stdio --no-children -g none --percent-limit 0.1`
+      `perf report -i FILE.perf.data --stdio --children --call-graph graph,0.1,caller`
+  - Sample-by-sample stack parser mirroring this script:
+      `perf script -i FILE.perf.data -F comm,tid,ip,sym,dso`
+      (blank-line separated stacks, leaf frame first) with the same Blood symbol
+      cleanup (`$[0-9a-f]{20,}`, `blood$`, `langserve_langserve.` -> `ls.`),
+      Linux wait frames (`futex`, `__futex_abstimed_wait_common`, `epoll_wait`,
+      `epoll_pwait`, `poll`, `ppoll`, `wait4`, `__wait4`, `waitpid`,
+      `nanosleep`, `clock_nanosleep`, `pthread_cond_wait`), and Linux
+      glibc/TLS frames (`__memmove_*`, `__memcpy_*`, `__memset_*`, `malloc`,
+      `calloc`, `realloc`, `free`, `_int_malloc`, `_int_free`, `__tls_get_addr`).
+    Note: `perf record -g` needs frame pointers or `--call-graph dwarf`, and
+    unstripped symbols to avoid `[unknown]` frames.
+"""
 import collections
 import re
 import sys
