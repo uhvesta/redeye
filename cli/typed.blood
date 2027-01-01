@@ -1885,16 +1885,61 @@ pub fn jar_of(classes: Vec<(str, Vec<u8>)>, headers: bool) -> Vec<u8> {
     jb.finish()
 }
 
-/// Writes the classes below `dir`, many at a time: opening a file can take milliseconds.
+priv fn last_slash_in(path: str) -> i64 {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn write_one_class(dir: str, rel: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let path = join_path(dir, rel)
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not write file: $path"),
+    }
+    .Ok(())
+}
+
+/// Writes the classes below `dir`, making each directory once and writing files in parallel tiles.
 pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     let made: Set<str> = Set.new()
+    let has_last = false
+    let last_rel = ""
+    let root_made = false
     for c in classes {
-        let d = parent_dir_of(join_path(dir, c.0))
-        if d == "" || made.contains(d) { continue }
-        std.sys.Fs.make_dir_all(d) ?? { return .Err("could not create directory: $d") }
-        made.insert(d)
+        let slash = last_slash_in(c.0)
+        if slash <= 0i64 {
+            if !root_made && dir != "" && dir != "." {
+                std.sys.Fs.make_dir_all(dir) ?? { return .Err("could not create directory: $dir") }
+                root_made = true
+            }
+            continue
+        }
+        let rel_dir = c.0[0..slash.to_u64()]
+        if has_last && rel_dir == last_rel { continue }
+        if made.contains(rel_dir) {
+            last_rel = rel_dir.clone()
+            has_last = true
+            continue
+        }
+        let owned_rel = rel_dir.clone()
+        let full_dir = join_path(dir, owned_rel)
+        std.sys.Fs.make_dir_all(full_dir) ?? { return .Err("could not create directory: $full_dir") }
+        made.insert(owned_rel.clone())
+        last_rel = owned_rel
+        has_last = true
     }
-    for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
+    if classes.len() <= 16u64 {
+        for c in classes { write_one_class(dir, c.0, c.1)? }
+        return .Ok(())
+    }
+    for r in std.tasks.par_map_dynamic(classes.view_of(), 16, { c => write_one_class(dir, c.0, c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
     .Ok(())
 }
 
