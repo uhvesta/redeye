@@ -136,3 +136,62 @@ test "bazel_jar does not duplicate explicit directory entries" {
     }
     assert names3 == ["META-INF/", "META-INF/MANIFEST.MF", "a/", "a/b/", "a/b/c.class"]
 }
+
+test "bazel_jar deduplicates explicit MANIFEST.MF and duplicate file entries" {
+    let first: Vec<u8> = [1u8, 2u8]
+    let second: Vec<u8> = [9u8]
+    let evil_mf: Vec<u8> = std.bytes.of_str("Manifest-Version: 1.0\r\nCreated-By: other\r\n\r\n")
+    let files: Vec<(str, Vec<u8>)> = [
+        ("META-INF/MANIFEST.MF", evil_mf),
+        ("a/A.class", first.clone()),
+        ("a/A.class", second),
+    ]
+    let .Ok(j) = bazel_jar([("Target-Label", "//a")], files, []) else {
+        assert false
+        return
+    }
+    let names: Vec<str> = []
+    let saw_mf = 0u64
+    let saw_a = 0u64
+    for e in list_jar_entries(j.view_of()) {
+        names.push(e.name.clone())
+        if e.name == "META-INF/MANIFEST.MF" {
+            saw_mf += 1u64
+            let .Some(got) = read_jar_entry_bytes(j.view_of(), e) else {
+                assert false
+                return
+            }
+            let text = std.text.from_utf8_lossy(got)
+            assert text.contains("Created-By: bazel")
+            assert !text.contains("Created-By: other")
+        }
+        if e.name == "a/A.class" {
+            saw_a += 1u64
+            let .Some(got) = read_jar_entry_bytes(j.view_of(), e) else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(got.view_of(), first.view_of())
+        }
+    }
+    assert saw_mf == 1u64
+    assert saw_a == 1u64
+    assert names == ["META-INF/", "META-INF/MANIFEST.MF", "a/", "a/A.class"]
+}
+
+test "bazel_jar skips leading and consecutive slashes for implicit directories" {
+    let one: Vec<u8> = [1u8, 2u8]
+    let files: Vec<(str, Vec<u8>)> = [
+        ("/top.class", one.clone()),
+        ("p//B.class", one.clone()),
+    ]
+    let .Ok(j) = bazel_jar([], files, []) else {
+        assert false
+        return
+    }
+    let names: Vec<str> = []
+    for e in list_jar_entries(j.view_of()) {
+        names.push(e.name.clone())
+    }
+    assert names == ["META-INF/", "META-INF/MANIFEST.MF", "/top.class", "p/", "p//B.class"]
+}
