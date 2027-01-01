@@ -1,0 +1,128 @@
+namespace redeye.worker
+
+fn make_with_nul(prefix: str, suffix: str) -> str {
+    let buf: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(prefix) {
+        buf.push(b)
+    }
+    buf.push(0u8)
+    for b in std.bytes.of_str(suffix) {
+        buf.push(b)
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+test "normalize posix path collapses slashes and dots" {
+    assert(normalize_posix_path("") == "")
+    assert(normalize_posix_path("/") == "/")
+    assert(normalize_posix_path("///") == "/")
+    assert(normalize_posix_path(".") == ".")
+    assert(normalize_posix_path("./") == ".")
+    assert(normalize_posix_path("./a/./b/") == "a/b")
+    assert(normalize_posix_path("/a//b/./c/") == "/a/b/c")
+    assert(normalize_posix_path("/a/b/../c") == "/a/c")
+    assert(normalize_posix_path("/../a") == "/a")
+    assert(normalize_posix_path("/a/../..") == "/")
+    assert(normalize_posix_path("a/..") == ".")
+    assert(normalize_posix_path("a/../..") == "..")
+    assert(normalize_posix_path("../a") == "../a")
+    assert(normalize_posix_path("a/../../b") == "../b")
+    assert(normalize_posix_path("a/foo..bar/..baz") == "a/foo..bar/..baz")
+}
+
+test "is_within_sandbox allows contained paths and rejects escapes" {
+    assert(is_within_sandbox("/tmp/sb", "/tmp/sb"))
+    assert(is_within_sandbox("/tmp/sb/", "/tmp/sb/src/Foo.java"))
+    assert(is_within_sandbox("/tmp/sb", "/tmp/sb/a/../b/Foo.java"))
+    assert(is_within_sandbox("/tmp/sb", "/tmp/sb/..hidden/foo..bar.java"))
+
+    // Reject parent traversal, prefix-sibling confusion, and root mismatch
+    assert(!is_within_sandbox("/tmp/sb", "/tmp/sb/../other/Foo.java"))
+    assert(!is_within_sandbox("/tmp/sb", "/tmp/sb/a/../../etc/passwd"))
+    assert(!is_within_sandbox("/tmp/sb", "/tmp/sb-evil/Foo.java"))
+    assert(!is_within_sandbox("/tmp/sb", "src/Foo.java"))
+    assert(!is_within_sandbox("sb", "/sb/src/Foo.java"))
+    assert(!is_within_sandbox("", "/tmp/sb/src/Foo.java"))
+    assert(!is_within_sandbox("/tmp/sb", ""))
+
+    // Relative sandbox roots including "."
+    assert(is_within_sandbox("sb", "sb/out/lib.jar"))
+    assert(!is_within_sandbox("sb", "sb/../other/lib.jar"))
+    assert(!is_within_sandbox("sb", "sb2/out/lib.jar"))
+    assert(is_within_sandbox(".", "src/Foo.java"))
+    assert(is_within_sandbox(".", "."))
+    assert(is_within_sandbox(".", "..hidden"))
+    assert(!is_within_sandbox(".", "../outside.java"))
+    assert(!is_within_sandbox(".", ".."))
+    assert(!is_within_sandbox(".", "/tmp/outside.java"))
+
+    // Reject NUL bytes
+    let evil = make_with_nul("/tmp/sb/a", "b")
+    assert(!is_within_sandbox("/tmp/sb", evil))
+    assert(!is_within_sandbox(evil, "/tmp/sb/a"))
+}
+
+test "resolve_contained_sandbox_path enforces containment" {
+    assert(resolve_contained_sandbox_path("/tmp/sb", "src/Foo.java") is .Some("/tmp/sb/src/Foo.java"))
+    assert(resolve_contained_sandbox_path("/tmp/sb", "a/../b/out.jar") is .Some("/tmp/sb/b/out.jar"))
+    assert(resolve_contained_sandbox_path("/tmp/sb", "/tmp/sb/out.jar") is .Some("/tmp/sb/out.jar"))
+    assert(resolve_contained_sandbox_path("/tmp/sb", "src/..hidden/foo..bar") is .Some("/tmp/sb/src/..hidden/foo..bar"))
+    assert(resolve_contained_sandbox_path("sb", "src/Foo.java") is .Some("sb/src/Foo.java"))
+
+    assert(resolve_contained_sandbox_path("/tmp/sb", "../escape.jar") is .None)
+    assert(resolve_contained_sandbox_path("/tmp/sb", "out/../../escape.jar") is .None)
+    assert(resolve_contained_sandbox_path("/tmp/sb", "/tmp/sb-evil/out.jar") is .None)
+    assert(resolve_contained_sandbox_path("/tmp/sb", "/etc/passwd") is .None)
+    assert(resolve_contained_sandbox_path("sb", "../../escape.jar") is .None)
+    assert(resolve_contained_sandbox_path("/tmp/sb", "") is .None)
+    assert(resolve_contained_sandbox_path("/tmp/sb", make_with_nul("a", "b")) is .None)
+
+    // Unsandboxed mode returns normalized path directly
+    assert(resolve_contained_sandbox_path("", "./src//Foo.java") is .Some("src/Foo.java"))
+    assert(resolve_contained_sandbox_path("", "../outside.java") is .Some("../outside.java"))
+    assert(resolve_contained_sandbox_path("", make_with_nul("a", "b")) is .None)
+}
+
+test "sanitize_staging_tag produces single safe component" {
+    assert(sanitize_staging_tag("42") == "42")
+    assert(sanitize_staging_tag("-7") == "-7")
+    assert(sanitize_staging_tag("") == "req")
+    assert(sanitize_staging_tag(".") == "req")
+    assert(sanitize_staging_tag("..") == "req")
+    assert(sanitize_staging_tag("../escape") == ".._escape")
+    assert(sanitize_staging_tag("req/1:2 3") == "req_1_2_3")
+}
+
+test "staging_dir_for_request prefers sandbox_dir and falls back to TMPDIR" {
+    let s1 = staging_dir_for_request("/work/sb/", "/var/tmp", 1234u64, "7")
+    assert(s1 == "/work/sb/.redeye-tmp/redeye-stage-1234-7")
+    assert(is_within_sandbox("/work/sb", s1))
+
+    // Deterministic for identical inputs; distinct across requests
+    let s1_dup = staging_dir_for_request("/work/sb", "/other/tmp", 1234u64, "7")
+    assert(s1_dup == s1)
+    let s2 = staging_dir_for_request("/work/sb", "/var/tmp", 1234u64, "8")
+    assert(s2 == "/work/sb/.redeye-tmp/redeye-stage-1234-8")
+    assert(s2 != s1)
+
+    // Malicious tag still stays strictly inside sandbox_dir
+    let s_evil = staging_dir_for_request("/work/sb", "/var/tmp", 99u64, "../../etc")
+    assert(s_evil == "/work/sb/.redeye-tmp/redeye-stage-99-.._.._etc")
+    assert(is_within_sandbox("/work/sb", s_evil))
+
+    // Relative sandbox_dir "."
+    let s_dot = staging_dir_for_request(".", "/var/tmp", 5u64, "1")
+    assert(s_dot == ".redeye-tmp/redeye-stage-5-1")
+    assert(is_within_sandbox(".", s_dot))
+
+    // Empty sandbox_dir falls back to TMPDIR, then "/tmp"
+    let f1 = staging_dir_for_request("", "/custom/tmp/", 42u64, "3")
+    assert(f1 == "/custom/tmp/redeye-stage-42-3")
+    let f2 = staging_dir_for_request("", "", 42u64, "3")
+    assert(f2 == "/tmp/redeye-stage-42-3")
+    let f3 = staging_dir_for_request("", make_with_nul("/bad", "tmp"), 42u64, "3")
+    assert(f3 == "/tmp/redeye-stage-42-3")
+
+    // Worker request convenience wrapper
+    assert(staging_dir_for_worker_request("/work/sb", "/var/tmp", 10u64, 15) == "/work/sb/.redeye-tmp/redeye-stage-10-15")
+}
