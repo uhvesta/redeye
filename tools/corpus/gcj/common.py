@@ -79,6 +79,7 @@ def detect_java_home() -> pathlib.Path:
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
+        "~/.local-jdks/*/*",
         "~/.local-jdks/*",
         "/Library/Java/JavaVirtualMachines/*/Contents/Home",
         "/usr/lib/jvm/*",

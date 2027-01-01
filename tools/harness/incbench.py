@@ -90,6 +90,7 @@ def resolve_java_home(
         else [
             "~/.local-jdks/*/Contents/Home",
             "~/.local-jdks/*/*/Contents/Home",
+            "~/.local-jdks/*/*",
             "~/.local-jdks/*",
             "/Library/Java/JavaVirtualMachines/*/Contents/Home",
             "/usr/lib/jvm/*",
