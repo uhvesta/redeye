@@ -414,12 +414,20 @@ priv fn compile_via_helper(
         .Some(d) => d.clone()
         .None => {
             if using_staging {
-                let pid = std.sys.Process.pid()
-                "/tmp/redeye-helper-out-${pid}"
+                let raw_tmp = std.sys.Env.var("TMPDIR") ?? ""
+                let tmpdir = if raw_tmp != "" && !raw_tmp.starts_with("/") {
+                    std.sys.Fs.resolve(raw_tmp) ?? "/tmp"
+                } else {
+                    raw_tmp
+                }
+                redeye.worker.staging_dir_for_request("", tmpdir, std.sys.Process.pid().to_u64(), "helper")
             } else {
                 "" // javac then puts each class beside its source
             }
         }
+    }
+    if using_staging {
+        let _ = try std.sys.Fs.remove_tree(work_out_dir)
     }
     if work_out_dir != "" {
         let _ = try std.sys.Fs.make_dir_all(work_out_dir)
@@ -555,11 +563,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
             let ap_keep = TypedKeep.new()
             match run_halfb_two_phase(mut ap_keep, opts, java_home, "", "0") {
                 .Done(classes, combined_diag, generated) => {
-                    if write_typed_classes(opts, classes) is .Err(msg) {
+                    if commit_halfb_source_out("", opts.source_out_dir, generated) is .Err(msg) {
                         if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hotish -> Normal: $msg") }
                         return compile_via_helper(opts, .Normal)
                     }
-                    if commit_halfb_source_out("", opts.source_out_dir, generated) is .Err(msg) {
+                    if write_typed_classes(opts, classes) is .Err(msg) {
                         if opts.verbose { std.sys.Stdio.eprintln("[redeye] Hotish -> Normal: $msg") }
                         return compile_via_helper(opts, .Normal)
                     }
