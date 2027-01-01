@@ -106,7 +106,7 @@ if not cp:
     empty_dir.mkdir(parents=True, exist_ok=True)
     cp = str(empty_dir)
 argfile.parent.mkdir(parents=True, exist_ok=True)
-if any(ch in cp for ch in (" ", "\t", '"', "'", "\\")):
+if cp.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp):
     cp = '"' + cp.replace("\\", "\\\\").replace('"', '\\"') + '"'
 argfile.write_text(f"-cp\n{cp}\n", encoding="utf-8")
 PY
