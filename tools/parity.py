@@ -154,8 +154,8 @@ class JavaServer:
             except OSError:
                 shutil.rmtree(tmp, ignore_errors=True)
         self.cmd = [str(home / "bin/java"), "-Xverify:all", "-XX:+IgnoreUnrecognizedVMOptions", "-XX:-PrintWarnings",
-                    "-Xshare:auto", "-Xmx3g", "-XX:+UseParallelGC", "-Dfile.encoding=UTF-8", "-cp", str(self.classes),
-                    "ParityServer", str(threads)]
+                    "-Xshare:auto", "-Xmx3g", "-XX:+UseParallelGC", "-Dfile.encoding=UTF-8", "-Duser.language=en",
+                    "-cp", str(self.classes), "ParityServer", str(threads)]
         self.lock = threading.Lock()
         self.pending: dict[int, tuple[cf.Future, str, int]] = {}
         self.next = 0
