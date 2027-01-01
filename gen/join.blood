@@ -166,8 +166,13 @@ fn nested_uses_hash(cx: langserve.Cx, a: langserve.JAttr, id: u32, h: u32, in_ne
 fn Gen.share(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, c: u32, p: u32, of: u32) {
     let slot = g.pattern_slot(cx, a, of)
     let n = a.c.tree.node(p)
+    if is_unnamed_part(cx, n) || is_unnamed_pat(cx, n) { return }
+    if slot == langserve.NONE { g.no(cx, n, "patterns of the same record"); return }
     if n.k == langserve.J_RECPAT { g.rec_slots.insert(p, slot); return }
-    let (l, m) = (local_at(cx, n.t), local_at(cx, a.c.tree.node(of).t))
+    let of_n = a.c.tree.node(of)
+    let l = if n.t == langserve.NONE { langserve.NONE } else { local_at(cx, n.t) }
+    let m = if of_n.t == langserve.NONE { langserve.NONE } else { local_at(cx, of_n.t) }
+    if l == langserve.NONE || m == langserve.NONE { g.no(cx, n, "patterns of the same record"); return }
     g.slots.insert(l, slot)
     // What captures it is named after the first one.
     if local_name(cx, l) != local_name(cx, m) && nested_uses_hash(cx, a, c, cx.locals[l.to_u64()].h, false) { g.no(cx, n, "joined pattern variables of different names") }
@@ -186,16 +191,56 @@ fn Gen.bind_joined(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     }
 }
 
+/// Reuses hoisted variables of the joined cases `cs` from test `i` on.
+fn Gen.share_joined(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, i: u64) needs { langserve.Stop } {
+    let runs = g.runs(mut q, cx, mut a, cs, i)
+    if !g.why.is_empty() { return }
+    for r in runs {
+        let ts = tests_in(a, cs[r.0])
+        let first = tested(a, ts[i])
+        let first_n = a.c.tree.node(first)
+        if !is_unnamed_part(cx, first_n) && !is_unnamed_pat(cx, first_n) && g.pattern_slot(cx, a, first) == langserve.NONE { g.no(cx, first_n, "patterns of the same record"); return }
+        if r.1 - r.0 > 1 {
+            for j in r.0 + 1..r.1 {
+                let p = tested(a, tests_in(a, cs[j])[i])
+                let pn = a.c.tree.node(p)
+                if pn.k == langserve.J_PAT && pn.t != langserve.NONE && has_anno(cx, pn.a.to_u64(), pn.t.to_u64()) { g.no(cx, pn, "patterns of the same record"); return }
+                g.share(cx, a, cs[j], p, first)
+                if !g.why.is_empty() { return }
+            }
+            g.share_joined(mut q, cx, mut a, cs[r.0..r.1].to_vec(), i + 1)
+            if !g.why.is_empty() { return }
+        } else {
+            for j in i + 1..ts.len() {
+                let p = tested(a, ts[j])
+                let pn = a.c.tree.node(p)
+                if !is_unnamed_part(cx, pn) && !is_unnamed_pat(cx, pn) && g.pattern_slot(cx, a, p) == langserve.NONE { g.no(cx, pn, "patterns of the same record"); return }
+            }
+        }
+    }
+}
+
 /// The joined cases `cs` of open `switch` `o`.
 fn Gen.join_cases(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, next: i32, spot: u32, mut o: Open, what: u8, me: u64) needs { langserve.Stop } {
     let e = label_of(a, cs[0])
     let n = a.c.tree.node(e)
-    if g.hoisted { g.no(cx, n, "patterns of the same record"); return }
-    g.bind(mut q, cx, mut a, e)
-    for j in 1..cs.len() { g.share(cx, a, cs[j], label_of(a, cs[j]), e) }
-    g.bind_joined(mut q, cx, mut a, cs, 0)
-    for c in cs { g.joined.insert(c, spot) }
+    if g.hoisted {
+        if g.pattern_slot(cx, a, e) == langserve.NONE { g.no(cx, n, "patterns of the same record"); return }
+        for j in 1..cs.len() {
+            let lj = label_of(a, cs[j])
+            let ln = a.c.tree.node(lj)
+            if ln.k == langserve.J_PAT && ln.t != langserve.NONE && has_anno(cx, ln.a.to_u64(), ln.t.to_u64()) { g.no(cx, ln, "patterns of the same record"); return }
+            g.share(cx, a, cs[j], lj, e)
+            if !g.why.is_empty() { return }
+        }
+        g.share_joined(mut q, cx, mut a, cs, 0)
+    } else {
+        g.bind(mut q, cx, mut a, e)
+        for j in 1..cs.len() { g.share(cx, a, cs[j], label_of(a, cs[j]), e) }
+        g.bind_joined(mut q, cx, mut a, cs, 0)
+    }
     if !g.why.is_empty() { return }
+    for c in cs { g.joined.insert(c, spot) }
     g.line(cx, n.a)
     g.load_subject(mut q, cx, mut a, e, o)
     o.restarts = true
@@ -208,8 +253,10 @@ fn Gen.ask_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     let runs = g.runs(mut q, cx, mut a, cs, i)
     if !g.why.is_empty() { return }
     let first = g.m.next_local()
+    let rec_slot = g.rec_slots.lookup(ts[i].0) ?? langserve.NONE
+    if rec_slot == langserve.NONE { g.no(cx, a.c.tree.node(ts[i].0), "record pattern slot not certain"); return }
     g.line(cx, spot)
-    g.m.load(g.rec_slots.lookup(ts[i].0) ?? 0u32)
+    g.m.load(rec_slot)
     g.line(cx, a.c.tree.node(ts[i].0).a)
     let ct = g.call_part(mut q, cx, mut a, ts[i].0, ts[i].1)
     if !g.why.is_empty() { return }
@@ -265,7 +312,14 @@ fn Gen.ask_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         let case_first = g.m.next_local()
         let case_vs: Vec<u32> = []
         case_inner_binds(a, c, mut case_vs)
-        for v in case_vs { g.bind(mut q, cx, mut a, v) }
+        if g.hoisted {
+            for v in case_vs {
+                let vn = a.c.tree.node(v)
+                if !is_unnamed_part(cx, vn) && !is_unnamed_pat(cx, vn) && g.pattern_slot(cx, a, v) == langserve.NONE { g.no(cx, vn, "patterns of the same record"); return }
+            }
+        } else {
+            for v in case_vs { g.bind(mut q, cx, mut a, v) }
+        }
         if !g.why.is_empty() { return }
         let _ = g.or_on(mut q, cx, mut a, c, no, step)
         let was = g.hoisted
