@@ -7,7 +7,11 @@ namespace redeye.worker
 pub const WIRE_VARINT: u32 = 0
 pub const WIRE_I64: u32 = 1
 pub const WIRE_LEN: u32 = 2
+pub const WIRE_SGROUP: u32 = 3
+pub const WIRE_EGROUP: u32 = 4
 pub const WIRE_I32: u32 = 5
+
+pub const MAX_GROUP_DEPTH: u32 = 64
 
 // ---------------------------------------------------------------------------
 // Low-level varint & field wire codec
@@ -27,12 +31,19 @@ pub fn encode_varint_u64(mut buf: Vec<u8>, value: u64) {
 }
 
 pub fn decode_varint_u64(data: Vec<u8>, start: u64) -> Option<(u64, u64)> {
+    // Note (WB-24): non-canonical overlong varints up to 10 bytes (e.g. 0x80 0x00)
+    // are intentionally tolerated per the protobuf wire spec and existing tests.
+    // On the 10th byte (shift == 63), only 0x00 or 0x01 are valid u64 terminators;
+    // 0x02..=0x7F discard overflow bits and 0x80..=0xFF exceed 10 bytes.
     let result: u64 = 0
     let shift: u64 = 0
     let pos = start
     while pos < data.len() {
         let b = data[pos]
         pos += 1
+        if shift == 63u64 && b > 0x01u8 {
+            return .None
+        }
         result = result | (((b & 0x7Fu8).to_u64()) << shift)
         if (b & 0x80u8) == 0u8 {
             return .Some((result, pos))
@@ -87,6 +98,10 @@ pub fn encode_bool_field(mut buf: Vec<u8>, field_number: u32, value: bool) {
     encode_varint_u64(mut buf, if value { 1u64 } else { 0u64 })
 }
 
+/// Skips a single field payload when the opening tag's field number is not available.
+/// Wire types 3 (`WIRE_SGROUP`) and 4 (`WIRE_EGROUP`) return `.None` here because
+/// matching a balanced end-group tag requires the opening `field_num`; use
+/// `skip_field_with_tag` when skipping from a decoded tag.
 pub fn skip_field(data: Vec<u8>, pos: u64, wire_type: u32) -> Option<u64> {
     match wire_type {
         0 => match decode_varint_u64(data, pos) {
@@ -98,8 +113,11 @@ pub fn skip_field(data: Vec<u8>, pos: u64, wire_type: u32) -> Option<u64> {
         },
         2 => match decode_varint_u64(data, pos) {
             .Some((len, next)) => {
-                let end = next + len
-                if end <= data.len() { .Some(end) } else { .None }
+                if next <= data.len() && len <= data.len() - next {
+                    .Some(next + len)
+                } else {
+                    .None
+                }
             },
             .None => .None,
         },
@@ -110,21 +128,72 @@ pub fn skip_field(data: Vec<u8>, pos: u64, wire_type: u32) -> Option<u64> {
     }
 }
 
+fn skip_group(data: Vec<u8>, pos: u64, group_field_num: u32, depth: u32) -> Option<u64> {
+    if depth >= MAX_GROUP_DEPTH {
+        return .None
+    }
+    let cur = pos
+    while cur < data.len() {
+        let (tag, after_tag) = match decode_varint_u64(data, cur) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let (field_num, wire_type) = match decode_tag(tag) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if wire_type == WIRE_EGROUP {
+            if field_num == group_field_num {
+                return .Some(after_tag)
+            }
+            return .None
+        }
+        cur = match skip_field_with_tag(data, after_tag, field_num, wire_type, depth + 1u32) {
+            .Some(next) => next,
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Skips a single field payload using its decoded `field_num` and `wire_type`.
+/// Supports balanced proto2 groups (wire type 3 terminated by matching wire type 4)
+/// up to `MAX_GROUP_DEPTH` nesting levels; rejects stray end-group tags (wire type 4).
+pub fn skip_field_with_tag(
+    data: Vec<u8>,
+    pos: u64,
+    field_num: u32,
+    wire_type: u32,
+    depth: u32,
+) -> Option<u64> {
+    match wire_type {
+        3 => skip_group(data, pos, field_num, depth),
+        4 => .None,
+        _ => skip_field(data, pos, wire_type),
+    }
+}
+
+fn copy_range(data: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    if end <= start {
+        return Vec.new()
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end {
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
 fn read_len_slice(data: Vec<u8>, pos: u64) -> Option<(Vec<u8>, u64)> {
     match decode_varint_u64(data, pos) {
         .Some((len, start)) => {
-            let n = len
-            let end = start + n
-            if end > data.len() {
+            if start > data.len() || len > data.len() - start {
                 return .None
             }
-            let out: Vec<u8> = Vec.new()
-            let i = start
-            while i < end {
-                out.push(data[i])
-                i += 1
-            }
-            .Some((out, end))
+            let end = start + len
+            .Some((copy_range(data, start, end), end))
         },
         .None => .None,
     }
@@ -142,6 +211,38 @@ fn bytes_to_str(bytes: Vec<u8>) -> Option<str> {
 // Length-delimited framing (Bazel persistent worker stdio protocol)
 // ---------------------------------------------------------------------------
 
+/// Default maximum length-delimited frame size (64 MiB), matching protobuf
+/// `CodedInputStream`'s standard message size limit.
+pub const DEFAULT_MAX_FRAME_LEN: u64 = 64 * 1024 * 1024
+
+/// Result of attempting to decode one length-delimited frame from a buffer.
+/// Distinguishes incomplete input (`NeedMore`, which is valid while streaming
+/// but an error at EOF) from permanently malformed or oversized frames (`Invalid`).
+pub enum FrameResult {
+    Ready(Vec<u8>, u64),
+    NeedMore,
+    Invalid,
+}
+
+fn is_incomplete_varint(data: Vec<u8>, start: u64) -> bool {
+    let shift: u64 = 0
+    let pos = start
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if shift == 63u64 {
+            // A 10th byte that failed decode_varint_u64 is permanently invalid
+            // (overflow bits 0x02..=0x7F or continuation bit >= 0x80).
+            return false
+        }
+        if (b & 0x80u8) == 0u8 {
+            return false
+        }
+        shift += 7u64
+    }
+    shift <= 63u64
+}
+
 pub fn write_delimited(msg: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     encode_varint_u64(mut out, msg.len())
@@ -151,8 +252,59 @@ pub fn write_delimited(msg: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Reads a single length-delimited frame starting at `pos`, rejecting any
+/// frame whose declared length exceeds `max_len` or whose length prefix is
+/// permanently malformed without waiting for additional bytes.
+pub fn read_delimited_capped(data: Vec<u8>, pos: u64, max_len: u64) -> FrameResult {
+    if pos >= data.len() {
+        return .NeedMore
+    }
+    match decode_varint_u64(data, pos) {
+        .Some((len, start)) => {
+            if len > max_len {
+                return .Invalid
+            }
+            if start > data.len() || len > data.len() - start {
+                return .NeedMore
+            }
+            let end = start + len
+            .Ready(copy_range(data, start, end), end)
+        },
+        .None => {
+            if is_incomplete_varint(data, pos) {
+                .NeedMore
+            } else {
+                .Invalid
+            }
+        },
+    }
+}
+
+/// Reads all length-delimited frames from a complete stream (at EOF).
+/// Returns `.None` if any frame is malformed, exceeds `max_len`, or is
+/// truncated at EOF (partial length prefix or partial payload).
+pub fn read_delimited_all_capped(data: Vec<u8>, max_len: u64) -> Option<Vec<Vec<u8>>> {
+    let frames: Vec<Vec<u8>> = Vec.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        match read_delimited_capped(data, pos, max_len) {
+            .Ready(payload, next) => {
+                frames.push(payload)
+                pos = next
+            },
+            .NeedMore => return .None,
+            .Invalid => return .None,
+        }
+    }
+    .Some(frames)
+}
+
 pub fn read_delimited(data: Vec<u8>, pos: u64) -> Option<(Vec<u8>, u64)> {
-    read_len_slice(data, pos)
+    match read_delimited_capped(data, pos, DEFAULT_MAX_FRAME_LEN) {
+        .Ready(payload, next) => .Some((payload, next)),
+        .NeedMore => .None,
+        .Invalid => .None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +380,7 @@ pub fn decode_worker_input(data: Vec<u8>) -> Option<WorkerInput> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_with_tag(data, pos, field_num, wire_type, 0u32) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -348,7 +500,7 @@ pub fn decode_work_request(data: Vec<u8>) -> Option<WorkRequest> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_with_tag(data, pos, field_num, wire_type, 0u32) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -441,7 +593,7 @@ pub fn decode_work_response(data: Vec<u8>) -> Option<WorkResponse> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_with_tag(data, pos, field_num, wire_type, 0u32) {
                     .Some(next) => next,
                     .None => return .None,
                 }
@@ -518,6 +670,8 @@ fn encode_jdeps_dep(dep: JdepsDep) -> Vec<u8> {
 fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
     let path: str = ""
     let kind: u32 = 0
+    let has_path: bool = false
+    let has_kind: bool = false
     let pos: u64 = 0
     while pos < data.len() {
         let (tag, after_tag) = match decode_varint_u64(data, pos) {
@@ -540,6 +694,7 @@ fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
                     .Some(s) => s,
                     .None => return .None,
                 }
+                has_path = true
                 pos = next
             },
             2 => {
@@ -552,15 +707,19 @@ fn decode_jdeps_dep(data: Vec<u8>) -> Option<JdepsDep> {
                     return .None
                 }
                 kind = val.to_u32()
+                has_kind = true
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_with_tag(data, pos, field_num, wire_type, 0u32) {
                     .Some(next) => next,
                     .None => return .None,
                 }
             },
         }
+    }
+    if !has_path || !has_kind {
+        return .None
     }
     .Some(JdepsDep { path: path, kind: kind })
 }
@@ -632,7 +791,7 @@ pub fn decode_jdeps(data: Vec<u8>) -> Option<JdepsModel> {
                 pos = next
             },
             _ => {
-                pos = match skip_field(data, pos, wire_type) {
+                pos = match skip_field_with_tag(data, pos, field_num, wire_type, 0u32) {
                     .Some(next) => next,
                     .None => return .None,
                 }
