@@ -1,0 +1,340 @@
+namespace redeye.classfile
+
+priv struct LtFixture {
+    cp: ConstPool,
+    m: MethodBuilder,
+    owner: u32,
+}
+
+priv fn lt_fixture(desc: str, major: u16) -> LtFixture {
+    let cp = ConstPool.new()
+    let owner = cp.k_class("T")
+    let m = MethodBuilder.new()
+    let d = cp.sym(desc)
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: d, major: major })
+    LtFixture { cp: move cp, m: move m, owner: owner }
+}
+
+priv fn lt_fault_of(mut f: LtFixture) -> Option<AsmFault> {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{}) is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+priv fn lt_make_bootstrap(mut w: ClassWriter, owner: u32, arg: i32) -> u32 {
+    let bsm_name = w.cp.sym("bsm")
+    let bsm_desc = w.cp.sym("()V")
+    let method = w.cp.k_method(owner, bsm_name, bsm_desc)
+    let handle = w.cp.k_method_handle(REF_INVOKESTATIC, method)
+    let k_arg = w.cp.k_int(arg)
+    w.cp.bootstrap(handle, [k_arg])
+}
+
+// ---------------------------------------------------------------------------
+// M-6: switch_begin rejects oversized tableswitch/lookupswitch before alloc
+// ---------------------------------------------------------------------------
+
+test "M-6: oversized tableswitch fails CodeTooLarge before allocating jump table" {
+    let f = lt_fixture("(I)V", JAVA_21)
+    let keys: Vec<i32> = Vec.with_capacity(16384)
+    for i in 0..16384 {
+        keys.push(i.to_i32())
+    }
+    f.m.load(0u32)
+    assert f.m.code.len() == 1
+    let sw = f.m.switch_begin(keys)
+    // Failed immediately without pushing the 65536-byte jump table.
+    assert f.m.code.len() == 1
+    assert f.m.fault() is .Some(e) && e.fault == .CodeTooLarge
+    // Follow-up switch calls on a NOWHERE switch handle must remain harmless.
+    f.m.switch_case(sw, 0)
+    f.m.switch_default(sw)
+    f.m.switch_end(sw)
+    f.m.emit(OP_RETURN)
+    assert lt_fault_of(mut f) == .Some(.CodeTooLarge)
+}
+
+test "M-6: tableswitch at span 16383 is not rejected prematurely by switch_begin" {
+    let f = lt_fixture("(I)V", JAVA_21)
+    let keys: Vec<i32> = Vec.with_capacity(16383)
+    for i in 0..16383 {
+        keys.push(i.to_i32())
+    }
+    f.m.load(0u32)
+    let sw = f.m.switch_begin(keys)
+    assert f.m.fault() is .None
+    // Table alone is 16383 * 4 = 65532 bytes, plus opcode, padding, and headers.
+    assert f.m.code.len() > 65535
+    f.m.switch_default(sw)
+    f.m.switch_end(sw)
+    f.m.emit(OP_RETURN)
+    assert lt_fault_of(mut f) == .Some(.CodeTooLarge)
+}
+
+test "M-6: oversized lookupswitch fails CodeTooLarge before allocating pairs" {
+    let f = lt_fixture("(I)V", JAVA_21)
+    let keys: Vec<i32> = Vec.with_capacity(8192)
+    for i in 0..8192 {
+        keys.push((i * 1000).to_i32())
+    }
+    f.m.load(0u32)
+    assert f.m.code.len() == 1
+    let sw = f.m.switch_begin(keys)
+    // Failed immediately without pushing 8192 * 8 = 65536 bytes of match-offset pairs.
+    assert f.m.code.len() == 1
+    assert f.m.fault() is .Some(e) && e.fault == .CodeTooLarge
+    f.m.switch_case(sw, 0)
+    f.m.switch_default(sw)
+    f.m.switch_end(sw)
+    f.m.emit(OP_RETURN)
+    assert lt_fault_of(mut f) == .Some(.CodeTooLarge)
+}
+
+test "M-6: lookupswitch at 8191 pairs is not rejected prematurely by switch_begin" {
+    let f = lt_fixture("(I)V", JAVA_21)
+    let keys: Vec<i32> = Vec.with_capacity(8191)
+    for i in 0..8191 {
+        keys.push((i * 1000).to_i32())
+    }
+    f.m.load(0u32)
+    let sw = f.m.switch_begin(keys)
+    assert f.m.fault() is .None
+    assert f.m.code.len() > 65528
+    f.m.switch_default(sw)
+    f.m.switch_end(sw)
+    f.m.emit(OP_RETURN)
+    assert lt_fault_of(mut f) == .Some(.CodeTooLarge)
+}
+
+test "M-6: switch with i32 MIN and MAX selects lookupswitch without span overflow" {
+    let f = lt_fixture("(I)I", JAVA_21)
+    f.m.load(0u32)
+    let sw = f.m.switch_begin([std.i32.MIN, std.i32.MAX])
+    assert f.m.fault() is .None
+    f.m.switch_case(sw, std.i32.MIN)
+    f.m.push_int(mut f.cp, 1)
+    f.m.emit(OP_IRETURN)
+    f.m.switch_case(sw, std.i32.MAX)
+    f.m.push_int(mut f.cp, 2)
+    f.m.emit(OP_IRETURN)
+    f.m.switch_default(sw)
+    f.m.push_int(mut f.cp, 0)
+    f.m.emit(OP_IRETURN)
+    f.m.switch_end(sw)
+    assert lt_fault_of(mut f) == .None
+    assert f.m.code[1] == OP_LOOKUPSWITCH
+}
+
+// ---------------------------------------------------------------------------
+// C-2: ClassWriter.finish rejects bootstrap rows added after seal()
+// ---------------------------------------------------------------------------
+
+test "C-2: post-seal invokedynamic constant in attrs fails TableTooLarge" {
+    let w = ClassWriter.new()
+    let owner = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    w.seal()
+    let bsm = lt_make_bootstrap(mut w, owner, 1)
+    let name = w.cp.sym("late")
+    let desc = w.cp.sym("()V")
+    let indy = w.cp.k_invoke_dynamic(bsm, name, desc)
+    w.attrs.ref_attr(mut w.cp, "Custom", indy)
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+}
+
+test "C-2: post-seal dynamic constant in attrs fails TableTooLarge" {
+    let w = ClassWriter.new()
+    let owner = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let pre_bsm = lt_make_bootstrap(mut w, owner, 1)
+    let pre_name = w.cp.sym("early")
+    let pre_desc = w.cp.sym("I")
+    let pre_dyn = w.cp.k_dynamic(pre_bsm, pre_name, pre_desc)
+    w.attrs.ref_attr(mut w.cp, "Pre", pre_dyn)
+    w.seal()
+
+    let post_bsm = lt_make_bootstrap(mut w, owner, 2)
+    let post_name = w.cp.sym("late")
+    let post_dyn = w.cp.k_dynamic(post_bsm, post_name, pre_desc)
+    w.attrs.ref_attr(mut w.cp, "Post", post_dyn)
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+}
+
+test "C-2: post-seal InnerClasses succeeds both without and with pre-seal bootstrap" {
+    let w = ClassWriter.new()
+    let owner = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let inner = w.cp.k_class("A$$Inner")
+    let inner_name = w.cp.sym("Inner")
+    w.seal()
+    w.attrs.inner_classes_attr(mut w.cp, [InnerClassRow {
+        inner: inner,
+        outer: owner,
+        name: inner_name,
+        access: ACC_PUBLIC | ACC_STATIC,
+    }])
+    assert w.finish().is_ok()
+
+    // Reuse via begin() resets sealed_boots cleanly; pre-seal bootstrap + post-seal InnerClasses passes.
+    let owner2 = w.begin(JAVA_21, ACC_PUBLIC, "B", "java/lang/Object")
+    let bsm = lt_make_bootstrap(mut w, owner2, 7)
+    let name = w.cp.sym("ok")
+    let desc = w.cp.sym("()V")
+    let indy = w.cp.k_invoke_dynamic(bsm, name, desc)
+    w.attrs.ref_attr(mut w.cp, "Pre", indy)
+    let inner2 = w.cp.k_class("B$$Inner")
+    let inner_name2 = w.cp.sym("Inner")
+    w.seal()
+    w.attrs.inner_classes_attr(mut w.cp, [InnerClassRow {
+        inner: inner2,
+        outer: owner2,
+        name: inner_name2,
+        access: ACC_PUBLIC | ACC_STATIC,
+    }])
+    assert w.finish().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// C-3: Blob ref/append contract (note: > 4 GiB itself cannot be materialized in unit tests)
+// ---------------------------------------------------------------------------
+
+test "C-3: Blob.ref(0) writes zero slot and Blob.append shifts refs and propagates too_large" {
+    let cp = ConstPool.new()
+    let k_a = cp.sym("alpha")
+    let k_b = cp.sym("beta")
+
+    let dst = Blob.new()
+    dst.ref(0u32)
+    dst.ref(k_a)
+    assert !dst.too_large
+
+    let more = Blob.new()
+    more.u2(0x1234u16)
+    more.ref(k_b)
+    dst.append(more)
+    assert !dst.too_large
+    dst.resolve(mut cp)
+
+    assert read_u2(dst.bytes, 0) == 0u16
+    assert read_u2(dst.bytes, 2) == cp.place(k_a)
+    assert read_u2(dst.bytes, 4) == 0x1234u16
+    assert read_u2(dst.bytes, 6) == cp.place(k_b)
+
+    let bad = Blob.new()
+    bad.too_large = true
+    dst.append(bad)
+    assert dst.too_large
+}
+
+// ---------------------------------------------------------------------------
+// JVMS §4.3.2 / §4.11: 255-dimension array limit in ConstPool.k_array_of
+// ---------------------------------------------------------------------------
+
+test "ConstPool.k_array_of allows 255 dimensions and faults BadDescriptor at 256" {
+    let cp = ConstPool.new()
+    let cur = K_STRING
+    for _ in 0..255 {
+        cur = cp.k_array_of(cur)
+    }
+    assert cp.fault is .None
+    assert cur != 0u32
+    let over = cp.k_array_of(cur)
+    assert over != 0u32
+    assert cp.fault == .Some(.BadDescriptor)
+}
+
+test "ConstPool.k_array_of on primitive array enforces 255-dimension boundary" {
+    let cp = ConstPool.new()
+    let cur = cp.k_class("[I")
+    // "[I" already has 1 dimension; 254 more reaches 255 (valid).
+    for _ in 0..254 {
+        cur = cp.k_array_of(cur)
+    }
+    assert cp.fault is .None
+    let over = cp.k_array_of(cur)
+    assert over != 0u32
+    assert cp.fault == .Some(.BadDescriptor)
+}
+
+test "ClassWriter.finish reports BadDescriptor when k_array_of exceeds 255 dimensions" {
+    let w = ClassWriter.new()
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    let cur = K_STRING
+    for _ in 0..256 {
+        cur = w.cp.k_array_of(cur)
+    }
+    let _ = w.cp.place(cur)
+    assert w.finish() is .Err(e) && e.fault == .BadDescriptor
+}
+
+// ---------------------------------------------------------------------------
+// Pure ClassWriter / ConstPool boundary tests
+// ---------------------------------------------------------------------------
+
+test "constant pool 2-slot Long boundary at 65533 vs 65534 slots" {
+    let w = ClassWriter.new()
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    // slots.len() starts at 1; 65530 ints -> 65531; 2-slot Long -> 65533;
+    // seal() inside finish() places Class A (2 slots) -> 65535 (valid).
+    for i in 0..65530 {
+        let _ = w.cp.integer(i.to_i32())
+    }
+    let _ = w.cp.long(42i64)
+    assert w.finish().is_ok()
+
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    // 65531 ints -> 65532; 2-slot Long -> 65534; Class A (2 slots) -> 65536 (PoolTooLarge).
+    for i in 0..65531 {
+        let _ = w.cp.integer(i.to_i32())
+    }
+    let _ = w.cp.long(42i64)
+    assert w.finish() is .Err(e) && e.fault == .PoolTooLarge
+}
+
+test "modified UTF-8 string length limit accounts for NUL expansion" {
+    let w = ClassWriter.new()
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    // 65535 ASCII bytes is the exact max valid Utf8 entry length.
+    let max_ok: Vec<u8> = Vec.filled(65535, 'a')
+    let k_ok = w.cp.sym_mutf8(max_ok)
+    let _ = w.cp.place(k_ok)
+    assert w.finish().is_ok()
+
+    // 32768 raw NUL bytes encodes to 65536 modified UTF-8 bytes (> 65535 -> StringTooLong).
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    let nuls: Vec<u8> = Vec.filled(32768, 0u8)
+    let k_nuls = w.cp.sym(nuls)
+    let _ = w.cp.place(k_nuls)
+    assert w.finish() is .Err(e) && e.fault == .StringTooLong
+}
+
+test "ClassWriter interfaces count boundary at 65535 vs 65536" {
+    let w = ClassWriter.new()
+    let iface = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    for _ in 0..65535 {
+        w.interface(iface)
+    }
+    assert w.finish().is_ok()
+
+    let iface2 = w.begin(JAVA_21, ACC_PUBLIC, "A", "")
+    for _ in 0..65536 {
+        w.interface(iface2)
+    }
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+}
+
+test "MethodBuilder push_float and push_double keep negative zero distinct from positive zero" {
+    let f = lt_fixture("()V", JAVA_21)
+    f.m.push_float(mut f.cp, 0u32)
+    f.m.push_float(mut f.cp, 0x8000_0000u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_POP)
+    f.m.push_double(mut f.cp, 0u64)
+    f.m.push_double(mut f.cp, 0x8000_0000_0000_0000u64)
+    f.m.emit(OP_POP2)
+    f.m.emit(OP_POP2)
+    f.m.emit(OP_RETURN)
+    assert lt_fault_of(mut f) == .None
+    // +0.0f uses fconst_0 (1 byte) while -0.0f uses ldc (2 bytes);
+    // +0.0d uses dconst_0 (1 byte) while -0.0d uses ldc2_w (3 bytes).
+    assert f.m.code[0] == OP_FCONST_0
+    assert f.m.code[1] != OP_FCONST_0
+    assert f.m.code[5] == OP_DCONST_0
+    assert f.m.code[6] == OP_LDC2_W
+}
