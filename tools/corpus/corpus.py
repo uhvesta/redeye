@@ -36,10 +36,33 @@ SKIP = re.compile(
 ERR = re.compile(r"^(/[^:]+\.java):(\d+): error: (.*)$", re.M)
 
 
+def _jdk_major(home: pathlib.Path) -> int | None:
+    rel = home / "release"
+    if not rel.is_file():
+        return None
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
+    if not m:
+        return None
+    parts = re.findall(r"\d+", m.group(1))
+    if not parts:
+        return None
+    return int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+
+
 def detect_java_home(min_release: int = 0) -> pathlib.Path:
     env = os.environ.get("JAVA_HOME")
     if env and (pathlib.Path(env) / "bin" / "javac").exists():
-        return pathlib.Path(env)
+        p = pathlib.Path(env)
+        if min_release > 0:
+            ver = _jdk_major(p)
+            if ver is not None and ver < min_release:
+                print(
+                    f"corpus.py: JAVA_HOME={p} is JDK {ver}, "
+                    f"which is older than required --release {min_release}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+        return p
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
@@ -52,18 +75,14 @@ def detect_java_home(min_release: int = 0) -> pathlib.Path:
     for pat in pats:
         for h in sorted(glob.glob(os.path.expanduser(pat))):
             p = pathlib.Path(h)
-            rel = p / "release"
-            if not rel.is_file() or not (p / "bin" / "javac").exists():
+            if not (p / "bin" / "javac").exists():
                 continue
-            m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
-            if m:
-                parts = re.findall(r"\d+", m.group(1))
-                if not parts:
-                    continue
-                ver = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
-                if ver == 24 and min_release <= 24:
-                    return p
-                found.append((ver, p))
+            ver = _jdk_major(p)
+            if ver is None:
+                continue
+            if ver == 24 and min_release <= 24:
+                return p
+            found.append((ver, p))
     if found:
         eligible = [(ver, p) for ver, p in found if ver >= min_release]
         if eligible:
