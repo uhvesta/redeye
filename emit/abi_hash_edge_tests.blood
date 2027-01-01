@@ -1,0 +1,73 @@
+namespace redeye.emit
+
+// ============================================================================
+// Pure Unit Tests for file_abi_hash edge cases (3e-emit-abihash-audit)
+// Uncompiled/unrun in pure-authoring mode.
+// ============================================================================
+
+test "file_abi_hash_includes_annotation_interface_field_initializers" {
+    // Per JLS 9.6.1 / 9.3, fields declared in an @interface are implicitly
+    // public static final even without the explicit 'final' keyword.
+    let a1 = "package p;\npublic @interface Meta { int CODE = 1; }\n"
+    let a2 = "package p;\npublic @interface Meta { int CODE = 2; }\n"
+    let s1 = "package p;\npublic @interface Meta { String TAG = \"v1\"; }\n"
+    let s2 = "package p;\npublic @interface Meta { String TAG = \"v2\"; }\n"
+    let e1 = "package p;\npublic @interface Meta { int SUM = 1 + 2; }\n"
+    let e2 = "package p;\npublic @interface Meta { int SUM = 1 + 3; }\n"
+
+    assert(file_abi_hash(parse_java(a1)) != file_abi_hash(parse_java(a2)))
+    assert(file_abi_hash(parse_java(s1)) != file_abi_hash(parse_java(s2)))
+    assert(file_abi_hash(parse_java(e1)) != file_abi_hash(parse_java(e2)))
+    assert(file_abi_hash(parse_java(a1)) == file_abi_hash(parse_java(a1)))
+}
+
+test "file_abi_hash_includes_nested_annotation_interface_field_initializers" {
+    let n1 = "package p;\npublic class Holder {\n  public @interface Inner { int VER = 10; }\n}\n"
+    let n2 = "package p;\npublic class Holder {\n  public @interface Inner { int VER = 20; }\n}\n"
+    assert(file_abi_hash(parse_java(n1)) != file_abi_hash(parse_java(n2)))
+}
+
+test "file_abi_hash_includes_annotation_element_defaults" {
+    // Per JLS 9.6.2, adding/removing/changing an annotation element default
+    // value changes its AnnotationDefault attribute and source compatibility.
+    let no_def = "package p;\npublic @interface Opt { int level(); }\n"
+    let def_1 = "package p;\npublic @interface Opt { int level() default 1; }\n"
+    let def_2 = "package p;\npublic @interface Opt { int level() default 2; }\n"
+
+    let h_none = file_abi_hash(parse_java(no_def))
+    let h_one = file_abi_hash(parse_java(def_1))
+    let h_two = file_abi_hash(parse_java(def_2))
+    assert(h_none != h_one)
+    assert(h_one != h_two)
+    assert(h_none != h_two)
+
+    let arr_1 = "package p;\npublic @interface Opt { int[] vals() default {1, 2}; }\n"
+    let arr_2 = "package p;\npublic @interface Opt { int[] vals() default {1, 3}; }\n"
+    assert(file_abi_hash(parse_java(arr_1)) != file_abi_hash(parse_java(arr_2)))
+}
+
+test "file_abi_hash_includes_annotation_field_presence_toggle" {
+    let no_init = "package p;\npublic @interface Flags { int X; }\n"
+    let with_init = "package p;\npublic @interface Flags { int X = 0; }\n"
+    assert(file_abi_hash(parse_java(no_init)) != file_abi_hash(parse_java(with_init)))
+}
+
+test "file_abi_hash_interface_abstract_vs_default_method_and_default_body_edit" {
+    // Toggling abstract vs default changes ACC_ABSTRACT in emitted bytecode
+    // even though the 'default' keyword is discarded by the modifier parser.
+    let abs_m = "package p;\npublic interface Svc { int get(); }\n"
+    let def_v1 = "package p;\npublic interface Svc { default int get() { return 1; } }\n"
+    let def_v2 = "package p;\npublic interface Svc { default int get() { int t = 10; return t + 2; } }\n"
+
+    let h_abs = file_abi_hash(parse_java(abs_m))
+    let h_v1 = file_abi_hash(parse_java(def_v1))
+    let h_v2 = file_abi_hash(parse_java(def_v2))
+    assert(h_abs != h_v1)
+    assert(h_v1 == h_v2)
+}
+
+test "file_abi_hash_distinguishes_interface_and_annotation_kind" {
+    let as_iface = "package p;\npublic interface Kind { int K = 1; }\n"
+    let as_ann = "package p;\npublic @interface Kind { int K = 1; }\n"
+    assert(file_abi_hash(parse_java(as_iface)) != file_abi_hash(parse_java(as_ann)))
+}
