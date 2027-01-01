@@ -214,6 +214,92 @@ test "can_run_ap_two_phase enforces release checks, mixed Lombok refusal, F6, an
     assert can_run_ap_two_phase(no_s_opts, 23u16, f8_ctx) is .None
 }
 
+test "can_run_ap_two_phase mirrors typed_options_refused guards and options_lint" {
+    let ctx = base_halfb_ctx()
+
+    // opts.unsure refused
+    let unsure = base_halfb_opts()
+    unsure.unsure = "unsupported option"
+    assert can_run_ap_two_phase(unsure, 23u16, ctx) == .Some("unsupported option")
+
+    // opts.class_names refused
+    let cls = base_halfb_opts()
+    cls.class_names = ["com.example.App"]
+    assert can_run_ap_two_phase(cls, 23u16, ctx) == .Some("class names")
+
+    // extract_module_plan syntax error refused
+    let bad_mod = base_halfb_opts()
+    bad_mod.extra_flags = ["--add-exports", "bad_spec"]
+    assert can_run_ap_two_phase(bad_mod, 23u16, ctx) is .Some(_)
+
+    // module_flags_refused on release < 9
+    let old_mod = base_halfb_opts()
+    old_mod.release = .Some(8u16)
+    old_mod.extra_flags = ["--add-modules", "java.se"]
+    assert can_run_ap_two_phase(old_mod, 23u16, ctx) == .Some("module options before release 9")
+
+    // paths_refused_for_typed: --upgrade-module-path, --system with --release, --system none, non-modular -Xprefer:
+    let upg = base_halfb_opts()
+    upg.extra_flags = ["--upgrade-module-path", "mods"]
+    assert can_run_ap_two_phase(upg, 23u16, ctx) == .Some("option --upgrade-module-path")
+
+    let sys_rel = base_halfb_opts()
+    sys_rel.extra_flags = ["--system", "/opt/jdk"]
+    assert can_run_ap_two_phase(sys_rel, 23u16, ctx) == .Some("option --system")
+
+    let sys_none = base_halfb_opts()
+    sys_none.release = .None
+    sys_none.source_ver = .Some(21u16)
+    sys_none.target_ver = .Some(21u16)
+    sys_none.nowarn = true
+    sys_none.extra_flags = ["--system", "none"]
+    assert can_run_ap_two_phase(sys_none, 23u16, ctx) == .Some("option --system")
+
+    let prefer = base_halfb_opts()
+    prefer.extra_flags = ["-Xprefer:source"]
+    assert can_run_ap_two_phase(prefer, 23u16, ctx) == .Some("option -Xprefer:")
+
+    // -source without --release or --system warns unless options_lint is off
+    let src_warn = base_halfb_opts()
+    src_warn.release = .None
+    src_warn.source_ver = .Some(21u16)
+    src_warn.target_ver = .Some(21u16)
+    assert can_run_ap_two_phase(src_warn, 23u16, ctx) == .Some("-source 21 without --release has a warning")
+
+    let src_re_enable = base_halfb_opts()
+    src_re_enable.release = .None
+    src_re_enable.source_ver = .Some(21u16)
+    src_re_enable.target_ver = .Some(21u16)
+    src_re_enable.xlint = ["-options,all"]
+    assert can_run_ap_two_phase(src_re_enable, 23u16, ctx) == .Some("-source 21 without --release has a warning")
+
+    let src_nowarn = base_halfb_opts()
+    src_nowarn.release = .None
+    src_nowarn.source_ver = .Some(21u16)
+    src_nowarn.target_ver = .Some(21u16)
+    src_nowarn.nowarn = true
+    assert can_run_ap_two_phase(src_nowarn, 23u16, ctx) is .None
+
+    let src_no_opt = base_halfb_opts()
+    src_no_opt.release = .None
+    src_no_opt.source_ver = .Some(21u16)
+    src_no_opt.target_ver = .Some(21u16)
+    src_no_opt.xlint = ["-serial,-options"]
+    assert can_run_ap_two_phase(src_no_opt, 23u16, ctx) is .None
+
+    let src_sys = base_halfb_opts()
+    src_sys.release = .None
+    src_sys.source_ver = .Some(21u16)
+    src_sys.target_ver = .Some(21u16)
+    src_sys.extra_flags = ["--system", "/opt/jdk"]
+    assert can_run_ap_two_phase(src_sys, 23u16, ctx) is .None
+
+    // Valid --processor-module-path still accepted even though paths_refused_for_typed normally rejects it when proc_mode != .None
+    let pmp_ok = base_halfb_opts()
+    pmp_ok.extra_flags = ["--processor-module-path", "mods/ap.jar"]
+    assert can_run_ap_two_phase(pmp_ok, 23u16, ctx) is .None
+}
+
 test "ap_cache_key_suffix is deterministic, sensitive to all AP inputs, and collision-free" {
     let base = base_halfb_opts()
     base.extra_flags = ["-Aalpha=1", "-Abeta=2"]
