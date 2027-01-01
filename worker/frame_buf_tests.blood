@@ -1,0 +1,333 @@
+namespace redeye.worker
+
+// ---------------------------------------------------------------------------
+// Pure cached unit tests for WB-19 (FrameBuf) and WB-20 (dedup_paths_sorted)
+// ---------------------------------------------------------------------------
+
+priv fn fb_seq_bytes(start: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(((start.to_u64() + i) & 0xFFu64).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn fb_assert_slice_eq(actual: [u8], expected: [u8]) {
+    assert(actual.len() == expected.len())
+    let i: u64 = 0
+    while i < actual.len() {
+        assert(actual[i] == expected[i])
+        i += 1
+    }
+}
+
+priv fn fb_make_req(id: i32, path: str, cancel: bool) -> WorkRequest {
+    let args: Vec<str> = Vec.new()
+    if !cancel {
+        args.push("--sources")
+        args.push(path.clone())
+    }
+    let inputs: Vec<WorkerInput> = Vec.new()
+    if !cancel {
+        inputs.push(WorkerInput {
+            path: path.clone(),
+            digest: fb_seq_bytes(id.to_u8(), 4),
+        })
+    }
+    WorkRequest {
+        arguments: args,
+        inputs: inputs,
+        request_id: id,
+        cancel: cancel,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+}
+
+test "frame_buf push peek consume and clear" {
+    let fb = FrameBuf.new()
+    assert(fb.is_empty())
+    assert(fb.len() == 0)
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 0)
+    assert(fb.peek_slice().len() == 0)
+
+    let empty: Vec<u8> = Vec.new()
+    fb.push_bytes(empty.view_of())
+    assert(fb.is_empty())
+
+    let first = fb_seq_bytes(10, 6)
+    fb.push_bytes(first.view_of())
+    assert(!fb.is_empty())
+    assert(fb.len() == 6)
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 6)
+    fb_assert_slice_eq(fb.peek_slice(), first.view_of())
+
+    // Zero consume is a no-op
+    fb.consume(0)
+    assert(fb.offset() == 0)
+    assert(fb.len() == 6)
+
+    // Partial consume advances cursor without shifting
+    fb.consume(2)
+    assert(fb.offset() == 2)
+    assert(fb.raw_len() == 6)
+    assert(fb.len() == 4)
+    let exp_tail = fb_seq_bytes(12, 4)
+    fb_assert_slice_eq(fb.peek_slice(), exp_tail.view_of())
+
+    // Appending while partially consumed preserves unread prefix
+    let more = fb_seq_bytes(20, 3)
+    fb.push_bytes(more.view_of())
+    assert(fb.offset() == 2)
+    assert(fb.raw_len() == 9)
+    assert(fb.len() == 7)
+    let peeked = fb.peek_slice()
+    assert(peeked[0] == 12u8)
+    assert(peeked[3] == 15u8)
+    assert(peeked[4] == 20u8)
+    assert(peeked[6] == 22u8)
+
+    // Draining all bytes resets immediately in O(1)
+    fb.consume(7)
+    assert(fb.is_empty())
+    assert(fb.len() == 0)
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 0)
+
+    // Over-consume clamps cleanly and clears
+    fb.push_bytes(more.view_of())
+    fb.consume(999)
+    assert(fb.is_empty())
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 0)
+
+    // Explicit clear resets cursor and length
+    fb.push_bytes(first.view_of())
+    fb.consume(2)
+    fb.clear()
+    assert(fb.is_empty())
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 0)
+}
+
+test "frame_buf lazy compaction threshold and half rule" {
+    // Threshold 8: never shift below 8 bytes consumed, and never shift when < half consumed
+    let fb = FrameBuf.with_capacity(32, 8)
+    let data = fb_seq_bytes(0, 24)
+    fb.push_bytes(data.view_of())
+
+    // off = 6 < threshold (8) -> no compaction
+    fb.consume(6)
+    assert(fb.offset() == 6)
+    assert(fb.raw_len() == 24)
+    assert(fb.len() == 18)
+
+    // off = 10 >= threshold (8), but off (10) < rem (14) -> still no compaction
+    fb.consume(4)
+    assert(fb.offset() == 10)
+    assert(fb.raw_len() == 24)
+    assert(fb.len() == 14)
+
+    // Direct compact() call respects the same threshold/half guard
+    fb.compact()
+    assert(fb.offset() == 10)
+    assert(fb.raw_len() == 24)
+
+    // off = 12 >= threshold (8) AND off (12) >= rem (12) -> compacts!
+    fb.consume(2)
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 12)
+    assert(fb.len() == 12)
+    let exp_rem = fb_seq_bytes(12, 12)
+    fb_assert_slice_eq(fb.peek_slice(), exp_rem.view_of())
+
+    // Direct compact() on offset 0 is a no-op
+    fb.compact()
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 12)
+
+    // Manually advancing offset past raw_len triggers clear in compact()
+    fb.off = 12
+    fb.compact()
+    assert(fb.is_empty())
+    assert(fb.offset() == 0)
+    assert(fb.raw_len() == 0)
+}
+
+test "frame_buf decode_varint_slice and pop_frame edge cases" {
+    let fb = FrameBuf.with_threshold(4)
+    assert(fb.pop_frame() is .None)
+
+    // Truncated varint stays buffered
+    let trunc_v: Vec<u8> = Vec.new()
+    trunc_v.push(0x80u8)
+    fb.push_bytes(trunc_v.view_of())
+    assert(fb.pop_frame() is .None)
+    assert(fb.len() == 1)
+    assert(fb.offset() == 0)
+
+    // Corrupt 10-byte continuation varint returns None
+    let corrupt: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < 10 {
+        corrupt.push(0x80u8)
+        k += 1
+    }
+    assert(decode_varint_slice(corrupt.view_of(), 0) is .None)
+
+    // Oversized varint length (near u64 max) does not overflow or consume
+    fb.clear()
+    let huge: Vec<u8> = Vec.new()
+    let h: u64 = 0
+    while h < 9 {
+        huge.push(0xFFu8)
+        h += 1
+    }
+    huge.push(0x01u8)
+    fb.push_bytes(huge.view_of())
+    assert(fb.pop_frame() is .None)
+    assert(fb.len() == 10)
+
+    // Zero-length frame pops cleanly
+    fb.clear()
+    let z: Vec<u8> = Vec.new()
+    z.push(0x00u8)
+    fb.push_bytes(z.view_of())
+    let empty_frame = fb.pop_frame().get()?
+    assert(empty_frame.len() == 0)
+    assert(fb.is_empty())
+
+    // Incomplete payload leaves frame intact until remaining bytes arrive
+    let head: Vec<u8> = Vec.new()
+    head.push(0x04u8)
+    head.push(11u8)
+    head.push(22u8)
+    fb.push_bytes(head.view_of())
+    assert(fb.pop_frame() is .None)
+    assert(fb.len() == 3)
+
+    let tail: Vec<u8> = Vec.new()
+    tail.push(33u8)
+    tail.push(44u8)
+    fb.push_bytes(tail.view_of())
+    let full = fb.pop_frame().get()?
+    assert(full.len() == 4)
+    assert(full[0] == 11u8 && full[1] == 22u8 && full[2] == 33u8 && full[3] == 44u8)
+    assert(fb.is_empty())
+}
+
+test "frame_buf pipelined work request burst and chunked delivery" {
+    let stream: Vec<u8> = Vec.new()
+    let count: i32 = 32
+    let i: i32 = 0
+    while i < count {
+        let cancel = (i % 7) == 0
+        let req = fb_make_req(i + 1, "src/Pkg/File_${i}.java", cancel)
+        let framed = encode_work_request_delimited(req)
+        stream.push_bytes(framed.view_of())
+        i += 1
+    }
+
+    // 1. Burst delivery: push everything at once, drain all 32 frames
+    let fb_burst = FrameBuf.with_threshold(64)
+    fb_burst.push_bytes(stream.view_of())
+    let seen_burst: i32 = 0
+    loop {
+        match fb_burst.pop_frame() {
+            .Some(payload) => {
+                let req = decode_work_request(payload).get()?
+                seen_burst += 1
+                assert(req.request_id == seen_burst)
+                let expect_cancel = ((seen_burst - 1) % 7) == 0
+                assert(req.cancel == expect_cancel)
+                if !expect_cancel {
+                    assert(req.arguments.len() == 2)
+                    assert(req.inputs.len() == 1)
+                }
+            },
+            .None => break,
+        }
+    }
+    assert(seen_burst == count)
+    assert(fb_burst.is_empty())
+    assert(fb_burst.offset() == 0)
+    assert(fb_burst.raw_len() == 0)
+
+    // 2. Fragmented delivery: push 3 bytes at a time across frame boundaries
+    let fb_chunk = FrameBuf.with_threshold(32)
+    let raw = stream.view_of()
+    let pos: u64 = 0
+    let seen_chunk: i32 = 0
+    while pos < raw.len() {
+        let end = if pos + 3 < raw.len() { pos + 3 } else { raw.len() }
+        fb_chunk.push_bytes(raw[pos..end])
+        pos = end
+        loop {
+            match fb_chunk.pop_frame() {
+                .Some(payload) => {
+                    let req = decode_work_request(payload).get()?
+                    seen_chunk += 1
+                    assert(req.request_id == seen_chunk)
+                },
+                .None => break,
+            }
+        }
+    }
+    assert(seen_chunk == count)
+    assert(fb_chunk.is_empty())
+}
+
+test "dedup_paths_sorted handles empty singles dupes and inner classes" {
+    // Empty
+    let empty: Vec<str> = Vec.new()
+    assert(dedup_paths_sorted(empty.view_of()).len() == 0)
+
+    // Single
+    let single: Vec<str> = Vec.new()
+    single.push("src/Only.java")
+    let d_single = dedup_paths_sorted(single.view_of())
+    assert(d_single.len() == 1)
+    assert(d_single[0] == "src/Only.java")
+
+    // Unsorted with duplicates (mirrors duplicate FileEntry.refs in rev_deps)
+    let raw: Vec<str> = Vec.new()
+    raw.push("src/C.java")
+    raw.push("src/A.java")
+    raw.push("src/Outer$$Inner.java")
+    raw.push("src/C.java")
+    raw.push("src/B.java")
+    raw.push("src/A.java")
+    raw.push("src/Outer$$Inner.java")
+    raw.push("src/A.java")
+
+    let dedup = dedup_paths_sorted(raw.view_of())
+    assert(dedup.len() == 4)
+    assert(dedup[0] == "src/A.java")
+    assert(dedup[1] == "src/B.java")
+    assert(dedup[2] == "src/C.java")
+    assert(dedup[3] == "src/Outer$$Inner.java")
+
+    // All identical
+    let same: Vec<str> = Vec.new()
+    same.push("src/Dup.java")
+    same.push("src/Dup.java")
+    same.push("src/Dup.java")
+    let d_same = dedup_paths_sorted(same.view_of())
+    assert(d_same.len() == 1)
+    assert(d_same[0] == "src/Dup.java")
+
+    // Already sorted and unique
+    let uniq: Vec<str> = Vec.new()
+    uniq.push("a/One.java")
+    uniq.push("b/Two.java")
+    uniq.push("c/Three.java")
+    let d_uniq = dedup_paths_sorted(uniq.view_of())
+    assert(d_uniq.len() == 3)
+    assert(d_uniq[0] == "a/One.java")
+    assert(d_uniq[1] == "b/Two.java")
+    assert(d_uniq[2] == "c/Three.java")
+}
