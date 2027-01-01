@@ -258,3 +258,138 @@ test "index_jar_bytes move path and lookup_method/lookup_field cursor path handl
         && fc.constant_value is .Some(.Int(77))
     assert lookup_field(idx, "com/perf/SelfCycle", "missing") is .None
 }
+
+test "STORE push_bytes paths and read_class attribute/annotation fast paths round-trip cleanly" {
+    // 1. STORE copy via both decompress_zip_entry and read_jar_entry_bytes (non-empty and empty).
+    let payload: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0x00u8, 0x11u8, 0x22u8, 0x33u8]
+    let .Some(de_ok) = decompress_zip_entry(payload.view_of(), ZIP_METHOD_STORE, 8u32) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(de_ok.view_of(), payload.view_of())
+
+    let empty_payload: Vec<u8> = []
+    let .Some(de_empty) = decompress_zip_entry(empty_payload.view_of(), ZIP_METHOD_STORE, 0u32) else {
+        assert false
+        return
+    }
+    assert de_empty.len() == 0
+
+    let jb = JarBuilder.new()
+    jb.add_entry("data/bytes.bin", payload.clone())
+    jb.add_entry("data/empty.bin", empty_payload)
+    let jar = jb.finish()
+    let entries = list_jar_entries(jar.view_of())
+    assert entries.len() == 2
+    assert entries[0].compression_method == ZIP_METHOD_STORE
+    let .Some(got_bytes) = read_jar_entry_bytes(jar.view_of(), entries[0]) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(got_bytes.view_of(), payload.view_of())
+    assert entries[1].compression_method == ZIP_METHOD_STORE
+    let .Some(got_empty) = read_jar_entry_bytes(jar.view_of(), entries[1]) else {
+        assert false
+        return
+    }
+    assert got_empty.len() == 0
+
+    // 2. read_class attribute/annotation parsing with cp_utf8_eq, attr_len short-circuits,
+    //    and direct parse_annotations_attr appends on class, field, and method.
+    let m = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "com/perf/Attrs", "")
+    let val_cp = m.cp.integer(123)
+    let io_exc_cp = m.cp.class_info("java/io/IOException")
+    let c_ann_cp = m.cp.utf8("Lcom/perf/ClassTag;")
+    let f_ann_cp = m.cp.utf8("Lcom/perf/FieldTag;")
+    let m_ann_cp = m.cp.utf8("Lcom/perf/MethodTag;")
+    let elem_cp = m.cp.utf8("value")
+    let elem_val_cp = m.cp.utf8("ok")
+
+    let c_ann = Annotation {
+        type_desc_cp: c_ann_cp,
+        pairs: [(elem_cp, .Const('s', elem_val_cp))],
+    }
+    let f_ann = Annotation {
+        type_desc_cp: f_ann_cp,
+        pairs: [],
+    }
+    let m_ann = Annotation {
+        type_desc_cp: m_ann_cp,
+        pairs: [(elem_cp, .Const('s', elem_val_cp))],
+    }
+
+    m.fields.push(FieldModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+        name: "COUNT",
+        descriptor: "I",
+        attributes: [
+            .Raw("Deprecated", []),
+            .Raw("UnknownTwo", [0u8, 0u8]),
+            .Raw("UnknownWide", [1u8, 2u8, 3u8]),
+            .ConstantValue(val_cp),
+            .Signature("I"),
+            .RuntimeVisibleAnnotations([f_ann]),
+        ],
+    })
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "run",
+        descriptor: "(Ljava/lang/Object;)V",
+        code: .None,
+        attributes: [
+            .Raw("Synthetic", []),
+            .Raw("UnknownTwo", [0u8, 0u8]),
+            .Raw("UnknownWide", [4u8, 5u8, 6u8]),
+            .Signature("<T:Ljava/lang/Object;>(TT;)V"),
+            .Exceptions([io_exc_cp]),
+            .RuntimeVisibleAnnotations([m_ann]),
+        ],
+    })
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC,
+        name: "noThrows",
+        descriptor: "()V",
+        code: .None,
+        attributes: [
+            .Exceptions([]),
+            .RuntimeVisibleAnnotations([]),
+        ],
+    })
+    m.attributes.push(.Raw("Deprecated", []))
+    m.attributes.push(.Raw("UnknownTwo", [0u8, 0u8]))
+    m.attributes.push(.SourceFile("Attrs.java"))
+    m.attributes.push(.Signature("Ljava/lang/Object;"))
+    m.attributes.push(.RuntimeVisibleAnnotations([c_ann]))
+
+    let raw_cls = emit_class(mut m)
+    let .Some(ci) = read_class(raw_cls.view_of()) else {
+        assert false
+        return
+    }
+    assert ci.source_file is .Some(sf) && sf == "Attrs.java"
+    assert ci.signature is .Some(csig) && csig == "Ljava/lang/Object;"
+    assert ci.annotations.len() == 1
+    assert ci.annotations[0].descriptor == "Lcom/perf/ClassTag;"
+    assert ci.annotations[0].element_names.len() == 1
+    assert ci.annotations[0].element_names[0] == "value"
+
+    assert ci.fields.len() == 1
+    assert ci.fields[0].constant_value is .Some(.Int(123))
+    assert ci.fields[0].signature is .Some(fsig) && fsig == "I"
+    assert ci.fields[0].annotations.len() == 1
+    assert ci.fields[0].annotations[0].descriptor == "Lcom/perf/FieldTag;"
+    assert ci.fields[0].annotations[0].element_names.len() == 0
+
+    assert ci.methods.len() == 2
+    assert ci.methods[0].signature is .Some(msig) && msig == "<T:Ljava/lang/Object;>(TT;)V"
+    assert ci.methods[0].exceptions.len() == 1
+    assert ci.methods[0].exceptions[0] == "java/io/IOException"
+    assert ci.methods[0].annotations.len() == 1
+    assert ci.methods[0].annotations[0].descriptor == "Lcom/perf/MethodTag;"
+    assert ci.methods[0].annotations[0].element_names.len() == 1
+    assert ci.methods[0].annotations[0].element_names[0] == "value"
+
+    assert ci.methods[1].exceptions.len() == 0
+    assert ci.methods[1].annotations.len() == 0
+}
+
