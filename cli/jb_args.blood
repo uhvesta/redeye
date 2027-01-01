@@ -28,14 +28,28 @@ pub struct JbArgs {
     pub unknown: str = ""
 }
 
+/// Returns true when `s` contains NUL, LF, or CR bytes unsafe for manifest headers, paramfiles, or paths.
+priv fn jb_has_unsafe_ctrl(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// The arguments with those of parameter files in their place: `@file` is one, `@@x` is the argument `@x`.
 pub fn jb_expand(args: Vec<str>, dir: str, depth: u32 = 0u32) -> Option<Vec<str>> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for a in args {
         if a.starts_with("@@") { out.push(a[1..a.len()].clone()); continue }
-        if !a.starts_with("@") { out.push(a.clone()); continue }
+        if !a.starts_with("@") || a.len() == 1u64 { out.push(a.clone()); continue }
         if depth > 16u32 { return .None }
-        let text = std.sys.Fs.read_text(at_dir(dir, a[1..a.len()].clone())) ?? return .None
+        let pf = a[1..a.len()].clone()
+        if jb_has_unsafe_ctrl(pf) { return .None }
+        let text = std.sys.Fs.read_text(at_dir(dir, pf)) ?? return .None
         let lines: Vec<str> = []
         for l in text.split("\n") {
             let end = if l.ends_with("\r") { l.len() - 1 } else { l.len() }
@@ -128,12 +142,21 @@ pub enum ErrorProne {
 pub fn jb_options(a: JbArgs, ep: ErrorProne) -> Result<CompileOpts, str> {
     if a.unknown != "" { return .Err("argument ${a.unknown}") }
     if a.output == "" { return .Err("no output") }
+    if jb_has_unsafe_ctrl(a.output) { return .Err("--output contains control char") }
     if a.sources.len() == 0 { return .Err("no sources") }
+    for i in 0..a.sources.len() {
+        if jb_has_unsafe_ctrl(a.sources[i]) { return .Err("source contains control char") }
+    }
+    for i in 0..a.classpath.len() {
+        if jb_has_unsafe_ctrl(a.classpath[i]) { return .Err("classpath contains control char") }
+    }
     if a.source_jars.len() > 0 { return .Err("--source_jars") }
     if a.source_path.len() > 0 { return .Err("--sourcepath") }
     if a.processors.len() > 0 { return .Err("annotation processor ${a.processors[0]}") }
     if a.processor_path.len() > 0 { return .Err("--processorpath") }
     if a.system == "" { return .Err("no --system") }
+    if jb_has_unsafe_ctrl(a.system) { return .Err("--system contains control char") }
+    if jb_has_unsafe_ctrl(a.label) { return .Err("--target_label contains control char") }
     let strict = a.strict_deps.clone()
     if strict != "" && strict != "OFF" && strict != "ERROR" && strict != "WARN" && strict != "DEFAULT" { return .Err("--strict_java_deps $strict") }
     let o = default_opts()
@@ -174,7 +197,7 @@ pub fn jb_options(a: JbArgs, ep: ErrorProne) -> Result<CompileOpts, str> {
             }
         } else if x == "-parameters" { o.parameters = true }
         else if x == "-nowarn" || x == "-proc:none" || x == "-implicit:none" || x == "-Xlint:none" { }
-        else if x.starts_with("-Xlint:-") { if x.contains(",") { return .Err("option $x") } }
+        else if x.starts_with("-Xlint:-") { if x.len() == 8u64 || x.contains(",") { return .Err("option $x") } }
         else if x == "-Xmaxwarns" || x == "-Xmaxerrs" {
             if i >= js.len() { return .Err("option $x") }
             if !is_valid_diag_limit(js[i]) { return .Err("option $x ${js[i]}") }
@@ -185,7 +208,12 @@ pub fn jb_options(a: JbArgs, ep: ErrorProne) -> Result<CompileOpts, str> {
             i += 1
         }
         // With no error there is nothing to stop.
-        else if x.starts_with("--should-stop=ifError=") { }
+        else if x.starts_with("--should-stop=ifError=") {
+            let stage = x[22..x.len()].clone()
+            if stage != "INIT" && stage != "PARSE" && stage != "ENTER" && stage != "PROCESS" && stage != "ATTR" && stage != "FLOW" && stage != "TRANSTYPES" && stage != "UNATTR" && stage != "GENERATE" {
+                return .Err("option $x")
+            }
+        }
         else if x == "-XDskipDuplicateBridges=true" { }
         else if x == "-XDcompilePolicy=simple" { o.extra_flags.push(x.clone()) }
         else if x == "-XepDisableAllChecks" { checks = false }
