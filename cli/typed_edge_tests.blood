@@ -458,10 +458,42 @@ test "jar_of builds empty, full, and header-stripped jars cleanly" {
     let empty_jar = jar_of(empty_classes, false)
     assert redeye.classfile.list_jar_entries(empty_jar.view_of()).len() == 0u64
 
-    let unit = redeye.emit.parse_java(
-        "package demo;\npublic class Sample {\n    public static final int K = 7;\n    public static int inc(int x) { int y = x + 1; return y; }\n}\n"
+    let m = redeye.classfile.ClassModel.new(
+        redeye.classfile.JAVA_17,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_SUPER,
+        "demo/Sample",
+        "java/lang/Object",
     )
-    let cls = redeye.emit.emit_class(unit, 61u16)
+    let k_const = m.cp.integer(7)
+    m.fields.push(redeye.classfile.FieldModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC | redeye.classfile.ACC_FINAL,
+        name: "K",
+        descriptor: "I",
+        attributes: [redeye.classfile.Attr.ConstantValue(k_const)],
+    })
+    let desc = m.cp.sym("(I)I")
+    let owner = m.cp.k_class("demo/Sample")
+    let mb = redeye.classfile.MethodBuilder.new()
+    mb.begin(mut m.cp, redeye.classfile.MethodShape { is_static: true, owner: owner, desc: desc, major: redeye.classfile.JAVA_17 })
+    let y = mb.new_local(redeye.classfile.V_INT)
+    mb.line(4u32)
+    mb.load(0u32)
+    mb.push_int(mut m.cp, 1)
+    mb.emit(redeye.classfile.OP_IADD)
+    mb.store(y)
+    mb.load(y)
+    mb.emit(redeye.classfile.OP_IRETURN)
+    let code = redeye.classfile.Blob.new()
+    assert mb.finish(mut m.cp, mut code, .{}).is_ok()
+    m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "inc",
+        descriptor: "(I)I",
+        code: .Some(code),
+        attributes: [],
+    })
+    m.attributes.push(redeye.classfile.Attr.SourceFile("Sample.java"))
+    let cls = redeye.classfile.emit_class(mut m)
     let full_jar = jar_of([("demo/Sample.class", cls.clone())], false)
     let full_entries = redeye.classfile.list_jar_entries(full_jar.view_of())
     assert full_entries.len() == 1u64
