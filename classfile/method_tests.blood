@@ -241,6 +241,28 @@ test "uninitialized objects under a conditional as javac" {
     assert frames == "0002ff000d0001010002080000080000ff00000001010003080000080000070001"
 }
 
+test "a jump can arrive with another type on the stack" {
+    // Object o = b ? (Integer) null : (String) null; where javac 25 lets the types of the arms meet.
+    let f = fixture("(Z)V", JAVA_21)
+    let (number, string) = (f.cp.k_class("java/lang/Integer"), f.cp.k_class("java/lang/String"))
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ACONST_NULL)
+    f.m.checkcast(mut f.cp, number)
+    let out = f.m.branch(OP_GOTO)
+    f.m.land_here(no)
+    f.m.emit(OP_ACONST_NULL)
+    f.m.checkcast(mut f.cp, string)
+    let object = v_object(f.cp.k_class("java/lang/Object"))
+    f.m.force_stack_top(object)
+    f.m.retop(out, object)
+    f.m.land_here(out)
+    assert(f.m.top() == object)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert(fault_of(mut f) is .None)
+}
+
 test "labels give the same code as chains" {
     let f = fixture("(I)V", JAVA_21)
     let head = f.m.new_label()
@@ -652,6 +674,46 @@ test "a goto absorbs waiting jumps, and a lone goto to the next instruction goes
     assert finish_frames(mut g) == ""
     assert hex(g.m.code) == "b80001b1"
     assert g.m.lines == [4u32]
+}
+
+test "ranges that one end of a scope closes are in the order of their slots, as javac" {
+    // { int c = 5; int d; if (a) { d = 1; x(); } } return;
+    let f = fixture("(ZZ)V", JAVA_21)
+    let (c_name, d_name, desc) = (f.cp.sym("c"), f.cp.sym("d"), f.cp.sym("I"))
+    let c = f.m.new_named_local(V_INT, c_name, desc, 0u32)
+    f.m.push_int(mut f.cp, 5)
+    f.m.store(c)
+    let d = f.m.new_named_local(V_INT, d_name, desc, 0u32)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.push_int(mut f.cp, 1)
+    f.m.store(d)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.land_here(no)
+    f.m.end_scopes(c)
+    f.m.emit(OP_RETURN)
+    let _ = finish_frames(mut f)
+    assert ranges_text(f) == ["c 2 9 2 false", "d 8 3 3 false"]
+}
+
+test "a jump to the end of a scope closes a variable further out before it, as javac" {
+    // int c; { int i = 5; if (a) { c = 1; x(); } } return;
+    let f = fixture("(ZZ)V", JAVA_21)
+    let (c_name, i_name, desc) = (f.cp.sym("c"), f.cp.sym("i"), f.cp.sym("I"))
+    let c = f.m.new_named_local(V_INT, c_name, desc, 0u32)
+    let i = f.m.new_named_local(V_INT, i_name, desc, 0u32)
+    f.m.push_int(mut f.cp, 5)
+    f.m.store(i)
+    f.m.load(0u32)
+    let no = f.m.branch(OP_IFEQ)
+    f.m.push_int(mut f.cp, 1)
+    f.m.store(c)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    f.m.land_here(no)
+    f.m.end_scopes(i)
+    f.m.emit(OP_RETURN)
+    let _ = finish_frames(mut f)
+    assert ranges_text(f) == ["c 8 3 2 false", "i 2 9 3 false"]
 }
 
 test "a scope that ends with a value in it is a boundary, as javac" {

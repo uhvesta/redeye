@@ -92,7 +92,7 @@ fn Gen.find_maps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if n.k != langserve.J_SWITCH || is_open(cx, a, n) { return }
     let t = g.type_of(mut q, cx, mut a, ks[0])
     let r = enum_of(q, t) ?? return
-    if r.file == g.file_id && top_of(q, r).sym == top { return }
+    if !g.own_enum_switch_map() && r.file == g.file_id && top_of(q, r).sym == top { return }
     let at = g.maps.len()
     for i in 0..g.maps.len() { if g.maps[i].top == top && g.maps[i].e == t { at = i } }
     if at == g.maps.len() { g.maps.push(EnumMap { top, e: t, line: line_at(g.lines, cx.toks[n.a.to_u64()].at), keys: [] }) }
@@ -190,6 +190,7 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
                 let h = g.m.entry_handler(state, gv)
                 g.m.add_catch(mut g.w.cp, start, end, h, gone)
                 let s = g.m.new_local(gv)
+                g.show(s, "ex", "Ljava/lang/NoSuchFieldError;", 0u32)
                 g.m.store(s)
                 g.m.end_scopes(s)
                 g.m.land_here(out)
@@ -199,8 +200,7 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         if !g.seal(cx, n, mut tries) { g.no(cx, n, "too many constants"); return }
         g.w.end_method()
     }
-    let src = g.w.cp.sym(source)
-    g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src)
+    if g.opts.source { let src = g.w.cp.sym(source); g.w.attrs.ref_attr(mut g.w.cp, "SourceFile", src) }
     let hk = g.w.cp.k_class(q.jattr_binary(top))
     g.w.attrs.enclosing_method_attr(mut g.w.cp, hk, 0u32)
     g.nesting(mut q, cx, mut a, a.c.tree.node(a.c.tree.root), map_ref(top), major, [])
@@ -243,7 +243,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let mine = false
     let numbers: Vec<str> = []
     if of is .Some(r) {
-        mine = r.file == g.file_id && top_of(q, r).sym == top.sym
+        mine = !g.own_enum_switch_map() && r.file == g.file_id && top_of(q, r).sym == top.sym
         if mine {
             for y in q.w.x.files[r.file.to_u64()].file.syms { if y.parent == r.sym && y.kind == langserve.K_VARIANT { numbers.push(q.w.x.files[r.file.to_u64()].file.str_of(y.name).clone()) } }
         } else { numbers = [""]; for m in g.maps { if m.top == top.sym && m.e == t { for k in m.keys { numbers.push(k.clone()) } } } }
@@ -257,8 +257,10 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let ask = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: t, last_all: 0 }
     let args: Vec<u32> = []
     let nulls = false
+    let joins: Vec<u64> = []
     if open {
-        rows = g.open_rows(mut q, cx, mut a, ks, t, mut ask, mut args)
+        joins = g.groups(mut q, cx, mut a, ks, what)
+        if g.why.is_empty() { rows = g.open_rows(mut q, cx, mut a, ks, t, joins, mut ask, mut args) }
         if !g.why.is_empty() { return none }
         if ask.last_all != 0 { has_default = true }
         for row in rows { for k in row { keys.push(k); if k < 0i32 { nulls = true } } }
@@ -322,16 +324,29 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.exits[me].casts = y.k == langserve.TY_VAR
     }
     if (open || what != X_SWITCH) && !has_default { g.m.switch_default(id); g.no_match() }
+    let done: u64 = 0
+    let spot = langserve.NONE
+    if open { for j in joins { if j != 0 { spot = join_spot(mut q, cx, mut a, ks, what) } } }
+    if spot != langserve.NONE && !plain_end(mut q, cx, mut a, a.c.tree.node(ks[ks.len() - 1])) { g.no(cx, n, "end of joined cases"); return none }
     for i in 1..ks.len() {
+        if i < done { continue }
         let c = a.c.tree.node(ks[i])
         for k in rows[i - 1] { g.m.switch_case(id, k) }
+        if open && joins[i] != 0 {
+            done = joins[i]
+            g.join_cases(mut q, cx, mut a, ks[i..done].to_vec(), rows[i - 1][0] + 1i32, spot, mut ask, what, me)
+            if !g.why.is_empty() { return none }
+            continue
+        }
         if c.f & langserve.JF_DEFAULT != 0u8 || open && i == ask.last_all { g.m.switch_default(id) }
         let was = g.hoisted
-        if open { g.case_head(mut q, cx, mut a, ks[i], if rows[i - 1].len() > 0 { rows[i - 1][0] + 1i32 } else { 0i32 }, mut ask); g.hoisted = true }
+        if open { g.case_head(mut q, cx, mut a, ks[i], if rows[i - 1].len() > 0 { rows[i - 1][0] + 1i32 } else { 0i32 }, mut ask); if has_patterns(a, c) { g.hoisted = true } }
         g.case_body(mut q, cx, mut a, c, what, me)
         g.hoisted = was
     }
     if open && what == X_SWITCH && g.m.is_alive() {
+        // Where cases are joined javac also writes the jump that the last one leaves out.
+        if spot != langserve.NONE && a.c.tree.node(ks[ks.len() - 1]).f & langserve.JF_ARROW == 0u8 { g.line(cx, spot) }
         let j = g.m.branch(redeye.classfile.OP_GOTO)
         let had = g.exits[me].brk
         let all = g.m.merge_chains(had, j)
@@ -341,6 +356,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if ask.restarts { let _ = g.m.pc() }
     // The hidden variables still hold their values where the last value arrives.
     let early = what == X_YIELD
+    if early && is_ref(want) && g.cond_lub_frames() && result == langserve.NONE { let all = g.exits[me].brk; g.meet(mut q, all) }
     if early { g.m.land_here(g.exits[me].brk) }
     if what == X_SWITCH { g.leave(); g.m.switch_end(id); if text && g.m.is_alive() { g.line(cx, n.b - 1u32) } else { g.m.drop_idle_line() }; g.m.end_scopes(first); return none }
     g.m.end_scopes(first)
@@ -348,7 +364,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let (yes, no) = (g.exits[me].brk, g.exits[me].cont)
     g.exits.truncate(me)
     g.m.switch_end(id)
-    g.line(cx, if text || open || of is .Some(_) { n.a } else { n.b - 1u32 })
+    if what != X_TEST || !text && !open { g.line(cx, if text || of is .Some(_) { n.a } else { n.b - 1u32 }) }
     if what == X_TEST { return Cond { op: redeye.classfile.OP_GOTO, t: yes, f: no } }
     if !early { g.m.land_here(yes) }
     g.m.exclude_locals(yes, first)
@@ -359,7 +375,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 fn Gen.case_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode, what: u8, me: u64) needs { langserve.Stop } {
     let inner = g.m.next_local()
     let arrow = c.f & langserve.JF_ARROW != 0u8
-    for j in c.x.to_u64() + (if c.f & langserve.JF_GUARD != 0u8 { 1 } else { 0 })..c.n.to_u64() {
+    for j in case_body_at(c)..c.n.to_u64() {
         let s = a.c.tree.kid(c, j)
         let sn = a.c.tree.node(s)
         if arrow && what != X_SWITCH && (sn.k == langserve.J_EXPR || sn.k == langserve.J_SWITCH) {
@@ -414,11 +430,20 @@ fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         return
     }
     let want = g.exits[i].want
-    g.expr(mut q, cx, mut a, value, want)
+    // A member whose erased type is wider is cast to its own type, not to that of the `switch`.
+    let own = want
+    let shape = a.c.tree.node(bare(a, value)).k
+    if is_ref(want) && (shape == langserve.J_CALL || shape == langserve.J_NAME || shape == langserve.J_FIELD) {
+        let t = g.type_of(mut q, cx, mut a, value)
+        if is_ref(t) && t != langserve.JT_NULL { own = t }
+    }
+    g.expr(mut q, cx, mut a, value, own)
     if !g.why.is_empty() { return }
+    // A value that waits in a variable comes back with the type of that.
+    let own_types = g.cond_lub_frames() && g.exits[i].result == langserve.NONE
     if is_ref(want) {
-        if g.exits[i].casts && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
-        else { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
+        if g.exits[i].casts && !g.cond_lub_frames() && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
+        else if !own_types { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
     }
     let j = g.go_out(mut q, cx, mut a, n, ran, i)
     let had = g.exits[i].brk
@@ -431,7 +456,6 @@ fn Gen.go_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let (result, kept) = (g.exits[i].result, g.exits[i].kept.clone())
     if result != langserve.NONE { g.m.store(result) }
     for r in ran { g.run_last(mut q, cx, mut a, r) }
-    if ran.len() > 0 { g.line(cx, n.a) }
     let k = kept.len()
     while k > 0 { k -= 1; g.m.load(kept[k]) }
     if result != langserve.NONE { g.m.load(result) }
@@ -445,6 +469,7 @@ fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     let sv = g.w.cp.v_class("java/lang/String")
     let id = a.c.tree.kid(n, 0)
     let s = g.m.new_local(sv)
+    g.secret(cx, n, s, "", "")
     let t = g.type_of(mut q, cx, mut a, id)
     g.expr(mut q, cx, mut a, id, t)
     g.m.store(s)

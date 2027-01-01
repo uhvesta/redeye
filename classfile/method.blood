@@ -72,10 +72,12 @@ priv struct Snapshot {
 
 /// An unresolved jump. `next` links a chain into a ring; a chain's number is its last jump.
 @derive(Copy)
+/// `left` is what lay on top of the stack before `agree` gave it another type, 0 when that is still there.
 priv struct Jump {
     pc: u32,
     snap: u32,
     next: u32,
+    left: u32,
 }
 
 /// `guards` is where the `try` of a handler's frame began, `NOWHERE` for other frames.
@@ -180,6 +182,9 @@ pub struct MethodBuilder {
     priv frame_due: bool,
     /// The types at a due frame before waiting jumps were met.
     priv own: u32,
+    /// `Jump.left` of the code before `left_at`.
+    priv left: u32,
+    priv left_at: u32,
     priv fat: bool,
     priv is_init: bool,
     /// Line to record at the next instruction, or 0.
@@ -235,6 +240,8 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         alive: false,
         frame_due: false,
         own: NOWHERE,
+        left: 0u32,
+        left_at: NOWHERE,
         fat: false,
         is_init: false,
         line_due: 0u32,
@@ -294,7 +301,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.snaps.clear()
     m.snap_types.clear()
     m.jumps.clear()
-    m.jumps.push(Jump { pc: 0u32, snap: 0u32, next: 0u32 })
+    m.jumps.push(Jump { pc: 0u32, snap: 0u32, next: 0u32, left: 0u32 })
     m.open_jumps = 0u32
     m.frames.clear()
     m.changes.clear()
@@ -517,16 +524,32 @@ pub fn MethodBuilder.end_scopes(mut m: MethodBuilder, first: u32) {
     if m.holds(first) {
         // The end of a value's range is a boundary for javac: a goto before it stays, also when it
         // only leads here, and jumps that wait land here.
+        let head = m.ranges.len()
         let _ = m.pc()
         for s in from..m.seen.len() {
             if m.seen[s] != V_TOP {
                 m.change_local(s, V_TOP)
             }
         }
+        m.order_ranges(head)
     }
     m.locals.truncate(from)
     m.seen.truncate(from)
     m.vars.truncate(from)
+}
+
+/// Puts the ranges from `head` on, which one end of a scope closed, in the order of their slots, as javac lists them; also those of
+/// variables further out, which the jumps that land there leave without a value.
+priv fn MethodBuilder.order_ranges(mut m: MethodBuilder, head: u64) {
+    for k in head..m.ranges.len() {
+        let i = k
+        while i > head && m.ranges[i - 1].slot > m.ranges[i].slot {
+            let r = m.ranges[i]
+            m.ranges[i] = m.ranges[i - 1]
+            m.ranges[i - 1] = r
+            i = i - 1
+        }
+    }
 }
 
 /// Lets later variables start above every slot used so far (javac does this for `finally`).
@@ -620,6 +643,58 @@ pub fn MethodBuilder.force_stack_top(mut m: MethodBuilder, v: u32) {
     } else {
         let last = m.stack.len() - 1
         m.stack[last] = v
+    }
+}
+
+/// What the code before this place and each jump to it, those of `chain` too, leave on top of the stack, from the last one back.
+pub fn MethodBuilder.tops(m: MethodBuilder, chain: u32) -> Vec<u32> {
+    let from: Vec<(u32, u32)> = []
+    for c in [m.waiting, chain] {
+        if c == 0u32 { continue }
+        let j = c
+        loop {
+            j = m.jumps[j.to_u64()].next
+            let x = m.jumps[j.to_u64()]
+            let s = m.snaps[x.snap.to_u64()]
+            from.push((x.pc, if x.left != 0u32 { x.left } else if s.n_stack == 0u32 { V_TOP } else { m.snap_types[(s.at + s.n_locals + s.n_stack).to_u64() - 1] }))
+            if j == c { break }
+        }
+    }
+    from.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<u32> = []
+    if m.alive { out.push(if m.left_at == m.here() && m.left != 0u32 { m.left } else { m.top() }) }
+    for x in from { out.push(x.1) }
+    out
+}
+
+/// All that `tops` tells of arrive with `v`.
+pub fn MethodBuilder.agree(mut m: MethodBuilder, chain: u32, v: u32) {
+    if m.alive && m.left_at != m.here() { m.left_at = m.here(); m.left = m.top() }
+    m.force_stack_top(v)
+    let waiting = m.waiting
+    m.retop(waiting, v)
+    m.retop(chain, v)
+}
+
+/// The jumps of `chain` arrive with `v` on top of the stack in place of the reference that they had there.
+pub fn MethodBuilder.retop(mut m: MethodBuilder, chain: u32, v: u32) {
+    if chain == 0u32 { return }
+    let j = chain
+    loop {
+        j = m.jumps[j.to_u64()].next
+        let s = m.snaps[m.jumps[j.to_u64()].snap.to_u64()]
+        let n = (s.n_locals + s.n_stack).to_u64()
+        if s.n_stack == 0u32 || !v_is_ref(m.snap_types[s.at.to_u64() + n - 1]) { m.fail(.OperandType); return }
+        if m.snap_types[s.at.to_u64() + n - 1] != v {
+            if m.jumps[j.to_u64()].left == 0u32 { m.jumps[j.to_u64()].left = m.snap_types[s.at.to_u64() + n - 1] }
+            // Others may have the same snapshot.
+            let at = m.snap_types.len()
+            for i in 0..n - 1 { m.snap_types.push(m.snap_types[s.at.to_u64() + i]) }
+            m.snap_types.push(v)
+            m.jumps[j.to_u64()].snap = m.snaps.len().to_u32()
+            m.snaps.push(Snapshot { at: at.to_u32(), n_locals: s.n_locals, n_stack: s.n_stack, depth: s.depth, pc: s.pc })
+        }
+        if j == chain { return }
     }
 }
 
@@ -1411,7 +1486,9 @@ priv fn MethodBuilder.branch_goto(mut m: MethodBuilder) -> u32 {
         let _ = m.prepare_goto()
     }
     if m.alive {
+        let left = if m.left_at == m.here() { m.left } else { 0u32 }
         let own = m.goto_insn(snap)
+        m.jumps[own.to_u64()].left = left
         chain = m.merge_chains(chain, own)
     } else { m.line_due = 0u32 }
     m.leave()
@@ -1432,7 +1509,7 @@ priv fn MethodBuilder.goto_insn(mut m: MethodBuilder, snap: u32) -> u32 {
 
 priv fn MethodBuilder.add_jump(mut m: MethodBuilder, pc: u32, snap: u32) -> u32 {
     let id = m.jumps.len().to_u32()
-    m.jumps.push(Jump { pc: pc, snap: snap, next: id })
+    m.jumps.push(Jump { pc: pc, snap: snap, next: id, left: 0u32 })
     m.open_jumps = m.open_jumps + 1u32
     id
 }
@@ -1565,6 +1642,7 @@ priv fn MethodBuilder.settle(mut m: MethodBuilder) {
             break
         }
     }
+    m.left_at = NOWHERE
     m.waiting = 0u32
     m.held = NOWHERE
     m.alive = true

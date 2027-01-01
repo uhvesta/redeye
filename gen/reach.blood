@@ -40,7 +40,7 @@ fn is_private(q: langserve.Q, r: langserve.Ref) -> bool { q.w.x.sym(r).flags & l
 fn Gen.host(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref, site: langserve.Ty, up: Option<langserve.Ref>) -> Option<u32> needs { langserve.Stop } {
     let y = q.w.x.sym(r)
     if up is .Some(x) {
-        return if q.w.x.sym(x).kind == langserve.K_INTERFACE || x.file == g.c.r.file && x.sym == g.c.r.sym { .None } else { .Some(x.sym) }
+        return if q.w.x.sym(x).kind == langserve.K_INTERFACE { .None } else { .Some(x.sym) }
     }
     if y.flags & langserve.S_PRIVATE != 0u16 { return if g.w.major_version() < 55u16 && y.parent != g.c.r.sym { .Some(y.parent) } else { .None } }
     let home = langserve.Ref { file: r.file, sym: y.parent }
@@ -76,8 +76,11 @@ fn Gen.hop(mut g: Gen, cx: langserve.Cx, id: u32, h: Hop) -> str {
     if g.hops_known { g.why = "access method not foreseen"; g.why_at = cx.toks[0].at; return "" }
     at.push(g.hops.len().to_u32())
     g.hop_at.insert(id, at)
-    g.hops.push(h.clone())
-    ""
+    let o = h.clone()
+    if g.single { o.name = "$BLANK${g.hops.len()}"; o.fresh = true }
+    let name = o.name.clone()
+    g.hops.push(o)
+    name
 }
 
 /// Numbers the uses under node `id`. Each member has one number in a top-level class, but for the protected ones and those
@@ -105,6 +108,7 @@ fn Gen.number(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
 
 fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32>, mut next: u32) {
     for i in g.hop_at.lookup(id) ?? [] {
+        if g.single { if g.hops[i.to_u64()].host == g.host_of { g.hop_order.push(i) }; continue }
         let h = g.hops[i.to_u64()].clone()
         let fresh = h.is_sup || h.code != H_CTOR && !is_private(q, h.r)
         let num = if fresh { next } else { nums.lookup(h.r.sym) ?? next }
@@ -113,7 +117,7 @@ fn Gen.number_at(mut g: Gen, mut q: langserve.Q, id: u32, mut nums: Map<u32, u32
         let code = h.code + if h.is_sup { 1u32 } else { 0u32 }
         g.hops[i.to_u64()].name = if h.code == H_CTOR { "<init>" } else if code < 10u32 { "access$$${num}0$code" } else { "access$$$num$code" }
         let seen = false
-        for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } }
+        if !fresh { for j in g.hop_order { let o = g.hops[j.to_u64()]; if o.host == h.host && o.r.sym == h.r.sym && o.r.file == h.r.file && o.name == g.hops[i.to_u64()].name { seen = true } } }
         if !seen { g.hop_order.push(i) }
     }
 }
@@ -127,6 +131,116 @@ fn Gen.number_all(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve
     }
     for i in g.hop_at.keys() { for j in g.hop_at.lookup(i) ?? [] { if g.hops[j.to_u64()].name.is_empty() && g.why.is_empty() { g.why = "access method without a number" } } }
     g.hops_known = true
+}
+
+/// What the name of an access method starts with until its number is known; no source has such a name.
+const BLANK: str = "access$$#"
+
+/// Writes the classes of a file in one round where that is possible, which it is not for `None`. From Java 11 on only a
+/// class around the one that uses a member can have the method for it. So with those inside a class before the class itself,
+/// each knows all its methods, and whether the instance around it is used, once its turn comes. Only the numbers come later,
+/// and nothing depends on a name but the name in the constant pool.
+fn Gen.in_one(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> Option<bool> needs { langserve.Stop } {
+    if major < 55u16 || g.all.len() < 2 { return .None }
+    g.single = true
+    let ok = g.classes(mut q, cx, mut a, major, source)
+    g.single = false
+    if g.hops.len() > 0 {
+        // An enum has a method of its own between these, and a text of the source could look like a name to replace.
+        let odd = false
+        let mark = std.bytes.of_str(BLANK)
+        for i in 0..cx.src.len { if cx.src[i] == '$' && i >= 6 && cx.src[i - 6..i + 1] == mark[0..7] { odd = true } }
+        for h in g.hops { if h.code == H_CTOR || h.is_sup || q.w.x.sym(langserve.Ref { file: g.file_id, sym: h.host }).kind == langserve.K_ENUM { odd = true } }
+        if odd || g.opened.len() > 0 || g.marked.len() > 0 {
+            g.hops.clear()
+            g.hop_at.clear()
+            g.hop_order.clear()
+            g.hop_mark.clear()
+            g.outer_used.clear()
+            g.opened.clear()
+            g.marked.clear()
+            g.drops.clear()
+            g.why = ""
+            return .None
+        }
+    }
+    if !ok { return .Some(false) }
+    if g.hops.len() > 0 {
+        g.number_all(mut q, cx, a)
+        if !g.why.is_empty() { return .Some(false) }
+        for i in 0..g.out.len() { if renamed(g.out[i].bytes, g.hops) is .Some(b) { g.out[i].bytes = b } }
+    }
+    .Some(true)
+}
+
+/// Writes the classes in `todo`, the last first, and leaves them in `out` in their order.
+fn Gen.inside_out(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) needs { langserve.Stop } {
+    let done: Vec<ClassOut> = []
+    let i = g.todo.len()
+    let before = std.mem.take(mut g.out)
+    while i > 0 && g.why.is_empty() {
+        i -= 1
+        let id = g.todo[i]
+        let r = langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }
+        g.hop_order.clear()
+        let any = false
+        for h in g.hops { if h.host == r.sym { any = true } }
+        if any {
+            g.host_of = r.sym
+            let nums: Map<u32, u32> = Map.new()
+            let next: u32 = 0u32
+            g.number(mut q, cx, a, id, mut nums, mut next)
+        }
+        let drops = g.drops.clone()
+        g.trail = g.trails.lookup(id) ?? 0u32
+        g.class(mut q, cx, mut a, id, major, source)
+        // An inner class that never uses the instance around it does not keep it, which only its code tells.
+        if g.why.is_empty() && major >= 62u16 && g.inner(q, r) && !g.outer_used.contains(r.sym) {
+            g.out.clear()
+            g.drops = drops
+            g.outer_known = true
+            g.trail = g.trails.lookup(id) ?? 0u32
+            g.class(mut q, cx, mut a, id, major, source)
+            g.outer_known = false
+        }
+        for o in move std.mem.take(mut g.out) { done.push(o) }
+    }
+    g.out = before
+    done.reverse()
+    for o in move done { g.out.push(o) }
+}
+
+/// A class file with the names of access methods in the place of `BLANK` ones; none when it has none.
+fn renamed(b: Vec<u8>, hops: Vec<Hop>) -> Option<Vec<u8>> {
+    let mark = std.bytes.of_str(BLANK)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let n = b[8].to_u64() * 256 + b[9].to_u64()
+    let (p, i): (u64, u64) = (10, 1)
+    while i < n {
+        let tag = b[p]
+        if tag == 1u8 {
+            let end = p + 3 + b[p + 1].to_u64() * 256 + b[p + 2].to_u64()
+            if end - p > 3 + mark.len() && b[p + 3..p + 3 + mark.len()] == mark {
+                let at: u64 = 0
+                for k in p + 3 + mark.len()..end { at = at * 10 + (b[k] - '0').to_u64() }
+                let name = std.bytes.of_str(hops[at].name)
+                out.push_bytes(b[from..p + 1])
+                out.push((name.len() / 256).to_u8())
+                out.push((name.len() % 256).to_u8())
+                out.push_bytes(name)
+                from = end
+            }
+            p = end
+        } else {
+            p += if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 { 3u64 } else if tag == 15u8 { 4u64 } else if tag == 5u8 || tag == 6u8 { 9u64 } else { 5u64 }
+            if tag == 5u8 || tag == 6u8 { i += 1 }
+        }
+        i += 1
+    }
+    if from == 0 { return .None }
+    out.push_bytes(b[from..b.len()])
+    .Some(out)
 }
 
 /// The class whose only use is the type of the extra parameter; an anonymous class of that name serves as well.
@@ -154,13 +268,19 @@ fn twin(full: str, marker: str) -> str { "${full[0..full.len() - 2]}L$marker;)V"
 /// The constructor without arguments of class `c`, or `c` when none is written.
 fn Gen.plain_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, c: langserve.Ref) -> langserve.Ref needs { langserve.Stop } {
     let any = false
+    let open: u64 = 0
+    let last = c
     for i in 0..q.w.x.files[c.file.to_u64()].file.syms.len() {
         let y = q.w.x.files[c.file.to_u64()].file.syms[i]
         if y.parent != c.sym || y.kind != langserve.K_CTOR { continue }
         any = true
         let r = langserve.Ref { file: c.file, sym: i.to_u32() }
-        if q.java_params_of(r).len() == 0 { return r }
+        let ps = q.java_params_of(r)
+        if ps.len() == 0 { return r }
+        if ps.len() == 1 && y.pmax == 255u8 { open += 1; last = r; if has_tvar(ps[0]) { open += 1 } }
     }
+    // The only one that takes no arguments.
+    if open == 1 { return last }
     if any { g.no(cx, n, "implicit call of a constructor with parameters") }
     c
 }
@@ -239,7 +359,7 @@ fn Gen.same_member(g: Gen, i: u64, j: u64) -> bool {
 /// puts them after the other methods in the order in which they were needed, which is the order of the result.
 fn Gen.hop_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, line: u32, major: u16) -> Vec<redeye.classfile.Blob> needs { langserve.Stop } {
     let out: Vec<redeye.classfile.Blob> = []
-    if !g.hops_known { return out }
+    if !g.hops_known && !g.single { return out }
     let kept = redeye.classfile.Blob.new()
     g.shelve(mut kept)
     // The first use of each member.
@@ -288,6 +408,8 @@ fn Gen.hop_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let tries: u8 = 0u8
     loop {
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: !ctor, is_init: ctor, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
+        if ctor { g.show_this() }
+        g.show_params(d, if ctor { 1u32 } else { 0u32 })
         g.line(cx, line)
         if ctor || calls {
             let end = g.m.next_local() - if ctor { 1u32 } else { 0u32 }

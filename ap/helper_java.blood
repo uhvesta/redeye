@@ -6,7 +6,7 @@ namespace redeye.ap
 ///   + stdio MappedByteBuffer shared-memory loop,
 /// - Binary SHM framing with FNV-1a 32-bit checksum matching `ap/shm.blood`,
 /// - Content-hashed URLClassLoader pool with close() on classpath clear/change,
-/// - Idle 15s System.gc() timer (cancelled on every request) + 180s idle exit (System.exit(0))
+/// - Idle 15s System.gc() timer (cancelled on every request) + end with the redeye process that started it
 ///   + MemoryPoolMXBean metaspace monitor,
 /// - Standard javax.annotation.processing runner + in-process ToolProvider.getSystemJavaCompiler() fallback.
 pub fn redeye_helper_java_source() -> str {
@@ -42,10 +42,12 @@ pub fn redeye_helper_java_source() -> str {
     s.push("    private ScheduledFuture<?> idleGcTask;\n")
     s.push("    private ScheduledFuture<?> idleExitTask;\n")
     s.push("    private String activePortFile = null;\n")
+    s.push("    private volatile boolean tied = false;\n")
     s.push("    private int handledRequests = 0;\n\n")
     s.push("    public static void main(String[] args) throws Exception {\n")
     s.push("        RedeyeHelper helper = new RedeyeHelper();\n")
     s.push("        if (args.length >= 2 && \"--serve\".equals(args[0])) {\n")
+    s.push("            helper.endWith(args.length > 2 ? Long.parseLong(args[2]) : 0L);\n")
     s.push("            helper.runServer(args[1]);\n")
     s.push("            return;\n")
     s.push("        }\n")
@@ -189,12 +191,31 @@ pub fn redeye_helper_java_source() -> str {
     s.push("            try { Files.deleteIfExists(Paths.get(activePortFile)); } catch (Exception ignored) {}\n")
     s.push("        }\n")
     s.push("    }\n\n")
+    s.push("    // Ends this JVM when process `pid`, which started it, ends in whatever way. ProcessHandle is named by reflection\n")
+    s.push("    // because Java 8 has none; there the idle timer ends the JVM.\n")
+    s.push("    private void endWith(long pid) {\n")
+    s.push("        if (pid == 0L) { return; }\n")
+    s.push("        try {\n")
+    s.push("            Class<?> ph = Class.forName(\"java.lang.ProcessHandle\");\n")
+    s.push("            Optional<?> parent = (Optional<?>) ph.getMethod(\"of\", long.class).invoke(null, pid);\n")
+    s.push("            Runnable end = new Runnable() {\n")
+    s.push("                public void run() { cleanupPortFile(); Runtime.getRuntime().halt(0); }\n")
+    s.push("            };\n")
+    s.push("            if (!parent.isPresent()) { end.run(); return; }\n")
+    s.push("            ((CompletableFuture<?>) ph.getMethod(\"onExit\").invoke(parent.get())).thenRun(end);\n")
+    s.push("            tied = true;\n")
+    s.push("        } catch (ReflectiveOperationException old) {\n")
+    s.push("            tied = false;\n")
+    s.push("        }\n")
+    s.push("    }\n")
+    s.push("\n")
     s.push("    private synchronized void resetIdleTimers() {\n")
     s.push("        if (idleGcTask != null) { idleGcTask.cancel(false); }\n")
     s.push("        if (idleExitTask != null) { idleExitTask.cancel(false); }\n")
     s.push("        idleGcTask = idleExec.schedule(new Runnable() {\n")
     s.push("            public void run() { System.gc(); }\n")
     s.push("        }, IDLE_GC_MS, TimeUnit.MILLISECONDS);\n")
+    s.push("        if (tied) { return; }\n")
     s.push("        idleExitTask = idleExec.schedule(new Runnable() {\n")
     s.push("            public void run() { cleanupPortFile(); closeAllLoaders(); System.exit(0); }\n")
     s.push("        }, IDLE_EXIT_MS, TimeUnit.MILLISECONDS);\n")

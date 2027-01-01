@@ -266,3 +266,78 @@ test "explain-tier formatting and help/version flags" {
     assert bazel.ijar_path is .Some("out/app-hjar.jar")
     assert bazel.jdeps_path is .Some("out/app.jdeps")
 }
+
+test "the version of the JDK is read from its release file" {
+    assert jdk_feature_version("IMPLEMENTOR=\"x\"\nJAVA_VERSION=\"24.0.2\"\n") == .Some(24u16)
+    assert jdk_feature_version("JAVA_VERSION=\"1.8.0_402\"") == .Some(8u16)
+    assert jdk_feature_version("JAVA_VERSION=\"\"") is .None
+    assert jdk_feature_version("") is .None
+}
+
+test "the options decide the library, the class file version and the tables" {
+    let b = typed_build(must_parse(["--release", "17", "-g:vars", "A.java"]), 24u16)
+    assert b.library == 17u32 && b.major == 61u16 && !b.gen.own_jdk && b.gen.level == 0u16
+    assert b.gen.vars && !b.gen.lines && !b.gen.source && !b.gen.params
+    let c = typed_build(must_parse(["-source", "17", "-target", "21", "-g", "-parameters", "A.java"]), 24u16)
+    assert c.library == 0u32 && c.major == 65u16 && c.gen.own_jdk && c.gen.level == 61u16
+    assert c.gen.vars && c.gen.lines && c.gen.source && c.gen.params
+    assert typed_build(must_parse(["A.java"]), 24u16).major == 68u16
+    assert typed_options_refused(must_parse(["-source", "21", "-target", "17", "-d", "o", "A.java"]), 24u16) is .Some(_)
+}
+
+test "the native compiler takes only options whose output has been compared with javac's" {
+    let plain: Vec<str> = ["--release", "17", "-proc:none", "-nowarn", "-d", "out", "A.java"]
+    assert typed_options_refused(must_parse(plain), 24u16) is .None
+    for more in ["-Werror", "-Xlint:all", "-g:all", "-Xmaxerrs", "-Xprint", "-verbose=1", "-implicit:x"] {
+        let args = plain.clone()
+        args.push(more.clone())
+        assert typed_options_refused(must_parse(args), 24u16) is .Some(_)
+    }
+    for fine in ["-parameters", "-g", "-g:none", "-g:lines,vars", "-Xlint:-removal", "-Xlint:none"] {
+        let args = plain.clone()
+        args.push(fine.clone())
+        assert typed_options_refused(must_parse(args), 24u16) is .None
+    }
+    // What Maven and Gradle add without effect on the classes.
+    let tool: Vec<str> = ["-sourcepath", "src:gen", "-s", "gen", "-h", "headers", "-encoding", "UTF-8", "-XDuseUnsharedTable=true", "-Xmaxerrs", "100", "-implicit:none"]
+    let args = plain.clone()
+    for t in tool { args.push(t.clone()) }
+    let opts = must_parse(args)
+    assert opts.sources.len() == 1u64 && opts.sources[0] == "A.java"
+    assert typed_options_refused(opts, 24u16) is .None
+    assert typed_options_refused(must_parse(["--release", "17", "-encoding", "ISO-8859-1", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    // Before JDK 23 processors on the class path run without being asked for.
+    assert typed_options_refused(must_parse(["--release", "17", "-cp", "a.jar", "-d", "out", "A.java"]), 21u16) is .Some(_)
+    assert typed_options_refused(must_parse(["--release", "17", "-cp", "a.jar", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(must_parse(["--release", "25", "-d", "out", "A.java"]), 24u16) is .Some(_)
+}
+
+test "parse_flags and build_javac_args_for_helper preserve -implicit:none and -implicit:class" {
+    let none_opts = must_parse(["--release", "21", "-proc:none", "-implicit:none", "-d", "out", "A.java"])
+    assert none_opts.implicit_mode is .None
+    let none_args = build_javac_args_for_helper(none_opts, "out")
+    assert none_args.contains("-implicit:none")
+    assert !none_args.contains("-implicit:class")
+    assert none_args.contains("-proc:none")
+    assert none_args.contains("A.java")
+
+    let class_opts = must_parse(["--release", "21", "-implicit:class", "-d", "out", "A.java"])
+    assert class_opts.implicit_mode is .Class
+    let class_args = build_javac_args_for_helper(class_opts, "out")
+    assert class_args.contains("-implicit:class")
+    assert !class_args.contains("-implicit:none")
+
+    // Last -implicit:* flag wins.
+    let override_opts = must_parse(["-implicit:class", "-implicit:none", "A.java"])
+    assert override_opts.implicit_mode is .None
+    let override_args = build_javac_args_for_helper(override_opts, "out")
+    assert override_args.contains("-implicit:none")
+    assert !override_args.contains("-implicit:class")
+
+    // Default omits -implicit:* from javac args.
+    let default_parsed = must_parse(["--release", "21", "A.java"])
+    assert default_parsed.implicit_mode is .Default
+    let default_args = build_javac_args_for_helper(default_parsed, "out")
+    assert !default_args.contains("-implicit:none")
+    assert !default_args.contains("-implicit:class")
+}

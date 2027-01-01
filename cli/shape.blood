@@ -1,0 +1,328 @@
+/// What other files can see of a Java source, and which files an edit of it can reach.
+///
+/// A use of a declaration has its name in the text that uses it, or the name of a member whose type leads there. So the reach of
+/// an edit follows from names alone: too many files may be compiled again, never too few. The exceptions, where a use has
+/// no name (a lambda for the method of an interface, `for` for `iterator`, `try` for `close`, `super()`, the bridges of a
+/// subclass), are treated as uses of the type that declares the member.
+namespace redeye
+
+const SH_PRIVATE: u8 = 1u8
+/// Can be used without its name: the method of an interface, and `iterator` and the like.
+const SH_WIDE: u8 = 2u8
+/// Can be a constant, whose value other files repeat.
+const SH_CONST: u8 = 4u8
+
+/// A header. `says` are the names in it, a part of `Shape.names`.
+@derive(Copy)
+struct ShapeItem {
+    /// The type that declares a member, by its place in `Shape.types`.
+    owner: u32
+    name: u32
+    /// The types around it and its own name, in one hash.
+    path: u64
+    text: u64
+    from: u32
+    to: u32
+    marks: u8
+}
+
+pub struct Shape {
+    pkg: u32
+    /// The top-level types.
+    tops: Vec<u32>
+    types: Vec<ShapeItem>
+    members: Vec<ShapeItem>
+    names: Vec<u32>
+    /// The names after `extends`, `implements` and `permits`, and those of `new T() { }`, everywhere in the file.
+    bases: Vec<u32>
+    /// A hash of each import, and the name it brings; 0 for all of a package or type.
+    imports: Vec<(u64, u32)>
+    sealed: bool
+    /// The parser did not get through it.
+    pub broken: bool
+}
+
+fn Shape.none() -> Shape { Shape { pkg: 0u32, tops: [], types: [], members: [], names: [], bases: [], imports: [], sealed: false, broken: true } }
+
+fn Shape.says(s: Shape, i: ShapeItem) -> [u32] { s.names.view_of()[i.from.to_u64()..i.to.to_u64()] }
+
+fn Shape.size(s: Shape) -> u64 { 4 * (s.names.len() + s.bases.len()) + 40 * (s.types.len() + s.members.len()) + 200 }
+
+const SH_INTERFACE: u32 = langserve.hash(b"interface")
+const SH_FINAL: u32 = langserve.hash(b"final")
+const SH_STATIC: u32 = langserve.hash(b"static")
+const SH_PRIV: u32 = langserve.hash(b"private")
+const SH_SEALED: u32 = langserve.hash(b"sealed")
+const SH_NEW: u32 = langserve.hash(b"new")
+
+struct Shaper { src: [u8], toks: [langserve.Tok], tree: view langserve.JTree, out: Shape, seen: Set<u32> }
+
+/// The shape of a file, from its tokens and its tree.
+pub fn shape_of(d: langserve.Doc, tree: langserve.JTree) -> Shape {
+    let out = Shape.none()
+    out.broken = d.f.diags.len() > 0 || tree.bad.len() > 0 || tree.bad_semi.len() > 0 || tree.bad_syn.len() > 0
+    out.pkg = langserve.hash(d.f.bytes(d.f.pkg))
+    for m in d.f.imports {
+        let name = d.f.bytes(m.name)
+        let star = m.flags & langserve.I_STAR != 0u8
+        let h = std.hash.wyhash(d.f.bytes(m.path), std.hash.wyhash(name, m.flags.to_u64()))
+        out.imports.push((h, if star { 0u32 } else { langserve.hash(name) }))
+    }
+    let s = Shaper { src: d.src.view_of(), toks: d.toks.view_of(), tree: tree, out: move out, seen: Set.new() }
+    let root = tree.node(tree.root)
+    for i in 0..root.n.to_u64() {
+        let k = tree.kid(root, i)
+        let n = tree.node(k)
+        if n.k != langserve.J_CLASS { continue }
+        s.out.tops.push(s.toks[n.t.to_u64()].h)
+        s.type_(k, langserve.NONE, 0u64)
+    }
+    // Local and anonymous classes too.
+    for n in tree.nodes {
+        if n.k == langserve.J_CLASS { s.bases(n.t.to_u64() + 1u64, s.opens(n.t.to_u64())) }
+        if n.k == langserve.J_NEW && n.f & langserve.JF_BODY != 0u8 { s.bases(n.t.to_u64(), n.x.to_u64()) }
+    }
+    let Shaper { out: done, .. } = move s
+    done.bases.sort_unstable()
+    done
+}
+
+/// The first `{` or `;` from token `i` on that is in no brackets.
+fn Shaper.opens(s: Shaper, i: u64) -> u64 {
+    let deep: u32 = 0u32
+    let k = i
+    while k < s.toks.len {
+        let t = s.toks[k]
+        if t.kind == langserve.T_PUNCT {
+            let c = s.src[t.at.to_u64()]
+            if c == '(' { deep += 1u32 } else if c == ')' && deep > 0u32 { deep -= 1u32 } else if deep == 0u32 && (c == '{' || c == ';') { return k }
+        }
+        k += 1u64
+    }
+    k
+}
+
+fn Shaper.bases(mut s: Shaper, a: u64, b: u64) {
+    for i in a..b { if i < s.toks.len && s.toks[i].kind == langserve.T_IDENT { let h = s.toks[i].h; if s.seen.insert(h) { s.out.bases.push(h) } } }
+}
+
+/// Adds the text of the tokens to `h`, and their names to those of the item at hand.
+fn Shaper.text(mut s: Shaper, h: u64, a: u64, b: u64) -> u64 {
+    let x = h
+    for i in a..b {
+        if i >= s.toks.len { break }
+        let t = s.toks[i]
+        x = std.hash.wyhash(s.src[t.at.to_u64()..t.end.to_u64()], x)
+        if t.kind == langserve.T_IDENT { s.out.names.push(t.h) }
+    }
+    x
+}
+
+/// Whether a modifier among the tokens is `h`.
+fn Shaper.has(s: Shaper, a: u64, b: u64, h: u32) -> bool {
+    let deep: u32 = 0u32
+    for i in a..b {
+        let t = s.toks[i]
+        if t.kind == langserve.T_PUNCT { let c = s.src[t.at.to_u64()]; if c == '(' { deep += 1u32 } else if c == ')' && deep > 0u32 { deep -= 1u32 } }
+        else if deep == 0u32 && t.kind == langserve.T_IDENT && t.h == h { return true }
+    }
+    false
+}
+
+fn Shaper.type_(mut s: Shaper, id: u32, owner: u32, above: u64) {
+    let n = s.tree.node(id)
+    let name = s.toks[n.t.to_u64()].h
+    let open = s.opens(n.t.to_u64())
+    let path = std.hash.mix64(above ^ name.to_u64() ^ 0x9e3779b97f4a7c15u64)
+    if s.has(n.a.to_u64(), n.t.to_u64(), SH_SEALED) { s.out.sealed = true }
+    let from = s.out.names.len().to_u32()
+    let text = s.text(1u64, n.a.to_u64(), open)
+    // The constants of an enum; what they are made with is nobody else's business.
+    for i in 0..n.n.to_u64() {
+        let k = s.tree.node(s.tree.kid(n, i))
+        if k.k == langserve.J_ECONST {
+            text = s.text(text, k.t.to_u64(), k.t.to_u64() + 1u64)
+            text = std.hash.mix64(text ^ (k.f & langserve.JF_BODY).to_u64())
+        }
+    }
+    let me = s.out.types.len().to_u32()
+    s.out.types.push(ShapeItem { owner, name, path, text, from, to: s.out.names.len().to_u32(), marks: 0u8 })
+    let face = n.x == SH_INTERFACE
+    for i in 0..n.n.to_u64() {
+        let kid = s.tree.kid(n, i)
+        let k = s.tree.node(kid)
+        if k.k == langserve.J_CLASS { s.type_(kid, me, path) }
+        if k.k == langserve.J_METHOD { s.method(k, me, name, path, face) }
+        if k.k == langserve.J_FIELDS { s.fields(k, me, path, face) }
+    }
+}
+
+fn Shaper.method(mut s: Shaper, k: langserve.JNode, me: u32, of: u32, above: u64, face: bool) {
+    let ctor = k.f & langserve.JF_CTOR != 0u8
+    let name = if ctor { of } else { s.toks[k.t.to_u64()].h }
+    let end = k.b.to_u64()
+    let body = k.f & langserve.JF_BODY != 0u8
+    if body && k.n > 0u32 { end = s.tree.node(s.tree.kid(k, k.n.to_u64() - 1u64)).a.to_u64() }
+    let hidden = s.has(k.a.to_u64(), k.t.to_u64(), SH_PRIV)
+    let marks = if hidden { SH_PRIVATE } else { 0u8 }
+    if face && !hidden && !s.has(k.a.to_u64(), k.t.to_u64(), SH_STATIC) || implicit_name(name) { marks |= SH_WIDE }
+    let from = s.out.names.len().to_u32()
+    let text = s.text(if body { 2u64 } else { 3u64 }, k.a.to_u64(), end)
+    s.out.members.push(ShapeItem { owner: me, name, path: std.hash.mix64(above ^ name.to_u64()), text, from, to: s.out.names.len().to_u32(), marks })
+}
+
+/// Methods that Java calls without naming them.
+fn implicit_name(h: u32) -> bool {
+    h == langserve.hash(b"iterator") || h == langserve.hash(b"hasNext") || h == langserve.hash(b"next") || h == langserve.hash(b"close")
+}
+
+fn Shaper.fields(mut s: Shaper, k: langserve.JNode, me: u32, above: u64, face: bool) {
+    let vars: Vec<langserve.JNode> = []
+    for i in 0..k.n.to_u64() { let v = s.tree.node(s.tree.kid(k, i)); if v.k == langserve.J_VAR { vars.push(v) } }
+    if vars.len() == 0u64 { return }
+    let head = vars[0].a.to_u64()
+    let marks = if s.has(k.a.to_u64(), head, SH_PRIV) { SH_PRIVATE } else { 0u8 }
+    if face || s.has(k.a.to_u64(), head, SH_FINAL) { marks |= SH_CONST }
+    for v in vars {
+        let from = s.out.names.len().to_u32()
+        let text = s.text(4u64, k.a.to_u64(), head)
+        // Up to the `=`, or all of it where the value can be a constant.
+        let end = v.b.to_u64()
+        if marks & SH_CONST == 0u8 { let e = v.a.to_u64(); while e < end && !(s.toks[e].kind == langserve.T_PUNCT && s.src[s.toks[e].at.to_u64()] == '=') { e += 1u64 }; end = e }
+        text = s.text(text, v.a.to_u64(), end)
+        let name = s.toks[v.t.to_u64()].h
+        s.out.members.push(ShapeItem { owner: me, name, path: std.hash.mix64(above ^ name.to_u64() ^ 1u64), text, from, to: s.out.names.len().to_u32(), marks })
+    }
+}
+
+/// Names whose meaning is not what it was.
+pub struct Reach {
+    /// All of the target has to be compiled again.
+    whole: bool
+    /// Types that are no longer what they were, or of which that cannot be told.
+    types: Set<u32>
+    /// Members that are not, with the types that declare them.
+    members: Set<u32>
+    owners: Set<u32>
+    /// Types of whose members that is true, as far as subclasses care.
+    above: Set<u32>
+}
+
+pub fn Reach.new() -> Reach { Reach { whole: false, types: Set.new(), members: Set.new(), owners: Set.new(), above: Set.new() } }
+
+/// Whether other files can notice the edits at all.
+pub fn Reach.none(r: Reach) -> bool { !r.whole && r.types.len() == 0u64 && r.members.len() == 0u64 }
+
+fn Reach.all_types(mut r: Reach, s: Shape) { for t in s.types { let _ = r.types.insert(t.name) } }
+
+fn Reach.member(mut r: Reach, s: Shape, m: ShapeItem) {
+    let of = s.types[m.owner.to_u64()].name
+    let _ = r.members.insert(m.name)
+    let _ = r.owners.insert(of)
+    if m.marks & SH_PRIVATE == 0u8 { let _ = r.above.insert(of) }
+    if m.marks & SH_WIDE != 0u8 { let _ = r.types.insert(of) }
+}
+
+fn says_any(s: Shape, i: ShapeItem, names: Set<u32>) -> bool {
+    if names.len() == 0u64 { return false }
+    for h in s.says(i) { if names.contains(h) { return true } }
+    false
+}
+
+/// Adds what an edit that made `new` of `old` changes.
+pub fn Reach.edit(mut r: Reach, old: Shape, new: Shape) {
+    if old.broken || new.broken || old.pkg != new.pkg || old.tops != new.tops { r.whole = true; return }
+    // A name that an import brings, or no longer does.
+    let moved: Set<u32> = Set.new()
+    let was: Set<u64> = Set.new()
+    let is_: Set<u64> = Set.new()
+    for i in old.imports { let _ = was.insert(i.0) }
+    for i in new.imports { let _ = is_.insert(i.0) }
+    for i in old.imports { if !is_.contains(i.0) { if i.1 == 0u32 { r.all_types(old); r.all_types(new) } else { let _ = moved.insert(i.1) } } }
+    for i in new.imports { if !was.contains(i.0) { if i.1 == 0u32 { r.all_types(old); r.all_types(new) } else { let _ = moved.insert(i.1) } } }
+    let (a, b) = (groups(old.types), groups(new.types))
+    // What both have has to come in the same order.
+    let one = r.turned_types(old, a, b, moved)
+    let two = r.turned_types(new, b, a, moved)
+    if one != two || (one.len() < old.types.len() || two.len() < new.types.len()) && (old.sealed || new.sealed) { r.all_types(old); r.all_types(new) }
+    let (c, d) = (groups(old.members), groups(new.members))
+    one = r.turned_members(old, c, d, moved)
+    two = r.turned_members(new, d, c, moved)
+    if one != two { r.all_types(old); r.all_types(new) }
+}
+
+/// Adds the types of `s` that the other version does not have just so. The others, in order.
+fn Reach.turned_types(mut r: Reach, s: Shape, mine: Map<u64, u64>, other: Map<u64, u64>, moved: Set<u32>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for t in s.types {
+        if mine.lookup(t.path) == other.lookup(t.path) && !says_any(s, t, moved) { kept.push(t.path) } else { let _ = r.types.insert(t.name) }
+    }
+    kept
+}
+
+fn Reach.turned_members(mut r: Reach, s: Shape, mine: Map<u64, u64>, other: Map<u64, u64>, moved: Set<u32>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for m in s.members {
+        if mine.lookup(m.path) == other.lookup(m.path) && !says_any(s, m, moved) { kept.push(m.path) } else { r.member(s, m) }
+    }
+    kept
+}
+
+/// One hash of all that share a path, overloads mostly.
+fn groups(items: Vec<ShapeItem>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for i in items { out.insert(i.path, std.hash.mix64((out.lookup(i.path) ?? 7u64) ^ i.text ^ (i.marks.to_u64() << 56u64))) }
+    out
+}
+
+/// Follows types and members through the headers of all files: a member whose type is not what it was is not either.
+priv fn spread(shapes: Vec<view Shape>, mut types: Set<u32>, mut members: Set<u32>, mut above: Set<u32>) {
+    let n = 0u64
+    while n != types.len() + members.len() + above.len() {
+        n = types.len() + members.len() + above.len()
+        for s in shapes {
+            for t in s.types {
+                if !types.contains(t.name) && (says_any(s, t, types) || says_any(s, t, members)) { let _ = types.insert(t.name) }
+                if !above.contains(t.name) && says_any(s, t, above) { let _ = above.insert(t.name) }
+            }
+            for m in s.members {
+                if m.marks & SH_PRIVATE != 0u8 || !says_any(s, m, types) { continue }
+                let of = s.types[m.owner.to_u64()].name
+                let _ = members.insert(m.name)
+                let _ = above.insert(of)
+                if m.marks & SH_WIDE != 0u8 { let _ = types.insert(of) }
+            }
+        }
+    }
+}
+
+/// Which of the files, given by their shape and all names in them, have to be compiled again. None for all of them.
+pub fn Reach.files(mut r: Reach, shapes: Vec<view Shape>, uses: Vec<[u32]>) -> Option<Vec<u64>> {
+    if r.whole { return .None }
+    // Constants made of constants.
+    let n = 0u64
+    while n != r.members.len() + r.owners.len() {
+        n = r.members.len() + r.owners.len()
+        for s in shapes { for m in s.members { if m.marks & SH_CONST != 0u8 && says_any(s, m, r.members) { r.member(s, m) } } }
+    }
+    let through: Set<u32> = Set.new()
+    let types = r.types.clone()
+    let above = r.above.clone()
+    spread(shapes, mut types, mut through, mut above)
+    // Whoever uses a changed member has to have the type that declares it from somewhere.
+    let near = r.owners.clone()
+    let by: Set<u32> = Set.new()
+    let rest: Set<u32> = Set.new()
+    spread(shapes, mut near, mut by, mut rest)
+    let out: Vec<u64> = []
+    for i in 0..shapes.len() {
+        if meets(uses[i], types) || meets(uses[i], through) || meets(shapes[i].bases, above) || meets(uses[i], r.members) && (meets(uses[i], near) || meets(uses[i], by)) { out.push(i) }
+    }
+    .Some(out)
+}
+
+fn meets(names: [u32], of: Set<u32>) -> bool {
+    if of.len() == 0u64 { return false }
+    for h in names { if of.contains(h) { return true } }
+    false
+}

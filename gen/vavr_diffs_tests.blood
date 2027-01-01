@@ -1,0 +1,120 @@
+/// Pure cached unit tests for vavr & undertow 3A.3 class-file parity fixes.
+namespace redeye.gen
+
+priv const VD_LANG: str = r#"package java.lang;
+public class Object { public Object() { } public String toString() { return null; } }
+public final class String { }
+public final class Void { }
+public interface Iterable<T> { java.util.Iterator<T> iterator(); }
+"#
+
+priv const VD_UTIL: str = r#"package java.util;
+public interface Iterator<E> { boolean hasNext(); E next(); }
+"#
+
+priv const VD_INVOKE: str = r#"package java.lang.invoke;
+public abstract class VarHandle {
+    public final native boolean compareAndSet(Object... args);
+}
+"#
+
+priv fn vd_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn vd_bytes(text: str, name: str) -> Option<Vec<u8>> { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    vd_put(mut w, "/jdk/src/java/lang/Lang.java", VD_LANG)
+    vd_put(mut w, "/jdk/src/java/util/Iterator.java", VD_UTIL)
+    vd_put(mut w, "/jdk/src/java/lang/invoke/VarHandle.java", VD_INVOKE)
+    vd_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return .None
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, 65u16, "T.java") { return .None }
+    for o in g.out {
+        if o.name == name { return .Some(o.bytes.clone()) }
+    }
+    .None
+} }
+
+priv fn vd_hex(text: str, name: str) -> str {
+    let bs = vd_bytes(text, name) ?? return "!missing $name"
+    let hex = std.bytes.Bytes.new()
+    for x in bs { hex.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex.view_of())
+}
+
+test "gen/iface_anon_sub_of_pkg_priv_omits_bridge" {
+    let src = r#"abstract class PkgPriv {
+    public String toString() { return "p"; }
+}
+interface I {
+    PkgPriv F = new PkgPriv() {};
+    static PkgPriv m() { return new PkgPriv() {}; }
+    class M extends PkgPriv {}
+}
+"#
+    // Anonymous classes inside an interface are not public member classes: no toString bridge.
+    let anon1 = vd_hex(src, "I$$1")
+    assert !anon1.starts_with("!")
+    // UTF-8 "toString" in hex: 746f537472696e67
+    assert !anon1.contains("746f537472696e67")
+    let anon2 = vd_hex(src, "I$$2")
+    assert !anon2.starts_with("!")
+    assert !anon2.contains("746f537472696e67")
+    // Member class of an interface IS implicitly public: DOES get the toString bridge.
+    let mem = vd_hex(src, "I$$M")
+    assert !mem.starts_with("!")
+    assert mem.contains("746f537472696e67")
+}
+
+test "gen/foreach_type_var_uses_covariant_iterator" {
+    let src = r#"import java.util.Iterator;
+interface MyIter<T> extends Iterator<T> {}
+interface MyTrav<T> extends Iterable<T> { MyIter<T> iterator(); }
+class T {
+    static <T, C extends MyTrav<T>> void f(C xs) {
+        for (T x : xs) { }
+    }
+}
+"#
+    let hex = vd_hex(src, "T")
+    assert !hex.starts_with("!")
+    // UTF-8 "()LMyIter;" in hex: 28294c4d79497465723b
+    assert hex.contains("28294c4d79497465723b")
+}
+
+test "gen/varhandle_poly_call_keys_by_unerased_args" {
+    let src = r#"import java.lang.invoke.VarHandle;
+class T<E> {
+    static VarHandle VH;
+    static class Node<E> { E item; }
+    boolean raw(Node n) { return VH.compareAndSet(n, n.item, null); }
+    boolean g1(Node<E> n, E e) { return VH.compareAndSet(n, e, null); }
+    boolean g2(Node<E> n, E e) { return VH.compareAndSet(n, e, null); }
+}
+"#
+    let bs = vd_bytes(src, "T") ?? { assert false; return }
+    let cf = redeye.classfile.read_class(bs.view_of()) ?? { assert false; return }
+    let cas_refs: u32 = 0u32
+    for e in cf.cp {
+        if e is .Methodref(_, nat_idx) {
+            if cf.cp[nat_idx.to_u64()] is .NameAndType(n_idx, _) {
+                if cf.cp[n_idx.to_u64()] is .Utf8(s) && s == "compareAndSet" { cas_refs += 1u32 }
+            }
+        }
+    }
+    // raw(Node, Object, null) and generic(Node<E>, E, null) produce 2 distinct Methodref entries; g1 & g2 share 1.
+    assert cas_refs == 2u32
+}

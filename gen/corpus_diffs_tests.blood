@@ -1,0 +1,120 @@
+/// Pure cached unit tests for 3A.3 corpus class-file parity fixes.
+namespace redeye.gen
+
+priv const CD_LANG: str = r#"package java.lang;
+public class Object { public Object() { } public String toString() { return null; } }
+public final class String { }
+public final class Boolean { public boolean booleanValue() { return false; } }
+public class Throwable { }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+"#
+
+priv const CD_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn cd_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+/// Compiles `text` as `/w/T.java` for Java 21 and returns the hex of class `name`, or an error string starting with `!`.
+priv fn cd_hex(text: str, name: str) -> str { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    cd_put(mut w, "/jdk/src/java/lang/Lang.java", CD_LANG)
+    cd_put(mut w, "/jdk/src/java/util/Objects.java", CD_UTIL)
+    cd_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "!no file"
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, 65u16, "T.java") { return "!refused: ${g.why}" }
+    for o in g.out {
+        if o.name == name {
+            let hex = std.bytes.Bytes.new()
+            for x in o.bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+            return std.text.from_utf8_lossy(hex.view_of())
+        }
+    }
+    "!missing class $name"
+} }
+
+test "gen/dead_indy_concat_does_not_set_indy_flag" {
+    let g = Gen.new()
+    let owner = g.w.cp.k_class("T")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner, desc: dk, major: 65u16 })
+    // End liveness with return, then invoke indy_concat in dead code.
+    g.m.emit(redeye.classfile.OP_RETURN)
+    assert !g.m.is_alive()
+    g.indy_concat("\u{1}", "(Ljava/lang/String;)Ljava/lang/String;", [])
+    assert !g.indy
+}
+
+test "gen/self_qualified_super_emits_access_bridge" {
+    let src = r#"class Base { int f() { return 1; } }
+class T extends Base { int g() { return T.super.f(); } }
+"#
+    let hex = cd_hex(src, "T")
+    assert !hex.starts_with("!")
+    // UTF-8 "access$001" in hex: 61636365737324303031
+    assert hex.contains("61636365737324303031")
+}
+
+test "gen/const_instance_field_widens_to_long_directly" {
+    let src = r#"class T {
+    private final int k = 5;
+    long f() { return this.k; }
+}
+"#
+    let hex = cd_hex(src, "T")
+    assert !hex.starts_with("!")
+    // Must not emit iconst_5 (08) + i2l (85) + lreturn (ad).
+    assert !hex.contains("0885ad")
+}
+
+test "gen/empty_finally_without_catch_threads_loop_ifnonnull" {
+    let src = r#"class T {
+    boolean b() { return true; }
+    void foo() {
+        Object o = null;
+        while (b()) {
+            try {
+                if (o == null) {
+                    o = new Object();
+                }
+            } finally {
+            }
+        }
+    }
+}
+"#
+    let hex = cd_hex(src, "T")
+    assert !hex.starts_with("!")
+    // aload_1 (2b) + ifnonnull -8 (c7 fff8): jumps directly back to loop head at pc 2.
+    assert hex.contains("2bc7fff8")
+}
+
+test "gen/dead_concat_in_method_omits_methodhandles_lookup" {
+    let src = r#"class T {
+    private static final boolean OFF = false;
+    static String f(String s) {
+        if (!OFF) { return s; }
+        return "a" + s + "b";
+    }
+}
+"#
+    let hex = cd_hex(src, "T")
+    assert !hex.starts_with("!")
+    // Must not contain UTF-8 "Lookup" (4c6f6f6b7570) in CP / InnerClasses.
+    assert !hex.contains("4c6f6f6b7570")
+}

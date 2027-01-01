@@ -1,0 +1,194 @@
+/// Codegen unit tests for string concatenation, lambdas, and method references.
+/// Expected bytecode, lines, and BootstrapMethods are from javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/concat_const_folding" {
+    let cs = gen_compile(r#"
+class T {
+    static final String A = "hel";
+    static String f() { return A + "lo" + 1; }
+}
+"#)
+    assert class_fields(cs, "T") == "A:Ljava/lang/String; = \"hel\""
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: ldc \"hello1\"",
+        "2: areturn",
+    ], "\n")
+    assert method_lines(cs, "T", "f") == "0:4"
+}
+
+test "gen/concat_indy_primitives" {
+    let cs = gen_compile(r#"
+class T {
+    static String f(int x, String s) { return "v=" + x + ":" + s; }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: aload_1",
+        "2: invokedynamic bsm#0:makeConcatWithConstants:(ILjava/lang/String;)Ljava/lang/String;",
+        "7: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"v=\\1:\\1\"]"
+    assert method_lines(cs, "T", "f") == "0:3"
+}
+
+test "gen/concat_indy_objects" {
+    let cs = gen_compile(r#"
+class T {
+    static String f(Object o, boolean b) { return o + "-" + b; }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: invokestatic java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;",
+        "4: iload_1",
+        "5: invokedynamic bsm#0:makeConcatWithConstants:(Ljava/lang/String;Z)Ljava/lang/String;",
+        "10: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"\\1-\\1\"]"
+    assert method_lines(cs, "T", "f") == "0:3"
+}
+
+test "gen/concat_compound_plus_eq" {
+    let cs = gen_compile(r#"
+class T {
+    static String f(String s, int n) {
+        s += n;
+        return s;
+    }
+}
+"#)
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: iload_1",
+        "2: invokedynamic bsm#0:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;",
+        "7: astore_0",
+        "8: aload_0",
+        "9: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"\\1\\1\"]"
+    assert method_lines(cs, "T", "f") == "0:4 8:5"
+}
+
+test "gen/lambda_no_capture" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.IntUnaryOperator;
+class T {
+    static IntUnaryOperator f() { return x -> x + 1; }
+}
+"#, func_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: invokedynamic bsm#0:applyAsInt:()Ljava/util/function/IntUnaryOperator;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "lambda$$f$$0") == std.text.join([
+        "0: iload_0",
+        "1: iconst_1",
+        "2: iadd",
+        "3: ireturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(I)I, invokeStatic T.lambda$$f$$0:(I)I, (I)I]"
+}
+
+test "gen/lambda_capture_local" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.IntUnaryOperator;
+class T {
+    static IntUnaryOperator f(int k) { return x -> x + k; }
+}
+"#, func_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: invokedynamic bsm#0:applyAsInt:(I)Ljava/util/function/IntUnaryOperator;",
+        "6: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "lambda$$f$$0") == std.text.join([
+        "0: iload_1",
+        "1: iload_0",
+        "2: iadd",
+        "3: ireturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(I)I, invokeStatic T.lambda$$f$$0:(II)I, (I)I]"
+}
+
+test "gen/lambda_capture_this" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.IntUnaryOperator;
+class T {
+    int base = 10;
+    IntUnaryOperator f(int k) { return x -> x + k + base; }
+}
+"#, func_stubs())
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: iload_1",
+        "2: invokedynamic bsm#0:applyAsInt:(LT;I)Ljava/util/function/IntUnaryOperator;",
+        "7: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "lambda$$f$$0") == std.text.join([
+        "0: iload_2",
+        "1: iload_1",
+        "2: iadd",
+        "3: aload_0",
+        "4: getfield T.base:I",
+        "7: iadd",
+        "8: ireturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(I)I, invokeVirtual T.lambda$$f$$0:(II)I, (I)I]"
+}
+
+test "gen/mref_static" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.Function;
+class T {
+    static Function<String, Integer> f() { return Integer::parseInt; }
+}
+"#, concat_stubs([box_stubs(), func_stubs()]))
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: invokedynamic bsm#0:apply:()Ljava/util/function/Function;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/Object;, invokeStatic java/lang/Integer.parseInt:(Ljava/lang/String;)I, (Ljava/lang/String;)Ljava/lang/Integer;]"
+}
+
+test "gen/mref_bound" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.Function;
+class T {
+    static Function<String, String> f(String p) { return p::concat; }
+}
+"#, concat_stubs([func_stubs(), objects_stubs()]))
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: dup",
+        "2: invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;",
+        "5: pop",
+        "6: invokedynamic bsm#0:apply:(Ljava/lang/String;)Ljava/util/function/Function;",
+        "11: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/Object;, invokeVirtual java/lang/String.concat:(Ljava/lang/String;)Ljava/lang/String;, (Ljava/lang/String;)Ljava/lang/String;]"
+}
+
+test "gen/mref_unbound_and_ctor" {
+    let cs = gen_compile_stubs(r#"
+import java.util.function.Function;
+import java.util.function.Supplier;
+class T {
+    static Function<String, Integer> len() { return String::length; }
+    static Supplier<String> mk() { return String::new; }
+}
+"#, concat_stubs([box_stubs(), func_stubs()]))
+    assert method_code(cs, "T", "len") == std.text.join([
+        "0: invokedynamic bsm#0:apply:()Ljava/util/function/Function;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "mk") == std.text.join([
+        "0: invokedynamic bsm#1:get:()Ljava/util/function/Supplier;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/Object;, invokeVirtual java/lang/String.length:()I, (Ljava/lang/String;)Ljava/lang/Integer;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Object;, newInvokeSpecial java/lang/String.<init>:()V, ()Ljava/lang/String;]",
+    ], "\n")
+}

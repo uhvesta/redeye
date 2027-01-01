@@ -268,8 +268,8 @@ class StubHelper:
             if e.name != "bin":
                 (self.home / e.name).symlink_to(e)
         for name, body in {
-            # called as: java ... RedeyeHelper --serve PORT_FILE | --one-shot CWD ARG...
-            "java": f'case " $* " in *" --serve "*) for p; do :; done; echo {port} > "$p";; *) echo {FALLBACK_MARK} >&2; exit 97;; esac',
+            # called as: java ... RedeyeHelper --serve PORT_FILE [PID] | --one-shot CWD ARG...
+            "java": f'case " $* " in *" --serve "*) while [ $# -gt 0 ]; do if [ "$1" = "--serve" ]; then echo {port} > "$2"; break; fi; shift; done;; *) echo {FALLBACK_MARK} >&2; exit 97;; esac',
             # called as: javac -d DIR RedeyeHelper.java
             "javac": 'touch "$2/RedeyeHelper.class"',
         }.items():

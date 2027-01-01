@@ -48,16 +48,12 @@ fn placed(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, t: langserv
     let s = site
     while s.sym != langserve.NONE {
         if same(s, h) { if qualified(q, cx, t.r) { return .None }; for x in around.args { o.args.push(x.clone()) }; return .Some(o) }
-        let up = q.java_self(s)
+        let up = whole(mut q, s)
         for _ in 0..64 {
-            let (bs, sure) = q.java_bases(up)
-            if !sure { return .None }
-            let next = NOWHERE
-            for b in bs { if q.w.x.sym(b.r).kind != langserve.K_INTERFACE { next = b.r; up = b.clone() } }
-            if next.sym == langserve.NONE { break }
-            if same(next, h) {
+            up = super_type(mut q, cx, up)? ?? break
+            if same(up.r, h) {
                 if qualified(q, cx, t.r) { return .None }
-                if up.args.len() == around.args.len() { for x in up.args { o.args.push(placed(mut q, cx, s, x)?) }; return .Some(o) }
+                if up.args.len() == around.args.len() { for x in up.args { o.args.push(x.clone()) }; return .Some(o) }
                 return if up.args.len() == 0 && !is_inner(q, h) { .Some(o) } else { .None }
             }
         }
@@ -65,6 +61,41 @@ fn placed(mut q: langserve.Q, cx: langserve.Cx, site: langserve.Ref, t: langserv
     }
     // A class of the one around it is another way to it: `In.Deep` has arguments, `Out.In.Deep` has none.
     if is_inner(q, h) { .None } else { .Some(o) }
+}
+
+/// The superclass that is written for `t`, whose arguments and those of the classes around it are all there.
+fn super_type(mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<Option<langserve.Ty>> needs { langserve.Stop } {
+    let (bs, sure) = q.java_bases(q.java_self(t.r))
+    if !sure { return .None }
+    for b in bs {
+        if q.w.x.sym(b.r).kind == langserve.K_INTERFACE { continue }
+        let up = placed(mut q, cx, holder(q, t.r), b)?
+        if t.args.len() == 0 && whole(mut q, t.r).args.len() > 0 { up.args = []; return .Some(.Some(up)) }
+        let (c, from, free) = (t.r, 0u64, false)
+        while from < t.args.len() {
+            let own = q.java_self(c).args.clone()
+            let to = from + own.len()
+            if to > t.args.len() { return .None }
+            let given: Vec<langserve.Ty> = []
+            let other = false
+            for i in from..to {
+                let x = t.args[i].clone()
+                let y = own[i - from]
+                if x.k != langserve.TY_VAR || x.ptr != y.ptr || !same(x.r, y.r) { other = true }
+                given.push(x)
+            }
+            if other {
+                // What one puts in, the next could take for its own.
+                if free && up.args.len() > 0 { return .None }
+                for x in given { if x.k == langserve.TY_VAR || has_tvar(x) { free = true } }
+                up = langserve.java_subst(up, c, given.view_of())
+            }
+            c = holder(q, c)
+            from = to
+        }
+        return .Some(.Some(up))
+    }
+    .Some(.None)
 }
 
 /// Whether member class `r` is named after a dot and the name of its class, which makes it raw.

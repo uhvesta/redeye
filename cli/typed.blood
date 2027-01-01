@@ -1,0 +1,660 @@
+/// The native compiler: langserve checks the sources, `redeye.gen` writes the classes.
+///
+/// It gives javac's result or none. Whatever it is not certain of, an error in the sources too, is refused with a reason,
+/// and the caller hands the whole target to javac, whose messages and verdict then count.
+namespace redeye
+
+pub enum TypedOutcome {
+    Classes(Vec<(str, Vec<u8>)>)
+    /// Everything but the classes of some files.
+    Partly(TypedPart)
+    /// All classes, with those that javac made earlier of so many files that are what they were, and what it said.
+    Joined(Vec<(str, Vec<u8>)>, u64, str)
+    Refused(str)
+}
+
+pub struct TypedPart {
+    pub classes: Vec<(str, Vec<u8>)>
+    /// The files that javac has to compile, and those it needs as sources to compile them as it would with all.
+    pub left: Vec<str>
+    pub with: Vec<str>
+    /// The first of the files left and its reason.
+    pub why: str
+}
+
+/// What a worker keeps between requests: the classes read of one JDK and release, the jars of class paths, and of the targets
+/// compiled last the sources, checked and with their classes.
+pub struct TypedKeep {
+    key: str
+    jdk: Option<java_frontend.Jdk>
+    shelf: langserve.JarShelf
+    targets: Map<str, Target>
+    now: u64
+    /// About how many bytes all of it may take.
+    most: u64
+    pub stats: TypedStats
+}
+
+/// What has been done since the start, for tests and `--verbose`.
+@derive(Copy)
+pub struct TypedStats { pub read: u64, pub compiled: u64, pub reused: u64, pub fresh: u64 }
+
+pub const TYPED_KEEP_BYTES: u64 = 1610612736u64
+
+pub fn TypedKeep.new(most: u64 = TYPED_KEEP_BYTES) -> TypedKeep {
+    TypedKeep { key: "", jdk: .None, shelf: langserve.JarShelf.new(), targets: Map.new(), now: 0u64, most, stats: TypedStats { read: 0u64, compiled: 0u64, reused: 0u64, fresh: 0u64 } }
+}
+
+/// How many jars were opened so far.
+pub fn TypedKeep.jars_opened(k: TypedKeep) -> u64 { k.shelf.opened }
+
+/// One target: its sources as they were compiled last, and the classes of them.
+struct Target {
+    /// The options, the class path and the names of the sources; and what tells the contents of the class path.
+    key: str
+    marks: Vec<Vec<u8>>
+    ws: langserve.Workspace
+    files: Vec<Source>
+    /// What javac made of the files that are refused here, and what it said, while none of them is stale.
+    theirs: Option<(Vec<(str, Vec<u8>)>, str)>
+    used: u64
+    bytes: u64
+}
+
+struct Source {
+    path: str
+    name: str
+    digest: Vec<u8>
+    fid: u32
+    shape: Shape
+    /// It has to be compiled again: it was edited, or something that it uses, or it had an error.
+    stale: bool
+    /// Why javac has to compile it, if it has to.
+    why: str
+    classes: Vec<(str, Vec<u8>)>
+}
+
+/// The releases whose output has been compared with javac's on real code.
+fn compared(release: u16) -> bool { release >= 17u16 && release <= 25u16 }
+
+/// Whether a program without errors is compiled the same with option `a` and its value: it is about messages, or asks for
+/// what the native compiler does anyway. `-sourcepath` and `-h` depend on the files; `typed_files_refused` looks at those.
+fn harmless(a: str, value: Option<str>) -> bool {
+    if a == "-encoding" {
+        let v = std.text.ascii_lower_str(value ?? "")
+        return v == "utf-8" || v == "utf8"
+    }
+    if a == "-Xmaxerrs" || a == "-Xmaxwarns" || a == "-sourcepath" || a == "--source-path" || a == "-h" { return value is .Some(_) }
+    a == "-XDskipDuplicateBridges=true" || a == "-XDcompilePolicy=simple" || a == "--should-stop=ifError=FLOW" || a == "-implicit:none" || a == "-implicit:class" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
+}
+
+/// The value of the last `-sourcepath` or `-h`.
+fn extra_value(opts: CompileOpts, names: Vec<str>) -> Option<str> {
+    let out: Option<str> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < opts.extra_flags.len() {
+        if names.contains(opts.extra_flags[i]) { out = .Some(opts.extra_flags[i + 1u64].clone()); i += 1u64 }
+        i += 1u64
+    }
+    out
+}
+
+/// Why the files need javac because of an option, if they do. javac also compiles sources of the source path that nobody
+/// named, so each of them has to be among the sources. `-h` is about native methods, which `source_text` looks for.
+fn typed_files_refused(opts: CompileOpts, dir: str, at: Vec<SourceAt>) -> Option<str> needs { std.sys.Fs } {
+    let path = extra_value(opts, ["-sourcepath", "--source-path"]) ?? return .None
+    let named: Set<str> = Set.new()
+    for u in at { named.insert(std.sys.Fs.resolve(u.path) ?? return .Some("-sourcepath")) }
+    let todo: Vec<str> = []
+    for p in path.split(":") { if p != "" && (std.sys.Fs.exists(at_dir(dir, p)) ?? true) { todo.push(std.sys.Fs.resolve(at_dir(dir, p)) ?? return .Some("-sourcepath")) } }
+    while todo.len() > 0u64 {
+        let d = todo.pop() ?? ""
+        for e in std.sys.Fs.list(d) ?? return .Some("-sourcepath") {
+            let at = "$d/${e.name}"
+            if e.name.ends_with(".java") { if !named.contains(at) { return .Some("sources of -sourcepath that are not given") } }
+            else if e.kind is .Dir { if !e.name.contains(".") { todo.push(at) } }
+            else if e.kind is .Symlink { return .Some("links below -sourcepath") }
+        }
+    }
+    .None
+}
+
+/// Why the options need javac, if they do.
+pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str> {
+    if opts.module_path.len() > 0 { return .Some("module path") }
+    if opts.proc_mode is .Only { return .Some("-proc:only") }
+    // `-s` says where processors put sources. None run here, and javac does not ask for the directory then.
+    if opts.werror { return .Some("-Werror") }
+    // Turning warnings off changes nothing here; turning them on needs somebody who prints them.
+    for x in opts.xlint { if x != "none" && !x.starts_with("-") { return .Some("-Xlint:$x") } }
+    let extra = filter_javac_extra_flags(opts.extra_flags)
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let next: Option<str> = if takes_value(extra[i]) && i + 1u64 < extra.len() { Option.Some(extra[i + 1u64].clone()) } else { Option.None }
+        if !harmless(extra[i], next) { return .Some("option ${extra[i]}") }
+        i += if next is .Some(_) { 2u64 } else { 1u64 }
+    }
+    if opts.debug_info is .Custom(s) { for x in s.split(",") { if x != "lines" && x != "vars" && x != "source" { return .Some("-g:$s") } } }
+    if opts.release is .Some(_) && (opts.source_ver is .Some(_) || opts.target_ver is .Some(_)) { return .Some("-source or -target with --release") }
+    let source = opts.source_ver ?? opts.release ?? jdk_version
+    if source > (opts.target_ver ?? opts.release ?? jdk_version) { return .Some("-target is older than -source") }
+    if !compared(source) { return .Some("-source $source has not been compared with javac yet") }
+    // Until JDK 23 javac runs every processor it finds on the class path.
+    if jdk_version < 23u16 && opts.classpath.len() > 0 && !(opts.proc_mode is .None) { return .Some("annotation processors may be on the class path") }
+    let release = opts.release ?? opts.target_ver ?? jdk_version
+    if release > jdk_version { return .Some("release $release is newer than the JDK") }
+    if !compared(release) { return .Some("release $release has not been compared with javac yet") }
+    .None
+}
+
+/// The feature version of the JDK, from the text of its `release` file.
+pub fn jdk_feature_version(text: str) -> Option<u16> {
+    for line in text.split("\n") {
+        if !line.starts_with("JAVA_VERSION=\"") { continue }
+        let v = line[14..line.len()].clone()
+        if v.starts_with("1.") { v = v[2..v.len()].clone() }
+        let n: u32 = 0u32
+        for b in std.bytes.of_str(v) { if b < 48u8 || b > 57u8 { break }; n = n * 10u32 + (b - 48u8).to_u32() }
+        if n > 0u32 && n < 1000u32 { return .Some(n.to_u16()) }
+    }
+    .None
+}
+
+/// What the options ask of a compilation. `library` is the release whose classes the sources see, 0 for those of the JDK itself.
+pub struct TypedBuild {
+    pub library: u32
+    pub major: u16
+    pub gen: redeye.gen.Opts
+}
+
+/// `jdk_version` is the feature version of the JDK. The options have passed `typed_options_refused`.
+pub fn typed_build(opts: CompileOpts, jdk_version: u16) -> TypedBuild {
+    let g = redeye.gen.Opts { params: opts.parameters, javac: jdk_version }
+    match opts.debug_info {
+        .Default => {}
+        .All => { g.vars = true }
+        .None => { g.lines = false; g.source = false }
+        .Custom(s) => { let set = s.split(","); g.lines = set.contains("lines"); g.vars = set.contains("vars"); g.source = set.contains("source") }
+    }
+    for f in opts.extra_flags { if f == "-XDcompilePolicy=simple" { g.simple = true } }
+    if opts.release is .Some(r) { return TypedBuild { library: r.to_u32(), major: r + 44u16, gen: g } }
+    g.own_jdk = true
+    g.level = (opts.source_ver ?? jdk_version) + 44u16
+    TypedBuild { library: 0u32, major: (opts.target_ver ?? jdk_version) + 44u16, gen: g }
+}
+
+/// One file of a request: its name there, where it is, and its digest, empty when none came along.
+/// `headers` asks for headers of native methods, which only javac writes.
+pub struct SourceAt { pub name: str, pub path: str, pub digest: Vec<u8>, pub headers: bool = false }
+
+/// Compiles the sources `at` against the jars `cp`, or refuses. Of the target `label` only what changed since the last time is
+/// read, and only what that can reach is compiled. `opts` tells which options hold, `jdk_text` which JDK it is; the options have passed `typed_options_refused`.
+pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str, jdk_text: str, build: TypedBuild, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    for u in at { if u.name.ends_with("module-info.java") { return .Refused("module-info.java") } }
+    keep.now += 1u64
+    let key = "${build.library} $java_home $jdk_text"
+    let big = if keep.jdk is .Some(j) { j.layer.bytes > keep.most / 4u64 } else { false }
+    if keep.key != key || big {
+        if keep.key != key { keep.targets.clear() }
+        keep.key = ""
+        match java_frontend.Jdk.open(java_home, build.library) {
+            .Ok(j) => { keep.jdk = .Some(j); keep.key = key }
+            .Err(e) => return .Refused(e)
+        }
+    }
+    let jdk = std.mem.replace(mut keep.jdk, .None) ?? { keep.key = ""; return .Refused("no JDK") }
+    let marks = keep.shelf.hold(cp)
+    let all = opts.clone()
+    for c in cp { all.push("\n${c.name}") }
+    for u in at { all.push("\n${u.name}") }
+    // A failure leaves what is known of the target as it was, or with its files stale.
+    let out: TypedOutcome = .Refused("")
+    let old = keep.targets.remove(label)
+    let known: Option<Target> = .None
+    if move old is .Some(o) { if o.key == all && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
+    match move known {
+        .Some(o) => { out = o.again(mut keep, mut jdk, build, at); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
+        .None => match Target.fresh(mut keep, mut jdk, move all, move marks, at, cp) {
+            .Ok(o) => { out = o.compile(mut keep, mut jdk, build); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
+            .Err(why) => { out = .Refused(why) }
+        }
+    }
+    keep.jdk = .Some(jdk)
+    keep.shrink(label)
+    out
+}
+
+/// A directory on the class path has no mark, and may hold anything the next time.
+fn has_empty(marks: Vec<Vec<u8>>) -> bool { for m in marks { if m.len() == 0u64 { return true } }; false }
+
+/// Lets go of what was used longest ago when all takes too much, but not of target `last`.
+fn TypedKeep.shrink(mut keep: TypedKeep, last: str) {
+    loop {
+        let (sum, at, used) = (keep.shelf.bytes, "", keep.now)
+        keep.targets.for_each { n, t => sum += t.bytes; if n != last && t.used < used { at = n.clone(); used = t.used } }
+        if sum <= keep.most { return }
+        if at != "" { let _ = keep.targets.remove(at); continue }
+        keep.shelf.shrink(keep.most / 8u64)
+        return
+    }
+}
+
+/// The text of a source, or why it is not for this compiler.
+fn source_text(u: SourceAt) -> Result<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(u.path) ?? return .Err("${u.name} cannot be read as UTF-8")
+    if text.contains("lombok") { return .Err("${u.name}: Lombok annotation") }
+    if u.headers && (text.contains("native") || text.contains("Native")) { return .Err("-h with native methods") }
+    .Ok(text)
+}
+
+fn read_all(at: Vec<SourceAt>) -> Result<Vec<(str, Vec<u8>)>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(at.len())
+    let k: u64 = 0
+    for r in move std.tasks.par_map_dynamic(at.view_of(), 1, { u => source_text(u) }) {
+        match move r { .Ok(s) => out.push((at[k].name.clone(), std.bytes.of_str(s))), .Err(e) => return .Err(e) }
+        k += 1u64
+    }
+    .Ok(out)
+}
+
+fn Target.fresh(mut keep: TypedKeep, mut jdk: java_frontend.Jdk, move key: str, move marks: Vec<Vec<u8>>, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>) -> Result<Target, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let texts = read_all(at)?
+    keep.stats.read += at.len()
+    keep.stats.fresh += 1u64
+    let names: Vec<str> = Vec.with_capacity(cp.len())
+    for c in cp { names.push(c.name.clone()) }
+    let ws = langserve.Workspace.for_shelf(jdk.layer, keep.shelf, names)
+    let ids = ws.put_sources(move texts)
+    let first = ws.w.java_named(ids)
+    let _ = ws.load_kept(mut jdk.layer, mut keep.shelf, first)
+    let files: Vec<Source> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let u = at[i]
+        files.push(Source { path: u.name.clone(), name: last_part(u.name), digest: u.digest.clone(), fid: ids[i], shape: Shape.none(), stale: true, why: "", classes: [] })
+    }
+    .Ok(Target { key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
+}
+
+/// Finds out which files were edited and what that reaches, and compiles it.
+fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, at: Vec<SourceAt>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let ask: Vec<(u64, SourceAt)> = []
+    for i in 0..at.len() {
+        let u = at[i]
+        if u.digest.len() == 0u64 || u.digest != t.files[i].digest { ask.push((i, SourceAt { name: u.name.clone(), path: u.path.clone(), digest: u.digest.clone(), headers: u.headers })) }
+    }
+    keep.stats.read += ask.len()
+    let w: langserve.World = t.ws.w
+    let files = t.files.view_of()
+    let got = std.tasks.par_map_dynamic(ask.view_of(), 1, { a => edited(w, files[a.0].fid, a.1) })
+    let new: Vec<(u64, Vec<u8>, Shape)> = []
+    let same: Vec<u64> = []
+    let k: u64 = 0
+    for r in move got {
+        match move r {
+            .Err(why) => return .Refused(why)
+            .Ok(.None) => same.push(ask[k].0)
+            .Ok(.Some(e)) => { let (text, shape) = move e; new.push((ask[k].0, text, shape)) }
+        }
+        k += 1u64
+    }
+    // Text that does not parse says little of what will be there: it is left for javac to complain of, and nothing is touched.
+    for e in new { if e.2.broken { return .Refused("${t.files[e.0].path}: syntax") } }
+    for a in ask { t.files[a.0].digest = a.1.digest.clone() }
+    if new.len() > 0u64 {
+        let reach = Reach.new()
+        for e in new { reach.edit(t.files[e.0].shape, e.2) }
+        if !reach.none() && t.tangled() { reach.whole = true }
+        // Another top-level type can hide one of a jar, and be found where nothing was.
+        if reach.whole { return t.anew(mut keep, mut jdk, build, new) }
+        let patch: Vec<(u32, Vec<u8>)> = []
+        let was: Vec<Shape> = []
+        for e in move new {
+            let (i, text, shape) = move e
+            patch.push((t.files[i].fid, move text))
+            was.push(std.mem.replace(mut t.files[i].shape, move shape))
+            t.stale(i)
+        }
+        t.ws.patch_sources(move patch)
+        if !reach.none() {
+            let shapes: Vec<view Shape> = []
+            let uses: Vec<[u32]> = []
+            for i in 0..t.files.len() {
+                let shape: view Shape = t.files[i].shape
+                shapes.push(shape)
+                uses.push(t.ws.w.x.files[t.files[i].fid.to_u64()].file.uses.view_of())
+            }
+            let hit = reach.files(shapes, uses)
+            if hit is .Some(v) { for i in v { t.stale(i) } } else { for i in 0..t.files.len() { t.stale(i) } }
+        }
+    }
+    t.compile(mut keep, mut jdk, build)
+}
+
+fn Target.stale(mut t: Target, i: u64) {
+    if t.files[i].why != "" { t.theirs = .None }
+    t.files[i].stale = true
+}
+/// What a source is now, unless it is what it was. A text that brings no digest is compared.
+fn edited(w: langserve.World, fid: u32, u: SourceAt) -> Result<Option<(Vec<u8>, Shape)>, str> needs { std.sys.Fs } {
+    let text = std.bytes.of_str(source_text(u)?)
+    if w.x.files[fid.to_u64()].text is .Some(old) { if old == text { return .Ok(.None) } }
+    let a = langserve.JAttr.open(fid, text.clone())
+    let shape = shape_of(a.d, a.c.tree)
+    .Ok(.Some((text, shape)))
+}
+
+/// Whether a class of the class path names a type that the sources declare: then more than the sources lead from one to another.
+fn Target.tangled(t: Target) -> bool {
+    let tops: Map<u32, Vec<str>> = Map.new()
+    for f in t.files {
+        let file = t.ws.w.x.files[f.fid.to_u64()].file
+        let pkg = file.str_of(file.pkg)
+        for y in file.syms { if y.parent == langserve.NONE && langserve.is_type_kind(y.kind) { let n = file.str_of(y.name); let v = tops.lookup(y.h) ?? []; v.push(if pkg == "" { n.clone() } else { "$pkg.$n" }); tops.insert(y.h, v) } }
+    }
+    for e in t.ws.w.x.files {
+        if !e.external || e.path.contains(".jmod/") { continue }
+        for h in e.file.uses {
+            if !tops.contains(h) { continue }
+            if e.text is .Some(text) { let all = std.text.from_utf8_lossy(text); for n in tops.lookup(h) ?? [] { if all.contains(n) { return true } } }
+        }
+    }
+    false
+}
+
+/// Starts the target again from the texts at hand and those of `new`.
+fn Target.anew(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, move new: Vec<(u64, Vec<u8>, Shape)>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let texts: Vec<(str, Vec<u8>)> = Vec.with_capacity(t.files.len())
+    for f in t.files { let text: Vec<u8> = if t.ws.w.x.files[f.fid.to_u64()].text is .Some(x) { x.clone() } else { [] }; texts.push((f.path.clone(), text)) }
+    for e in new { texts[e.0].1 = e.1.clone() }
+    let names = t.ws.w.proj.classpath.clone()
+    t.ws = langserve.Workspace.for_shelf(jdk.layer, keep.shelf, names)
+    keep.stats.fresh += 1u64
+    let ids = t.ws.put_sources(move texts)
+    let first = t.ws.w.java_named(ids)
+    let _ = t.ws.load_kept(mut jdk.layer, mut keep.shelf, first)
+    t.theirs = .None
+    for i in 0..t.files.len() { t.files[i].fid = ids[i]; t.files[i].stale = true }
+    t.compile(mut keep, mut jdk, build)
+}
+
+struct Job { fid: u32, at: u64, size: u64 }
+
+/// Compiles the files that are stale.
+fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let jobs: Vec<Job> = []
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        if f.stale { jobs.push(Job { fid: f.fid, at: i, size: t.ws.w.x.files[f.fid.to_u64()].file.size.to_u64() }) }
+    }
+    keep.stats.compiled += jobs.len()
+    keep.stats.reused += t.files.len() - jobs.len()
+    let any = jobs.len() > 0u64
+    // The first file with an error, and what it is.
+    let bad: Option<(u64, str)> = .None
+    // A file may ask for classes that are not loaded yet; it is then compiled again.
+    let round = 0u32
+    while jobs.len() > 0u64 {
+        t.ws.w.closed = round == 64u32
+        let w: langserve.World = t.ws.w
+        let files = t.files.view_of()
+        let runs = runs_of(jobs)
+        let done = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => typed_run(w, jobs[r.from..r.to], build, files) })
+        let made: Vec<TypedFile> = Vec.with_capacity(jobs.len())
+        let turn: Vec<u64> = Vec.with_capacity(jobs.len())
+        let n: u64 = 0
+        for l in move done { for i in runs[n].from..runs[n].to { turn.push(i) }; n += 1u64; for m in move l { made.push(m) } }
+        let again: Vec<Job> = []
+        let wants: Vec<langserve.Want> = []
+        let k: u64 = 0
+        for m in move made {
+            let j = jobs[turn[k]]
+            k += 1u64
+            let TypedFile { error, why, classes, wants: asks, shape } = move m
+            if asks.len() > 0u64 && round < 64u32 {
+                for x in move asks { wants.push(x) }
+                again.push(Job { fid: j.fid, at: j.at, size: j.size })
+                continue
+            }
+            t.files[j.at].shape = shape
+            if error != "" {
+                let first = if bad is .Some(b) { j.at < b.0 } else { true }
+                if first { bad = .Some((j.at, error)) }
+                continue
+            }
+            if why != "" || t.files[j.at].why != "" { t.theirs = .None }
+            t.files[j.at].why = why
+            t.files[j.at].classes = classes
+            t.files[j.at].stale = false
+        }
+        // With nothing left to load the last round answers without asking.
+        if again.len() > 0u64 && t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants) == 0u64 { round = 64u32 } else { round += 1u32 }
+        jobs = again
+    }
+    t.ws.w.closed = false
+    if any { t.bytes = t.size() }
+    if bad is .Some(b) { return .Refused("${t.files[b.0].path}:${b.1}") }
+    let seen: Set<str> = Set.new()
+    let left: Vec<u32> = []
+    let why = ""
+    for f in t.files {
+        for c in f.classes { if !seen.insert(c.0.clone()) { return .Refused("class ${c.0} is made twice") } }
+        if f.why != "" { left.push(f.fid); if why == "" { why = "${f.path}: ${f.why}" } }
+    }
+    let all: Vec<(str, Vec<u8>)> = Vec.with_capacity(seen.len())
+    for f in t.files { for c in f.classes { all.push(("${c.0}.class", c.1.clone())) } }
+    if left.len() == 0u64 { return .Classes(all) }
+    if left.len() == t.files.len() { return .Refused(why) }
+    if t.theirs is .Some(x) {
+        for c in x.0 { if !seen.contains(c.0[0..c.0.len() - 6u64].clone()) { all.push((c.0.clone(), c.1.clone())) } }
+        return .Joined(all, left.len(), x.1.clone())
+    }
+    let with: Vec<u32> = []
+    for f in left { for u in above(t.ws.w, f) { if !left.contains(u) && !with.contains(u) { with.push(u) } } }
+    let part = TypedPart { classes: all, left: [], with: [], why }
+    for f in left { part.left.push(t.ws.w.x.files[f.to_u64()].path.clone()) }
+    for f in with { part.with.push(t.ws.w.x.files[f.to_u64()].path.clone()) }
+    .Partly(part)
+}
+
+/// About how many bytes it takes.
+fn Target.size(t: Target) -> u64 {
+    let n = t.ws.w.jar_classes.len() * 40u64
+    for e in t.ws.w.x.files { n += 2u64 * e.file.size.to_u64() + e.file.text.len() + 160u64 * e.file.syms.len() + 4u64 * e.file.uses.len() + 512u64 }
+    for f in t.files { n += f.shape.size(); for c in f.classes { n += c.1.len() + 64u64 } }
+    n
+}
+
+fn above(w: langserve.World, fid: u32) -> Vec<u32> {
+    provide { langserve.Never } {
+        let q = langserve.Q.new(w)
+        redeye.gen.files_above(mut q, fid)
+    }
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+struct TypedFile {
+    /// The first error in the source; it has no classes then.
+    error: str
+    why: str
+    classes: Vec<(str, Vec<u8>)>
+    wants: Vec<langserve.Want>
+    shape: Shape
+}
+
+/// Checks one file and writes its classes. Asks for the classes that are not loaded, and is then called again.
+struct Run { from: u64, to: u64, size: u64 }
+
+/// Neighbours go together, as they share supertypes; the largest runs come first, so that no thread is left with one at the end.
+fn runs_of(jobs: Vec<Job>) -> Vec<Run> {
+    let all: u64 = 0
+    for j in jobs { all += j.size }
+    let most = all / 32u64
+    let out: Vec<Run> = []
+    let i: u64 = 0
+    while i < jobs.len() {
+        let r = Run { from: i, to: i + 1u64, size: jobs[i].size }
+        while r.to < jobs.len() && r.size + jobs[r.to].size <= most { r.size += jobs[r.to].size; r.to += 1u64 }
+        i = r.to
+        out.push(r)
+    }
+    out.sort_by { a, b => if a.size != b.size { b.size.cmp(a.size) } else { a.from.cmp(b.from) } }
+    out
+}
+
+/// Files one after the other, each with what the ones before worked out about declarations elsewhere.
+fn typed_run(w: langserve.World, jobs: [Job], build: TypedBuild, files: [Source]) -> Vec<TypedFile> {
+    let out: Vec<TypedFile> = Vec.with_capacity(jobs.len)
+    let q = langserve.Q.new(w)
+    for j in jobs {
+        let old = move q
+        q = langserve.Q.new(w)
+        q.inherit(mut old)
+        out.push(typed_file(w, mut q, j.fid, build, files[j.at].name))
+    }
+    out
+}
+
+fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuild, name: str) -> TypedFile {
+    provide { langserve.Never } {
+        let src: Vec<u8> = if w.x.files[fid.to_u64()].text is .Some(x) { x.clone() } else { [] }
+        let d = langserve.Doc.open(fid, .Java, move src)
+        let out = TypedFile { error: "", why: "", classes: [], wants: [], shape: Shape.none() }
+        for x in q.check(d) {
+            if x.sev != langserve.D_ERROR { continue }
+            let lines = langserve.LineIndex.build(d.src.view_of())
+            let (line, _) = lines.offset_to_line_col(d.src.view_of(), x.at)
+            out.error = "${line + 1u32}: ${x.msg}"
+            break
+        }
+        for x in q.want { out.wants.push(x.clone()) }
+        if out.wants.len() > 0u64 { return out }
+        let a = langserve.JAttr.of(d.clone())
+        out.shape = shape_of(d, a.c.tree)
+        // The checker says nothing of a file whose tree has holes, and there is nothing to make of one.
+        if out.shape.broken { out.why = "syntax" }
+        if out.error != "" || out.shape.broken { return out }
+        if q.go_on() { generate(mut q, d, mut a, build, name, mut out); return out }
+        let next = langserve.Q.new(w)
+        generate(mut next, d, mut a, build, name, mut out)
+        out
+    }
+}
+
+/// The classes of a file without errors, or why there are none.
+fn generate(mut q: langserve.Q, d: langserve.Doc, mut a: langserve.JAttr, build: TypedBuild, name: str, mut out: TypedFile) needs { langserve.Stop } {
+    let g = redeye.gen.Gen.new()
+    g.opts = build.gen.clone()
+    let ok = g.file(mut q, d.cx(), mut a, build.major, name)
+    for x in q.want { out.wants.push(x.clone()) }
+    if ok { for c in g.out { out.classes.push((c.name.clone(), c.bytes.clone())) } } else { out.why = if g.why.is_empty() { "refused" } else { g.why.clone() } }
+}
+
+/// Compiles the request with the native compiler, or says why javac has to. Relative paths start at `dir` if it is given.
+/// `digests` are those that came with the request, by path.
+pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, dir: str, digests: Map<str, Vec<u8>>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("$java_home/release") ?? return .Refused("the JDK has no release file")
+    let version = jdk_feature_version(text) ?? return .Refused("the version of the JDK is not known")
+    if typed_options_refused(opts, version) is .Some(why) { return .Refused(why) }
+    if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
+    let at: Vec<SourceAt> = Vec.with_capacity(opts.sources.len())
+    let headers = extra_value(opts, ["-h"]) is .Some(_)
+    let seen: Set<str> = Set.new()
+    for p in opts.sources {
+        if !seen.insert(p.clone()) { return .Refused("$p is given twice") }
+        at.push(SourceAt { name: p.clone(), path: at_dir(dir, p), digest: digests.lookup(p) ?? [], headers })
+    }
+    if typed_files_refused(opts, dir, at) is .Some(why) { return .Refused(why) }
+    let cp: Vec<langserve.JarAt> = Vec.with_capacity(opts.classpath.len())
+    for c in opts.classpath { cp.push(langserve.JarAt { name: c.clone(), path: at_dir(dir, c), digest: digests.lookup(c) ?? [] }) }
+    let build = typed_build(opts, version)
+    // Whatever may show in a class file.
+    let g = build.gen
+    let imp = match opts.implicit_mode {
+        .Default => ""
+        .None => " -implicit:none"
+        .Class => " -implicit:class"
+    }
+    let facts = "${build.library} ${build.major} ${g.params} ${g.vars} ${g.lines} ${g.source} ${g.simple} ${g.own_jdk} ${g.level} $headers$imp"
+    for x in opts.extra_flags { facts.push(" $x") }
+    for x in opts.xlint { facts.push(" $x") }
+    compile_typed(mut keep, typed_label(opts), facts, java_home, text, build, at, cp)
+}
+
+/// What tells one target from another: where its output goes.
+fn typed_label(opts: CompileOpts) -> str {
+    if opts.output_jar is .Some(p) { return p.clone() }
+    if opts.output_dir is .Some(p) { return p.clone() }
+    ""
+}
+
+fn at_dir(dir: str, path: str) -> str {
+    if dir == "" || path.starts_with("/") { path.clone() } else if dir.ends_with("/") { "$dir$path" } else { "$dir/$path" }
+}
+
+/// A jar of the class files, or of what other targets need of them.
+pub fn jar_of(classes: Vec<(str, Vec<u8>)>, headers: bool) -> Vec<u8> {
+    let jb = redeye.classfile.JarBuilder.new()
+    jb.set_manifest("", [])
+    for c in classes {
+        if headers { jb.add_entry(c.0, strip_class_to_header(c.1)) } else { jb.add_entry(c.0, c.1) }
+    }
+    jb.finish()
+}
+
+/// Writes the classes below `dir`, many at a time: opening a file can take milliseconds.
+pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let made: Set<str> = Set.new()
+    for c in classes {
+        let d = parent_dir_of(join_path(dir, c.0))
+        if d == "" || made.contains(d) { continue }
+        std.sys.Fs.make_dir_all(d) ?? { return .Err("could not create directory: $d") }
+        made.insert(d)
+    }
+    for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
+    .Ok(())
+}
+
+/// What a native compile came to, with javac's help where it was partial.
+pub enum Compiled {
+    /// The classes, how many files javac compiled, and what it said.
+    Done(Vec<(str, Vec<u8>)>, u64, str)
+    Refused(str)
+}
+
+/// Compiles the request; javac gets only the files that the native compiler refuses, with the other classes in a jar
+/// on its class path. A failure of javac is not reported from such a part: the caller then gives it everything.
+pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, dir: str, tag: str, digests: Map<str, Vec<u8>> = Map.new()) -> Compiled needs { std.sys.Host, std.tasks.Tasks } {
+    let part = match compile_typed_request(mut keep, opts, java_home, dir, digests) {
+        .Joined(c, n, said) => return .Done(c, n, said)
+        .Classes(c) => return .Done(c, 0u64, "")
+        .Refused(why) => return .Refused(why)
+        .Partly(p) => p
+    }
+    let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = join_path(root, "redeye-${std.sys.Process.pid()}-$tag")
+    let out = "$tmp/out"
+    std.sys.Fs.make_dir_all(out) ?? { return .Refused("no temporary directory") }
+    let jar = "$tmp/native.jar"
+    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) { return .Refused(e) }
+    let some = opts.clone()
+    some.sources = part.left.clone()
+    for p in part.with { some.sources.push(p.clone()) }
+    some.classpath = [jar]
+    for c in opts.classpath { some.classpath.push(c.clone()) }
+    let cwd = std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "."
+    let (rc, said) = redeye.ap.compile_via_helper_jvm(java_home, build_javac_args_for_helper(some, out), cwd)
+    let theirs: Vec<(str, Vec<u8>)> = []
+    if rc == 0 { collect_class_files(out, "", mut theirs) }
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    if rc != 0 { return .Refused(part.why) }
+    let _ = keep.targets.modify(typed_label(opts), { mut t => t.theirs = .Some((theirs.clone(), said.clone())) })
+    let all = part.classes
+    let ours: Set<str> = Set.new()
+    for c in all { ours.insert(c.0.clone()) }
+    for c in theirs { if !ours.contains(c.0) { all.push((c.0.clone(), c.1.clone())) } }
+    .Done(all, part.left.len(), said)
+}

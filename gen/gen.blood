@@ -28,6 +28,9 @@ const X_TEST: u8 = 5u8
 
 /// State of one file. Types are erased `JPool` ids.
 pub struct Gen {
+    pub opts: Opts,
+    /// The signature of `this`, 0 when it needs none.
+    me_sig: u32,
     w: redeye.classfile.ClassWriter,
     m: redeye.classfile.MethodBuilder,
     /// Slot of each entry of `Cx.locals`.
@@ -40,9 +43,12 @@ pub struct Gen {
     arm: u32,
     /// Where an unwritten constructor with initialisers returns: the line of the last field of the class that is given a
     /// value, or what is left from the other classes in the same top-level class; 0 when no field was.
-    /// Annotations on types in the code at hand, and whether that is a field initialiser of an instance.
+    /// Annotations on types in the code at hand, and what comes later in the order of javac: 0, twice the
+    /// name token of the field whose initialiser it is, or IN_BLOCKS.
     tas: Vec<CodeMark>,
-    at_init: bool,
+    phase: u32,
+    /// Patterns whose variables have been declared before the statement they are in.
+    placed: Vec<u32>,
     trail: u32,
     /// `trail` as each class finds it. The classes inside one come before it.
     trails: Map<u32, u32>,
@@ -50,6 +56,8 @@ pub struct Gen {
     ran: bool,
     /// What a call of a signature polymorphic method about to be written returns; JT_UNK for `Object`.
     poly: u32,
+    /// Where the variable of a case with one type pattern was given its value, while no statement has come after it.
+    bound_at: u32,
     ret: u32,
     cls: u32,
     this_ref: langserve.Ref,
@@ -68,6 +76,10 @@ pub struct Gen {
     hops: Vec<Hop>, hop_at: Map<u32, Vec<u32>>, hop_order: Vec<u32>, hops_known: bool,
     /// How many of `hop_order` came before each class; `$values` goes between.
     hop_mark: Map<u32, u64>,
+    /// Classes are written once, those inside another first: the uses then have a name to be replaced, see `Gen.in_one`.
+    single: bool,
+    /// Then, the class whose access methods are being listed.
+    host_of: u32,
     /// The node a use belongs to that has none itself.
     spot_id: u32,
     /// Top-level classes with a class only for the extra parameter of constructors.
@@ -86,6 +98,13 @@ pub struct Gen {
     all: Vec<u32>,
     /// The class and the one around it, for each of `all`.
     all_of: Vec<(u32, u32)>,
+    /// The last in `all_of` of the classes of each, and for each of `all_of` the one before with the same holder.
+    of_at: Map<u32, u64>,
+    mate: Vec<u64>,
+    /// The classes within top-level class `nest_of`, itself not among them, and those by name.
+    nest_of: u32,
+    nest: Vec<langserve.Ref>,
+    nest_named: Map<str, langserve.Ref>,
     /// The symbol whose name starts at an offset.
     names: Map<u32, u32>,
     /// The method declaration whose name starts at an offset.
@@ -111,6 +130,8 @@ pub struct Gen {
     hoisted: bool,
     /// Slots of the records that patterns take apart, by node; the calls of their accessors, as pairs of pcs; whether this is a method body.
     rec_slots: Map<u32, u32>,
+    /// The cases joined with others, and where in the tree.
+    joined: Map<u32, u32>,
     rec_calls: Vec<u32>,
     rec_try: bool,
     /// The components of the record being written; in its canonical constructor, the slot of each by the symbol of its field.
@@ -119,6 +140,8 @@ pub struct Gen {
     in_init: bool,
     in_static: bool,
     in_lambda: bool,
+    /// Slot holding the captured enclosing-instance parameter (`this$N`) inside a lambda in an inner class constructor, or `NONE`.
+    outer_slot: u32,
     pub why: str,
     pub why_at: u32,
     pub out: Vec<ClassOut>,
@@ -126,12 +149,12 @@ pub struct Gen {
 
 pub fn Gen.new() -> Gen {
     Gen {
-        w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], at_init: false, trails: Map.new(), ran: false, poly: langserve.JT_UNK,
+        opts: Opts {}, me_sig: 0u32, w: redeye.classfile.ClassWriter.new(), m: redeye.classfile.MethodBuilder.new(), slots: Map.new(), exits: [], label: 0u32, loose: false, arm: langserve.JT_UNK, trail: 0u32, tas: [], phase: 0u32, placed: [], trails: Map.new(), ran: false, poly: langserve.JT_UNK, bound_at: langserve.NONE,
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
-        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
-        in_init: false, in_static: false, in_lambda: false, why: "", why_at: 0u32, out: [],
+        outer_used: Map.new(), outer_known: false, hops: [], hop_at: Map.new(), hop_order: [], hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
+        lines: [], file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), names: Map.new(), methods_at: Map.new(), decl: Map.new(), ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", lam_out: [], maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), joined: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        in_init: false, in_static: false, in_lambda: false, outer_slot: langserve.NONE, why: "", why_at: 0u32, out: [],
     }
 }
 
@@ -214,6 +237,7 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
     let x = q.jt.nodes[e.to_u64()]
     if x.k == langserve.JK_INST {
         let r = langserve.Ref { file: x.file, sym: x.sym }
+        g.settled(q, r)
         if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
     }
     s
@@ -221,13 +245,14 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
 
 /// Notes the nested classes in the type of a member someone uses.
 fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
+    g.settled(q, r)
     for t in q.java_params_of(r) { let e = erased(mut q, t); let _ = g.cname(mut q, e) }
     if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased(mut q, q.java_sig(r)); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
 }
 
 /// Notes the nested classes written in a type of the class's own.
 fn Gen.note_type(mut g: Gen, mut q: langserve.Q, t: langserve.Ty) needs { langserve.Stop } {
-    if t.k == langserve.TY_INST { if holder(q, t.r).sym != langserve.NONE { g.mentioned.insert(q.jattr_binary(t.r), t.r) } }
+    if t.k == langserve.TY_INST { g.settled(q, t.r); if holder(q, t.r).sym != langserve.NONE { g.mentioned.insert(q.jattr_binary(t.r), t.r) } }
     for x in t.args { g.note_type(mut q, x) }
 }
 
@@ -241,6 +266,7 @@ fn Gen.note_params(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { lan
 }
 
 fn Gen.vtype(mut g: Gen, mut q: langserve.Q, t: u32) -> u32 needs { langserve.Stop } {
+    if t == langserve.JT_NULL { return redeye.classfile.V_NULL }
     let d = desc(mut q, t)
     let k = g.w.cp.sym(d)
     g.w.cp.v_desc(k)
@@ -275,12 +301,15 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.outer_used.clear()
     g.file_id = cx.file
     g.survey(mut q, cx, a)
+    g.no_newer(mut q, cx, mut a, major)
+    if !g.why.is_empty() { return false }
     g.has_pats = false
     for n in a.c.tree.nodes { if n.k == langserve.J_PAT || n.k == langserve.J_RECPAT { g.has_pats = true } }
     g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE)
     if !g.why.is_empty() { return false }
     g.trails.clear()
     for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 0u32; g.find_trails(mut q, cx, mut a, k, mut t) }
+    if g.in_one(mut q, cx, mut a, major, source) is .Some(done) { return done }
     if !g.classes(mut q, cx, mut a, major, source) { return false }
     // An inner class that never uses the instance around it does not keep it, which only the whole file tells.
     let idle = false
@@ -307,8 +336,15 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     if asserts(mut q, cx, mut a, ks) { t = line_at(g.lines, cx.toks[(if n.k == langserve.J_BODY { n.a } else { n.t - 1u32 }).to_u64()].at) }
     g.trails.insert(id, t)
     for statics in [false, true] {
+        let done = false
         for k in kids(a, n) {
+            if done { break }
             let c = a.c.tree.node(k)
+            if statics && c.k == langserve.J_INIT && c.f & langserve.JF_STATIC != 0u8 {
+                t = line_at(g.lines, cx.toks[c.a.to_u64()].at)
+                done = true
+                continue
+            }
             if c.k != langserve.J_FIELDS { continue }
             let vs = kids(a, c)
             let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
@@ -317,6 +353,7 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
                 let v = a.c.tree.node(vs[i])
                 if v.n == 0u32 || statics && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None) { continue }
                 t = line_at(g.lines, cx.toks[(if statics { v.a } else { c.a }).to_u64()].at)
+                if statics { done = true; break }
             }
         }
     }
@@ -326,6 +363,8 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
 fn Gen.trail_line(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) needs { langserve.Stop } {
     let t = g.trail
     if t == 0u32 {
+        // The line is then one of whatever class was translated last, in another file too.
+        if g.opts.simple { if g.why.is_empty() { g.why = "line left by another class" }; return }
         let at = langserve.NONE
         let top = g.decl.lookup(top_of(q, g.c.r).sym) ?? a.c.tree.root
         g.last_check(mut q, cx, mut a, top, true, mut at)
@@ -346,13 +385,14 @@ fn Gen.last_check(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         } else { g.last_check(mut q, cx, mut a, k, classes, mut at) }
     }
     if classes { return }
-    if n.k == langserve.J_MREF && q.jattr_mref(cx, mut a, id).k == langserve.JR_BOUND && g.needs_check(mut q, cx, mut a, ks[0]) { at = spot(a, ks[0]) }
-    if n.k == langserve.J_NEW && n.f & langserve.JF_RECV != 0u8 && g.needs_check(mut q, cx, mut a, ks[1]) { at = spot(a, ks[1]) }
+    if n.k == langserve.J_MREF && q.jattr_mref(cx, mut a, id).k == langserve.JR_BOUND && g.needs_check(mut q, cx, mut a, ks[0]) { at = spot(cx, a, ks[0]) }
+    if n.k == langserve.J_NEW && n.f & langserve.JF_RECV != 0u8 && g.needs_check(mut q, cx, mut a, ks[1]) { at = spot(cx, a, ks[1]) }
 }
 
 fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
     g.out.clear()
     g.todo.clear()
+    if g.module_info(mut q, cx, mut a, major, source) { return g.why.is_empty() }
     for k in kids(a, a.c.tree.node(a.c.tree.root)) {
         let n = a.c.tree.node(k)
         if n.k != langserve.J_CLASS && n.k != langserve.J_EMPTY { g.no(cx, n, "top-level declaration") }
@@ -361,6 +401,7 @@ fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     for i in 0..g.all_of.len() { g.finish(mut q, langserve.Ref { file: g.file_id, sym: g.all_of[i].0 }) }
     g.package_info(mut q, cx, mut a, major, source)
     let i: u64 = 0
+    if g.single { g.inside_out(mut q, cx, mut a, major, source); i = g.todo.len() }
     while i < g.todo.len() && g.why.is_empty() {
         let id = g.todo[i]
         i += 1
@@ -443,9 +484,12 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     // The token whose line `<clinit>` returns on.
     let last = langserve.NONE
     g.in_init = !is_static
+    // How many constructors have this code.
+    let makers: u64 = 0
+    for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_METHOD && c.f & langserve.JF_CTOR != 0u8 { if c.n == 0u32 || starts_with(cx, a, a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1))) != 2u8 { makers += 1 } } }
     for k in ks {
         let c = a.c.tree.node(k)
-        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; if !is_static { g.ran = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { g.phase = if !is_static && makers > 1 { IN_SHARED } else { IN_BLOCKS }; for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; g.phase = 0u32; if !is_static { g.ran = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
@@ -464,9 +508,9 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             if is_static { last = v.a }
             if !is_static { g.trail = line_at(g.lines, cx.toks[c.a.to_u64()].at); g.ran = true }
             if !is_static { g.m.load(0u32) }
-            g.at_init = !is_static
+            g.phase = v.t * 2u32
             g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
-            g.at_init = false
+            g.phase = 0u32
             let f = g.member(mut q, r, g.cls)
             g.m.field(mut g.w.cp, if is_static { redeye.classfile.OP_PUTSTATIC } else { redeye.classfile.OP_PUTFIELD }, f)
         }
@@ -503,7 +547,7 @@ fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if g.c.kind == langserve.K_ENUM { g.m.load(1u32); g.m.load(2u32); d = "(Ljava/lang/String;I)V" }
     else if g.c.sup_r.sym != langserve.NONE {
         let c = g.plain_ctor(mut q, cx, n, g.c.sup_r)
-        if g.inner(q, g.c.sup_r) { let h = q.jt.inst(holder(q, g.c.sup_r), 0, 0); if !g.outer_above(mut q, cx, n, h) { return } }
+        if g.inner(q, g.c.sup_r) { let h = q.jt.inst(g.outer_holder(q, g.c.sup_r), 0, 0); if !g.outer_above(mut q, cx, n, h) { return } }
         let (w, e) = silent_ctor(mut q, g.c.sup_r) ?? { g.no(cx, n, "constructor of the superclass not certain"); return }
         if e != langserve.JT_VOID { g.m.push_int(mut g.w.cp, 0i32); g.array_op(mut q, e) }
         g.push_caps(mut q, cx, mut a, n, g.c.sup_r)
@@ -610,6 +654,7 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     g.w.begin_method(flags, nk, dk)
     if node is .Some(n) { if body is .None {
         if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
+        if g.opts.params && ps.len() > 0 { let ns: Vec<(str, u16)> = []; for p in ps { ns.push(param_of(cx, a, p, 0u16)) }; g.param_names(ns) }
         if value is .Some(v) { let w = g.anno_value(mut q, cx, n, v); g.w.methods.annotation_default_attr(mut g.w.cp, w) }
         put_deprecated(mut g.w.methods, mut g.w.cp, marks)
         g.method_sig(sig)
@@ -627,16 +672,20 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.exits.clear()
         g.label = 0u32
         let at: u32 = if flags & 0x0008u16 != 0u16 { 0u32 } else { 1u32 }
+        if at > 0u32 { g.show_this() }
         for h in hidden { at += redeye.classfile.v_width(g.m.local_type(at)) }
+        // javac hides the instance around a private class.
+        if ctor && g.c.outer != 0u32 && hidden[hidden.len() - 1] & 0x8000u16 != 0u16 { let od = desc(mut q, g.c.outer); g.show(at - 1u32, g.outer_field(q, g.c.r), od, 0u32) }
         for p in ps {
             let pn = a.c.tree.node(p)
             let l = local_at(cx, pn.t)
             g.slots.insert(l, at)
+            g.show_local(mut q, cx, mut a, l, at, false)
             at += redeye.classfile.v_width(g.m.local_type(at))
         }
         for l in caps { g.slots.insert(l, at); at += redeye.classfile.v_width(g.m.local_type(at)) }
         g.parts.clear()
-        if whole { for c in g.comps { g.parts.insert(c.f.sym, at); at += redeye.classfile.v_width(g.m.local_type(at)) } }
+        if whole { for c in g.comps.clone() { g.parts.insert(c.f.sym, at); if g.opts.vars { let ty = q.java_sig(c.f).clone(); let cs = g.var_sig(mut q, cx, ty, cx.toks[c.t.to_u64()].at); g.show(at, q.w.x.name(c.f), q.jattr_method_desc(c.f) ?? "", cs) }; at += redeye.classfile.v_width(g.m.local_type(at)) } }
         match body {
             .None => { g.line(cx, cls.t - 1u32); g.keep(mut q, cx, mut a); let kept = g.m.pc() > 0u32; g.super_init(mut q, cx, mut a, cls); g.inits(mut q, cx, mut a, ks, false); if whole { g.comp_inits(mut q) }; if kept { g.line(cx, cls.t - 1u32) } else if g.ran { g.trail_line(mut q, cx, mut a) } }
             .Some(b) => {
@@ -668,7 +717,14 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if !g.why.is_empty() { return }
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
-    if hidden.len() > 0 { for p in ps { hidden.push(if a.c.tree.node(p).f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 }) }; for l in caps { hidden.push(0x1010u16) }; g.param_flags(hidden) }
+    let known = ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16 && (whole || d == canonical(mut q, g.c.r))
+    if hidden.len() > 0 || g.opts.params && !known && ps.len() + caps.len() > 0 {
+        let ns: Vec<(str, u16)> = []
+        for i in 0..hidden.len() { ns.push((if hidden.len() == 1 { g.outer_field(q, g.c.r) } else if i == 0 { "$$enum$$name" } else { "$$enum$$ordinal" }, hidden[i])) }
+        for p in ps { ns.push(param_of(cx, a, p, 0u16)) }
+        for l in caps { ns.push(("val$$${local_name(cx, l)}", 0x1010u16)) }
+        g.param_list(ns)
+    }
     g.parts.clear()
     if ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16 {
         let ns: Vec<(str, u16)> = []
@@ -689,7 +745,7 @@ fn Gen.method_sig(mut g: Gen, sig: str) {
 
 /// Finishes the code; false to generate it again with wide jumps, or when it is refused.
 fn Gen.seal(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, mut tries: u8) -> bool {
-    match g.m.finish_open(mut g.w.cp, mut g.w.methods, redeye.classfile.DebugTables {}) {
+    match g.m.finish_open(mut g.w.cp, mut g.w.methods, redeye.classfile.DebugTables { lines: g.opts.lines, vars: g.opts.vars }) {
         .Ok(_) => {
             if g.tas.len() > 0 { g.put_code_marks(); g.tas.clear() }
             g.m.close_code(mut g.w.methods)
@@ -725,9 +781,11 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     g.w.end_method()
 }
 
+const NO_MATE: u64 = 0xFFFFFFFFu64
+
 /// The entry of `Cx.locals` declared by the name at token `t`.
 fn local_at(cx: langserve.Cx, t: u32) -> u32 {
-    let at = cx.toks[t.to_u64()].at
-    for i in 0..cx.locals.len { if cx.locals[i].at == at { return i.to_u32() } }
-    langserve.NONE
+    let (h, at) = (cx.toks[t.to_u64()].h, cx.toks[t.to_u64()].at)
+    let i = cx.order.partition_point({ i => cx.locals[i.to_u64()].h < h || cx.locals[i.to_u64()].h == h && cx.locals[i.to_u64()].at < at })
+    if i < cx.order.len() && cx.locals[cx.order[i].to_u64()].at == at && cx.locals[cx.order[i].to_u64()].h == h { cx.order[i] } else { langserve.NONE }
 }

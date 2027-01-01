@@ -1,0 +1,198 @@
+/// What the options of the compiler change: the debug tables, and the names of parameters.
+namespace redeye.gen
+
+pub struct Opts {
+    /// `LineNumberTable`, `SourceFile`, and `LocalVariableTable` with `LocalVariableTypeTable`.
+    pub lines: bool = true,
+    pub source: bool = true,
+    pub vars: bool = false,
+    /// `-parameters`
+    pub params: bool = false,
+    /// The class file version that goes with `-source`; 0 when it is that of the target.
+    pub level: u16 = 0,
+    /// Whether the classes of the JDK are its own, as without `--release`; those tell the names of parameters.
+    pub own_jdk: bool = false,
+    /// `-XDcompilePolicy=simple`: every class is translated before the first is written.
+    pub simple: bool = false,
+    /// The modules a module declaration can require, with their versions, which are empty when they have none.
+    pub modules: Vec<(str, str)> = [],
+    /// The javac whose output this is, 24 or 25: they differ in the types that frames give to values of conditions.
+    pub javac: u16 = 24,
+}
+
+/// Whether `r` or a class whose instance it has declares type parameters.
+fn Gen.carries(g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool {
+    let c = r
+    loop {
+        if q.java_self(c).args.len() > 0 { return true }
+        if !g.inner(q, c) { return false }
+        c = holder(q, c)
+    }
+}
+
+/// Whether type `t` without arguments still says more than its erasure: a local class in a generic one.
+fn Gen.tells(g: Gen, mut q: langserve.Q, t: langserve.Ty) -> bool {
+    if t.k == langserve.TY_BUILTIN { return t.args.len() > 0 && g.tells(mut q, t.args[0]) }
+    t.k == langserve.TY_INST && !is_map(t.r) && is_local(q, t.r) && q.java_self(t.r).args.len() == 0 && g.carries(mut q, t.r)
+}
+
+/// `placed`, where a local class is written without what is around it.
+fn Gen.spelt(g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<langserve.Ty> needs { langserve.Stop } {
+    if t.k != langserve.TY_BUILTIN && (t.k != langserve.TY_INST || is_map(t.r) || !is_local(q, t.r)) && t.args.len() == 0 { return placed(mut q, cx, g.c.r, t) }
+    let o = t.clone()
+    o.args = []
+    for x in t.args { o.args.push(g.spelt(mut q, cx, x)?) }
+    if t.k != langserve.TY_INST || is_map(t.r) || is_local(q, t.r) { return .Some(o) }
+    // Its arguments are placed already; `placed` has more to say only of an inner class.
+    if is_inner(q, t.r) { for x in t.args { if g.tells(mut q, x) { return .None } }; return placed(mut q, cx, g.c.r, t) }
+    .Some(o)
+}
+
+/// The signature of a variable of type `ty`, 0 when its descriptor tells all.
+fn Gen.var_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, ty: langserve.Ty, at: u32) -> u32 needs { langserve.Stop } {
+    let s = ""
+    g.note_type(mut q, ty)
+    let sure = ty.w == 0u8
+    match g.spelt(mut q, cx, ty) {
+        .Some(p) => {
+            if sure && !is_generic(p) && !g.tells(mut q, p) { return 0u32 }
+            sure = sure && sig_of(mut q, p, mut s)
+        }
+        .None => { sure = false }
+    }
+    if !sure { if g.why.is_empty() { g.why = "signature of a variable not certain"; g.why_at = at }; return 0u32 }
+    g.w.cp.sym(s)
+}
+
+/// Shows the variable in `slot`.
+fn Gen.show(mut g: Gen, slot: u32, name: str, d: str, sig: u32) {
+    if !g.opts.vars { return }
+    let nk = g.w.cp.sym(name)
+    let dk = g.w.cp.sym(d)
+    g.m.name_local(slot, nk, dk, sig)
+}
+
+/// Shows the variable that is entry `l` of `Cx.locals`; without a signature when `bare`.
+fn Gen.show_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, l: u32, slot: u32, bare: bool) needs { langserve.Stop } {
+    if !g.opts.vars { return }
+    let t = g.local_type(mut q, cx, mut a, l)
+    let d = desc(mut q, t)
+    let ty = q.jattr_local(cx, mut a, l).clone()
+    let from = if has_any(ty, true) { var_value(cx, a, cx.locals[l.to_u64()].at) } else { langserve.NONE }
+    if from != langserve.NONE && !captured(q, a, from, mut ty) { if g.why.is_empty() { g.why = "signature of a variable not certain"; g.why_at = cx.locals[l.to_u64()].at }; return }
+    let sig = if bare { 0u32 } else { g.var_sig(mut q, cx, ty, cx.locals[l.to_u64()].at) }
+    g.show(slot, local_name(cx, l), d, sig)
+}
+
+/// Whether an argument of `t`, or with `deep` one of theirs, is `?` or `? extends`.
+fn has_any(t: langserve.Ty, deep: bool) -> bool {
+    for x in t.args { if x.w == langserve.W_EXTENDS || deep && has_any(x, true) { return true } }
+    false
+}
+
+/// The initialiser of the variable whose name is at `at` if its type is `var`, or `NONE`.
+fn var_value(cx: langserve.Cx, a: langserve.JAttr, at: u32) -> u32 {
+    for n in a.c.tree.nodes {
+        if n.k != langserve.J_LOCAL || cx.toks[a.c.tree.node(a.c.tree.kid(n, 0)).a.to_u64()].h != langserve.hash_str("var") { continue }
+        for k in kids(a, n) { let v = a.c.tree.node(k); if v.k == langserve.J_VAR && v.n > 0u32 && cx.toks[v.t.to_u64()].at == at { return bare(a, a.c.tree.kid(v, 0)) } }
+    }
+    langserve.NONE
+}
+
+/// Makes `t` what javac says of a `var` with the value `from`: it captures the outermost arguments alone, where `? extends Object`
+/// becomes `?`. False when there is a `?` further in, or in the type of a conditional, which may be `? extends Object` there.
+fn captured(q: langserve.Q, a: langserve.JAttr, from: u32, mut t: langserve.Ty) -> bool {
+    let k = a.c.tree.node(from).k
+    if t.is_b("array") || k == langserve.J_COND || k == langserve.J_SWITCH { return false }
+    for i in 0..t.args.len() {
+        let x = t.args[i].clone()
+        if has_any(x, true) { return false }
+        if x.w == langserve.W_EXTENDS && x.args.len() == 0 && q.is_java(x, langserve.JV_OBJECT) { x.ptr = 1u8; t.args[i] = x }
+    }
+    true
+}
+
+/// Shows `this`.
+fn Gen.show_this(mut g: Gen) { if g.opts.vars { let s = g.me_sig; g.show(0u32, "this", "L${g.c.name};", s) } }
+
+/// The signature of `this` in the class at hand.
+fn Gen.this_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode) needs { langserve.Stop } {
+    g.me_sig = 0u32
+    let r = g.c.r
+    if !g.opts.vars || !g.carries(mut q, r) { return }
+    let at = holder(q, r)
+    while at.sym != langserve.NONE { if is_local(q, at) && !is_local(q, r) && g.inner(q, r) { g.no(cx, n, "variables of a class in a local one"); return }; at = holder(q, at) }
+    let t = if is_local(q, r) { q.java_self(r).clone() } else { whole(mut q, r) }
+    let s = ""
+    if !sig_of(mut q, t, mut s) { g.no(cx, n, "signature of a variable not certain"); return }
+    g.me_sig = g.w.cp.sym(s)
+}
+
+/// javac forgets in a lambda which variables are its own: it shows them, some under a name only it can tell, which `name` is empty for.
+fn Gen.secret(mut g: Gen, cx: langserve.Cx, n: langserve.JNode, slot: u32, name: str, d: str) {
+    if !g.opts.vars || !g.in_lambda { return }
+    if name.is_empty() { g.no(cx, n, "hidden variable of a lambda") } else { g.show(slot, name, d, 0u32) }
+}
+
+/// The types in descriptor `d` of a method.
+fn desc_parts(d: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < d.len() && d.byte(i) != ')' {
+        let from = i
+        while d.byte(i) == '[' { i += 1 }
+        if d.byte(i) == 'L' { while d.byte(i) != ';' { i += 1 } }
+        i += 1
+        out.push(d[from..i].clone())
+    }
+    out
+}
+
+/// Shows the parameters in descriptor `d` from slot `at` on, as `x0` and so on.
+fn Gen.show_params(mut g: Gen, d: str, at: u32) {
+    if !g.opts.vars { return }
+    let i: u64 = 0
+    let slot = at
+    for t in desc_parts(d) { g.show(slot, "x$i", t, 0u32); slot += if t == "J" || t == "D" { 2u32 } else { 1u32 }; i += 1 }
+}
+
+/// The name of a parameter written in node `p`, with whether it is final.
+fn param_of(cx: langserve.Cx, a: langserve.JAttr, p: u32, more: u16) -> (str, u16) {
+    let n = a.c.tree.node(p)
+    (local_name(cx, local_at(cx, n.t)), (if n.f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 }) | more)
+}
+
+/// `MethodParameters` for `ns`; the names only with `-parameters`.
+fn Gen.param_list(mut g: Gen, ns: Vec<(str, u16)>) {
+    if g.opts.params { g.param_names(ns); return }
+    let fs: Vec<u16> = []
+    for n in ns { fs.push(n.1) }
+    g.param_flags(fs)
+}
+
+/// The names of the `count` parameters of `r`, in whatever file it is. None when they are not certain: a class file may tell names.
+fn Gen.names_of(g: Gen, mut q: langserve.Q, r: langserve.Ref, count: u64) -> Option<Vec<str>> needs { langserve.Stop } {
+    let out: Vec<str> = []
+    if q.w.class_facts.get_view(r.file) is .Some(_) || q.w.x.path(r.file).starts_with("langserve:/jar/") {
+        let c = holder(q, r)
+        if c.sym == langserve.NONE || !q.jattr_binary(c).starts_with("java/") || g.opts.params && g.opts.own_jdk { return .None }
+        for i in 0..count { out.push("arg$i") }
+        return .Some(out)
+    }
+    let src: Vec<u8> = []
+    src.push_bytes(q.w.x.files[r.file.to_u64()].file.bytes(q.w.x.sym(r).params))
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let depth = if src.len() > 0 && src[0] == '(' { -1i32 } else { 0i32 }
+    let last = ""
+    for t in toks {
+        if t.kind == langserve.T_IDENT && depth == 0 { last = std.text.from_utf8_lossy(src[t.at.to_u64()..t.end.to_u64()]) }
+        if t.kind != langserve.T_PUNCT { continue }
+        for at in t.at..t.end {
+            let c = src[at.to_u64()]
+            if c == '(' || c == '<' || c == '{' || c == '[' { depth += 1 } else if c == ')' || c == '>' || c == '}' || c == ']' { depth -= 1 } else if c == ',' && depth == 0 { out.push(last.clone()) }
+        }
+    }
+    if count > 0 { out.push(last) }
+    if out.len() == count { .Some(out) } else { .None }
+}

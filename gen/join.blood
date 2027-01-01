@@ -1,0 +1,295 @@
+/// Cases of a `switch` that take apart the same record.
+///
+/// javac joins such cases when they follow each other: an inner `switch` asks for the first component, and cases with the
+/// same type there are joined again on the next one. What the joined cases share is a single variable, that of the first.
+namespace redeye.gen
+
+/// Where to go on when nothing fits: the slot to set to `next` on line `set`, then back to `again` on line `back`.
+struct Step { from: u32, again: u32, next: i32, set: u32, back: u32 }
+
+/// The type that pattern `p` tests for.
+fn Gen.part_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, p: u32) -> u32 needs { langserve.Stop } {
+    let n = a.c.tree.node(p)
+    if n.k == langserve.J_RECPAT { return g.type_of(mut q, cx, mut a, a.c.tree.kid(n, 0)) }
+    let l = if n.t == langserve.NONE { langserve.NONE } else { local_at(cx, n.t) }
+    if l == langserve.NONE { g.no(cx, n, "pattern without a variable"); return langserve.JT_UNK }
+    g.local_type(mut q, cx, mut a, l)
+}
+
+/// Whether test `t` can tell cases apart: not every value fits.
+fn Gen.can_tell(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, t: (u32, u64)) -> bool needs { langserve.Stop } {
+    let p = tested(a, t)
+    let pt = g.part_type(mut q, cx, mut a, p)
+    let (_, ct) = g.component(mut q, cx, mut a, t.0, t.1)
+    if !g.why.is_empty() { return false }
+    !is_ref(ct) || a.c.tree.node(p).k == langserve.J_RECPAT || q.java_goes_j(pt, ct) != 1u8
+}
+
+fn tests_in(a: langserve.JAttr, c: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    tests_of(a, label_of(a, c), mut out)
+    out
+}
+
+/// The end of the cases joined at each case of open `switch` `n`, 0 where none starts.
+fn Gen.groups(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>, what: u8) -> Vec<u64> needs { langserve.Stop } {
+    let to: Vec<u64> = []
+    let from: u64 = 0
+    let last = langserve.JT_UNK
+    for i in 0..ks.len() {
+        to.push(0)
+        if i == 0 { continue }
+        let c = a.c.tree.node(ks[i])
+        let t = langserve.JT_UNK
+        if c.x == 1u32 {
+            let e = a.c.tree.kid(c, 0)
+            let l = a.c.tree.node(e)
+            if l.k == langserve.J_RECPAT && l.n > 1u32 && g.can_tell(mut q, cx, mut a, (e, 0)) { t = g.type_of(mut q, cx, mut a, a.c.tree.kid(l, 0)) }
+            if !g.why.is_empty() { return to }
+        }
+        if t == langserve.JT_UNK || t != last { from = i } else {
+            // Only cases that nothing runs out of are joined.
+            for j in [i - 1, i] {
+                let e = case_ends(mut q, cx, mut a, a.c.tree.node(ks[j]), what)
+                if e == ENDS_WHO { g.no(cx, c, "end of a case not certain"); return to }
+                if e == ENDS_YES { from = j + 1 }
+            }
+            if from < i { to[from] = i + 1 }
+        }
+        last = t
+    }
+    to
+}
+
+/// Whether the statements of a case can complete normally.
+fn case_ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode, what: u8) -> u8 needs { langserve.Stop } {
+    for j in case_body_at(c)..c.n.to_u64() {
+        let s = a.c.tree.kid(c, j)
+        let k = a.c.tree.node(s).k
+        if what != X_SWITCH && c.f & langserve.JF_ARROW != 0u8 && (k == langserve.J_EXPR || k == langserve.J_SWITCH) { return ENDS_NO }
+        let e = ends(mut q, cx, mut a, s)
+        if e != ENDS_YES { return e }
+    }
+    ENDS_YES
+}
+
+/// Whether case `c` has a guard that can fail.
+fn has_guard(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode) -> bool needs { langserve.Stop } {
+    c.f & langserve.JF_GUARD != 0u8 && !(q.jattr_const(cx, mut a, a.c.tree.kid(c, c.x.to_u64())) is .Bool(true))
+}
+
+fn case_body_at(c: langserve.JNode) -> u64 { c.x.to_u64() + (if c.f & langserve.JF_GUARD != 0u8 { 1 } else { 0 }) }
+
+/// The place in the tree at which javac joins the cases `ks[1..]`: where it last added a jump or took a record apart.
+fn join_spot(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>, what: u8) -> u32 needs { langserve.Stop } {
+    let c = a.c.tree.node(ks[ks.len() - 1])
+    let arrow = c.f & langserve.JF_ARROW != 0u8
+    if arrow || case_ends(mut q, cx, mut a, c, what) == ENDS_YES {
+        if case_body_at(c) == c.n.to_u64() { return c.a }
+        let s = a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1))
+        if s.k == langserve.J_LOCAL { return a.c.tree.node(a.c.tree.kid(s, s.n.to_u64() - 1)).t }
+        return if s.k == langserve.J_BLOCK || !arrow && (s.k == langserve.J_SWITCH || s.k == langserve.J_TRY || s.k == langserve.J_SYNC) { s.b - 1u32 } else { s.a }
+    }
+    let i = ks.len()
+    while i > 1 {
+        i -= 1
+        let k = a.c.tree.node(ks[i])
+        if k.x > 0u32 { let l = a.c.tree.node(a.c.tree.kid(k, 0)); if l.k == langserve.J_RECPAT { return l.a } }
+    }
+    c.a
+}
+
+/// Whether the jumps that javac adds after the last case are certain: not when others arrive there already.
+fn plain_end(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode) -> bool needs { langserve.Stop } {
+    if c.f & langserve.JF_ARROW != 0u8 || case_body_at(c) == c.n.to_u64() || case_ends(mut q, cx, mut a, c, X_SWITCH) != ENDS_YES { return true }
+    let s = a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1))
+    while s.k == langserve.J_BLOCK && s.n > 0u32 { let k = a.c.tree.kid(s, s.n.to_u64() - 1); s = a.c.tree.node(k) }
+    s.k == langserve.J_EXPR || s.k == langserve.J_LOCAL
+}
+
+/// The runs of `cs` whose test `i` is for the same type and that can go on with the next one, as (from, to).
+fn Gen.runs(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, i: u64) -> Vec<(u64, u64)> needs { langserve.Stop } {
+    let out: Vec<(u64, u64)> = []
+    let last = langserve.JT_UNK
+    let slot = 0u32
+    let part = 0u64
+    for j in 0..cs.len() {
+        let ts = tests_in(a, cs[j])
+        let pt = g.part_type(mut q, cx, mut a, tested(a, ts[i]))
+        // The last test for a primitive always fits and stays by itself.
+        let alone = !is_ref(pt) && j + 1 == cs.len() || i + 1 >= ts.len() || !g.can_tell(mut q, cx, mut a, ts[i + 1])
+        if !g.why.is_empty() { return out }
+        // Same types so far, but the next one may be asked of another record.
+        let at = 0u32
+        let nth = 0u64
+        if !alone { at = depth_of(a, ts, i + 1); nth = ts[i + 1].1 }
+        if !alone && pt == last {
+            if at != slot || nth != part { g.no(cx, a.c.tree.node(cs[j]), "joined patterns of different shapes"); return out }
+            let k = out.len() - 1
+            out[k] = (out[k].0, j + 1)
+        } else { out.push((j, j + 1)) }
+        last = if alone { langserve.JT_UNK } else { pt }
+        slot = at
+        part = nth
+    }
+    out
+}
+
+/// The number of the test that found the record of test `i`, from 1; 0 for the label itself.
+fn depth_of(a: langserve.JAttr, ts: Vec<(u32, u64)>, i: u64) -> u32 {
+    for j in 0..i { if tested(a, ts[j]) == ts[i].0 { return j.to_u32() + 1u32 } }
+    0u32
+}
+
+fn label_of(a: langserve.JAttr, c: u32) -> u32 { a.c.tree.kid(a.c.tree.node(c), 0) }
+
+/// Gives pattern `p` the variable of pattern `of`.
+fn Gen.share(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, c: u32, p: u32, of: u32) {
+    let slot = g.pattern_slot(cx, a, of)
+    let n = a.c.tree.node(p)
+    if n.k == langserve.J_RECPAT { g.rec_slots.insert(p, slot); return }
+    let (l, m) = (local_at(cx, n.t), local_at(cx, a.c.tree.node(of).t))
+    g.slots.insert(l, slot)
+    // What captures it is named after the first one.
+    if local_name(cx, l) != local_name(cx, m) && (has_kind(a, c, langserve.J_LAMBDA, langserve.J_CLASS, true) || has_kind(a, c, langserve.J_BODY, langserve.J_BODY, true)) { g.no(cx, n, "joined pattern variables of different names") }
+}
+
+/// Reserves the variables of the joined cases `cs` from test `i` on.
+fn Gen.bind_joined(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, i: u64) needs { langserve.Stop } {
+    for r in g.runs(mut q, cx, mut a, cs, i) {
+        let ts = tests_in(a, cs[r.0])
+        let first = tested(a, ts[i])
+        g.bind(mut q, cx, mut a, first)
+        if r.1 - r.0 > 1 {
+            for j in r.0 + 1..r.1 { g.share(cx, a, cs[j], tested(a, tests_in(a, cs[j])[i]), first) }
+            g.bind_joined(mut q, cx, mut a, cs[r.0..r.1].to_vec(), i + 1)
+        } else { for j in i + 1..ts.len() { g.bind(mut q, cx, mut a, tested(a, ts[j])) } }
+    }
+}
+
+/// The joined cases `cs` of open `switch` `o`.
+fn Gen.join_cases(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, next: i32, spot: u32, mut o: Open, what: u8, me: u64) needs { langserve.Stop } {
+    let e = label_of(a, cs[0])
+    let n = a.c.tree.node(e)
+    if g.hoisted { g.no(cx, n, "patterns of the same record"); return }
+    g.bind(mut q, cx, mut a, e)
+    for j in 1..cs.len() { g.share(cx, a, cs[j], label_of(a, cs[j]), e) }
+    g.bind_joined(mut q, cx, mut a, cs, 0)
+    for c in cs { g.joined.insert(c, spot) }
+    if !g.why.is_empty() { return }
+    g.line(cx, n.a)
+    g.load_subject(mut q, cx, mut a, e, o)
+    o.restarts = true
+    g.ask_part(mut q, cx, mut a, cs, 0, spot, Step { from: o.from, again: o.again, next, set: spot, back: spot }, what, me)
+}
+
+/// The inner `switch` over test `i` of the joined cases `cs`.
+fn Gen.ask_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cs: Vec<u32>, i: u64, spot: u32, up: Step, what: u8, me: u64) needs { langserve.Stop } {
+    let ts = tests_in(a, cs[0])
+    let runs = g.runs(mut q, cx, mut a, cs, i)
+    if !g.why.is_empty() { return }
+    let first = g.m.next_local()
+    g.line(cx, spot)
+    g.m.load(g.rec_slots.lookup(ts[i].0) ?? 0u32)
+    g.line(cx, a.c.tree.node(ts[i].0).a)
+    let ct = g.call_part(mut q, cx, mut a, ts[i].0, ts[i].1)
+    if !g.why.is_empty() { return }
+    let box_prim = !is_ref(ct) && g.w.major_version() < 67u16
+    let bt = if is_ref(ct) { ct } else if box_prim { g.wrap(mut q, ct); boxed(mut q, ct) } else { ct }
+    // As in `open_subject`, the value is an `Object` until release 23.
+    let of = if g.w.major_version() < 67u16 { q.java_lang_j("Object") } else { bt }
+    let kept = g.m.new_local(g.vtype(mut q, of))
+    g.m.store(kept)
+    let ask = Open { subject: kept, from: 0u32, again: 0u32, restarts: false, of, last_all: 0 }
+    g.line(cx, spot)
+    ask.from = g.m.new_local(redeye.classfile.V_INT)
+    g.m.push_int(mut g.w.cp, 0i32)
+    g.m.store(ask.from)
+    let args: Vec<u32> = []
+    let keys: Vec<i32> = [-1i32]
+    for r in runs {
+        keys.push(args.len().to_i32())
+        let pt = g.part_type(mut q, cx, mut a, tested(a, tests_in(a, cs[r.0])[i]))
+        args.push(if is_ref(pt) { g.w.cp.k_class(g.cname(mut q, pt)) } else if g.w.major_version() < 67u16 { let bpt = boxed(mut q, pt); g.w.cp.k_class(g.cname(mut q, bpt)) } else { g.prim_class(mut q, pt) })
+    }
+    // A last case that nothing can fail takes everything else.
+    let l = cs[cs.len() - 1]
+    let sure = !is_ref(ct) && tests_in(a, l).len() == i + 1 && !has_guard(mut q, cx, mut a, a.c.tree.node(l))
+    if sure { keys.truncate(runs.len()) }
+    g.open_ask(mut q, args, mut ask)
+    let id = g.m.switch_begin(keys.view_of())
+    for j in 0..runs.len() {
+        let r = runs[j]
+        if sure && j + 1 == runs.len() { g.m.switch_default(id) } else { g.m.switch_case(id, j.to_i32()) }
+        if !is_ref(ct) && j + 1 == runs.len() { g.m.switch_case(id, -1i32) }
+        let p = tested(a, tests_in(a, cs[r.0])[i])
+        let pt = g.part_type(mut q, cx, mut a, p)
+        g.line(cx, a.c.tree.node(p).a)
+        g.m.load(kept)
+        if is_ref(pt) || box_prim {
+            let k = g.w.cp.k_class(g.cname(mut q, if is_ref(pt) { pt } else { bt }))
+            g.m.checkcast(mut g.w.cp, k)
+        }
+        if !is_ref(pt) && box_prim { g.unwrap(mut q, pt) }
+        g.m.store(g.pattern_slot(cx, a, p))
+        let step = Step { from: ask.from, again: ask.again, next: j.to_i32() + 1i32, set: spot, back: spot }
+        if r.1 - r.0 > 1 {
+            let deeper = a.c.tree.node(if i == 0 { ts[0].0 } else { tested(a, ts[i - 1]) }).a
+            step.back = deeper
+            g.ask_part(mut q, cx, mut a, cs[r.0..r.1].to_vec(), i + 1, deeper, step, what, me)
+            if !g.why.is_empty() { return }
+            continue
+        }
+        let no: u32 = 0u32
+        g.take_apart(mut q, cx, mut a, label_of(a, cs[r.0]), i + 1, mut no)
+        let c = a.c.tree.node(cs[r.0])
+        let _ = g.or_on(mut q, cx, mut a, c, no, step)
+        let was = g.hoisted
+        g.hoisted = true
+        g.case_body(mut q, cx, mut a, c, what, me)
+        g.hoisted = was
+        if !g.why.is_empty() { return }
+    }
+    if is_ref(ct) { g.m.switch_case(id, -1i32) }
+    if !sure { g.m.switch_default(id); g.go_on(cx, up) }
+    g.m.switch_end(id)
+    g.m.end_scopes(first)
+}
+
+/// The class of a primitive type as a constant.
+fn Gen.prim_class(mut g: Gen, mut q: langserve.Q, t: u32) -> u32 needs { langserve.Stop } {
+    let m = g.method_const("java/lang/invoke/ConstantBootstraps", "primitiveClass", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Class;")
+    let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, m)
+    let none: Vec<u32> = []
+    let b = g.w.cp.bootstrap(h, none.view_of())
+    let nk = g.w.cp.sym(desc(mut q, t))
+    let dk = g.w.cp.sym("Ljava/lang/Class;")
+    g.w.cp.k_dynamic(b, nk, dk)
+}
+
+fn Gen.go_on(mut g: Gen, cx: langserve.Cx, s: Step) {
+    g.line(cx, s.set)
+    g.m.push_int(mut g.w.cp, s.next)
+    g.m.store(s.from)
+    g.line(cx, s.back)
+    let j = g.m.branch(redeye.classfile.OP_GOTO)
+    g.m.jump_back(j, s.again)
+}
+
+/// The guard of case `c`; when it fails, or where `no` comes from, on to `s`. Returns whether that can be.
+fn Gen.or_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode, no: u32, s: Step) -> bool needs { langserve.Stop } {
+    let r = Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: 0u32 }
+    if has_guard(mut q, cx, mut a, c) {
+        let was = g.hoisted
+        g.hoisted = true
+        r = g.cond(mut q, cx, mut a, a.c.tree.kid(c, c.x.to_u64()))
+        g.hoisted = was
+    }
+    let all = g.m.merge_chains(no, r.f)
+    if all == 0u32 && r.always() { return false }
+    let yes = g.jump_true(r)
+    g.m.land_here(all)
+    g.go_on(cx, s)
+    g.m.land_here(yes)
+    true
+}

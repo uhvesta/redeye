@@ -1,0 +1,371 @@
+/// Pure cached unit tests for javac version predicates and version-gated emission (3C.1).
+namespace redeye.gen
+
+priv const VT_LANG: str = r#"package java.lang;
+public class Object { public Object() { } }
+public final class String { }
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final int ordinal() { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const VT_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv const VT_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv fn vt_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn vt_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 65u16 { 21 } else { 17 }
+    vt_put(mut w, "/jdk/src/java/lang/Lang.java", VT_LANG)
+    vt_put(mut w, "/jdk/src/java/util/Objects.java", VT_UTIL)
+    vt_put(mut w, "/jdk/src/java/io/Serializable.java", VT_IO)
+    vt_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return .Err("no file")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err("refused: ${g.why}") }
+    .Ok(g.out)
+} }
+
+priv fn vt_hex(bytes: Vec<u8>) -> str {
+    let hex = std.bytes.Bytes.new()
+    for x in bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex.view_of())
+}
+
+priv fn vt_find(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+priv fn vt_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn vt_req_version(javac: u16, own_jdk: bool, name: str, ver: str) -> u16 {
+    let g = Gen.new()
+    g.opts.javac = javac
+    g.opts.own_jdk = own_jdk
+    g.opts.modules.push((name.clone(), ver.clone()))
+    let o = redeye.classfile.Blob.new()
+    assert g.requires(mut o, name, 0x8000u16)
+    o.resolve(mut g.w.cp)
+    (o.bytes[4].to_u16() << 8u16) | o.bytes[5].to_u16()
+}
+
+priv fn vt_u16(b: Vec<u8>, at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn vt_u32(b: Vec<u8>, at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+/// Parses a class file to find the `Code` attribute of method `target`, returning `(code_bytes, first_append_local_class)`.
+priv fn vt_method_info(b: Vec<u8>, target: str) -> (Vec<u8>, str) {
+    let cp_count = vt_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let cls_name_idx: Vec<u16> = [0u16]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        cls_name_idx.push(0u16)
+        if tag == 1u8 {
+            let n = vt_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 {
+            cls_name_idx[i] = vt_u16(b, p)
+            p += 2
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            cls_name_idx.push(0u16)
+            i += 1
+        }
+        i += 1
+    }
+    p += 6 // access, this, super
+    let ifaces = vt_u16(b, p).to_u64()
+    p += 2 + ifaces * 2
+    let fields = vt_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..fields {
+        p += 6
+        let ac = vt_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac { let al = vt_u32(b, p + 2).to_u64(); p += 6 + al }
+    }
+    let methods = vt_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..methods {
+        let name = utf8[vt_u16(b, p + 2).to_u64()].clone()
+        p += 6
+        let ac = vt_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac {
+            let an = utf8[vt_u16(b, p).to_u64()].clone()
+            let al = vt_u32(b, p + 2).to_u64()
+            let body = p + 6
+            if name == target && an == "Code" {
+                let cl = vt_u32(b, body + 4).to_u64()
+                let code: Vec<u8> = []
+                for k in (body + 8)..(body + 8 + cl) { code.push(b[k]) }
+                let ep = body + 8 + cl
+                let el = vt_u16(b, ep).to_u64()
+                let cp = ep + 2 + el * 8
+                let cac = vt_u16(b, cp).to_u64()
+                let q = cp + 2
+                let local_cls = ""
+                for _ in 0..cac {
+                    let can = utf8[vt_u16(b, q).to_u64()].clone()
+                    let cal = vt_u32(b, q + 2).to_u64()
+                    if can == "StackMapTable" && vt_u16(b, q + 6) > 0u16 {
+                        let ft = b[q + 8]
+                        // append_frame (252..254): tag(1) + offset_delta(2) + Object_variable_info(tag 7 + u2 cp_idx)
+                        if ft >= 252u8 && ft <= 254u8 && b[q + 11] == 7u8 {
+                            let ci = vt_u16(b, q + 12).to_u64()
+                            local_cls = utf8[cls_name_idx[ci].to_u64()].clone()
+                        }
+                    }
+                    q += 6 + cal
+                }
+                return (code, local_cls)
+            }
+            p = body + al
+        }
+    }
+    ([], "")
+}
+
+test "gen/version_predicates_match_jdk_boundaries" {
+    let g = Gen.new()
+    assert g.opts.javac == 24u16
+
+    g.opts.javac = 17u16
+    assert g.own_enum_switch_map()
+    assert !g.module_base_version()
+    assert !g.pattern_switch_erased_subject()
+    assert !g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 20u16
+    assert g.own_enum_switch_map()
+    assert !g.module_base_version()
+    assert !g.pattern_switch_erased_subject()
+    assert !g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 21u16
+    assert !g.own_enum_switch_map()
+    assert !g.module_base_version()
+    assert !g.pattern_switch_erased_subject()
+    assert !g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 22u16
+    assert !g.own_enum_switch_map()
+    assert g.module_base_version()
+    assert !g.pattern_switch_erased_subject()
+    assert !g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 23u16
+    assert !g.own_enum_switch_map()
+    assert g.module_base_version()
+    assert g.pattern_switch_erased_subject()
+    assert g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 24u16
+    assert !g.own_enum_switch_map()
+    assert g.module_base_version()
+    assert g.pattern_switch_erased_subject()
+    assert g.prim_pattern_check()
+    assert !g.cond_lub_frames()
+
+    g.opts.javac = 25u16
+    assert !g.own_enum_switch_map()
+    assert g.module_base_version()
+    assert g.pattern_switch_erased_subject()
+    assert g.prim_pattern_check()
+    assert g.cond_lub_frames()
+}
+
+test "gen/module_requires_java_base_version_by_javac_and_own_jdk" {
+    assert vt_req_version(17u16, false, "java.base", "9") == 0u16
+    assert vt_req_version(21u16, false, "java.base", "9") == 0u16
+    assert vt_req_version(17u16, true, "java.base", "17.0.21.1") != 0u16
+    assert vt_req_version(21u16, true, "java.base", "21.0.13.0.3") != 0u16
+    assert vt_req_version(22u16, false, "java.base", "9") != 0u16
+    assert vt_req_version(24u16, false, "java.base", "9") != 0u16
+    assert vt_req_version(25u16, false, "java.base", "9") != 0u16
+    assert vt_req_version(17u16, false, "java.sql", "9") != 0u16
+    assert vt_req_version(24u16, false, "java.base", "") == 0u16
+}
+
+test "gen/enum_switch_map_class_emitted_before_javac_21" {
+    let src = r#"class T {
+    enum E { A, B }
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            default: return 2;
+        }
+    }
+}
+"#
+    let o17 = vt_compile(src, 61u16, 17u16)
+    assert o17 is .Ok(_)
+    if o17 is .Ok(outs) {
+        let map = vt_find(outs, "T$$1")
+        assert map is .Some(_)
+        if map is .Some(bytes) { assert vt_bytes_contain(bytes, "$$SwitchMap$$T$$E") }
+    }
+    let o21 = vt_compile(src, 61u16, 21u16)
+    assert o21 is .Ok(_)
+    if o21 is .Ok(outs) { assert vt_find(outs, "T$$1") is .None }
+    let o24 = vt_compile(src, 61u16, 24u16)
+    assert o24 is .Ok(_)
+    if o24 is .Ok(outs) { assert vt_find(outs, "T$$1") is .None }
+}
+
+test "gen/prim_pattern_check_emitted_from_javac_23" {
+    let src = r#"class T {
+    record R(int x) { }
+    static int f(Object o) {
+        return o instanceof R(int x) ? x : 0;
+    }
+}
+"#
+    // iconst_1 (04) + ifeq (99) + 2-byte offset in method f.
+    for v in [21u16, 22u16] {
+        let res = vt_compile(src, 65u16, v)
+        assert res is .Ok(_)
+        if res is .Ok(outs) {
+            if vt_find(outs, "T") is .Some(bytes) {
+                let (code, _) = vt_method_info(bytes, "f")
+                assert code.len() > 0
+                assert !vt_hex(code).contains("0499")
+            } else { assert false }
+        }
+    }
+    for v in [23u16, 24u16, 25u16] {
+        let res = vt_compile(src, 65u16, v)
+        assert res is .Ok(_)
+        if res is .Ok(outs) {
+            if vt_find(outs, "T") is .Some(bytes) {
+                let (code, _) = vt_method_info(bytes, "f")
+                assert code.len() > 0
+                assert vt_hex(code).contains("0499")
+            } else { assert false }
+        }
+    }
+}
+
+test "gen/pattern_switch_subject_local_erased_from_javac_23" {
+    let src = r#"class T {
+    sealed interface S permits A { }
+    record A(int x) implements S { }
+    static int f(S s) {
+        return switch (s) {
+            case A(int x) -> x;
+        };
+    }
+}
+"#
+    let o21 = vt_compile(src, 65u16, 21u16)
+    assert o21 is .Ok(_)
+    if o21 is .Ok(outs) {
+        if vt_find(outs, "T") is .Some(bytes) {
+            let (_, local_cls) = vt_method_info(bytes, "f")
+            assert local_cls == "T$$S"
+        } else { assert false }
+    }
+    let o24 = vt_compile(src, 65u16, 24u16)
+    assert o24 is .Ok(_)
+    if o24 is .Ok(outs) {
+        if vt_find(outs, "T") is .Some(bytes) {
+            let (_, local_cls) = vt_method_info(bytes, "f")
+            assert local_cls == "java/lang/Object"
+        } else { assert false }
+    }
+}
+
+test "gen/switch_yield_checkcast_omitted_on_javac_25" {
+    let src = r#"class T {
+    static <U extends java.io.Serializable> U f(int k, U a, U b) {
+        return switch (k) {
+            case 1 -> a;
+            default -> b;
+        };
+    }
+}
+"#
+    let o24 = vt_compile(src, 65u16, 24u16)
+    let o25 = vt_compile(src, 65u16, 25u16)
+    assert o24 is .Ok(_)
+    assert o25 is .Ok(_)
+    let c24: Vec<u8> = []
+    let c25: Vec<u8> = []
+    if o24 is .Ok(outs) {
+        if vt_find(outs, "T") is .Some(bytes) { let (code, _) = vt_method_info(bytes, "f"); c24 = code } else { assert false }
+    }
+    if o25 is .Ok(outs) {
+        if vt_find(outs, "T") is .Some(bytes) { let (code, _) = vt_method_info(bytes, "f"); c25 = code } else { assert false }
+    }
+    // Both arms emit checkcast java/io/Serializable (0xc0 + 2-byte cp index) on javac 24; omitted on javac 25.
+    assert c24.len() == c25.len() + 6
+    assert vt_hex(c24).contains("c000")
+    assert !vt_hex(c25).contains("c000")
+}
