@@ -25,8 +25,9 @@ Summary counts outside `emit/`:
 | File | Line | Content | Status |
 | --- | --- | --- | --- |
 | `workspace.blood` | 2 | `members: ["classfile", "gen", "ir", "emit", "ap", "worker", "cli"]` | Remove `"emit"` after unblocking `cli/` |
-| `cli/package.blood` | 11 | `Dep { name: "redeye.emit", source: .Workspace }` | Needed until §2.2 & §2.3 are cleaned up |
-| `worker/package.blood` | 8 | `Dep { name: "redeye.emit", source: .Workspace }` | **Unused** (0 code refs in `worker/*.blood`); safe to remove immediately |
+| `cli/package.blood` | 10 (was 11) | `Dep { name: "redeye.emit", source: .Workspace }` | Needed until §2.2 & §2.3 are cleaned up |
+| `worker/package.blood` | 8 (removed) | `Dep { name: "redeye.emit", source: .Workspace }` | **Removed** (0 refs in `worker/` across all 73 `pub` `redeye.emit` symbols) |
+| `{ap,worker,emit,cli}/package.blood` | 7/7/7/10 (removed) | `Dep { name: "redeye.ir", source: .Workspace }` | **Removed** (0 `redeye.ir` refs across all 82 `pub` symbols in `ap/`, `worker/`, `emit/`, `cli/`) |
 
 ### 2.2 Production Source (`cli/worker_loop.blood`, 47 lines / 50 occurrences)
 
@@ -60,21 +61,21 @@ Additional indirect test callers of `handle_work_request_pure`, `run_worker_stre
 
 ### 2.4 Distinct `redeye.emit` Symbols Referenced Outside `emit/`
 
-| Symbol | Defined in | Occurrences |
-| --- | --- | ---: |
-| `fnv1a_byte` | `emit/jparse.blood:10` | 15 |
-| `fnv1a_u64` | `emit/jparse.blood:14` | 11 |
-| `fnv1a_str_update` | `emit/jparse.blood:27` | 7 |
-| `ParsedUnit` | `emit/jparse.blood:394` | 4 |
-| `parse_java` | `emit/jparse.blood:2833` | 3 |
-| `TypeDecl` | `emit/jparse.blood:374` | 2 |
-| `RichParsedUnit` | `emit/jparse.blood:400` | 2 |
-| `parse_java_rich` | `emit/jparse.blood:2812` | 2 |
-| `FNV_OFFSET_BASIS` | `emit/jparse.blood:7` | 2 |
-| `file_ref_names` | `emit/jparse.blood:3367` | 2 |
-| `file_abi_hash` | `emit/jparse.blood:3132` | 2 |
-| `emit_class` | `emit/bytecode.blood:7130` | 2 |
-| `emit_all_rich_units_grouped_with_cp` | `emit/bytecode.blood:7573` | 1 |
+| Symbol | Defined in | Occurrences | Disposition (move to `cli/` vs switch to `gen/`) |
+| --- | --- | ---: | --- |
+| `fnv1a_byte` | `emit/jparse.blood:10` | 15 | **Move to `cli/`** (or reuse `worker/target_cache.blood` FNV-1a helper) |
+| `fnv1a_u64` | `emit/jparse.blood:14` | 11 | **Move to `cli/`** (or reuse `worker/target_cache.blood` FNV-1a helper) |
+| `fnv1a_str_update` | `emit/jparse.blood:27` | 7 | **Move to `cli/`** (or reuse `worker/target_cache.blood` FNV-1a helper) |
+| `FNV_OFFSET_BASIS` | `emit/jparse.blood:7` | 2 | **Move to `cli/`** (or reuse `worker/target_cache.blood` FNV-1a constant) |
+| `ParsedUnit` | `emit/jparse.blood:394` | 4 | **Switch to `gen/` + `langserve`** AST (or retire pure path; 1 ref is dead `unit_exported_symbols`) |
+| `TypeDecl` | `emit/jparse.blood:374` | 2 | **Switch to `gen/` + `langserve`** type-decl node (or retire pure path) |
+| `RichParsedUnit` | `emit/jparse.blood:400` | 2 | **Switch to `gen/` + `langserve`** attributed unit (or retire pure path) |
+| `parse_java_rich` | `emit/jparse.blood:2812` | 2 | **Switch to `gen/` + `langserve`** parse/attr entry (or retire pure path) |
+| `emit_all_rich_units_grouped_with_cp` | `emit/bytecode.blood:7573` | 1 | **Switch to `gen/`** (`redeye.gen.Gen.file`, grouped per input unit) |
+| `file_abi_hash` | `emit/jparse.blood:3132` | 2 | **No `redeye.gen` equiv yet** — derive from `langserve` attributed API or move to `cli/`/`worker/` when retiring `emit/` |
+| `file_ref_names` | `emit/jparse.blood:3367` | 2 | **No `redeye.gen` equiv yet** — derive from `langserve` attributed refs or move to `cli/`/`worker/` when retiring `emit/` |
+| `parse_java` | `emit/jparse.blood:2833` | 3 | **Tests only** (`cli/*_tests.blood`): switch to `langserve` + `gen/` (or `classfile` fixture bytes) |
+| `emit_class` | `emit/bytecode.blood:7130` | 2 | **Tests only** (`cli/*_tests.blood`): switch to `gen/` (or `classfile` fixture bytes) |
 
 ### 2.5 Documentation References
 
@@ -88,14 +89,14 @@ Additional indirect test callers of `handle_work_request_pure`, `run_worker_stre
 
 ## 3. Unblocking Steps for Later `emit/` Removal PR
 
-1. Remove the unused `redeye.emit` dep from `worker/package.blood:8`.
+1. ~~Remove the unused `redeye.emit` dep from `worker/package.blood:8`.~~ (Done on `fix/3g-unused-emit-dep`, along with unused `redeye.ir` deps in `ap/`, `worker/`, `emit/`, `cli/`.)
 2. Move `FNV_OFFSET_BASIS`, `fnv1a_byte`, `fnv1a_u64`, and `fnv1a_str_update` (33+2 = 35 occurrences in `cli/worker_loop.blood`) into `worker/target_cache.blood` (which already implements FNV-1a 64-bit in `hash_bytes` at lines 7-20) or a small helper module in `cli/`.
 3. Remove dead `unit_exported_symbols` (`cli/worker_loop.blood:81`).
 4. Decide fate of the pure in-memory worker path (`handle_work_request_pure`, `run_worker_stream_pure`, `finalize_incremental_compile`, `CompiledUnitInfo`, `unit_exported_symbols_nested`, `unit_internal_prefixes`, `collect_*_td`):
    - Either re-target it to `langserve` + `redeye.gen` (or `redeye.classfile` fixture bytes in tests), or retire the `emit`-backed pure path in favor of testing `handle_work_request_fs` / `redeye.gen`.
 5. Update `cli/typed_edge_tests.blood:461-464` and `cli/worker_loop_tests.blood:267-270` to build test `.class` bytes via `redeye.classfile.emit_class` (or `redeye.gen`) instead of `redeye.emit.parse_java` + `redeye.emit.emit_class`.
 6. Port any still-desired test coverage from `emit/*_tests.blood` (42 tests total across 4 files) before deleting `emit/`.
-7. Delete `emit/` and remove `"emit"` from `workspace.blood:2` and `redeye.emit` from `cli/package.blood:11`.
+7. Delete `emit/` and remove `"emit"` from `workspace.blood:2` and `redeye.emit` from `cli/package.blood:10`.
 8. Reconcile `docs/architecture.md:20`, `docs/merge-plan.md:269`, and `REMAINING.md:150` (and mark `docs/emit-abihash-audit.md` as historical or remove if superseded).
 
 ---
@@ -122,8 +123,8 @@ Total `emit/`: 9 files, 12,722 lines, 42 tests.
 ### 4.3 Other Dead / Unused Dependency Observations
 
 - `cli/worker_loop.blood:81`: `priv fn unit_exported_symbols(...)` has 0 callers.
-- `worker/package.blood:8`: unused `redeye.emit` dependency.
-- `redeye.ir` (`ir/`, 7 files): **0 `redeye.ir.` call-site references** anywhere outside `ir/`. Still listed as `Dep` in `ap/package.blood:7`, `cli/package.blood:10`, `emit/package.blood:7`, and `worker/package.blood:7`. Audit separately before deciding whether to remove or wire it in.
+- `worker/package.blood:8`: unused `redeye.emit` dependency (**removed** on `fix/3g-unused-emit-dep`).
+- `redeye.ir` (`ir/`, 7 files): **0 `redeye.ir.` call-site references** and 0 `pub` symbol matches outside `ir/` (only an unrelated private `fn method_desc` in `emit/bytecode.blood:384`). Unused `Dep` entries **removed** from `ap/package.blood:7`, `cli/package.blood:10`, `emit/package.blood:7`, and `worker/package.blood:7` on `fix/3g-unused-emit-dep` (`ir/` itself and `workspace.blood` remain intact).
 
 ---
 
