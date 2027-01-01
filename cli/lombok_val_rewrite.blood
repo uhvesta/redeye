@@ -123,6 +123,17 @@ priv fn missing_line_breaks(bs: Vec<u8>, from: u64, to: u64, skip: u64) -> str {
     out
 }
 
+/// Returns trailing line breaks needed from `src_bs[start..end]` so replacing that span
+/// with `replacement` preserves its JLS line-terminator count. Fast-paths single-line spans.
+priv fn missing_tail_for_replacement(src_bs: Vec<u8>, start: u64, end: u64, replacement: str) -> str {
+    let span_breaks = count_line_breaks(src_bs, start, end)
+    if span_breaks == 0u64 { return "" }
+    let rep_bs = std.bytes.of_str(replacement)
+    let rep_breaks = count_line_breaks(rep_bs, 0u64, rep_bs.len())
+    if rep_breaks >= span_breaks { return "" }
+    missing_line_breaks(src_bs, start, end, rep_breaks)
+}
+
 /// Preserves the line-break count of `src[start..end]` when a qualified `lombok.\nval`
 /// span crosses one or more lines. Returns `.None` if `[start, end)` is out of bounds,
 /// inverted, or splits a multi-byte UTF-8 character.
@@ -135,11 +146,11 @@ pub fn preserve_span_newlines(src: str, start: u32, end: u32, replacement: str) 
     let s_ok = s == 0u64 || s == src_len || (bs[s] & 0xC0u8) != 0x80u8
     let e_ok = e == 0u64 || e == src_len || (bs[e] & 0xC0u8) != 0x80u8
     if !s_ok || !e_ok { return .None }
-    let rep_bs = std.bytes.of_str(replacement)
-    let rep_breaks = count_line_breaks(rep_bs, 0u64, rep_bs.len())
-    let tail = missing_line_breaks(bs, s, e, rep_breaks)
+    let tail = missing_tail_for_replacement(bs, s, e, replacement)
     if tail == "" { return .Some(replacement.clone()) }
     let out = replacement.clone()
+    // Avoid merging a trailing bare CR with a leading LF into a single CRLF terminator.
+    if out.ends_with("\r") && tail.starts_with("\n") { out.push("\r") }
     out.push(tail)
     .Some(out)
 }
@@ -152,9 +163,10 @@ pub fn preserve_span_newlines(src: str, start: u32, end: u32, replacement: str) 
 /// - sorted and non-overlapping (`start >= prev_end`; adjacent `start == prev_end` is allowed),
 /// - aligned on valid UTF-8 character boundaries (never splitting a multi-byte codepoint).
 ///
-/// Copies all bytes outside replaced spans verbatim, preserving line numbers, indentation,
-/// line endings, and offsets of untouched code. Returns `.None` on any invalid span without
-/// producing partial output.
+/// Copies all bytes outside replaced spans verbatim and preserves missing line breaks from
+/// multiline replaced spans (such as `lombok.\nval`), keeping line numbers, indentation,
+/// line endings, and offsets of untouched code intact for `LineNumberTable` parity.
+/// Returns `.None` on any invalid span without producing partial output.
 pub fn rewrite_val_sites(src: str, replacements: Vec<(u32, u32, str)>) -> Option<str> {
     if replacements.len() == 0u64 { return .Some(src.clone()) }
     let bs = std.bytes.of_str(src)
@@ -174,6 +186,11 @@ pub fn rewrite_val_sites(src: str, replacements: Vec<(u32, u32, str)>) -> Option
         }
         out.push(src[prev_end..start])
         out.push(rep.2)
+        let tail = missing_tail_for_replacement(bs, start, end, rep.2)
+        if tail != "" {
+            if out.ends_with("\r") && tail.starts_with("\n") { out.push("\r") }
+            out.push(tail)
+        }
         prev_end = end
     }
     out.push(src[prev_end..src_len])
