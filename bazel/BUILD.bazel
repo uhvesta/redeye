@@ -1,6 +1,6 @@
 load(":redeye_rules.bzl", "redeye_java_library", "redeye_java_test", "redeye_java_toolchain")
 
-# Wrapper that locates the built redeye binary via REDEYE_BIN or repo-relative ../build/redeye
+# Wrapper that locates the redeye binary via REDEYE_BIN, runfiles, or PATH
 genrule(
     name = "redeye_compiler",
     outs = ["redeye_bin.sh"],
@@ -8,19 +8,28 @@ genrule(
     cmd = """cat << 'EOF' > $@
 #!/usr/bin/env bash
 set -euo pipefail
-if [ -n "$${REDEYE_BIN:-}" ] && [ -x "$${REDEYE_BIN}" ]; then
-    exec "$${REDEYE_BIN}" "$$@"
-fi
-SCRIPT_DIR="$$(cd "$$(dirname "$$0")" && pwd)"
-for cand in \
-    "$${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
-    "$${SCRIPT_DIR}/../build/redeye" \
-    "./build/redeye"; do
-    if [ -x "$$cand" ]; then
-        exec "$$cand" "$$@"
+if [ -n "$${REDEYE_BIN:-}" ]; then
+    if [ -f "$${REDEYE_BIN}" ] && [ -x "$${REDEYE_BIN}" ]; then
+        exec "$${REDEYE_BIN}" "$$@"
     fi
-done
-echo "redeye binary not found; set REDEYE_BIN or build ./build/redeye" >&2
+    echo "redeye_bin: REDEYE_BIN='$${REDEYE_BIN}' is not an executable file" >&2
+    exit 1
+fi
+RUNFILES="$${RUNFILES_DIR:-$${JAVA_RUNFILES:-$$0.runfiles}}"
+if [ -n "$$RUNFILES" ] && [ -d "$$RUNFILES" ]; then
+    for cand in \
+        "$${RUNFILES}/_main/bazel/redeye" \
+        "$${RUNFILES}/_main/redeye" \
+        "$${RUNFILES}/redeye/redeye"; do
+        if [ -f "$$cand" ] && [ -x "$$cand" ]; then
+            exec "$$cand" "$$@"
+        fi
+    done
+fi
+if REDEYE_PATH="$$(command -v redeye 2>/dev/null)" && [ -f "$$REDEYE_PATH" ] && [ -x "$$REDEYE_PATH" ]; then
+    exec "$$REDEYE_PATH" "$$@"
+fi
+echo "redeye_bin: redeye binary not found; set REDEYE_BIN, provide it in runfiles, or add 'redeye' to PATH" >&2
 exit 1
 EOF
 chmod +x $@
