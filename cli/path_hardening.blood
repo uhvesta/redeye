@@ -91,9 +91,12 @@ pub fn check_worker_output_paths(sandbox_dir: str, opts: CompileOpts) -> Result<
     if opts.source_out_dir is .Some(sdir) {
         let _ = check_sandbox_output_path(sandbox_dir, "-s", sdir)?
     }
-    let log_path = opts.log()
-    if log_path != "" {
-        let _ = check_sandbox_output_path(sandbox_dir, "-Xstdout", log_path)?
+    for s in opts.steps {
+        if s.kind is .Log(log_path) {
+            if log_path != "" {
+                let _ = check_sandbox_output_path(sandbox_dir, "-Xstdout", log_path)?
+            }
+        }
     }
     if extra_value(opts, ["-Xstdout"]) is .Some(xlog) {
         if xlog != "" {
@@ -131,7 +134,16 @@ pub fn create_private_stage_dir(base_stage: str) -> Result<str, str> needs { std
             }
             .None => {
                 if (try std.sys.Fs.create_dir_mode(parent, PRIVATE_DIR_MODE)).ok() is .None {
-                    return .Err("could not create staging parent: $parent")
+                    match (try std.sys.Fs.lstat(parent)).ok() {
+                        .Some(st2) => {
+                            if !(st2.kind is .Dir) {
+                                return .Err("refusing to use non-directory staging parent: $parent")
+                            }
+                        }
+                        .None => {
+                            return .Err("could not create staging parent: $parent")
+                        }
+                    }
                 }
             }
         }
@@ -155,7 +167,14 @@ pub fn ensure_safe_child_dirs(root: str, rel_path: str) -> Result<(), str> needs
     for seg in rel_path.split("/") {
         segs.push(seg.clone())
     }
-    if segs.len() <= 1u64 {
+    if segs.len() == 0u64 {
+        return .Err("unsafe path segment in output path: $rel_path")
+    }
+    if segs.len() == 1u64 {
+        let only = segs[0].clone()
+        if only == "" || only == "." || only == ".." {
+            return .Err("unsafe path segment in output path: $rel_path")
+        }
         return .Ok(())
     }
     let cur = root.clone()
