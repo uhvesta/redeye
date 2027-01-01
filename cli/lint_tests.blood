@@ -27,7 +27,7 @@ priv fn make_warning(key: u8, at: u32, msg: str) -> langserve.JLint {
 }
 
 priv fn make_lint_file(out: Vec<langserve.JLint>, notes: u64, steps: Vec<langserve.JLintStep>) -> langserve.JLintFile {
-    langserve.JLintFile { out, notes, classes: [], steps, unsure: "" }
+    langserve.JLintFile { out, notes, classes: [], steps, early: [], unsure: "" }
 }
 
 test "lint_ask matches javac 24 defaults, mandatory flags, and refusals" {
@@ -76,9 +76,14 @@ test "lint_ask matches javac 24 defaults, mandatory flags, and refusals" {
     assert unlim.max == 0u64
 
     // Unsupported, conflicting, unknown, and invalid warning options defer to javac.
+    assert lint_ask(lint_parse(["-Xlint", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:all", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:options", "A.java"])) is .Err(_)
-    assert lint_ask(lint_parse(["-Xlint:serial", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:try", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:varargs", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:cast", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:dangling-doc-comments", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:lossy-conversions", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:bogus", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:all", "-Xlint:none", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xmaxwarns", "-1", "A.java"])) is .Err(_)
@@ -208,11 +213,90 @@ test "lint_text handles -Xmaxwarns clipping, Notes, and -Werror placement" {
     assert n_said.text == "Note: N.java uses or overrides a deprecated API.\nNote: Recompile with -Xlint:deprecation for details.\n"
 }
 
-test "lint_order_unsure guards multiple files with import-level warnings" {
+test "lint_ask enables the 7 tested wave3 categories and gates the rest" {
+    let def = must_lint_ask(["A.java"])
+    assert def.on & langserve.jl_bit(langserve.JL_DIVZERO) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_EMPTY) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_FALLTHROUGH) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_FINALLY) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_OVERRIDES) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_SERIAL) == 0u64
+    assert def.on & langserve.jl_bit(langserve.JL_STATIC) == 0u64
+
+    let all7 = must_lint_ask(["-Xlint:divzero,empty,fallthrough,finally,overrides,serial,static", "A.java"])
+    assert all7.on & langserve.jl_bit(langserve.JL_DIVZERO) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_EMPTY) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_FALLTHROUGH) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_FINALLY) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_OVERRIDES) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_SERIAL) != 0u64
+    assert all7.on & langserve.jl_bit(langserve.JL_STATIC) != 0u64
+
+    assert must_lint_ask(["-Xlint:divzero", "A.java"]).on & langserve.jl_bit(langserve.JL_DIVZERO) != 0u64
+    assert must_lint_ask(["-Xlint:empty", "A.java"]).on & langserve.jl_bit(langserve.JL_EMPTY) != 0u64
+    assert must_lint_ask(["-Xlint:fallthrough", "A.java"]).on & langserve.jl_bit(langserve.JL_FALLTHROUGH) != 0u64
+    assert must_lint_ask(["-Xlint:finally", "A.java"]).on & langserve.jl_bit(langserve.JL_FINALLY) != 0u64
+    assert must_lint_ask(["-Xlint:overrides", "A.java"]).on & langserve.jl_bit(langserve.JL_OVERRIDES) != 0u64
+    assert must_lint_ask(["-Xlint:serial", "A.java"]).on & langserve.jl_bit(langserve.JL_SERIAL) != 0u64
+    assert must_lint_ask(["-Xlint:static", "A.java"]).on & langserve.jl_bit(langserve.JL_STATIC) != 0u64
+
+    // Non-mandatory categories are masked by -nowarn and -Xlint:none.
+    assert must_lint_ask(["-nowarn", "-Xlint:divzero", "A.java"]).on == 0u64
+    assert must_lint_ask(["-Xlint:none", "-Xlint:serial", "A.java"]).on == 0u64
+
+    // Gated and unimplemented keys remain refused to javac.
+    assert lint_ask(lint_parse(["-Xlint:cast", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:dangling-doc-comments", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:lossy-conversions", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:varargs", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint:all", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xlint", "A.java"])) is .Err(_)
+}
+
+test "lint_text formats wave3 lint categories with -Xmaxwarns and -Werror" {
+    let f = LintSource {
+        path: "W.java",
+        src: std.bytes.of_str("class W { int a = 1 / 0; int b = 2 / 0; }\n"),
+        found: make_lint_file(
+            [
+                make_warning(langserve.JL_DIVZERO, 20u32, "division by zero"),
+                make_warning(langserve.JL_DIVZERO, 35u32, "division by zero"),
+            ],
+            0u64,
+            [],
+        ),
+    }
+    let ask_clip = LintAsk { on: langserve.jl_bit(langserve.JL_DIVZERO), max: 1u64, werror: false }
+    let order_clip = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+    let clipped = lint_text(ask_clip, [f.clone()], order_clip)
+    assert !clipped.failed
+    assert clipped.text.contains("W.java:1: warning: [divzero] division by zero\n")
+    assert clipped.text.contains("only showing the first 1 warnings, of 2 total; use -Xmaxwarns if you would like to see more\n")
+
+    let ask_unlim = LintAsk { on: langserve.jl_bit(langserve.JL_DIVZERO), max: 0u64, werror: true }
+    let order_unlim = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+    let unlim = lint_text(ask_unlim, [f], order_unlim)
+    assert unlim.failed
+    assert !unlim.text.contains("only showing the first")
+    assert unlim.text.contains("error: warnings found and -Werror specified\n")
+    assert unlim.text.ends_with("1 error\n2 warnings\n")
+}
+
+test "lint_order_unsure guards import-level and early field-initializer warnings" {
     let f1 = make_lint_file([], 0u64, [langserve.JLintStep { what: 0u8, i: 0u32 }])
     let f2 = make_lint_file([], 0u64, [langserve.JLintStep { what: 1u8, i: 0u32 }])
-    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f2)]) == ""
-    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f1)]) != ""
+    let t1 = std.bytes.of_str("class A {}")
+    let t2 = std.bytes.of_str("class B {}")
+    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f2.clone())], [(1u32, t1.clone()), (2u32, t2.clone())]) == ""
+    assert lint_order_unsure([(1u32, f1.clone()), (2u32, f1)], [(1u32, t1), (2u32, t2)]) != ""
+
+    // Early final-field initializer referenced from another file defers ordering to javac.
+    let e_src = std.bytes.of_str("class A { static final int EARLY_BAD = 1 / 0; }")
+    let e_file = langserve.JLintFile { out: [], notes: 0u64, classes: [], steps: [], early: [("EARLY_BAD", 10u32)], unsure: "" }
+    let clean_use = std.bytes.of_str("class B { int x = A.EARLY_BAD; }")
+    let clean_no_use = std.bytes.of_str("class B { int x = 1; }")
+    assert lint_order_unsure([(1u32, e_file.clone()), (2u32, f2.clone())], [(1u32, e_src.clone()), (2u32, clean_no_use)]) == ""
+    assert lint_order_unsure([(1u32, e_file), (2u32, f2)], [(1u32, e_src), (2u32, clean_use)]) != ""
 }
 
 test "extract_module_plan, module_option_fatal, and module_opts_from_plan" {
