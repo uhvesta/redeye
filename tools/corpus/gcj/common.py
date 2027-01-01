@@ -127,7 +127,7 @@ def write_cp_argfile(path: str | pathlib.Path, cp: str) -> str:
     cp_clean = cp.strip().replace("\r", "").replace("\n", "")
     if not cp_clean:
         cp_clean = str(empty_dir())
-    if any(ch in cp_clean for ch in (" ", "\t", '"', "'", "\\")):
+    if cp_clean.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp_clean):
         escaped = cp_clean.replace("\\", "\\\\").replace('"', '\\"')
         body = f'-cp\n"{escaped}"\n'
     else:
