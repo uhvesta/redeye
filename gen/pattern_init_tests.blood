@@ -1,0 +1,215 @@
+/// Pure cached unit tests for record patterns in field and initializer scopes
+/// (`gen/gen.blood` `Gen.inits` and `gen/pattern.blood` `open_records`/`close_records`).
+namespace redeye.gen
+
+priv const PI_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String {
+    public int length() { return 0; }
+}
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public interface AutoCloseable { void close() throws Exception; }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const PI_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const PI_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn pi_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn pi_world(text: str, major: u16) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 69u16 { 25 } else if major >= 67u16 { 23 } else if major >= 65u16 { 21 } else { 17 }
+    pi_put(mut w, "/jdk/src/java/lang/Lang.java", PI_LANG)
+    pi_put(mut w, "/jdk/src/java/io/Serializable.java", PI_IO)
+    pi_put(mut w, "/jdk/src/java/util/Objects.java", PI_UTIL)
+    pi_put(mut w, "/w/T.java", text)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn pi_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let (w, fid) = pi_world(text, major)
+    if fid == langserve.NONE { return .Err("no file") }
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn pi_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn pi_expect_ok(r: Result<Vec<ClassOut>, str>, name: str) -> Vec<u8> {
+    match r {
+        .Ok(outs) => {
+            for o in outs { if o.name == name { return o.bytes.clone() } }
+            assert false
+            []
+        }
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn pi_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn pi_find_block(a: langserve.JAttr) -> u32 {
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == langserve.J_BLOCK { return i.to_u32() }
+    }
+    langserve.NONE
+}
+
+// Unblocked: instance field initializer (default constructor) wraps record pattern in MatchException handler.
+test "gen/pi_record_pattern_in_instance_field_init" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    int v = O instanceof P(int x) ? x : 0;\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: instance field initializer in a class with explicit `super(...)` constructor (`how == 1u8`).
+test "gen/pi_record_pattern_in_instance_field_init_super_ctor" {
+    let src = "class T {\n    record P(int x) { }\n    static class Base { Base(int v) { } }\n    static class Sub extends Base {\n        static Object O = null;\n        int v = O instanceof P(int x) ? x : 0;\n        Sub() { super(1); }\n    }\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T$$Sub")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: instance initializer block wraps record pattern in MatchException handler.
+test "gen/pi_record_pattern_in_instance_init_block" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    int v;\n    {\n        if (O instanceof P(int x)) { v = x; }\n    }\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: static field initializer (`<clinit>`) wraps record pattern in MatchException handler.
+test "gen/pi_record_pattern_in_static_field_init" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static int V = O instanceof P(int x) ? x : 0;\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "<clinit>")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: static initializer block (`<clinit>`) wraps record pattern in MatchException handler.
+test "gen/pi_record_pattern_in_static_init_block" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static int V;\n    static {\n        if (O instanceof P(int x)) { V = x; }\n    }\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "<clinit>")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: record static field and static init block (`<clinit>`).
+test "gen/pi_record_pattern_in_record_static_init" {
+    let src = "class T {\n    record R(int a) {\n        static Object O = null;\n        static int V = O instanceof R(int x) ? x : 0;\n        static {\n            if (O instanceof R(int y)) { V = y; }\n        }\n    }\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T$$R")
+    assert pi_bytes_contain(bytes, "<clinit>")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: `try` inside a static initializer block sees `rec_try == true` from `Gen.inits`.
+test "gen/pi_record_pattern_in_try_inside_static_init" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static int V;\n    static {\n        try {\n            if (O instanceof P(int x)) { V = x; }\n        } catch (RuntimeException e) {\n            V = -1;\n        }\n    }\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "<clinit>")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: multiple field initializers and init blocks each get their own scoped handler/slots.
+test "gen/pi_multiple_field_and_block_initializers" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    int a = O instanceof P(int x) ? x : 0;\n    int b = 1;\n    {\n        if (O instanceof P(int y)) { b = y; }\n    }\n    int c = O instanceof P(int z) ? z : 2;\n}\n"
+    let bytes = pi_expect_ok(pi_compile(src, 65u16, 21u16), "T")
+    assert pi_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Still refused: enum constant constructor arguments (`Gen.enum_init`, `gen/class.blood:550`).
+test "gen/pi_refuses_record_pattern_in_enum_arg" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    enum E {\n        A(O instanceof P(int x) ? x : 0);\n        E(int v) { }\n    }\n}\n"
+    pi_expect_err(pi_compile(src, 65u16, 21u16), "record pattern outside a method body")
+}
+
+// Still refused: `super(...)` constructor argument (`how == 1u8`, `i == call_at`, `V_UNINIT_THIS`).
+test "gen/pi_refuses_record_pattern_in_super_arg" {
+    let src = "class T {\n    record P(int x) { }\n    static class Base { Base(int v) { } }\n    static class Sub extends Base {\n        Sub(Object o) {\n            super(o instanceof P(int x) ? x : 0);\n        }\n    }\n}\n"
+    pi_expect_err(pi_compile(src, 65u16, 21u16), "record pattern outside a method body")
+}
+
+// Still refused: pre-`super(...)` statement in a flexible constructor body (`how == 1u8`, `i < call_at`, `V_UNINIT_THIS`).
+test "gen/pi_refuses_record_pattern_before_super" {
+    let src = "class T {\n    record P(int x) { }\n    static class Base { Base(int v) { } }\n    static class Sub extends Base {\n        Sub(Object o) {\n            int y = o instanceof P(int x) ? x : 0;\n            super(y);\n        }\n    }\n}\n"
+    pi_expect_err(pi_compile(src, 69u16, 25u16), "record pattern outside a method body")
+}
+
+// Guard check: `close_records` refuses cleanly instead of indexing `cx.toks[NONE]` when `last_place` yields `NONE`.
+test "gen/pi_close_records_refuses_none_last_place" { provide { langserve.Never } {
+    let src = "class T { static void f() { } }\n"
+    let (w, fid) = pi_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let block_id = pi_find_block(a)
+    assert block_id != langserve.NONE
+    let g = Gen.new()
+    g.has_pats = true
+    g.cls = g.w.begin(65u16, 0x0010u16, "T", "java/lang/Object")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16, fat: false })
+    let state = g.open_records()
+    g.rec_calls.push(0u32)
+    g.rec_calls.push(1u32)
+    g.close_records(mut q, d.cx(), mut a, block_id, state)
+    assert g.why == "record pattern line not certain"
+} }
