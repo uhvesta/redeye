@@ -339,6 +339,18 @@ fn CompileOpts.quiet(o: CompileOpts) -> bool {
 }
 
 const SERVICE: str = "META-INF/services/javax.annotation.processing.Processor"
+const MANIFEST_LOWER: str = "meta-inf/manifest.mf"
+
+/// Whether `bytes` equals `meta-inf/manifest.mf` under ASCII case-folding, without allocating.
+fn is_manifest_name(bytes: [u8]) -> bool {
+    if bytes.len != MANIFEST_LOWER.len() { return false }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != MANIFEST_LOWER.byte(i) { return false }
+    }
+    true
+}
 
 /// Whether javac could find an annotation processor in one of these jars and directories.
 fn may_have_processors(path: Vec<str>) -> bool needs { std.sys.Fs } {
@@ -360,24 +372,26 @@ fn may_have_processors(path: Vec<str>) -> bool needs { std.sys.Fs } {
 
 /// The first jar of the class path that is no zip file, where javac stops with an error. The end record tells it.
 fn broken_jar(paths: Vec<str>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
-    let bad = std.tasks.par_map_dynamic(paths.view_of(), 16, { p => (p.ends_with(".jar") || p.ends_with(".zip")) && what_is(p) is .File && !ends_as_zip(p) })
+    let bad = std.tasks.par_map_dynamic(paths.view_of(), 16, { p => (p.ends_with(".jar") || p.ends_with(".zip")) && is_broken_zip_file(p) })
     for i in 0..bad.len() { if bad[i] { return .Some(paths[i].clone()) } }
     .None
 }
 
-fn ends_as_zip(path: str) -> bool needs { std.sys.Fs } {
+/// Whether `path` exists as a regular file (following symlinks) that is not a valid zip file.
+fn is_broken_zip_file(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
-    if st.len < 22u64 { return false }
+    if !(st.kind is .File) { return false }
+    if st.len < 22u64 { return true }
     let buf = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let _ = std.sys.Fs.read_at(fd, st.len - 22u64, 22u64, mut buf)?
-    } catch { std.sys.IoError { .. } => return false }
+    } catch { std.sys.IoError { .. } => return true }
     let b = buf.view_of()
-    if b.len == 22u64 && b[0] == 80u8 && b[1] == 75u8 && b[2] == 5u8 && b[3] == 6u8 { return true }
+    if b.len == 22u64 && b[0] == 80u8 && b[1] == 75u8 && b[2] == 5u8 && b[3] == 6u8 { return false }
     // A comment may follow the record.
-    redeye.classfile.read_zip_cd_from_file(path, false) is .Some(_)
+    !(redeye.classfile.read_zip_cd_from_file(path, false) is .Some(_))
 }
 
 /// Whether the manifest of jar `path`, which has the directory `cd`, may name a class path of its own.
@@ -387,7 +401,7 @@ fn leads_to_jars(path: str, cd: [u8]) -> bool needs { std.sys.Fs } {
         let n = redeye.classfile.zip_u2_le(cd, i + 28u64).to_u64()
         let name = i + 46u64
         if name + n > cd.len { return true }
-        if n == 20u64 && std.text.from_utf8_lossy(cd[name..name + n]).lower() == "meta-inf/manifest.mf" {
+        if n == 20u64 && is_manifest_name(cd[name..name + n]) {
             let size = redeye.classfile.zip_u4_le(cd, i + 20u64)
             let e = redeye.classfile.JarEntryMeta {
                 name: "META-INF/MANIFEST.MF",
