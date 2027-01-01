@@ -442,3 +442,36 @@ test "large m.changes count with switch-map handlers and gap-range binary search
     g.m.emit(OP_RETURN)
     assert chp_fault_of(mut g) == .Some(.HandlerLocals)
 }
+
+test "split try handler preserves unmodified this and parameters from begin" {
+    let desc_text = "(IJ)V"
+    let f = chp_fixture(desc_text, JAVA_21)
+    let desc = f.cp.sym(desc_text)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    f.m.begin(mut f.cp, MethodShape { is_static: false, is_init: false, owner: f.owner, desc: desc, major: JAVA_21 })
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap = f.m.pc()
+    // Activity in the gap touches only a higher local; this (0), int (1), and long (2..3) stay untouched.
+    let tmp = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(tmp)
+    f.m.end_scopes(tmp)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, gap, h, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, end, h, 0u32)
+    f.m.emit(OP_ATHROW)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert f.m.catches.len() == 2
+    assert chp_fault_of(mut f) == .None
+}
