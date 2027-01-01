@@ -1,0 +1,177 @@
+namespace redeye.ap
+
+test "parse_jvm_dir_version skips arch digits before JDK version" {
+    assert(parse_jvm_dir_version("x64-jdk-21") == 21)
+    assert(parse_jvm_dir_version("x64_jdk-21") == 21)
+    assert(parse_jvm_dir_version("x86_64-jdk-21") == 21)
+    assert(parse_jvm_dir_version("x86-64-java-17") == 17)
+    assert(parse_jvm_dir_version("x86_64_temurin_24") == 24)
+    assert(parse_jvm_dir_version("amd64-java-21") == 21)
+    assert(parse_jvm_dir_version("aarch64-jdk-24") == 24)
+    assert(parse_jvm_dir_version("arm64-jdk-17") == 17)
+    assert(parse_jvm_dir_version("s390x-jdk-21") == 21)
+    assert(parse_jvm_dir_version("ppc64le-jdk-21") == 21)
+    assert(parse_jvm_dir_version("riscv64-jdk-21") == 21)
+    assert(parse_jvm_dir_version("i386-jdk-17") == 17)
+    assert(parse_jvm_dir_version("i686-jdk-17") == 17)
+    assert(parse_jvm_dir_version("openjdk-x64-17") == 17)
+    assert(parse_jvm_dir_version("openjdk-x86_64-17") == 17)
+    assert(parse_jvm_dir_version("x64-java-1.8.0-openjdk") == 8)
+    assert(parse_jvm_dir_version("x86_64-java-1.21.0") == 21)
+    assert(parse_jvm_dir_version("X64-JDK-21") == 21)
+    assert(parse_jvm_dir_version("X86_64-JDK-21") == 21)
+    assert(parse_jvm_dir_version("x86__64-jdk-21") == 21)
+    assert(parse_jvm_dir_version("x64-jdk21") == 21)
+    assert(parse_jvm_dir_version("x86_64_jdk21") == 21)
+    assert(parse_jvm_dir_version("x86-jdk-21") == 21)
+    assert(parse_jvm_dir_version("java-x86-21") == 21)
+    assert(parse_jvm_dir_version("x64") == 0)
+    assert(parse_jvm_dir_version("x86_64") == 0)
+    assert(parse_jvm_dir_version("jdk-x64") == 0)
+    assert(parse_jvm_dir_version("jdk-x86_64") == 0)
+    assert(parse_jvm_dir_version("x64-java-7") == 0)
+
+    // Standard and legacy forms remain unchanged.
+    assert(parse_jvm_dir_version("java-25-openjdk-amd64") == 25)
+    assert(parse_jvm_dir_version("java-24-openjdk-amd64") == 24)
+    assert(parse_jvm_dir_version("java-21-openjdk-amd64") == 21)
+    assert(parse_jvm_dir_version("java-1.21.0-openjdk-amd64") == 21)
+    assert(parse_jvm_dir_version("java-1.8.0-openjdk-amd64") == 8)
+    assert(parse_jvm_dir_version("jdk-24") == 24)
+    assert(parse_jvm_dir_version("jdk24") == 24)
+    assert(parse_jvm_dir_version("jdk-8u392-b08") == 8)
+    assert(parse_jvm_dir_version("corretto-11.0.22") == 11)
+    assert(parse_jvm_dir_version("openjdk-99") == 99)
+    assert(parse_jvm_dir_version("openjdk-100") == 0)
+    assert(parse_jvm_dir_version("java-1.100-openjdk") == 0)
+    assert(parse_jvm_dir_version("java-7-openjdk") == 0)
+    assert(parse_jvm_dir_version("java-1.7.0-openjdk") == 0)
+    assert(parse_jvm_dir_version("java-1.0.0") == 0)
+    assert(parse_jvm_dir_version("java-1") == 0)
+    assert(parse_jvm_dir_version("java-1.") == 0)
+    assert(parse_jvm_dir_version("java-1.abc") == 0)
+    assert(parse_jvm_dir_version("default-java") == 0)
+    assert(parse_jvm_dir_version("") == 0)
+}
+
+test "select_best_jvm_candidate is not fooled by arch-prefixed names" {
+    // x86_64-jdk-21 must rank as JDK 21, not version 86.
+    let cands: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/jvm/x86_64-jdk-21", name: "x86_64-jdk-21", has_javac: true, has_release: true },
+        JvmCandidate { path: "/jvm/java-25-openjdk-amd64", name: "java-25-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(cands) is .Some("/jvm/java-25-openjdk-amd64"))
+
+    let cands2: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/jvm/x64-jdk-21", name: "x64-jdk-21", has_javac: true, has_release: true },
+        JvmCandidate { path: "/jvm/java-17-openjdk-amd64", name: "java-17-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(cands2) is .Some("/jvm/x64-jdk-21"))
+}
+
+test "decode_matching_javac_response checks opcode and seq" {
+    let ok_payload = encode_javac_response(0, "")
+    let ok_frame = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_JAVAC_FALLBACK,
+        seq: 2,
+        payload: ok_payload,
+    }
+    let (rc0, diag0) = decode_matching_javac_response(ok_frame, OP_RUN_JAVAC_FALLBACK, 2).value()?
+    assert(rc0 == 0)
+    assert(diag0 == "")
+
+    let err_payload = encode_javac_response(1, "Foo.java:1: error\n")
+    let err_frame = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_JAVAC_FALLBACK,
+        seq: 3,
+        payload: err_payload,
+    }
+    let (rc1, diag1) = decode_matching_javac_response(err_frame, OP_RUN_JAVAC_FALLBACK, 3).value()?
+    assert(rc1 == 1)
+    assert(diag1.contains("Foo.java:1: error"))
+
+    let wrong_op = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_PING,
+        seq: 2,
+        payload: encode_javac_response(0, ""),
+    }
+    assert(decode_matching_javac_response(wrong_op, OP_RUN_JAVAC_FALLBACK, 2).is_err())
+
+    let wrong_op_ap = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 3,
+        payload: encode_javac_response(0, ""),
+    }
+    assert(decode_matching_javac_response(wrong_op_ap, OP_RUN_JAVAC_FALLBACK, 3).is_err())
+
+    let wrong_seq = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_JAVAC_FALLBACK,
+        seq: 99,
+        payload: encode_javac_response(0, ""),
+    }
+    assert(decode_matching_javac_response(wrong_seq, OP_RUN_JAVAC_FALLBACK, 2).is_err())
+
+    let wrong_seq3 = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_JAVAC_FALLBACK,
+        seq: 2,
+        payload: encode_javac_response(0, ""),
+    }
+    assert(decode_matching_javac_response(wrong_seq3, OP_RUN_JAVAC_FALLBACK, 3).is_err())
+
+    let trunc_payload: Vec<u8> = [0, 0, 0]
+    let truncated = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_JAVAC_FALLBACK,
+        seq: 2,
+        payload: trunc_payload,
+    }
+    assert(decode_matching_javac_response(truncated, OP_RUN_JAVAC_FALLBACK, 2).is_err())
+}
+
+test "embedded RedeyeHelper.java includes protocol, concurrency, and flag fixes" {
+    let src = redeye_helper_java_source()
+
+    // Checksum verification replaces discarded in.readInt() in both runServer and runLoop.
+    assert(src.contains("updateChecksum("))
+    assert(src.contains("headerAndPayloadChecksum("))
+    assert(src.contains("frameChecksum(hdr, 0, 16)"))
+    assert(src.contains("int csum = in.readInt();"))
+    assert(src.contains("if (csum != headerAndPayloadChecksum(magic, version, opcode, seq, payload, len)) { continue; }"))
+    assert(src.contains("if (csum != headerAndPayloadChecksum(magic, version, opcode, seq, payload, len)) { break; }"))
+    assert(!src.contains("in.readInt(); // checksum"))
+
+    // runLoop validates version and payload length before allocating payload buffer.
+    assert(src.contains("if (version != SHM_VERSION || len < 0 || len > 64 * 1024 * 1024) { break; }"))
+
+    // runLoop closes RandomAccessFile via try-with-resources.
+    assert(src.contains("try (RandomAccessFile raf = new RandomAccessFile(shmPath, \"rw\"))"))
+
+    // runLoop replies to OP_SHUTDOWN consistently with runServer.
+    assert(src.contains("writeFrame(out, opcode, seq, new byte[0]);"))
+
+    // handleJavacPayload rejects negative or huge argc values.
+    assert(src.contains("if (argc < 0 || argc > 1_000_000) { throw new IOException(\"invalid argc: \" + argc); }"))
+    assert(src.contains("new ArrayList<String>(Math.min(argc, 256))"))
+
+    // getOrCreateLoader and closeAllLoaders share the same monitor lock.
+    assert(src.contains("private synchronized URLClassLoader getOrCreateLoader("))
+    assert(src.contains("private synchronized void closeAllLoaders("))
+
+    // takesValueOpt includes module options used by javac.
+    assert(src.contains("\"--add-opens\".equals(a)"))
+    assert(src.contains("\"--patch-module\".equals(a)"))
+    assert(src.contains("\"--upgrade-module-path\".equals(a)"))
+}
