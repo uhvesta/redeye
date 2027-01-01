@@ -251,10 +251,14 @@ test "explain-tier formatting and help/version flags" {
     assert msg.contains("tier=Hottest")
     assert msg.contains("major=69")
 
-    let v = must_parse(["--version"])
+    let v = must_parse(["--redeye-version"])
     assert v.show_version
-    let h = must_parse(["--help"])
+    let h = must_parse(["--redeye-help"])
     assert h.show_help
+    let jv = must_parse(["-version"])
+    assert jv.steps.len() == 1u64 && jv.steps[0].kind is .Show("--version")
+    let jh = must_parse(["--help"])
+    assert jh.steps.len() == 1u64 && jh.steps[0].kind is .Show("--help")
 
     let bazel = must_parse([
         "--output", "out/app.jar",
@@ -288,10 +292,15 @@ test "the options decide the library, the class file version and the tables" {
 test "the native compiler takes only options whose output has been compared with javac's" {
     let plain: Vec<str> = ["--release", "17", "-proc:none", "-nowarn", "-d", "out", "A.java"]
     assert typed_options_refused(must_parse(plain), 24u16) is .None
-    for more in ["-Werror", "-Xlint:all", "-g:all", "-Xmaxerrs", "-Xprint", "-verbose=1", "-implicit:x"] {
+    for more in ["-Xlint:all", "-Xprint", "-verbose", "-XDfoo", "--unknown"] {
         let args = plain.clone()
         args.push(more.clone())
         assert typed_options_refused(must_parse(args), 24u16) is .Some(_)
+    }
+    for wrong in ["-g:all", "-Xmaxerrs", "-verbose=1", "-implicit:x"] {
+        let args = plain.clone()
+        args.push(wrong.clone())
+        assert parse_flags(args) is .Err(_)
     }
     for fine in ["-parameters", "-g", "-g:none", "-g:lines,vars", "-Xlint:-removal", "-Xlint:none"] {
         let args = plain.clone()
@@ -305,11 +314,29 @@ test "the native compiler takes only options whose output has been compared with
     let opts = must_parse(args)
     assert opts.sources.len() == 1u64 && opts.sources[0] == "A.java"
     assert typed_options_refused(opts, 24u16) is .None
-    assert typed_options_refused(must_parse(["--release", "17", "-encoding", "ISO-8859-1", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(must_parse(["--release", "17", "-encoding", "ISO-8859-1", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(must_parse(["--release", "17", "-encoding", "GBK", "-d", "out", "A.java"]), 24u16) is .Some(_)
     // Before JDK 23 processors on the class path run without being asked for.
     assert typed_options_refused(must_parse(["--release", "17", "-cp", "a.jar", "-d", "out", "A.java"]), 21u16) is .Some(_)
     assert typed_options_refused(must_parse(["--release", "17", "-cp", "a.jar", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(must_parse(["-Xplugin:ErrorProne", "--release", "17", "-d", "out", "A.java"]), 24u16) is .Some(_)
+    assert typed_options_refused(must_parse(plain), 21u16) is .Some(_) && typed_options_refused(must_parse(plain), 22u16) is .None
     assert typed_options_refused(must_parse(["--release", "25", "-d", "out", "A.java"]), 24u16) is .Some(_)
+}
+
+test "processors run when an option asks for them, and before JDK 23 without one" {
+    assert processors_run(must_parse(["A.java"]), 21u16) && !processors_run(must_parse(["A.java"]), 24u16)
+    assert !processors_run(must_parse(["-proc:none", "-processorpath", "a.jar", "A.java"]), 21u16)
+    for more in ["-proc:full", "-proc:only", "-processor a.P", "-processorpath a.jar"] {
+        let args = std.text.split(more, " ")
+        args.push("A.java")
+        assert processors_run(must_parse(args), 24u16)
+    }
+}
+
+test "without Lombok the members of a utility class are not static" {
+    let a = without_utility_class("import lombok.experimental.UtilityClass;\n/** {@code @UtilityClass} */ @UtilityClass\nclass A { String s = \"@UtilityClass\"; }\n@lombok.experimental.UtilityClass class B {}")
+    assert a == "import lombok.experimental.UtilityClass;\n/** {@code @UtilityClass} */ @ UtilityClass\nclass A { String s = \"@UtilityClass\"; }\n@ lombok.experimental.UtilityClass class B {}"
 }
 
 test "parse_flags and build_javac_args_for_helper preserve -implicit:none and -implicit:class" {

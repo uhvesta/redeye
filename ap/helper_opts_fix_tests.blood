@@ -8,7 +8,7 @@ priv fn helper_java_slice(src: str, start_marker: str, end_marker: str) -> str {
     body_parts[0].clone()
 }
 
-test "RedeyeHelper isSinglePathOpt classifies single-path options including -Xstdout and --system" {
+test "RedeyeHelper isSinglePathOpt classifies single-path options and --system uses resolveSystemValue" {
     let src = redeye_helper_java_source()
     let single = helper_java_slice(
         src,
@@ -20,31 +20,36 @@ test "RedeyeHelper isSinglePathOpt classifies single-path options including -Xst
     assert(single.contains("\"-s\".equals(a)"))
     assert(single.contains("\"-h\".equals(a)"))
     assert(single.contains("\"-Xstdout\".equals(a)"))
-    assert(single.contains("\"--system\".equals(a)"))
+    // --system is handled explicitly via resolveSystemValue in resolveValue so `--system none` stays intact.
+    assert(!single.contains("\"--system\".equals(a)"))
 
-    // None of these may be misclassified into takesValueOpt or isPathListOpt.
     let list_body = helper_java_slice(
         src,
         "private static boolean isPathListOpt(String a) {",
-        "private static boolean takesValueOpt(String a) {",
+        "private static boolean isModulePathOpt(String a) {",
     )
-    let val_body = helper_java_slice(
+    let takes_body = helper_java_slice(
         src,
         "private static boolean takesValueOpt(String a) {",
-        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+        "private static String resolveValue(File base, String a, String v) {",
     )
     assert(!list_body.contains("\"-Xstdout\".equals(a)"))
     assert(!list_body.contains("\"--system\".equals(a)"))
-    assert(!val_body.contains("\"-Xstdout\".equals(a)"))
-    assert(!val_body.contains("\"--system\".equals(a)"))
+    assert(!takes_body.contains("\"-Xstdout\".equals(a)"))
+    assert(takes_body.contains("VALUES.contains(a) || isSinglePathOpt(a) || isPathListOpt(a) || isModulePathOpt(a)"))
 }
 
-test "RedeyeHelper isPathListOpt classifies all standard JDK 8-25 path-list options" {
+test "RedeyeHelper isPathListOpt and isModulePathOpt classify all standard JDK 8-25 path-list options" {
     let src = redeye_helper_java_source()
     let list_body = helper_java_slice(
         src,
         "private static boolean isPathListOpt(String a) {",
-        "private static boolean takesValueOpt(String a) {",
+        "private static boolean isModulePathOpt(String a) {",
+    )
+    let mod_body = helper_java_slice(
+        src,
+        "private static boolean isModulePathOpt(String a) {",
+        "private static String resolveModulePaths(",
     )
 
     assert(list_body.contains("\"-cp\".equals(a)"))
@@ -62,50 +67,51 @@ test "RedeyeHelper isPathListOpt classifies all standard JDK 8-25 path-list opti
     assert(list_body.contains("\"-endorseddirs\".equals(a)"))
     assert(list_body.contains("\"--upgrade-module-path\".equals(a)"))
     assert(list_body.contains("\"--processor-module-path\".equals(a)"))
-    assert(list_body.contains("\"--module-source-path\".equals(a)"))
+    assert(mod_body.contains("\"--patch-module\".equals(a)"))
+    assert(mod_body.contains("\"--module-source-path\".equals(a)"))
 
-    // Path-list options must not remain in takesValueOpt where relative paths go unresolved.
-    let val_body = helper_java_slice(
+    let values_body = helper_java_slice(
         src,
+        "private static final java.util.Set<String> VALUES =",
         "private static boolean takesValueOpt(String a) {",
-        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
     )
-    assert(!val_body.contains("\"-bootclasspath\".equals(a)"))
-    assert(!val_body.contains("\"--boot-class-path\".equals(a)"))
-    assert(!val_body.contains("\"-extdirs\".equals(a)"))
-    assert(!val_body.contains("\"-endorseddirs\".equals(a)"))
-    assert(!val_body.contains("\"--upgrade-module-path\".equals(a)"))
-    assert(!val_body.contains("\"--processor-module-path\".equals(a)"))
-    assert(!val_body.contains("\"--module-source-path\".equals(a)"))
+    assert(!values_body.contains("\"-bootclasspath\""))
+    assert(!values_body.contains("\"--boot-class-path\""))
+    assert(!values_body.contains("\"-extdirs\""))
+    assert(!values_body.contains("\"-endorseddirs\""))
+    assert(!values_body.contains("\"--upgrade-module-path\""))
+    assert(!values_body.contains("\"--processor-module-path\""))
+    assert(!values_body.contains("\"--module-source-path\""))
 }
 
-test "RedeyeHelper takesValueOpt covers all non-path two-argument JDK options" {
+test "RedeyeHelper VALUES covers all non-path two-argument JDK options" {
     let src = redeye_helper_java_source()
-    let val_body = helper_java_slice(
+    let values_body = helper_java_slice(
         src,
+        "private static final java.util.Set<String> VALUES =",
         "private static boolean takesValueOpt(String a) {",
-        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
     )
 
-    assert(val_body.contains("\"--release\".equals(a)"))
-    assert(val_body.contains("\"-source\".equals(a)"))
-    assert(val_body.contains("\"--source\".equals(a)"))
-    assert(val_body.contains("\"-target\".equals(a)"))
-    assert(val_body.contains("\"--target\".equals(a)"))
-    assert(val_body.contains("\"-processor\".equals(a)"))
-    assert(val_body.contains("\"-encoding\".equals(a)"))
-    assert(val_body.contains("\"-profile\".equals(a)"))
-    assert(val_body.contains("\"-Xmaxerrs\".equals(a)"))
-    assert(val_body.contains("\"-Xmaxwarns\".equals(a)"))
-    assert(val_body.contains("\"-m\".equals(a)"))
-    assert(val_body.contains("\"--module\".equals(a)"))
-    assert(val_body.contains("\"--module-version\".equals(a)"))
-    assert(val_body.contains("\"--default-module-for-created-files\".equals(a)"))
-    assert(val_body.contains("\"--add-exports\".equals(a)"))
-    assert(val_body.contains("\"--add-reads\".equals(a)"))
-    assert(val_body.contains("\"--add-opens\".equals(a)"))
-    assert(val_body.contains("\"--add-modules\".equals(a)"))
-    assert(val_body.contains("\"--limit-modules\".equals(a)"))
+    assert(values_body.contains("\"--release\""))
+    assert(values_body.contains("\"-source\""))
+    assert(values_body.contains("\"--source\""))
+    assert(values_body.contains("\"-target\""))
+    assert(values_body.contains("\"--target\""))
+    assert(values_body.contains("\"-processor\""))
+    assert(values_body.contains("\"-encoding\""))
+    assert(values_body.contains("\"-profile\""))
+    assert(values_body.contains("\"-Xmaxerrs\""))
+    assert(values_body.contains("\"-Xmaxwarns\""))
+    assert(values_body.contains("\"-m\""))
+    assert(values_body.contains("\"--module\""))
+    assert(values_body.contains("\"--module-version\""))
+    assert(values_body.contains("\"--default-module-for-created-files\""))
+    assert(values_body.contains("\"--add-exports\""))
+    assert(values_body.contains("\"--add-reads\""))
+    assert(values_body.contains("\"--add-opens\""))
+    assert(values_body.contains("\"--add-modules\""))
+    assert(values_body.contains("\"--limit-modules\""))
+    assert(values_body.contains("\"--system\""))
 }
 
 test "RedeyeHelper resolveArgsForCwd handles --system none, module specs, mkdirs, and equals forms" {
@@ -149,17 +155,26 @@ test "RedeyeHelper resolveArgsForCwd handles --system none, module specs, mkdirs
     assert(eq_fn.contains("\"--patch-module=\""))
     assert(eq_fn.contains("\"--system=\""))
 
-    // resolveArgsForCwd wires special handlers and restricts mkdirs() to -d only (F8).
+    // resolveValue wires special handlers and resolveArgsForCwd restricts mkdirs() to -d only (F8).
+    let val_fn = helper_java_slice(
+        src,
+        "private static String resolveValue(File base, String a, String v) {",
+        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+    )
+    assert(val_fn.contains("if (\"--system\".equals(a)) { return resolveSystemValue(base, v); }"))
+    assert(val_fn.contains("if (isModulePathOpt(a)) { return resolveModuleSpecPath(base, v); }"))
+
     let resolve_fn = helper_java_slice(
         src,
         "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
         "private void cleanupPortFile() {",
     )
-    assert(resolve_fn.contains("\"--system\".equals(a) ? resolveSystemValue(base, val) : resolveSinglePath(base, val)"))
-    assert(resolve_fn.contains("if (\"-d\".equals(a)) { new File(resolved).mkdirs(); }"))
-    assert(!resolve_fn.contains("if (\"-d\".equals(a) || \"-s\".equals(a)) { new File(resolved).mkdirs(); }"))
-    assert(resolve_fn.contains("\"--module-source-path\".equals(a) ? resolveModuleSpecPath(base, val) : resolvePathList(base, val)"))
-    assert(resolve_fn.contains("\"--patch-module\".equals(a) && i + 1 < args.size()"))
-    assert(resolve_fn.contains("resolveModuleSpecPath(base, args.get(i + 1))"))
-    assert(resolve_fn.contains("resolveEqualsOpt(base, a)"))
+    assert(resolve_fn.contains("resolveValue(base, a.substring(0, eq), a.substring(eq + 1))"))
+    assert(resolve_fn.contains("resolveValue(base, a, args.get(i + 1))"))
+    assert(resolve_fn.contains("if (\"-d\".equals(args.get(i))) { new File(args.get(i + 1)).mkdirs(); }"))
+    assert(resolve_fn.contains("if (\"-d\".equals(a)) { new File(value).mkdirs(); }"))
+    assert(!resolve_fn.contains("if (\"-d\".equals(a) || \"-s\".equals(a))"))
+    assert(resolve_fn.contains("-Xbootclasspath"))
+    assert(resolve_fn.contains("-Djava.ext.dirs="))
+    assert(resolve_fn.contains("-Djava.endorsed.dirs="))
 }

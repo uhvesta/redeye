@@ -1,0 +1,529 @@
+/// Pure cached unit tests covering edge cases of `LambdaMetafactory.altMetafactory` multi-erasure
+/// lambdas, unnamed patterns (`_`), multi-pattern unnamed `switch` cases, and the helper functions
+/// added/updated in commit `9bff0f3`.
+namespace redeye.gen
+
+// ============================================================================
+// Multi-erasure lambdas via `LambdaMetafactory.altMetafactory`
+// ============================================================================
+
+test "gen/lambda_alt_dedup_bridge_descs" {
+    let cs = gen_compile(r#"
+class T {
+    interface A1 { Object f(); }
+    interface A2 { Object f(); }
+    interface B { String f(); }
+    interface C extends A1, A2, B {}
+    static C c() { return () -> "ok"; }
+}
+"#)
+    // Both A1.f and A2.f erase to ()Ljava/lang/Object;, so altMetafactory must deduplicate to 1 bridge.
+    assert method_code(cs.clone(), "T", "c") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$C;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$c$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]"
+}
+
+test "gen/lambda_alt_four_level_middle_best_and_dedup" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface A1 { Object f(); }
+    interface A2 { Object f(); }
+    interface B { Number f(); }
+    interface C { Integer f(); }
+    interface D extends A1, A2, C, B {}
+    static D d() { return () -> 1; }
+}
+"#, box_stubs())
+    // Reverse extends order visits B, C, A2, A1; C (Integer) wins from the middle, bridges keep order and dedup Object.
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Integer;, invokeStatic T.lambda$$d$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 2, ()Ljava/lang/Number;, ()Ljava/lang/Object;]"
+}
+
+test "gen/lambda_alt_generic_same_erasure_uses_plain_metafactory" {
+    let cs = gen_compile(r#"
+class T {
+    interface G1<U> { U f(); }
+    interface G2<V> { V f(); }
+    interface C extends G1<String>, G2<String> {}
+    static C c() { return () -> "ok"; }
+}
+"#)
+    // Both generic superinterfaces erase to ()Ljava/lang/Object;, so no bridge descriptor remains.
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Object;, invokeStatic T.lambda$$c$$0:()Ljava/lang/String;, ()Ljava/lang/String;]"
+}
+
+test "gen/lambda_alt_diamond_covariant_returns" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface Top { Object f(); }
+    interface Left extends Top { Number f(); }
+    interface Right extends Top { Integer f(); }
+    interface D1 extends Left, Right {}
+    interface D2 extends Right, Left {}
+    static D1 d1() { return () -> 1; }
+    static D2 d2() { return () -> 1; }
+}
+"#, box_stubs())
+    // Top.f is overridden by both Left and Right, so only ()Ljava/lang/Number; is emitted as a bridge in either order.
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Integer;, invokeStatic T.lambda$$d1$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 1, ()Ljava/lang/Number;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Integer;, invokeStatic T.lambda$$d2$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 1, ()Ljava/lang/Number;]",
+    ], "\n")
+}
+
+test "gen/lambda_alt_marker_interface_keeps_flag_bridges_only" {
+    let cs = gen_compile(r#"
+class T {
+    interface Marker {}
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface CM extends Marker, A, B {}
+    interface MC extends A, B, Marker {}
+    interface SM extends Marker, B {}
+    static CM cm() { return () -> "a"; }
+    static MC mc() { return () -> "b"; }
+    static SM sm() { return () -> "c"; }
+}
+"#)
+    // Marker interfaces declare no matching method; multi-erasure cases emit FLAG_BRIDGES (4) only, single-erasure uses metafactory.
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$cm$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$mc$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$sm$$0:()Ljava/lang/String;, ()Ljava/lang/String;]",
+    ], "\n")
+}
+
+test "gen/lambda_alt_ignores_static_private_default_overloads" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface M1 {
+        Object f(Object x);
+        static Object f(String s) { return s; }
+        private Object f(Number n) { return n; }
+        default Object f(CharSequence c) { return c; }
+    }
+    interface M2 { String f(Object x); }
+    interface M3 extends M1, M2 {}
+    static M3 m3() { return o -> "s"; }
+}
+"#, box_stubs())
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.lambda$$m3$$0:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;)Ljava/lang/Object;]"
+}
+
+test "gen/lambda_alt_two_param_and_capturing" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(Object x, String y); }
+    interface B { String f(Object x, String y); }
+    interface C extends A, B {}
+    static C cap(String s) { return (x, y) -> s; }
+}
+"#)
+    assert method_code(cs.clone(), "T", "cap") == std.text.join([
+        "0: aload_0",
+        "1: invokedynamic bsm#0:f:(Ljava/lang/String;)LT$$C;",
+        "6: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;, invokeStatic T.lambda$$cap$$0:(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;, (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;]"
+}
+
+test "gen/lambda_alt_serializable_with_bridges_emitted" {
+    let cs1 = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface SC extends A, B, Serializable {}
+    static SC sc() { return () -> "x"; }
+}
+"#, [])
+    let lname1 = g3b3_find_lambda(cs1.clone(), "T", "lambda$$sc$$", "$$1")
+    assert lname1.len() >= 12
+    assert class_bsms(cs1.clone(), "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.$lname1:()Ljava/lang/String;, ()Ljava/lang/String;, 5, 1, ()Ljava/lang/Object;]"
+    assert class_methods(cs1, "T").contains("$$deserializeLambda$$(Ljava/lang/invoke/SerializedLambda;)Ljava/lang/Object;")
+
+    let cs2 = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface SerMarker extends Serializable {}
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface SC extends A, B, SerMarker {}
+    static SC sc() { return () -> "x"; }
+}
+"#, [])
+    let lname2 = g3b3_find_lambda(cs2.clone(), "T", "lambda$$sc$$", "$$1")
+    assert lname2.len() >= 12
+    assert class_bsms(cs2.clone(), "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.$lname2:()Ljava/lang/String;, ()Ljava/lang/String;, 5, 1, ()Ljava/lang/Object;]"
+    assert class_methods(cs2, "T").contains("$$deserializeLambda$$(Ljava/lang/invoke/SerializedLambda;)Ljava/lang/Object;")
+}
+
+// ============================================================================
+// Unnamed patterns (`_`) and multi-pattern unnamed `switch` cases
+// ============================================================================
+
+test "gen/unnamed_edge_instanceof_unconditional_java24_and_java17_refusal" {
+    let cs = gen_compile(r#"
+class T {
+    static boolean any(Object o) {
+        if (o instanceof Object _) { return true; }
+        return false;
+    }
+}
+"#)
+    assert method_code(cs, "T", "any") == std.text.join([
+        "0: aload_0",
+        "1: instanceof java/lang/Object",
+        "4: ifeq 9",
+        "7: iconst_1",
+        "8: ireturn",
+        "9: iconst_0",
+        "10: ireturn",
+    ], "\n")
+    match gen_compile_full([("T.java", r#"
+class T {
+    static boolean any(Object o) { return o instanceof Object _; }
+}
+"#)], [], 61u16, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("newer than the source level"),
+    }
+}
+
+test "gen/unnamed_edge_instanceof_nested_record" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record Inner(int a, Object b) {}
+    record Outer(Inner in, long c) {}
+    static int f(Object o) {
+        if (o instanceof Outer(Inner(_, _), _)) { return 1; }
+        return 0;
+    }
+}
+"#, record_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("instanceof T$$Outer")
+    assert code.contains("invokevirtual T$$Outer.in:()LT$$Inner;")
+    assert code.contains("instanceof T$$Inner")
+    assert code.contains("invokevirtual T$$Inner.a:()I")
+    assert code.contains("invokevirtual T$$Inner.b:()Ljava/lang/Object;")
+    assert code.contains("invokevirtual T$$Outer.c:()J")
+    assert code.contains("new java/lang/MatchException")
+}
+
+test "gen/switch_unnamed_edge_three_patterns_restart_index" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case Integer _, Long _, String _ -> "known";
+            case Double _ -> "dbl";
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    // On miss of all 3 labels (indices 0, 1, 2), restart index must be rows[i-1][last] + 1 = 3.
+    assert code.contains("instanceof java/lang/Integer")
+    assert code.contains("instanceof java/lang/Long")
+    assert code.contains("instanceof java/lang/String")
+    assert code.contains("iconst_3\n")
+    assert code.contains("ldc \"known\"")
+    assert code.contains("ldc \"dbl\"")
+    assert class_bsms(cs, "T").contains("[java/lang/Integer, java/lang/Long, java/lang/String, java/lang/Double]")
+}
+
+test "gen/switch_unnamed_edge_multi_nested_records" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record Inner(int v) {}
+    record OuterA(Inner in, Object tag) {}
+    record OuterB(Inner in) {}
+    static int f(Object o) {
+        return switch (o) {
+            case OuterA(Inner(_), _), OuterB(Inner(_)) -> 1;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains("instanceof T$$OuterA")
+    assert code.contains("invokevirtual T$$OuterA.in:()LT$$Inner;")
+    assert code.contains("instanceof T$$Inner")
+    assert code.contains("invokevirtual T$$Inner.v:()I")
+    assert code.contains("invokevirtual T$$OuterA.tag:()Ljava/lang/Object;")
+    assert code.contains("instanceof T$$OuterB")
+    assert code.contains("invokevirtual T$$OuterB.in:()LT$$Inner;")
+    assert code.contains("new java/lang/MatchException")
+    assert class_bsms(cs, "T").contains("[T$$OuterA, T$$OuterB]")
+}
+
+test "gen/switch_unnamed_edge_multi_guarded_const_true_and_runtime" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int constTrue(Object o) {
+        return switch (o) {
+            case Integer _, Long _ when true -> 1;
+            case String _ -> 2;
+            default -> 0;
+        };
+    }
+    static int runtime(Object o) {
+        return switch (o) {
+            case Integer _, Long _ when o.hashCode() > 0 -> 1;
+            case String _ -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let c_true = method_code(cs.clone(), "T", "constTrue")
+    assert c_true.contains("instanceof java/lang/Integer")
+    assert c_true.contains("instanceof java/lang/Long")
+    assert c_true.contains("iconst_2\n")
+    assert !c_true.contains("ifle")
+    let c_rt = method_code(cs, "T", "runtime")
+    assert c_rt.contains("invokevirtual java/lang/Object.hashCode:()I")
+    assert c_rt.contains("ifle")
+    assert c_rt.contains("iconst_2\n")
+}
+
+test "gen/switch_unnamed_edge_total_exhaustive_and_non_exhaustive" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static int total(Object o) {
+        return switch (o) {
+            case String _ -> 1;
+            case Object _ -> 2;
+        };
+    }
+    static int partial(Object o) {
+        return switch (o) {
+            case String _ -> 1;
+            case Integer _ -> 2;
+        };
+    }
+    static int guardedTotal(Object o) {
+        return switch (o) {
+            case Object _ when o.hashCode() > 0 -> 1;
+            default -> 2;
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let total_code = method_code(cs.clone(), "T", "total")
+    assert !total_code.contains("new java/lang/MatchException")
+    assert !total_code.contains("astore_3")
+    let partial_code = method_code(cs.clone(), "T", "partial")
+    assert partial_code.contains("new java/lang/MatchException")
+    let guarded_code = method_code(cs.clone(), "T", "guardedTotal")
+    assert guarded_code.contains("invokevirtual java/lang/Object.hashCode:()I")
+    let bsms = class_bsms(cs, "T")
+    assert bsms.contains("[java/lang/String]")
+    assert bsms.contains("[java/lang/String, java/lang/Integer]")
+    assert bsms.contains("[java/lang/Object]")
+}
+
+test "gen/switch_unnamed_edge_first_part_prevents_join" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(Object a, Object b) {}
+    static String f(Object o) {
+        return switch (o) {
+            case P(_, String s) -> s;
+            case P(_, Integer i) -> "int";
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), record_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains("invokevirtual T$$P.a:()Ljava/lang/Object;")
+    assert code.contains("invokevirtual T$$P.b:()Ljava/lang/Object;")
+    // Unnamed first component causes Gen.can_tell to return false, so both P cases stay separate in typeSwitch.
+    assert class_bsms(cs, "T").contains("[T$$P, T$$P]")
+}
+
+test "gen/switch_unnamed_edge_mixed_with_named_or_null_refused" {
+    match gen_compile_full([("T.java", r#"
+class T {
+    static int f(Object o) {
+        return switch (o) {
+            case Integer x, Long _ -> 1;
+            default -> 0;
+        };
+    }
+}
+"#)], concat_stubs([box_stubs(), objects_stubs()]).view_of(), JAVA_24, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("pattern"),
+    }
+    match gen_compile_full([("T.java", r#"
+class T {
+    record A(int x) {}
+    record B(int x) {}
+    static int f(Object o) {
+        return switch (o) {
+            case A(int x), B(_) -> 1;
+            default -> 0;
+        };
+    }
+}
+"#)], concat_stubs([record_stubs(), objects_stubs()]).view_of(), JAVA_24, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("pattern"),
+    }
+    match gen_compile_full([("T.java", r#"
+class T {
+    static int f(Object o) {
+        return switch (o) {
+            case null, Integer _ -> 1;
+            default -> 0;
+        };
+    }
+}
+"#)], concat_stubs([box_stubs(), objects_stubs()]).view_of(), JAVA_24, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("pattern"),
+    }
+}
+
+// ============================================================================
+// Pure helper functions touched in `9bff0f3`
+// ============================================================================
+
+test "gen/helper_is_unnamed_part" {
+    let empty_u8: Vec<u8> = []
+    let empty_loc: Vec<langserve.Local> = []
+    let empty_u32: Vec<u32> = []
+    let h_under = langserve.hash_str("_")
+    let h_x = langserve.hash_str("x")
+    let toks: Vec<langserve.Tok> = [
+        langserve.Tok { at: 0u32, end: 1u32, h: h_under, kind: langserve.T_IDENT, flags: 0u8 },
+        langserve.Tok { at: 1u32, end: 2u32, h: h_x, kind: langserve.T_IDENT, flags: 0u8 },
+        langserve.Tok { at: 2u32, end: 3u32, h: h_under, kind: 0u8, flags: 0u8 },
+    ]
+    let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+    assert is_unnamed_part(cx, langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 0u32, b: 1u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_part(cx, langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 0u32, b: 2u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_part(cx, langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 1u32, b: 2u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_part(cx, langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_part(cx, langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 0u32, b: 1u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+}
+
+test "gen/helper_is_unnamed_pat" {
+    let empty_u8: Vec<u8> = []
+    let empty_loc: Vec<langserve.Local> = []
+    let empty_u32: Vec<u32> = []
+    let toks: Vec<langserve.Tok> = [
+        langserve.Tok { at: 0u32, end: 1u32, h: langserve.hash_str("_"), kind: langserve.T_IDENT, flags: 0u8 },
+        langserve.Tok { at: 1u32, end: 2u32, h: langserve.hash_str("x"), kind: langserve.T_IDENT, flags: 0u8 },
+    ]
+    let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+    assert is_unnamed_pat(cx, langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 0u32, b: 1u32, t: 0u32, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_pat(cx, langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 0u32, b: 1u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_pat(cx, langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 0u32, b: 1u32, t: 1u32, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_pat(cx, langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 0u32, b: 1u32, t: 0u32, x: 0u32, c: 0u32, n: 0u32 })
+    assert !is_unnamed_pat(cx, langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 0u32, b: 1u32, t: 0u32, x: 0u32, c: 0u32, n: 0u32 })
+}
+
+test "gen/helper_is_unnamed_case_label" {
+    let empty_u8: Vec<u8> = []
+    let empty_loc: Vec<langserve.Local> = []
+    let empty_u32: Vec<u32> = []
+    let toks: Vec<langserve.Tok> = [
+        langserve.Tok { at: 0u32, end: 1u32, h: langserve.hash_str("_"), kind: langserve.T_IDENT, flags: 0u8 },
+        langserve.Tok { at: 1u32, end: 2u32, h: langserve.hash_str("x"), kind: langserve.T_IDENT, flags: 0u8 },
+        langserve.Tok { at: 2u32, end: 3u32, h: langserve.hash_str("P"), kind: langserve.T_IDENT, flags: 0u8 },
+    ]
+    let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+    let a = langserve.JAttr.open(0u32, std.bytes.of_str(""))
+    a.c.tree.nodes = []
+    a.c.tree.kids = []
+    // 0: type P, 1: unnamed part `_`, 2: unnamed pat `P _`, 3: named pat `P x`, 4: literal
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 0u32, b: 1u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 2u32, b: 3u32, t: 0u32, x: 0u32, c: 0u32, n: 0u32 })
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 2u32, b: 3u32, t: 1u32, x: 0u32, c: 0u32, n: 0u32 })
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_LIT, f: 0u8, a: 1u32, b: 2u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+    // 5: zero-arg record `P()` (kids: [0])
+    let c5 = a.c.tree.kids.len().to_u32()
+    a.c.tree.kids.push(0u32)
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: c5, n: 1u32 })
+    // 6: flat unnamed record `P(_, _)` (kids: [0, 1, 1])
+    let c6 = a.c.tree.kids.len().to_u32()
+    a.c.tree.kids.push(0u32)
+    a.c.tree.kids.push(1u32)
+    a.c.tree.kids.push(1u32)
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: c6, n: 3u32 })
+    // 7: flat mixed record `P(P x, _)` (kids: [0, 3, 1])
+    let c7 = a.c.tree.kids.len().to_u32()
+    a.c.tree.kids.push(0u32)
+    a.c.tree.kids.push(3u32)
+    a.c.tree.kids.push(1u32)
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: c7, n: 3u32 })
+    // 8: nested unnamed record `P(P(_, _), _)` (kids: [0, 6, 1])
+    let c8 = a.c.tree.kids.len().to_u32()
+    a.c.tree.kids.push(0u32)
+    a.c.tree.kids.push(6u32)
+    a.c.tree.kids.push(1u32)
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: c8, n: 3u32 })
+    // 9: nested mixed record `P(P(P x, _), _)` (kids: [0, 7, 1])
+    let c9 = a.c.tree.kids.len().to_u32()
+    a.c.tree.kids.push(0u32)
+    a.c.tree.kids.push(7u32)
+    a.c.tree.kids.push(1u32)
+    a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 2u32, b: 3u32, t: langserve.NONE, x: 0u32, c: c9, n: 3u32 })
+    assert is_unnamed_case_label(cx, a, 2u32)
+    assert !is_unnamed_case_label(cx, a, 3u32)
+    assert !is_unnamed_case_label(cx, a, 4u32)
+    assert is_unnamed_case_label(cx, a, 5u32)
+    assert is_unnamed_case_label(cx, a, 6u32)
+    assert !is_unnamed_case_label(cx, a, 7u32)
+    assert is_unnamed_case_label(cx, a, 8u32)
+    assert !is_unnamed_case_label(cx, a, 9u32)
+}
+
+test "gen/helper_guarded_can_tell_and_load_subject_unnamed" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        let q = langserve.Q.new(w)
+        let g = Gen.new()
+        let owner = g.w.cp.k_class("T")
+        let dk = g.w.cp.sym("()V")
+        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner, desc: dk, major: JAVA_24 })
+        let empty_u8: Vec<u8> = []
+        let empty_loc: Vec<langserve.Local> = []
+        let empty_u32: Vec<u32> = []
+        let toks: Vec<langserve.Tok> = [
+            langserve.Tok { at: 0u32, end: 1u32, h: langserve.hash_str("_"), kind: langserve.T_IDENT, flags: 0u8 },
+            langserve.Tok { at: 1u32, end: 2u32, h: langserve.hash_str("P"), kind: langserve.T_IDENT, flags: 0u8 },
+        ]
+        let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+        let a = langserve.JAttr.open(0u32, std.bytes.of_str(""))
+        a.c.tree.nodes = []
+        a.c.tree.kids = []
+        // 0: type P, 1: unnamed part `_`, 2: unnamed pat `P _`, 3: recpat `P(_)`
+        a.c.tree.nodes.push(langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 1u32, b: 2u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+        a.c.tree.nodes.push(langserve.JNode { k: langserve.J_TYPE, f: 0u8, a: 0u32, b: 1u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 0u32 })
+        a.c.tree.nodes.push(langserve.JNode { k: langserve.J_PAT, f: 0u8, a: 1u32, b: 2u32, t: 0u32, x: 0u32, c: 0u32, n: 0u32 })
+        a.c.tree.kids.push(0u32)
+        a.c.tree.kids.push(1u32)
+        a.c.tree.nodes.push(langserve.JNode { k: langserve.J_RECPAT, f: 0u8, a: 1u32, b: 2u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 2u32 })
+        // Gen.guarded returns true for multi-label cases even without JF_GUARD.
+        let multi = langserve.JNode { k: langserve.J_CASE, f: langserve.JF_ARROW, a: 0u32, b: 0u32, t: langserve.NONE, x: 2u32, c: 0u32, n: 3u32 }
+        let single = langserve.JNode { k: langserve.J_CASE, f: langserve.JF_ARROW, a: 0u32, b: 0u32, t: langserve.NONE, x: 0u32, c: 0u32, n: 1u32 }
+        assert g.guarded(mut q, cx, mut a, multi)
+        assert !g.guarded(mut q, cx, mut a, single)
+        // Gen.can_tell returns false for an unnamed record pattern component `_`.
+        assert !g.can_tell(mut q, cx, mut a, (3u32, 0))
+        // Gen.load_subject emits no bytecode for an unnamed type pattern `T _`.
+        let before = g.m.pc()
+        let o = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: langserve.JT_UNK, last_all: 0 }
+        g.load_subject(mut q, cx, mut a, 2u32, o)
+        assert g.m.pc() == before
+    }
+}

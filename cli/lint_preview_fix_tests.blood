@@ -1,0 +1,159 @@
+/// Focused pure unit tests for preview `Note:` phrasing and CRLF/LF/CR offset handling
+/// in `cli/lint.blood`.
+namespace redeye
+
+priv fn lpf_warn(key: u8, at: u32, msg: str) -> langserve.JLint {
+    langserve.JLint { key, at, msg }
+}
+
+priv fn lpf_file(out: Vec<langserve.JLint>, notes: u64) -> langserve.JLintFile {
+    langserve.JLintFile { out, notes, classes: [], steps: [], unsure: "" }
+}
+
+priv fn lpf_pair_order() -> langserve.JLintOrder {
+    langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+}
+
+priv fn lpf_one_diag(bytes: Vec<u8>, at: u32) -> str {
+    let f = LintSource {
+        path: "L.java",
+        src: bytes,
+        found: lpf_file([lpf_warn(langserve.JL_STRICTFP, at, "strictfp not required")], 0u64),
+    }
+    let ask = LintAsk { on: langserve.jl_bit(langserve.JL_STRICTFP), max: 100u64, werror: false }
+    let order = langserve.JLintOrder { all: [(0u32, 0u32)], first: 1u64, before: Set.new() }
+    let said = lint_text(ask, [f], order)
+    assert !said.failed
+    said.text
+}
+
+test "lint_text emits natural additional note phrasing for JL_PREVIEW and all noted kinds" {
+    // Single file with preview enabled and a second preview warning clipped by -Xmaxwarns 1.
+    let p_src: Vec<u8> = [99u8, 108u8, 97u8, 115u8, 115u8, 32u8, 80u8, 32u8, 123u8, 125u8, 10u8]
+    let p = LintSource {
+        path: "P.java",
+        src: p_src.clone(),
+        found: lpf_file(
+            [
+                lpf_warn(langserve.JL_PREVIEW, 0u32, "preview feature used"),
+                lpf_warn(langserve.JL_PREVIEW, 6u32, "preview feature used"),
+            ],
+            0u64,
+        ),
+    }
+    let p_ask = LintAsk { on: langserve.jl_bit(langserve.JL_PREVIEW), max: 1u64, werror: false }
+    let p_said = lint_text(p_ask, [p], lpf_pair_order())
+    assert !p_said.failed
+    assert p_said.text.contains("Note: P.java has additional uses of preview features of Java SE.\n")
+    assert !p_said.text.contains("has additional use preview")
+    assert !p_said.text.contains("Recompile with -Xlint:preview")
+    assert p_said.text.ends_with("1 warning\n")
+
+    // Single file with preview disabled and only the note bit set.
+    let p_note = LintSource {
+        path: "P.java",
+        src: p_src.clone(),
+        found: lpf_file([], langserve.jl_bit(langserve.JL_PREVIEW)),
+    }
+    let p_off = LintAsk { on: 0u64, max: 100u64, werror: false }
+    let p_off_said = lint_text(p_off, [p_note], langserve.JLintOrder {})
+    assert p_off_said.text == "Note: P.java uses preview features of Java SE.\nNote: Recompile with -Xlint:preview for details.\n"
+
+    // Multiple files with preview enabled and an additional clipped note.
+    let p1 = LintSource {
+        path: "P1.java",
+        src: p_src.clone(),
+        found: lpf_file([lpf_warn(langserve.JL_PREVIEW, 0u32, "preview feature used")], langserve.jl_bit(langserve.JL_PREVIEW)),
+    }
+    let p2 = LintSource {
+        path: "P2.java",
+        src: p_src.clone(),
+        found: lpf_file([lpf_warn(langserve.JL_PREVIEW, 0u32, "preview feature used")], 0u64),
+    }
+    let p_multi_ask = LintAsk { on: langserve.jl_bit(langserve.JL_PREVIEW), max: 1u64, werror: false }
+    let p_multi_order = langserve.JLintOrder { all: [(0u32, 0u32), (1u32, 0u32)], first: 1u64, before: Set.new() }
+    let p_multi = lint_text(p_multi_ask, [p1, p2], p_multi_order)
+    assert p_multi.text.contains("Note: Some input files additionally use preview features of Java SE.\n")
+
+    // Regression checks for the other three LINT_NOTED categories' "has additional" wording.
+    let d = LintSource {
+        path: "D.java",
+        src: p_src.clone(),
+        found: lpf_file(
+            [
+                lpf_warn(langserve.JL_DEPRECATION, 0u32, "deprecated"),
+                lpf_warn(langserve.JL_DEPRECATION, 6u32, "deprecated"),
+            ],
+            0u64,
+        ),
+    }
+    let d_ask = LintAsk { on: langserve.jl_bit(langserve.JL_DEPRECATION), max: 1u64, werror: false }
+    let d_said = lint_text(d_ask, [d], lpf_pair_order())
+    assert d_said.text.contains("Note: D.java has additional uses or overrides of a deprecated API.\n")
+
+    let r = LintSource {
+        path: "R.java",
+        src: p_src.clone(),
+        found: lpf_file(
+            [
+                lpf_warn(langserve.JL_REMOVAL, 0u32, "removed"),
+                lpf_warn(langserve.JL_REMOVAL, 6u32, "removed"),
+            ],
+            0u64,
+        ),
+    }
+    let r_ask = LintAsk { on: langserve.jl_bit(langserve.JL_REMOVAL), max: 1u64, werror: false }
+    let r_said = lint_text(r_ask, [r], lpf_pair_order())
+    assert r_said.text.contains("Note: R.java has additional uses or overrides of a deprecated API that is marked for removal.\n")
+
+    let u = LintSource {
+        path: "U.java",
+        src: p_src,
+        found: lpf_file(
+            [
+                lpf_warn(langserve.JL_UNCHECKED, 0u32, "unchecked"),
+                lpf_warn(langserve.JL_UNCHECKED, 6u32, "unchecked"),
+            ],
+            0u64,
+        ),
+    }
+    let u_ask = LintAsk { on: langserve.jl_bit(langserve.JL_UNCHECKED), max: 1u64, werror: false }
+    let u_said = lint_text(u_ask, [u], lpf_pair_order())
+    assert u_said.text.contains("Note: U.java has additional unchecked or unsafe operations.\n")
+}
+
+test "lint_one handles CRLF midpoint without leaking CR and preserves LF, CRLF, and CR cases" {
+    // "ab\r\ncd"
+    let crlf: Vec<u8> = [97u8, 98u8, 13u8, 10u8, 99u8, 100u8]
+    assert lpf_one_diag(crlf.clone(), 0u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n^\n1 warning\n"
+    assert lpf_one_diag(crlf.clone(), 2u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n  ^\n1 warning\n"
+    // Offset 3 points to `\n` inside `\r\n`; must match offset 2 with no raw CR or extra caret column.
+    assert lpf_one_diag(crlf.clone(), 3u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n  ^\n1 warning\n"
+    assert lpf_one_diag(crlf.clone(), 4u32) == "L.java:2: warning: [strictfp] strictfp not required\ncd\n^\n1 warning\n"
+    assert lpf_one_diag(crlf, 6u32) == "L.java:2: warning: [strictfp] strictfp not required\ncd\n  ^\n1 warning\n"
+
+    // "ab\r\n\r\ncd"
+    let crlf2: Vec<u8> = [97u8, 98u8, 13u8, 10u8, 13u8, 10u8, 99u8, 100u8]
+    assert lpf_one_diag(crlf2.clone(), 4u32) == "L.java:2: warning: [strictfp] strictfp not required\n\n^\n1 warning\n"
+    assert lpf_one_diag(crlf2.clone(), 5u32) == "L.java:2: warning: [strictfp] strictfp not required\n\n^\n1 warning\n"
+    assert lpf_one_diag(crlf2, 6u32) == "L.java:3: warning: [strictfp] strictfp not required\ncd\n^\n1 warning\n"
+
+    // "ab\ncd"
+    let lf: Vec<u8> = [97u8, 98u8, 10u8, 99u8, 100u8]
+    assert lpf_one_diag(lf.clone(), 2u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n  ^\n1 warning\n"
+    assert lpf_one_diag(lf, 3u32) == "L.java:2: warning: [strictfp] strictfp not required\ncd\n^\n1 warning\n"
+
+    // "ab\rcd"
+    let cr: Vec<u8> = [97u8, 98u8, 13u8, 99u8, 100u8]
+    assert lpf_one_diag(cr.clone(), 2u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n  ^\n1 warning\n"
+    assert lpf_one_diag(cr, 3u32) == "L.java:2: warning: [strictfp] strictfp not required\ncd\n^\n1 warning\n"
+
+    // "\r\n" and "ab\r\n"
+    let only_crlf: Vec<u8> = [13u8, 10u8]
+    assert lpf_one_diag(only_crlf.clone(), 1u32) == "L.java:1: warning: [strictfp] strictfp not required\n\n^\n1 warning\n"
+    assert lpf_one_diag(only_crlf, 2u32) == "L.java:2: warning: [strictfp] strictfp not required\n\n^\n1 warning\n"
+
+    let trail_crlf: Vec<u8> = [97u8, 98u8, 13u8, 10u8]
+    assert lpf_one_diag(trail_crlf.clone(), 3u32) == "L.java:1: warning: [strictfp] strictfp not required\nab\n  ^\n1 warning\n"
+    assert lpf_one_diag(trail_crlf, 4u32) == "L.java:2: warning: [strictfp] strictfp not required\n\n^\n1 warning\n"
+}

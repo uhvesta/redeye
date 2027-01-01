@@ -17,9 +17,12 @@ classes; such a row says FALLBACK and proves nothing about redeye's own bytecode
     tools/oss_junit_test.py --control            use javac's classes in place of redeye's: must report 0 regressions
     tools/oss_junit_test.py --skip-fallback      no test run for repos that fell back (saves minutes on guava)
     tools/oss_junit_test.py --only gson --tests JsonParserTest    only test classes that match a regex
+    tools/oss_junit_test.py --check-deps         audit checkouts and cached Maven JARs (no builds)
 
 javac output, compiled tests and reference results are cached by content under --work; logs and full results are in
-<work>/runs/<repo>/. Nothing is written into the checkouts. Nothing is downloaded: jars come from local caches.
+<work>/runs/<repo>/. Nothing is written into the checkouts. Offline by default: jars come from local caches
+(respecting ~/.m2/settings.xml <localRepository>); pass --fetch-missing to download missing jars from the configured
+mirror (settings.xml <mirror>, $MAVEN_BASE, or https://maven-central.storage-download.googleapis.com/maven2/).
 Exit code: 0 no regressions and all native, 1 regressions/fallbacks/errors, 2 bad setup.
 """
 
@@ -42,6 +45,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -54,8 +60,160 @@ import test_bazel_worker as wp  # noqa: E402  (the Bazel worker protobuf codec)
 HELPERS = TOOLS / "oss_junit"
 NATIVE_TIERS = ("Hottest", "Hot")
 HOME = Path.home()
-JAR_ROOTS = [HOME / ".m2/repository", HOME / ".cache/langserve-tools/m2"]
-GRADLE_ROOT = HOME / ".gradle/caches/modules-2/files-2.1"
+DEFAULT_MAVEN_BASE = "https://maven-central.storage-download.googleapis.com/maven2/"
+GRADLE_ROOT = Path(os.environ.get("GRADLE_USER_HOME", str(HOME / ".gradle"))) / "caches/modules-2/files-2.1"
+
+
+def _expand_m2_expr(val: str) -> str:
+    val = val.replace("${user.home}", str(HOME))
+    val = re.sub(r"\$\{env\.([^}]+)\}", lambda m: os.environ.get(m.group(1), ""), val)
+    return os.path.expanduser(val.strip())
+
+
+def parse_m2_settings(settings_path: Optional[Path] = None) -> tuple[Optional[Path], Optional[str]]:
+    """Read <localRepository> and central/<mirror> URL from Maven settings.xml."""
+    if settings_path is None:
+        m2_home = Path(os.environ.get("MAVEN_USER_HOME", str(HOME / ".m2")))
+        settings_path = m2_home / "settings.xml"
+    if not settings_path.is_file():
+        return None, None
+    try:
+        root = ET.parse(settings_path).getroot()
+    except (OSError, ET.ParseError):
+        return None, None
+    ns = ""
+    if root.tag.startswith("{"):
+        ns = root.tag.split("}", 1)[0] + "}"
+    local_repo: Optional[Path] = None
+    lr_text = root.findtext(f"{ns}localRepository")
+    if lr_text and lr_text.strip():
+        local_repo = Path(_expand_m2_expr(lr_text))
+    mirror_url: Optional[str] = None
+    fallback_url: Optional[str] = None
+    for m in root.findall(f"{ns}mirrors/{ns}mirror"):
+        url = (m.findtext(f"{ns}url") or "").strip()
+        mirror_of = (m.findtext(f"{ns}mirrorOf") or "").strip()
+        if not url:
+            continue
+        tokens = {t.strip() for t in mirror_of.split(",")}
+        if "central" in tokens or "*" in tokens:
+            mirror_url = url
+            break
+        if "external:*" in tokens and fallback_url is None:
+            fallback_url = url
+    return local_repo, mirror_url or fallback_url
+
+
+def _default_jar_roots() -> list[Path]:
+    roots: list[Path] = []
+    if os.environ.get("REDEYE_M2_REPO"):
+        roots.append(Path(os.environ["REDEYE_M2_REPO"]).expanduser())
+    local_repo, _ = parse_m2_settings()
+    if local_repo is not None:
+        roots.append(local_repo)
+    roots.append(Path(os.environ.get("MAVEN_USER_HOME", str(HOME / ".m2"))) / "repository")
+    roots.append(HOME / ".cache/langserve-tools/m2")
+    # Preserve order while deduplicating.
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def resolve_maven_mirror(settings_path: Optional[Path] = None) -> str:
+    env_base = os.environ.get("MAVEN_BASE")
+    if env_base:
+        return env_base if env_base.endswith("/") else env_base + "/"
+    _, mirror = parse_m2_settings(settings_path)
+    base = mirror or DEFAULT_MAVEN_BASE
+    return base if base.endswith("/") else base + "/"
+
+
+def _jdk_major(jdk: Path) -> Optional[int]:
+    rel = jdk / "release"
+    if not rel.is_file():
+        return None
+    m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
+    return int(m.group(1)) if m else None
+
+
+def detect_jdk() -> Path:
+    """Locate JDK 24 if installed (even if JAVA_HOME is another version), else JAVA_HOME or newest JDK."""
+    env_jdk: Optional[Path] = None
+    env = os.environ.get("JAVA_HOME")
+    if env and (Path(env) / "bin/javac").is_file():
+        env_jdk = Path(env)
+        if _jdk_major(env_jdk) == 24:
+            return env_jdk
+    pats = [
+        "~/.local-jdks/*/Contents/Home",
+        "~/.local-jdks/*/*/Contents/Home",
+        "~/.local-jdks/*",
+        "/Library/Java/JavaVirtualMachines/*/Contents/Home",
+        "/usr/lib/jvm/*",
+    ]
+    found: list[tuple[int, Path]] = []
+    seen: set[Path] = set()
+    for pat in pats:
+        for h in sorted(glob.glob(os.path.expanduser(pat))):
+            p = Path(h)
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if rp in seen or not (p / "bin/javac").is_file():
+                continue
+            ver = _jdk_major(p)
+            if ver is None:
+                continue
+            seen.add(rp)
+            if ver == 24:
+                return p
+            found.append((ver, p))
+    if env_jdk is not None:
+        return env_jdk
+    if found:
+        found.sort(key=lambda x: x[0], reverse=True)
+        return found[0][1]
+    javac = shutil.which("javac")
+    if javac:
+        return Path(javac).resolve().parent.parent
+    return Path("javac-not-found")
+
+
+def default_oss_root() -> Path:
+    if os.environ.get("REDEYE_OSS_ROOT"):
+        return Path(os.environ["REDEYE_OSS_ROOT"]).expanduser()
+    work_repos = Path(os.environ.get("REDEYE_WORK", str(HOME / "redeye-work"))).expanduser() / "repos"
+    if work_repos.is_dir():
+        return work_repos
+    legacy = HOME / "oss-parity"
+    if legacy.is_dir():
+        return legacy
+    return work_repos
+
+
+def default_redeye_bin() -> Path:
+    if os.environ.get("REDEYE_BIN"):
+        return Path(os.environ["REDEYE_BIN"]).expanduser()
+    return TOOLS.parent / "build/redeye"
+
+
+def repo_dir(oss: Path, *names: str) -> Path:
+    """Resolve a repo checkout directory across case-sensitive Linux filesystems."""
+    for n in names:
+        p = oss / n
+        if p.is_dir():
+            return p
+    return oss / names[0]
+
+
+JAR_ROOTS: list[Path] = _default_jar_roots()
+MAVEN_MIRROR: str = resolve_maven_mirror()
+FETCH_MISSING: bool = False
 
 
 class Setup(Exception):
@@ -66,13 +224,30 @@ class Setup(Exception):
 # jars
 
 
+def _fetch_jar(coord: str, rel_path: str, dst: Path) -> Path:
+    url = MAVEN_MIRROR + rel_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            tmp.write_bytes(resp.read())
+        tmp.replace(dst)
+        return dst
+    except (OSError, urllib.error.URLError) as e:
+        tmp.unlink(missing_ok=True)
+        raise Setup(f"failed to fetch {coord} from {url}: {e}") from e
+
+
 def find_jar(coord: str) -> Path:
     group, art, ver = coord.split(":")
-    cands = [r / group.replace(".", "/") / art / ver / f"{art}-{ver}.jar" for r in JAR_ROOTS]
+    rel = f"{group.replace('.', '/')}/{art}/{ver}/{art}-{ver}.jar"
+    cands = [r / rel for r in JAR_ROOTS]
     cands += [Path(p) for p in glob.glob(str(GRADLE_ROOT / group / art / ver / "*" / f"{art}-{ver}.jar"))]
     for c in cands:
         if c.is_file():
             return c
+    if FETCH_MISSING:
+        return _fetch_jar(coord, rel, JAR_ROOTS[0] / rel)
     raise Setup(f"jar not on this machine: {coord}")
 
 
@@ -131,6 +306,11 @@ class Target:
     jvm: list[str] = dataclasses.field(default_factory=list)
     shards: int = 1
     excluded: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (what, why): shown in the report
+    main_ap: list[Path] = dataclasses.field(default_factory=list)
+    main_processors: list[str] = dataclasses.field(default_factory=list)
+    test_ap: list[Path] = dataclasses.field(default_factory=list)
+    test_processors: list[str] = dataclasses.field(default_factory=list)
+    ref_hang: Optional[float] = None
 
 
 SUREFIRE = r"(?:.*\.)?(?:Test[^.$]*|[^.$]*Test|[^.$]*Tests|[^.$]*TestCase)"
@@ -418,9 +598,99 @@ def t_platform_commons(b: "Builder") -> Target:
     return JUnitRepo(b).target("junit-platform-commons", "platform-tests", r"org\.junit\.platform\.commons\.[^$]*Tests?", 2)
 
 
+def t_commons_io(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "commons-io")
+    return Target(
+        "commons-io", java_files(r / "src/main/java"), ["--release", "8"], [], java_files(r / "src/test/java"),
+        jars(*JUNIT5, *MOCKITO5, "org.junit-pioneer:junit-pioneer:1.9.1", "com.google.jimfs:jimfs:1.3.2",
+             "org.apache.commons:commons-lang3:3.22.0", "commons-codec:commons-codec:1.23.0",
+             "org.openjdk.jmh:jmh-core:1.37", "net.sf.jopt-simple:jopt-simple:5.0.4",
+             "org.apache.commons:commons-math3:3.6.1"),
+        r, "platform", include=SUREFIRE, test_res=[r / "src/test/resources"],
+        jvm=[f"-javaagent:{find_jar(MOCKITO5[0])}"], shards=2, ref_hang=180.0,
+    )
+
+
+def t_commons_lang(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "commons-lang")
+    return Target(
+        "commons-lang", java_files(r / "src/main/java"), ["--release", "8"], [], java_files(r / "src/test/java"),
+        jars(*JUNIT5, *MOCKITO5, "org.junit-pioneer:junit-pioneer:1.9.1", "org.easymock:easymock:5.7.0",
+             "javax.jms:javax.jms-api:2.0.1", "org.apache.commons:commons-text:1.15.0",
+             "commons-io:commons-io:2.22.0", "org.openjdk.jmh:jmh-core:1.37",
+             "net.sf.jopt-simple:jopt-simple:5.0.4", "org.apache.commons:commons-math3:3.6.1"),
+        r, "platform", include=SUREFIRE, test_res=[r / "src/test/resources"],
+        jvm=[f"-javaagent:{find_jar(MOCKITO5[0])}"], shards=2,
+    )
+
+
+def t_commons_pool(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "commons-pool")
+    return Target(
+        "commons-pool", java_files(r / "src/main/java"), ["--release", "17"],
+        jars("cglib:cglib:3.3.0", "org.ow2.asm:asm-util:9.6", "org.ow2.asm:asm-tree:9.6",
+             "org.ow2.asm:asm-analysis:9.6", "org.ow2.asm:asm:9.6"),
+        java_files(r / "src/test/java"),
+        jars(*JUNIT5, "org.apache.commons:commons-lang3:3.22.0"),
+        r, "platform", include=SUREFIRE, test_res=[r / "src/test/resources"],
+        jvm=["--add-opens=java.base/java.lang=ALL-UNNAMED"], shards=2,
+    )
+
+
+def t_commons_collections(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "commons-collections")
+    return Target(
+        "commons-collections", java_files(r / "src/main/java"), ["--release", "8"], [],
+        java_files(r / "src/test/java"),
+        jars(*JUNIT5, *MOCKITO5, "org.mockito:mockito-junit-jupiter:5.25.0",
+             "org.junit-pioneer:junit-pioneer:1.9.1", "org.easymock:easymock:5.7.0",
+             "org.apache.commons:commons-lang3:3.22.0", "commons-io:commons-io:2.22.0",
+             "commons-codec:commons-codec:1.23.0", "com.google.guava:guava-testlib:33.7.1-jre",
+             "com.google.guava:guava:33.7.1-jre", "com.google.guava:failureaccess:1.0.3",
+             "org.openjdk.jmh:jmh-core:1.37", "net.sf.jopt-simple:jopt-simple:5.0.4",
+             "org.apache.commons:commons-math3:3.6.1"),
+        r, "platform", include=SUREFIRE, test_res=[r / "src/test/resources"],
+        jvm=[f"-javaagent:{find_jar(MOCKITO5[0])}"], shards=2,
+    )
+
+
+def t_roaringbitmap(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "RoaringBitmap", "roaringbitmap")
+    lib = r / "roaringbitmap"
+    return Target(
+        "RoaringBitmap", java_files(lib / "src/main/java"), ["--release", "8"], [],
+        java_files(lib / "src/test/java"),
+        jars(*JUNIT5, "com.google.guava:guava:20.0", "org.apache.commons:commons-lang3:3.4",
+             "com.esotericsoftware:kryo:5.0.0-RC6", "com.fasterxml.jackson.core:jackson-databind:2.10.3",
+             "org.assertj:assertj-core:3.23.1", "org.openjdk.jol:jol-core:0.16"),
+        lib, "platform", include=SUREFIRE, jvm=["-Dkryo.unsafe=false"], shards=2,
+        excluded=[("src/java11/main", "multi-release JAR Java 11 shim compiled separately by Gradle")],
+    )
+
+
+def t_vavr(b: "Builder") -> Target:
+    r = repo_dir(b.oss, "vavr")
+    mod = r / "vavr"
+    ap = jars("io.vavr:vavr-match:1.0.0", "io.vavr:vavr-match-processor:1.0.0")
+    return Target(
+        "vavr", java_files(mod / "src/main/java") + java_files(mod / "src-gen/main/java"), ["--release", "21"],
+        jars("io.vavr:vavr-match:1.0.0", "org.jspecify:jspecify:1.0.1"),
+        java_files(mod / "src/test/java") + java_files(mod / "src-gen/test/java"),
+        jars(*JUNIT6, "org.assertj:assertj-core:3.27.7", "org.openjdk.jmh:jmh-core:1.37",
+             "net.sf.jopt-simple:jopt-simple:5.0.4", "org.apache.commons:commons-math3:3.6.1"),
+        mod, "platform", include=SUREFIRE, test_res=[mod / "src/test/resources"], shards=2,
+        main_ap=ap, main_processors=["io.vavr.match.PatternsProcessor"],
+        test_ap=[*ap, *jars("org.openjdk.jmh:jmh-generator-annprocess:1.37", "org.openjdk.jmh:jmh-core:1.37")],
+        test_processors=["io.vavr.match.PatternsProcessor", "org.openjdk.jmh.generators.BenchmarkProcessor"],
+    )
+
+
 TARGETS: dict[str, Callable[["Builder"], Target]] = {
     "re2j": t_re2j, "JSON-java": t_json_java, "commons-cli": t_commons_cli, "jackson-annotations": t_jackson,
-    "FastCSV": t_fastcsv, "commons-codec": t_commons_codec, "gson": t_gson, "slf4j-api": t_slf4j,
+    "FastCSV": t_fastcsv, "commons-codec": t_commons_codec, "commons-io": t_commons_io,
+    "commons-lang": t_commons_lang, "commons-pool": t_commons_pool,
+    "commons-collections": t_commons_collections, "RoaringBitmap": t_roaringbitmap,
+    "gson": t_gson, "slf4j-api": t_slf4j, "vavr": t_vavr,
     "junit-platform-commons": t_platform_commons, "junit-jupiter-api": t_jupiter_api,
     "guava-testlib": t_guava_testlib, "guava": t_guava,
 }
@@ -474,18 +744,40 @@ class Builder:
                     raise
         return out
 
-    def javac(self, name: str, srcs: list[Path], flags: list[str], cp: list[Path], modular: bool = False) -> Path:
+    def javac(self, name: str, srcs: list[Path], flags: list[str], cp: list[Path], modular: bool = False,
+              ap_cp: list[Path] = (), processors: list[str] = ()) -> Path:
         """A directory of classes."""
-        key = sha(self.jdk_id, flags, modular, *[x for s in srcs for x in (s, self.digest(s))], *[x for c in cp for x in (c.name, self.digest(c))])
+        key = sha(
+            self.jdk_id, flags, modular, list(processors),
+            *[x for a in ap_cp for x in (a.name, self.digest(a))],
+            *[x for s in srcs for x in (s, self.digest(s))],
+            *[x for c in cp for x in (c.name, self.digest(c))],
+        )
 
         def make(tmp: Path) -> None:
             classes = tmp / "classes"
             classes.mkdir()
-            args = [*flags, "-proc:none", "-nowarn", "-Xmaxerrs", "1000", "-encoding", "UTF-8", "-implicit:none", "-d", str(classes)]
+            if ap_cp or processors:
+                gensrc = tmp / "gensrc"
+                gensrc.mkdir()
+                proc_args = ["-s", str(gensrc)]
+                if ap_cp:
+                    proc_args += ["-processorpath", os.pathsep.join(map(str, ap_cp))]
+                if processors:
+                    proc_args += ["-processor", ",".join(processors)]
+            else:
+                proc_args = ["-proc:none"]
+            args = [*flags, *proc_args, "-nowarn", "-Xmaxerrs", "1000", "-encoding", "UTF-8", "-implicit:none", "-d", str(classes)]
             args += ["--module-path" if modular else "-cp", os.pathsep.join(map(str, cp))] if cp else ["-cp", str(tmp)]
-            (tmp / "args").write_text("\n".join(f'"{x}"' for x in args + [str(s) for s in srcs]) + "\n")
+            (tmp / "args").write_text("\n".join(quote_arg(x) for x in args + [str(s) for s in srcs]) + "\n")
             with self.cpu:
-                r = subprocess.run([self.jdk / "bin/javac", "-J-Xmx2g", f"@{tmp / 'args'}"], capture_output=True, text=True, cwd=tmp)
+                try:
+                    r = subprocess.run(
+                        [self.jdk / "bin/javac", "-J-Xmx2g", f"@{tmp / 'args'}"],
+                        capture_output=True, text=True, cwd=tmp, timeout=self.a.javac_timeout,
+                    )
+                except subprocess.TimeoutExpired as e:
+                    raise Setup(f"javac timed out after {self.a.javac_timeout:.0f} s for {name}") from e
             if r.returncode != 0:
                 log = self.work / f"javac-{name}.log"
                 log.write_text(r.stderr + r.stdout)
@@ -495,9 +787,9 @@ class Builder:
         return self.step(name, key, make) / "classes"
 
     def javac_jar(self, name: str, srcs: list[Path], flags: list[str], cp: list[Path], res: list[Path] = [],
-                  modular: bool = False, module: str = "") -> Path:
+                  modular: bool = False, module: str = "", ap_cp: list[Path] = (), processors: list[str] = ()) -> Path:
         """The same as a jar, with resources and, if `module` is set, an automatic module name."""
-        classes = self.javac(name, srcs, flags, cp, modular)
+        classes = self.javac(name, srcs, flags, cp, modular, ap_cp=ap_cp, processors=processors)
         rs = [(f, f.relative_to(d)) for d in res for f in sorted(d.rglob("*")) if f.is_file()]
 
         def make(tmp: Path) -> None:
@@ -542,9 +834,12 @@ class Builder:
 
         def make(tmp: Path) -> None:
             with tempfile.TemporaryDirectory(dir=self.work) as t:
-                r = subprocess.run(
-                    [self.jdk / "bin/java", "-cp", os.pathsep.join(map(str, [classes, *cp])), "GenJre", templates, tmp, t, yaml, lic, prefix, str(max_version)],
-                    capture_output=True, text=True, cwd=t)
+                try:
+                    r = subprocess.run(
+                        [self.jdk / "bin/java", "-cp", os.pathsep.join(map(str, [classes, *cp])), "GenJre", templates, tmp, t, yaml, lic, prefix, str(max_version)],
+                        capture_output=True, text=True, cwd=t, timeout=self.a.javac_timeout)
+                except subprocess.TimeoutExpired as e:
+                    raise Setup(f"template generation timed out after {self.a.javac_timeout:.0f} s for {templates}") from e
             if r.returncode != 0:
                 raise Setup(f"template generation failed for {templates}: {r.stderr[-800:]}")
 
@@ -578,19 +873,54 @@ def last_tier(output: str) -> tuple[str, str]:
     return tier, reason
 
 
+def quote_arg(s: str) -> str:
+    if any(ch in s for ch in (" ", "\t", '"', "'", "\\")):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return s
+
+
+def kill_process_tree(p: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            return
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def redeye_compile(b: Builder, redeye: Path, t: Target, d: Path) -> Compiled:
     jar = d / "redeye.jar"
-    args = [*t.main_flags, *(["--module-path" if t.modular else "-cp", os.pathsep.join(map(str, t.main_cp))] if t.main_cp else []), "-nowarn", "--verbose",
+    if t.main_ap or t.main_processors:
+        gensrc = d / "redeye-gensrc"
+        gensrc.mkdir(parents=True, exist_ok=True)
+        proc_args = ["-s", str(gensrc)]
+        if t.main_ap:
+            proc_args += ["-processorpath", os.pathsep.join(map(str, t.main_ap))]
+        if t.main_processors:
+            proc_args += ["-processor", ",".join(t.main_processors)]
+    else:
+        proc_args = ["-proc:none"]
+    args = [*t.main_flags, *proc_args,
+            *(["--module-path" if t.modular else "-cp", os.pathsep.join(map(str, t.main_cp))] if t.main_cp else []),
+            "-nowarn", "--verbose",
             "--output", str(jar), "--output_header", str(d / "redeye-h.jar"), "--output_deps_proto", str(d / "redeye.jdeps"),
             f"--target_label=//oss:{t.name}", *map(str, t.main_srcs)]
     af = d / "redeye.args"
-    af.write_text("\n".join(args) + "\n")
+    af.write_text("\n".join(quote_arg(a) for a in args) + "\n")
     log = d / "redeye.log"
     env = {**os.environ, "JAVA_HOME": str(b.jdk)}
     with b.cpu, open(log, "wb") as err:
-        p = subprocess.Popen([str(redeye), "--persistent_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env, cwd=d)
+        p = subprocess.Popen(
+            [str(redeye), "--persistent_worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+            env=env, cwd=d, start_new_session=True,
+        )
         timed_out = []
-        timer = threading.Timer(b.a.compile_timeout, lambda: (timed_out.append(1), p.kill()))
+        timer = threading.Timer(b.a.compile_timeout, lambda: (timed_out.append(1), kill_process_tree(p)))
         timer.start()
         LIVE.add(p)
         t0 = time.perf_counter()
@@ -606,7 +936,7 @@ def redeye_compile(b: Builder, redeye: Path, t: Target, d: Path) -> Compiled:
             p.stdin.close()
             p.wait(timeout=10)
         except (OSError, subprocess.TimeoutExpired):
-            p.kill()
+            kill_process_tree(p)
             p.wait()
         timer.cancel()
         LIVE.discard(p)
@@ -743,7 +1073,7 @@ LIVE: set[subprocess.Popen] = set()
 def kill_all(*_: object) -> None:
     """Test JVMs run in their own sessions, so Ctrl-C does not reach them."""
     for p in list(LIVE):
-        p.kill()
+        kill_process_tree(p)
     if _:
         os._exit(130)
 
@@ -765,6 +1095,7 @@ def run_side(b: Builder, t: Target, label: str, main: Path, tests: Path, names: 
     cp = list(dict.fromkeys(cp))
     n = max(1, min(t.shards, len(names)))
     t0 = time.perf_counter()
+    side_deadline = (time.monotonic() + b.a.side_timeout) if b.a.side_timeout > 0 else None
 
     def shard(i: int) -> Side:
         mine = names[i::n]
@@ -772,7 +1103,7 @@ def run_side(b: Builder, t: Target, label: str, main: Path, tests: Path, names: 
         clone(t.cwd, sd / "cwd")
         (sd / "tmp").mkdir()
         (sd / "classes.txt").write_text("\n".join(mine) + "\n")
-        (sd / "java.args").write_text("\n".join(f'"{x}"' for x in [
+        (sd / "java.args").write_text("\n".join(quote_arg(x) for x in [
             "-Xverify:all", "-ea", "-Xmx1536m", "-Xss1m", "-XX:-OmitStackTraceInFastThrow", "-XX:+EnableDynamicAgentLoading",
             "-Djava.awt.headless=true", "-Duser.language=en", "-Duser.country=US", f"-Djava.io.tmpdir={sd / 'tmp'}",
             f"-XX:ErrorFile={sd / 'hs_err.log'}", *t.jvm, "-cp", os.pathsep.join(map(str, cp)), "OssTestRunner"]) + "\n")
@@ -781,6 +1112,9 @@ def run_side(b: Builder, t: Target, label: str, main: Path, tests: Path, names: 
         start = attempt = hangs = 0
         with b.cpu, open(sd / "out.log", "wb") as log:
             while start < len(mine):
+                if side_deadline is not None and time.monotonic() >= side_deadline:
+                    out.notes.append(f"side timed out after {b.a.side_timeout:.0f} s before completing {len(mine) - start} remaining test classes")
+                    break
                 (sd / "skips.txt").write_text("".join(f"{c}\t{i}\n" for c, i in skips))
                 ev = sd / f"events-{attempt}.txt"
                 attempt += 1
@@ -791,21 +1125,31 @@ def run_side(b: Builder, t: Target, label: str, main: Path, tests: Path, names: 
                 # The JVM's own watchdog reports hangs; this one is for a JVM that no longer runs Java code.
                 LIVE.add(p)
                 killed = False
+                side_timed_out = False
                 last, seen = time.monotonic(), -1
                 while True:
                     try:
                         p.wait(timeout=2)
                         break
                     except subprocess.TimeoutExpired:
+                        now = time.monotonic()
+                        if side_deadline is not None and now >= side_deadline:
+                            killed = True
+                            side_timed_out = True
+                            kill_process_tree(p)
+                            continue
                         size = ev.stat().st_size if ev.exists() else 0
                         if size != seen:
-                            last, seen = time.monotonic(), size
-                        elif time.monotonic() - last > limit * 2 + 30:
+                            last, seen = now, size
+                        elif now - last > limit * 2 + 30:
                             killed = True
-                            p.kill()
+                            kill_process_tree(p)
                 LIVE.discard(p)
                 cur, hung, finished = parse_events(ev, out)
                 if finished:
+                    break
+                if side_timed_out:
+                    out.notes.append(f"side timed out after {b.a.side_timeout:.0f} s (killed shard {i} at {cur or '<startup>'})")
                     break
                 if cur is None and not out.classes:
                     out.notes.append(f"the test JVM did not start (exit {p.returncode}), see {sd / 'out.log'}")
@@ -1029,11 +1373,14 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
         row.excluded = t.excluded
         if b.a.no_parameters:
             t.main_flags = [f for f in t.main_flags if f != "-parameters"]
-        main = b.javac(f"{name}-main", t.main_srcs, t.main_flags, t.main_cp, t.modular)
+        main = b.javac(f"{name}-main", t.main_srcs, t.main_flags, t.main_cp, t.modular,
+                       ap_cp=t.main_ap, processors=t.main_processors)
         check_no_double(t, main)
         # Tests see the reference classes as a jar, like any other dependency.
-        main_jar = b.javac_jar(f"{name}-main", t.main_srcs, t.main_flags, t.main_cp, modular=t.modular)
-        tests = b.javac(f"{name}-test", t.test_srcs, ["-g", *t.test_flags], [main_jar, *t.main_cp, *t.test_cp])
+        main_jar = b.javac_jar(f"{name}-main", t.main_srcs, t.main_flags, t.main_cp, modular=t.modular,
+                               ap_cp=t.main_ap, processors=t.main_processors)
+        tests = b.javac(f"{name}-test", t.test_srcs, ["-g", *t.test_flags], [main_jar, *t.main_cp, *t.test_cp],
+                        ap_cp=t.test_ap, processors=t.test_processors)
 
         inc, exc = re.compile(t.include), re.compile(t.exclude)
         cands = [n for n in class_names(tests) if inc.fullmatch(n) and not exc.fullmatch(n)]
@@ -1042,7 +1389,11 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
         def find(tmp: Path) -> None:
             (tmp / "in").write_text("\n".join(cands) + "\n")
             cp = os.pathsep.join(map(str, [helper, main, tests, *t.main_cp, *t.test_cp, *launcher]))
-            r = subprocess.run([b.jdk / "bin/java", "-cp", cp, "OssTestRunner", "discover", t.mode, tmp / "in", tmp / "out"], capture_output=True, text=True)
+            try:
+                r = subprocess.run([b.jdk / "bin/java", "-cp", cp, "OssTestRunner", "discover", t.mode, tmp / "in", tmp / "out"],
+                                   capture_output=True, text=True, timeout=b.a.javac_timeout)
+            except subprocess.TimeoutExpired as e:
+                raise Setup(f"test discovery timed out after {b.a.javac_timeout:.0f} s") from e
             if r.returncode != 0 or r.stderr.strip():
                 raise Setup(f"test discovery failed: {r.stderr[-600:]}")
 
@@ -1052,6 +1403,7 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
         if not names:
             raise Setup("no test classes")
 
+        ref_hang = t.ref_hang if t.ref_hang is not None else b.a.ref_hang
         key = sha(b.jdk_id, main, tests, names, t.jvm, t.shards, t.mode, helper, b.a.ref_runs,
                   *[x for r in [*t.main_res, *t.test_res] for f in sorted(r.rglob("*")) if f.is_file() for x in (f, b.digest(f))])
         rf = b.cache / f"{name}-ref-{key}.json.gz"
@@ -1059,9 +1411,9 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
             j = json.loads(gzip.decompress(rf.read_bytes()))
             row.ref, row.flaky, row.ref_cached = side_from(j["side"]), {tuple(x) for x in j["flaky"]}, True
         else:
-            row.ref = run_side(b, t, "ref", main, tests, names, b.a.ref_hang, d)
+            row.ref = run_side(b, t, "ref", main, tests, names, ref_hang, d)
             for k in range(1, b.a.ref_runs):
-                other = run_side(b, t, f"ref{k + 1}", main, tests, names, b.a.ref_hang, d)
+                other = run_side(b, t, f"ref{k + 1}", main, tests, names, ref_hang, d)
                 for cn in names:
                     x, y = (s.classes.get(cn, ClassRun()).tests for s in (row.ref, other))
                     row.flaky |= {(cn, i) for i in x.keys() | y.keys() if x.get(i) != y.get(i)}
@@ -1168,12 +1520,90 @@ def report(rows: list[Row], a: argparse.Namespace, work: Path) -> None:
         print(f"{r.name:<23}|{nums(r.ref)} |{nums(r.new)} | {r.comp.tier if r.comp else '-':<8} {verdict(r, a)}")
 
 
+class _CheckBuilder:
+    """Lightweight Builder stand-in for --check-deps (never invokes javac or writes caches)."""
+
+    def __init__(self, oss: Path):
+        self.oss = oss
+
+    def javac_jar(self, name: str, *_a: object, **_kw: object) -> Path:
+        return Path(f"<built:{name}.jar>")
+
+    def templated(self, name: str, root: Path, _subst: dict[str, str]) -> Path:
+        return root
+
+    def jte(self, templates: Path, *_a: object, **_kw: object) -> Path:
+        return templates
+
+    def step(self, name: str, *_a: object, **_kw: object) -> Path:
+        return Path(f"<step:{name}>")
+
+    def digest(self, _p: Path) -> bytes:
+        return b""
+
+
+def check_deps(oss: Path, names: list[str]) -> int:
+    """Audit repo checkout availability and cached JAR coordinates without running builds."""
+    global FETCH_MISSING
+    prev = FETCH_MISSING
+    FETCH_MISSING = False
+    cb = _CheckBuilder(oss)
+    print(f"oss-root: {oss}")
+    print(f"jar-roots: {', '.join(str(r) for r in JAR_ROOTS)}")
+    print(f"gradle-root: {GRADLE_ROOT}")
+    print(f"maven-mirror: {MAVEN_MIRROR}")
+    print(f"detected-jdk: {detect_jdk()}\n")
+    ok = 0
+    bad = 0
+    # Intercept find_jar so we report ALL missing JARs per target, not just the first one.
+    orig_find = globals()["find_jar"]
+    for name in names:
+        missing: list[str] = []
+
+        def probe(coord: str, _orig=orig_find, _miss=missing) -> Path:
+            try:
+                return _orig(coord)
+            except Setup:
+                _miss.append(coord)
+                return Path(f"<missing:{coord}>")
+
+        globals()["find_jar"] = probe
+        err = ""
+        try:
+            t = TARGETS[name](cb)  # type: ignore[arg-type]
+            extra = f" [AP: {','.join(t.main_processors)}]" if t.main_processors else ""
+        except Setup as e:
+            err = str(e)
+            extra = ""
+        finally:
+            globals()["find_jar"] = orig_find
+        if err:
+            print(f"MISS {name:<23} {err}")
+            bad += 1
+        elif missing:
+            uniq = sorted(set(missing))
+            print(f"DEPS {name:<23} missing {len(uniq)} jar(s): {', '.join(uniq[:6])}" + (f" ... (+{len(uniq) - 6})" if len(uniq) > 6 else ""))
+            bad += 1
+        else:
+            print(f"OK   {name:<23} ready{extra}")
+            ok += 1
+    FETCH_MISSING = prev
+    print(f"\n{ok} ready, {bad} missing checkout/deps out of {len(names)}")
+    return 1 if bad else 0
+
+
 def main() -> int:
+    global JAR_ROOTS, MAVEN_MIRROR, FETCH_MISSING
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--redeye", default=str(TOOLS.parent / "build/redeye"), help="binary to test; it is copied first, so it may be rebuilt meanwhile")
-    ap.add_argument("--oss-root", default=str(HOME / "oss-parity"))
-    ap.add_argument("--jdk", default=str(HOME / ".local-jdks/jdk24/jdk-24.0.2.jdk/Contents/Home"))
+    ap.add_argument("--redeye", default=str(default_redeye_bin()), help="binary to test (or $REDEYE_BIN); copied first so it may be rebuilt meanwhile")
+    ap.add_argument("--oss-root", default=str(default_oss_root()), help="directory of OSS repo checkouts (or $REDEYE_OSS_ROOT / $REDEYE_WORK/repos)")
+    ap.add_argument("--jdk", default=str(detect_jdk()), help="JDK home (defaults to $JAVA_HOME or auto-detected JDK 24 / newest installed)")
+    ap.add_argument("--allow-any-jdk", action="store_true", help="allow non-JDK-24 installations (e.g. JDK 21 or 25) for smoke checks")
     ap.add_argument("--work", default=str(Path(tempfile.gettempdir()) / "redeye-oss-junit"), help="cache, logs and results")
+    ap.add_argument("--settings", type=Path, default=None, help="Maven settings.xml path (defaults to $MAVEN_USER_HOME/settings.xml or ~/.m2/settings.xml)")
+    ap.add_argument("--maven-mirror", default=None, help=f"Maven mirror base URL for --fetch-missing (defaults to settings.xml mirror, $MAVEN_BASE, or {DEFAULT_MAVEN_BASE})")
+    ap.add_argument("--fetch-missing", action="store_true", help="download missing JARs from the configured Maven mirror into local repository (offline by default)")
+    ap.add_argument("--check-deps", action="store_true", help="audit repo checkouts and cached JARs without compiling or running tests")
     ap.add_argument("--only", nargs="*", metavar="REPO")
     ap.add_argument("--tests", metavar="REGEX", help="only the test classes whose name matches")
     ap.add_argument("--ref-only", action="store_true")
@@ -1184,24 +1614,34 @@ def main() -> int:
     ap.add_argument("--ref-runs", type=int, default=2, help="reference runs on a cache miss; tests that differ are flaky")
     ap.add_argument("--hang", type=float, default=30, help="seconds for one test on redeye's classes (at least 3x the slowest reference test)")
     ap.add_argument("--ref-hang", type=float, default=300)
+    ap.add_argument("--javac-timeout", type=float, default=300, help="seconds before killing javac/discovery/template subprocesses")
+    ap.add_argument("--side-timeout", type=float, default=1200, help="wall-clock seconds budget per test side (0 disables; guards against slow suites like commons-io)")
     ap.add_argument("--compile-timeout", type=float, default=300)
     ap.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 4) // 2), help="JVMs at a time")
     ap.add_argument("--max-groups", type=int, default=12, help="root causes shown for each repo")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
+    if a.settings is not None:
+        lr, _ = parse_m2_settings(a.settings)
+        if lr is not None and lr not in JAR_ROOTS:
+            JAR_ROOTS = [lr, *JAR_ROOTS]
+    MAVEN_MIRROR = (a.maven_mirror if a.maven_mirror.endswith("/") else a.maven_mirror + "/") if a.maven_mirror else resolve_maven_mirror(a.settings)
+    FETCH_MISSING = a.fetch_missing
     if a.list:
         print("\n".join(TARGETS))
         return 0
-    signal.signal(signal.SIGINT, kill_all)
-    signal.signal(signal.SIGTERM, kill_all)
     names = a.only or list(TARGETS)
     unknown = [n for n in names if n not in TARGETS]
     if unknown:
         print(f"unknown repos {unknown}; known: {', '.join(TARGETS)}", file=sys.stderr)
         return 2
+    if a.check_deps:
+        return check_deps(Path(a.oss_root).expanduser().resolve(), names)
+    signal.signal(signal.SIGINT, kill_all)
+    signal.signal(signal.SIGTERM, kill_all)
     b = Builder(a)
-    if '"24' not in b.jdk_id:
-        print(f"--jdk must be a JDK 24: {b.jdk_id.strip()}", file=sys.stderr)
+    if '"24' not in b.jdk_id and not a.allow_any_jdk:
+        print(f"--jdk must be a JDK 24 (pass --allow-any-jdk to override): {b.jdk_id.strip()}", file=sys.stderr)
         return 2
     redeye = None
     if not (a.ref_only or a.control):

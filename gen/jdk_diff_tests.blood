@@ -1,0 +1,407 @@
+/// Pure cached unit tests for JDK 17/21/24/25 black-box bytecode differences (3C.1b).
+namespace redeye.gen
+
+priv fn jd_stubs() -> Vec<(str, str)> {
+    let extra: Vec<(str, str)> = [
+        ("java/lang/IncompatibleClassChangeError.java", r#"package java.lang;
+public class IncompatibleClassChangeError extends RuntimeException {
+    public IncompatibleClassChangeError() {}
+}
+"#),
+        ("java/lang/StringBuilder.java", r#"package java.lang;
+public final class StringBuilder implements CharSequence {
+    public StringBuilder() {}
+    public int length() { return 0; }
+    public char charAt(int i) { return '\0'; }
+    public CharSequence subSequence(int s, int e) { return ""; }
+    public String toString() { return ""; }
+}
+"#),
+    ]
+    concat_stubs([box_stubs(), enum_stubs(), record_stubs(), func_stubs(), objects_stubs(), extra])
+}
+
+priv fn jd_ok(src: str, major: u16, opts: Opts) -> Vec<ClassOut> {
+    match gen_compile_full([("T.java", src.clone())], jd_stubs().view_of(), major, opts) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn jd_refused(src: str, major: u16, opts: Opts) -> bool {
+    match gen_compile_full([("T.java", src.clone())], jd_stubs().view_of(), major, opts) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn jd_find(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+priv fn jd_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn jd_u16(b: Vec<u8>, at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn jd_u32(b: Vec<u8>, at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+/// Returns whether method `target` in classfile bytes `b` carries attribute `want_attr`.
+priv fn jd_has_method_attr(b: Vec<u8>, target: str, want_attr: str) -> bool {
+    let cp_count = jd_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        if tag == 1u8 {
+            let n = jd_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            i += 1
+        }
+        i += 1
+    }
+    p += 6 // access, this, super
+    let ifaces = jd_u16(b, p).to_u64()
+    p += 2 + ifaces * 2
+    let fields = jd_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..fields {
+        p += 6
+        let ac = jd_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac { let al = jd_u32(b, p + 2).to_u64(); p += 6 + al }
+    }
+    let methods = jd_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..methods {
+        let mname = utf8[jd_u16(b, p + 2).to_u64()].clone()
+        p += 6
+        let ac = jd_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac {
+            let an = utf8[jd_u16(b, p).to_u64()].clone()
+            let al = jd_u32(b, p + 2).to_u64()
+            if mname == target && an == want_attr { return true }
+            p += 6 + al
+        }
+    }
+    false
+}
+
+test "gen/jdk_diff_mandated_method_params_predicate" {
+    let g = Gen.new()
+    g.opts.javac = 17u16
+    assert !g.mandated_method_params()
+    g.opts.javac = 20u16
+    assert !g.mandated_method_params()
+    g.opts.javac = 21u16
+    assert g.mandated_method_params()
+    g.opts.javac = 24u16
+    assert g.mandated_method_params()
+    g.opts.javac = 25u16
+    assert g.mandated_method_params()
+}
+
+test "gen/jdk_diff_mandated_method_params_emission" {
+    let src = r#"class T {
+    class In {
+        final int x;
+        In(int x) { this.x = x; }
+    }
+    enum E {
+        A { int v() { return 1; } },
+        B { int v() { return 2; } };
+        abstract int v();
+    }
+}
+"#
+    // javac 17 without -parameters omits MethodParameters on enum/inner/enum-body methods.
+    let c17 = jd_ok(src, 61u16, Opts { javac: 17u16 })
+    if jd_find(c17, "T$$E") is .Some(b) {
+        assert !jd_has_method_attr(b, "valueOf", "MethodParameters")
+        assert !jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+    if jd_find(c17, "T$$E$$1") is .Some(b) {
+        assert !jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+    if jd_find(c17, "T$$In") is .Some(b) {
+        assert !jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+
+    // javac 17 WITH -parameters emits MethodParameters with names.
+    let c17p = jd_ok(src, 61u16, Opts { javac: 17u16, params: true })
+    if jd_find(c17p, "T$$E") is .Some(b) {
+        assert jd_has_method_attr(b, "valueOf", "MethodParameters")
+        assert jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+    if jd_find(c17p, "T$$E$$1") is .Some(b) {
+        assert jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+    if jd_find(c17p, "T$$In") is .Some(b) {
+        assert jd_has_method_attr(b, "<init>", "MethodParameters")
+    } else { assert false }
+
+    // javac 21, 24, 25 without -parameters emit unnamed MethodParameters for mandated/synthetic params.
+    for v in [21u16, 24u16, 25u16] {
+        let cv = jd_ok(src, 61u16, Opts { javac: v })
+        if jd_find(cv, "T$$E") is .Some(b) {
+            assert jd_has_method_attr(b, "valueOf", "MethodParameters")
+            assert jd_has_method_attr(b, "<init>", "MethodParameters")
+        } else { assert false }
+        if jd_find(cv, "T$$E$$1") is .Some(b) {
+            assert jd_has_method_attr(b, "<init>", "MethodParameters")
+        } else { assert false }
+        if jd_find(cv, "T$$In") is .Some(b) {
+            assert jd_has_method_attr(b, "<init>", "MethodParameters")
+        } else { assert false }
+    }
+}
+
+test "gen/jdk_diff_enum_pattern_switch_bootstrap" {
+    let src = r#"class T {
+    enum E { P, Q }
+    static int withNull(E e) {
+        return switch (e) {
+            case P -> 1;
+            case Q -> 2;
+            case null -> 0;
+        };
+    }
+}
+"#
+    // JDK 21 --release 21: enumSwitch with String labels.
+    let c21 = jd_ok(src, 65u16, Opts { javac: 21u16 })
+    let bsms21 = class_bsms(c21, "T")
+    assert bsms21.contains("SwitchBootstraps.enumSwitch")
+    assert !bsms21.contains("SwitchBootstraps.typeSwitch")
+    assert bsms21.contains("\"P\"")
+    assert bsms21.contains("\"Q\"")
+    assert method_code(c21, "T", "withNull").contains("enumSwitch:(LT$$E;I)I")
+
+    // JDK 24 / 25 --release 21: typeSwitch with EnumDesc dynamic constants.
+    for v in [24u16, 25u16] {
+        let cv = jd_ok(src, 65u16, Opts { javac: v })
+        let bsms = class_bsms(cv, "T")
+        assert bsms.contains("SwitchBootstraps.typeSwitch")
+        assert !bsms.contains("SwitchBootstraps.enumSwitch")
+        assert bsms.contains("Enum$$EnumDesc")
+        assert method_code(cv, "T", "withNull").contains("typeSwitch:(Ljava/lang/Object;I)I")
+    }
+
+    // JDK 24 --release 24 (major 68): back to enumSwitch with String labels.
+    let c24r24 = jd_ok(src, 68u16, Opts { javac: 24u16 })
+    let bsms24 = class_bsms(c24r24, "T")
+    assert bsms24.contains("SwitchBootstraps.enumSwitch")
+    assert bsms24.contains("\"P\"")
+    assert method_code(c24r24, "T", "withNull").contains("enumSwitch:(LT$$E;I)I")
+}
+
+test "gen/jdk_diff_concat_recipes_consistent_across_17_21_24_25" {
+    let src = r#"class T {
+    static String two(String a, int b) { return a + ":" + b; }
+    static String nullLit(String a) { return a + null; }
+    static String objOnly(Object o) { return "" + o; }
+}
+"#
+    let base = jd_ok(src, 61u16, Opts { javac: 17u16 })
+    let b_bsms = class_bsms(base, "T")
+    let b_two = method_code(base, "T", "two")
+    let b_null = method_code(base, "T", "nullLit")
+    let b_obj = method_code(base, "T", "objOnly")
+    assert b_bsms.contains("StringConcatFactory.makeConcatWithConstants")
+    for v in [21u16, 24u16, 25u16] {
+        let cv = jd_ok(src, 61u16, Opts { javac: v })
+        assert class_bsms(cv, "T") == b_bsms
+        assert method_code(cv, "T", "two") == b_two
+        assert method_code(cv, "T", "nullLit") == b_null
+        assert method_code(cv, "T", "objOnly") == b_obj
+    }
+}
+
+test "gen/jdk_diff_record_object_methods_consistent_across_17_21_24_25" {
+    let src = r#"record T(int a, String b, double c, int[] arr) { }"#
+    let base = jd_ok(src, 61u16, Opts { javac: 17u16 })
+    let b_bsms = class_bsms(base, "T")
+    assert b_bsms.contains("ObjectMethods.bootstrap")
+    assert b_bsms.contains("\"a;b;c;arr\"")
+    assert b_bsms.contains("getField T.a:I")
+    assert b_bsms.contains("getField T.b:Ljava/lang/String;")
+    assert b_bsms.contains("getField T.c:D")
+    assert b_bsms.contains("getField T.arr:[I")
+    for v in [21u16, 24u16, 25u16] {
+        let cv = jd_ok(src, 61u16, Opts { javac: v })
+        assert class_bsms(cv, "T") == b_bsms
+    }
+}
+
+test "gen/jdk_diff_switch_enum_own_vs_external" {
+    let own = r#"class T {
+    enum E { A, B, C }
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            case B: return 2;
+            default: return 3;
+        }
+    }
+}
+"#
+    let o17 = jd_ok(own, 61u16, Opts { javac: 17u16 })
+    if jd_find(o17, "T$$1") is .Some(b) { assert jd_bytes_contain(b, "$$SwitchMap$$T$$E") } else { assert false }
+    for v in [21u16, 24u16, 25u16] {
+        let ov = jd_ok(own, 61u16, Opts { javac: v })
+        assert jd_find(ov, "T$$1") is .None
+    }
+
+    let ext: Vec<(str, str)> = [
+        ("E.java", "enum E { X, Y, Z }\n"),
+        ("T.java", r#"class T {
+    static int f(E e) {
+        switch (e) {
+            case X: return 1;
+            case Y: return 2;
+            default: return 3;
+        }
+    }
+}
+"#),
+    ]
+    for v in [17u16, 21u16, 24u16, 25u16] {
+        match gen_compile_full(ext.view_of(), jd_stubs().view_of(), 61u16, Opts { javac: v }) {
+            .Ok(cs) => {
+                if jd_find(cs, "T$$1") is .Some(b) {
+                    assert jd_bytes_contain(b, "$$SwitchMap$$E")
+                } else { assert false }
+            }
+            .Err(e) => { assert e == "" }
+        }
+    }
+}
+
+test "gen/jdk_diff_cond_lub_frames_on_javac_25" {
+    let src = r#"class T {
+    static Object condObj(boolean z, String a, Integer b) {
+        return z ? a : b;
+    }
+}
+"#
+    for v in [17u16, 21u16, 24u16] {
+        let cv = jd_ok(src, 61u16, Opts { javac: v })
+        let fr = method_frames(cv, "T", "condObj")
+        assert fr.contains("java/lang/Object")
+        assert !fr.contains("java/io/Serializable")
+    }
+    let c25 = jd_ok(src, 61u16, Opts { javac: 25u16 })
+    let fr25 = method_frames(c25, "T", "condObj")
+    assert fr25.contains("java/io/Serializable")
+}
+
+test "gen/jdk_diff_control_flow_and_lambda_consistent_across_17_21_24_25" {
+    let src = r#"import java.util.function.*;
+class T {
+    final Object lock = new Object();
+    int sync(int x) {
+        synchronized (lock) {
+            if (x == 0) return 1;
+            return x + 2;
+        }
+    }
+    static int twr(AutoCloseable c) throws Exception {
+        try (AutoCloseable r = c) {
+            return 1;
+        }
+    }
+    static void check(int x) {
+        assert x > 0;
+        assert x < 100 : "bad " + x;
+    }
+    static int fin(int x) {
+        try {
+            return x;
+        } finally {
+            check(x);
+        }
+    }
+    static IntUnaryOperator lam() { return x -> x + 1; }
+    static Function<String, Integer> mref() { return String::length; }
+}
+"#
+    let base = jd_ok(src, 61u16, Opts { javac: 17u16 })
+    let b_sync = method_code(base, "T", "sync")
+    let b_twr = method_code(base, "T", "twr")
+    let b_check = method_code(base, "T", "check")
+    let b_fin = method_code(base, "T", "fin")
+    let b_lam = method_code(base, "T", "lam")
+    let b_mref = method_code(base, "T", "mref")
+    for v in [21u16, 24u16, 25u16] {
+        let cv = jd_ok(src, 61u16, Opts { javac: v })
+        assert method_code(cv, "T", "sync") == b_sync
+        assert method_code(cv, "T", "twr") == b_twr
+        assert method_code(cv, "T", "check") == b_check
+        assert method_code(cv, "T", "fin") == b_fin
+        assert method_code(cv, "T", "lam") == b_lam
+        assert method_code(cv, "T", "mref") == b_mref
+    }
+}
+
+test "gen/jdk_diff_unnamed_and_flexible_ctor_gates" {
+    let unnamed = r#"class T {
+    static int f(int[] arr) {
+        int c = 0;
+        for (int _ : arr) c++;
+        return c;
+    }
+}
+"#
+    assert jd_refused(unnamed, 65u16, Opts { javac: 24u16 })
+    let u24 = jd_ok(unnamed, 68u16, Opts { javac: 24u16 })
+    let u25 = jd_ok(unnamed, 68u16, Opts { javac: 25u16 })
+    assert method_code(u24, "T", "f") == method_code(u25, "T", "f")
+
+    let flex = r#"class T {
+    static class Base {
+        final int a;
+        Base(int a) { this.a = a; }
+    }
+    static class Sub extends Base {
+        final int k;
+        Sub(int v) {
+            int t = v * 2;
+            this.k = t;
+            super(t);
+        }
+    }
+}
+"#
+    assert jd_refused(flex, 68u16, Opts { javac: 24u16 })
+    assert jd_ok(flex, 69u16, Opts { javac: 25u16 }).len() > 0
+}

@@ -22,40 +22,19 @@ pub struct Opts {
 
 /// Whether `r` or a class whose instance it has declares type parameters.
 fn Gen.carries(g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool {
-    let c = r
-    loop {
-        if q.java_self(c).args.len() > 0 { return true }
-        if !g.inner(q, c) { return false }
-        c = holder(q, c)
-    }
-}
-
-/// Whether type `t` without arguments still says more than its erasure: a local class in a generic one.
-fn Gen.tells(g: Gen, mut q: langserve.Q, t: langserve.Ty) -> bool {
-    if t.k == langserve.TY_BUILTIN { return t.args.len() > 0 && g.tells(mut q, t.args[0]) }
-    t.k == langserve.TY_INST && !is_map(t.r) && is_local(q, t.r) && q.java_self(t.r).args.len() == 0 && g.carries(mut q, t.r)
-}
-
-/// `placed`, where a local class is written without what is around it.
-fn Gen.spelt(g: Gen, mut q: langserve.Q, cx: langserve.Cx, t: langserve.Ty) -> Option<langserve.Ty> needs { langserve.Stop } {
-    if t.k != langserve.TY_BUILTIN && (t.k != langserve.TY_INST || is_map(t.r) || !is_local(q, t.r)) && t.args.len() == 0 { return placed(mut q, cx, g.c.r, t) }
-    let o = t.clone()
-    o.args = []
-    for x in t.args { o.args.push(g.spelt(mut q, cx, x)?) }
-    if t.k != langserve.TY_INST || is_map(t.r) || is_local(q, t.r) { return .Some(o) }
-    // Its arguments are placed already; `placed` has more to say only of an inner class.
-    if is_inner(q, t.r) { for x in t.args { if g.tells(mut q, x) { return .None } }; return placed(mut q, cx, g.c.r, t) }
-    .Some(o)
+    g.whole(mut q, r).args.len() > 0
 }
 
 /// The signature of a variable of type `ty`, 0 when its descriptor tells all.
-fn Gen.var_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, ty: langserve.Ty, at: u32) -> u32 needs { langserve.Stop } {
+fn Gen.var_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, ty: langserve.Ty, at: u32) -> u32 needs { langserve.Stop } {
     let s = ""
     g.note_type(mut q, ty)
     let sure = ty.w == 0u8
-    match g.spelt(mut q, cx, ty) {
+    let p = g.placed(mut q, cx, (0u32, cx.toks.len().to_u32()), g.c.r, ty)
+    if p is .None { p = g.placed(mut q, cx, written_at(cx, a, at), g.c.r, ty) }
+    match p {
         .Some(p) => {
-            if sure && !is_generic(p) && !g.tells(mut q, p) { return 0u32 }
+            if sure && !is_generic(p) { return 0u32 }
             sure = sure && sig_of(mut q, p, mut s)
         }
         .None => { sure = false }
@@ -76,11 +55,12 @@ fn Gen.show(mut g: Gen, slot: u32, name: str, d: str, sig: u32) {
 fn Gen.show_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, l: u32, slot: u32, bare: bool) needs { langserve.Stop } {
     if !g.opts.vars { return }
     let t = g.local_type(mut q, cx, mut a, l)
+    if l == CAP_OUTER { g.show(slot, g.outer_field(q, g.c.r), desc(mut q, t), 0u32); return }
     let d = desc(mut q, t)
     let ty = q.jattr_local(cx, mut a, l).clone()
     let from = if has_any(ty, true) { var_value(cx, a, cx.locals[l.to_u64()].at) } else { langserve.NONE }
     if from != langserve.NONE && !captured(q, a, from, mut ty) { if g.why.is_empty() { g.why = "signature of a variable not certain"; g.why_at = cx.locals[l.to_u64()].at }; return }
-    let sig = if bare { 0u32 } else { g.var_sig(mut q, cx, ty, cx.locals[l.to_u64()].at) }
+    let sig = if bare { 0u32 } else { g.var_sig(mut q, cx, a, ty, cx.locals[l.to_u64()].at) }
     g.show(slot, local_name(cx, l), d, sig)
 }
 
@@ -88,6 +68,18 @@ fn Gen.show_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
 fn has_any(t: langserve.Ty, deep: bool) -> bool {
     for x in t.args { if x.w == langserve.W_EXTENDS || deep && has_any(x, true) { return true } }
     false
+}
+
+/// The tokens of the type of the variable whose name is at `at`; those of the file when it has none.
+fn written_at(cx: langserve.Cx, a: langserve.JAttr, at: u32) -> (u32, u32) {
+    for n in a.c.tree.nodes {
+        if n.k == langserve.J_PARAM && n.n > 0u32 && n.t != langserve.NONE && cx.toks[n.t.to_u64()].at == at { let t = a.c.tree.node(a.c.tree.kid(n, 0)); return (t.a, t.b) }
+        if n.k != langserve.J_LOCAL { continue }
+        let t = a.c.tree.node(a.c.tree.kid(n, 0))
+        if cx.toks[t.a.to_u64()].h == langserve.hash_str("var") { continue }
+        for k in kids(a, n) { let v = a.c.tree.node(k); if v.k == langserve.J_VAR && cx.toks[v.t.to_u64()].at == at { return (t.a, t.b) } }
+    }
+    (0u32, cx.toks.len().to_u32())
 }
 
 /// The initialiser of the variable whose name is at `at` if its type is `var`, or `NONE`.
@@ -120,9 +112,7 @@ fn Gen.this_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.J
     g.me_sig = 0u32
     let r = g.c.r
     if !g.opts.vars || !g.carries(mut q, r) { return }
-    let at = holder(q, r)
-    while at.sym != langserve.NONE { if is_local(q, at) && !is_local(q, r) && g.inner(q, r) { g.no(cx, n, "variables of a class in a local one"); return }; at = holder(q, at) }
-    let t = if is_local(q, r) { q.java_self(r).clone() } else { whole(mut q, r) }
+    let t = g.whole(mut q, r)
     let s = ""
     if !sig_of(mut q, t, mut s) { g.no(cx, n, "signature of a variable not certain"); return }
     g.me_sig = g.w.cp.sym(s)

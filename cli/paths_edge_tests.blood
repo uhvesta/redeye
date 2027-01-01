@@ -1,0 +1,326 @@
+/// Edge-case unit tests for path and module CLI options in cli/paths.blood and cli/command_line.blood.
+namespace redeye
+
+priv fn pe_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn pe_fault(args: Vec<str>) -> str {
+    let o = parse_command(args)
+    if o.unsure != "" { "?" } else { o.fault.clone() }
+}
+
+priv fn pe_joined(v: Option<Vec<str>>) -> str {
+    let ws = v ?? return "none"
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn pe_said(args: Vec<str>, jdk: u16) -> str {
+    let o = pe_parse(args)
+    let s = options_said(o, path_opts(o.extra_flags), jdk) ?? return "not certain"
+    if s.fatal { "2: ${s.text}" } else { s.text }
+}
+
+test "patch-module edge cases: =value, separate arg, empty, duplicates, wildcards, malformed" {
+    // Both =value and separate-arg forms normalize cleanly in parse_flags and path_opts.
+    let eq_o = pe_parse(["--patch-module=m=a:b", "A.java"])
+    assert eq_o.opaque
+    assert eq_o.extra_flags == ["--patch-module", "m=a:b"]
+    let eq_p = path_opts(eq_o.extra_flags)
+    assert eq_p.given.contains("--patch-module")
+    assert eq_p.patches == ["m=a:b"]
+    assert eq_p.error == ""
+    assert paths_refused(eq_o, eq_p) is .Some("option --patch-module")
+
+    // Direct path_opts with =value keeps extra '=' and colons in the patch path.
+    let multi_eq = path_opts(["--patch-module=m=a=b:c"])
+    assert multi_eq.patches == ["m=a=b:c"]
+    assert multi_eq.error == ""
+
+    // Wildcard path entries are accepted verbatim.
+    let wild = path_opts(["--patch-module", "m=patches/*"])
+    assert wild.patches == ["m=patches/*"]
+    assert wild.error == ""
+
+    // Distinct modules are allowed; duplicate module reports javac error and keeps first error.
+    let distinct = path_opts(["--patch-module", "m1=a", "--patch-module=m2=b"])
+    assert distinct.patches == ["m1=a", "m2=b"]
+    assert distinct.error == ""
+
+    let dup = path_opts(["--patch-module", "m=a", "--patch-module=m=b"])
+    assert dup.error == "error: --patch-module specified more than once for module m\n$USAGE_2"
+    assert dup.patches == ["m=a", "m=b"]
+
+    let first_err = path_opts(["--patch-module", "bad", "--patch-module", "a=1", "--patch-module", "a=2"])
+    assert first_err.error == "error: bad value for --patch-module option: 'bad'\n$USAGE_2"
+
+    // Empty and malformed pair values.
+    assert path_opts(["--patch-module"]).error == "error: --patch-module requires an argument\n$USAGE_2"
+    assert path_opts(["--patch-module="]).error == "error: bad value for --patch-module option: ''\n$USAGE_2"
+    assert path_opts(["--patch-module", ""]).error == "error: bad value for --patch-module option: ''\n$USAGE_2"
+    assert path_opts(["--patch-module", "m"]).error == "error: bad value for --patch-module option: 'm'\n$USAGE_2"
+    assert path_opts(["--patch-module", "=src"]).error == "error: bad value for --patch-module option: '=src'\n$USAGE_2"
+    assert path_opts(["--patch-module", "m="]).error == "error: bad value for --patch-module option: 'm='\n$USAGE_2"
+    assert path_opts(["--patch-module", "="]).error == "error: bad value for --patch-module option: '='\n$USAGE_2"
+
+    assert pe_fault(["--patch-module"]) == "--patch-module requires an argument"
+    assert pe_fault(["--patch-module:m=src"]) == "invalid flag: --patch-module:m=src"
+
+    // --patch-module sets opaque, so a later invalid flag becomes unsure rather than fault.
+    let opaque_later = pe_parse(["--patch-module", "m=src", "-proc:foo"])
+    assert opaque_later.opaque && opaque_later.fault == "" && opaque_later.unsure != ""
+
+    // Target 8 rejects --patch-module; p.error takes precedence over --release conflicts.
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--patch-module", "m=src", "A.java"], 24u16) == "2: error: option --patch-module not allowed with target 8\n"
+    assert pe_said(["--release", "17", "--patch-module", "bad", "A.java"], 24u16) == "2: error: bad value for --patch-module option: 'bad'\n$USAGE_2"
+}
+
+test "source-path edge cases: empty entries, duplicates, wildcards, =value vs short alias" {
+    assert pe_fault(["--source-path"]) == "--source-path requires an argument"
+    assert pe_fault(["-sourcepath"]) == "--source-path requires an argument"
+    assert pe_fault(["-sourcepath=src"]) == "invalid flag: -sourcepath=src"
+    assert pe_fault(["--source-path:src"]) == "invalid flag: --source-path:src"
+
+    // Empty and colon-only values produce Some([]), distinct from None.
+    assert pe_joined(path_opts([]).sourcepath) == "none"
+    let empty_eq = pe_parse(["--source-path=", "-d", "out", "A.java"])
+    assert !empty_eq.opaque
+    assert empty_eq.extra_flags == ["--source-path", ""]
+    let empty_p = path_opts(empty_eq.extra_flags)
+    assert pe_joined(empty_p.sourcepath) == ""
+    assert empty_p.given.contains("--source-path")
+    assert empty_p.error == ""
+    assert paths_refused(empty_eq, empty_p) is .None
+
+    assert pe_joined(path_opts(["-sourcepath", "::"]).sourcepath) == ""
+    assert pe_joined(path_opts(["--source-path", ":a::b:"]).sourcepath) == "[a][b]"
+    assert path_list(":a::b:", false) == ["a", "b"]
+    assert path_list(":a::b:", true) == [".", "a", ".", "b", "."]
+
+    // Duplicates inside a value are kept; repeated flags keep the last value.
+    assert pe_joined(path_opts(["--source-path=a:b:a"]).sourcepath) == "[a][b][a]"
+    assert pe_joined(path_opts(["-sourcepath", "a", "--source-path=b:c"]).sourcepath) == "[b][c]"
+    assert pe_joined(path_opts(["--source-path", "src/*"]).sourcepath) == "[src/*]"
+    assert path_opts(["--source-path"]).error == "error: --source-path requires an argument\n$USAGE_2"
+
+    // Even empty --source-path conflicts with -m + --module-source-path.
+    assert pe_said(["-m", "a.m", "--module-source-path", "src", "--source-path=", "-d", "out"], 24u16) == "2: error: cannot specify both --source-path and --module-source-path\n"
+    assert names_modules(pe_parse(["--module=a.m", "-d", "out"]))
+}
+
+test "system edge cases: =value, empty, none, duplicates, wildcards, target 8" {
+    assert pe_fault(["--system"]) == "--system requires an argument"
+    assert pe_fault(["--system:jdk17"]) == "invalid flag: --system:jdk17"
+
+    let eq_o = pe_parse(["-source", "17", "--system=jdk17", "-d", "out", "A.java"])
+    assert eq_o.opaque
+    assert eq_o.extra_flags == ["--system", "jdk17"]
+    assert paths_refused(eq_o, path_opts(eq_o.extra_flags)) is .None
+
+    // Empty --system is Some("") (not None), so options_said omits missing-system warning.
+    let empty_o = pe_parse(["-source", "17", "-target", "17", "--system=", "-d", "out", "A.java"])
+    let empty_p = path_opts(empty_o.extra_flags)
+    assert empty_p.system == .Some("")
+    assert empty_p.given.contains("--system")
+    assert empty_p.error == ""
+    assert pe_said(["-source", "17", "-target", "17", "--system=", "A.java"], 24u16) == ""
+    assert paths_refused(empty_o, empty_p) is .None
+
+    // --system without -source/--release is accepted by paths_refused when not "none".
+    let bare = pe_parse(["--system", "jdk21", "-d", "out", "A.java"])
+    assert paths_refused(bare, path_opts(bare.extra_flags)) is .None
+
+    // Duplicates keep the last value; wildcards are preserved literally.
+    assert path_opts(["--system", "a", "--system=b"]).system == .Some("b")
+    assert path_opts(["--system", "/opt/jdk-*"]).system == .Some("/opt/jdk-*")
+    assert path_opts(["--system"]).error == "error: --system requires an argument\n$USAGE_2"
+
+    // --system is disallowed with target 8 and conflicts with --release.
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--system", "jdk17", "A.java"], 24u16) == "2: error: option --system not allowed with target 8\n"
+    assert pe_said(["--release", "17", "--system", "jdk17", "--source", "17", "A.java"], 24u16) == "2: error: option --source cannot be used together with --release\nerror: option --system cannot be used together with --release\n$USAGE_2"
+}
+
+test "header path -h edge cases: empty, duplicates, colons, wildcards, bad =value" {
+    assert pe_fault(["-h"]) == "-h requires an argument"
+    assert pe_fault(["-h=inc"]) == "invalid flag: -h=inc"
+    assert pe_fault(["-h:inc"]) == "invalid flag: -h:inc"
+
+    // Empty header dir is stored as Some("") and not refused by paths_refused.
+    let empty_o = pe_parse(["-h", "", "-d", "out", "A.java"])
+    assert !empty_o.show_help
+    assert empty_o.extra_flags == ["-h", ""]
+    let empty_p = path_opts(empty_o.extra_flags)
+    assert empty_p.header_dir == .Some("")
+    assert empty_p.given.contains("-h")
+    assert empty_p.error == ""
+    assert paths_refused(empty_o, empty_p) is .None
+
+    // Repeated -h keeps last; colons and wildcards are not split.
+    let dup_p = path_opts(["-h", "first", "-h", "second"])
+    assert dup_p.header_dir == .Some("second")
+    assert dup_p.error == ""
+    assert path_opts(["-h", "a:b"]).header_dir == .Some("a:b")
+    assert path_opts(["-h", "inc/*"]).header_dir == .Some("inc/*")
+    assert path_opts(["-h"]).error == "error: -h requires an argument\n$USAGE_2"
+
+    // split_flag only splits on '=' for '--' flags, so '-h=inc' stays in rest.
+    let raw_eq = path_opts(["-h=inc"])
+    assert raw_eq.header_dir is .None
+    assert !raw_eq.given.contains("-h")
+    assert raw_eq.rest == ["-h=inc"]
+
+    // -h is allowed with --release and with target 8.
+    assert pe_said(["--release", "17", "-h", "inc", "A.java"], 24u16) == ""
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "-h", "inc", "A.java"], 24u16) == ""
+    let h8 = pe_parse(["-source", "8", "-h", "inc", "-d", "out", "A.java"])
+    assert paths_refused(h8, path_opts(h8.extra_flags)) is .None
+}
+
+test "module-path edge cases: =value vs -p, empty, duplicates, wildcards, path_opts passthrough" {
+    assert pe_fault(["--module-path"]) == "--module-path requires an argument"
+    assert pe_fault(["-p"]) == "--module-path requires an argument"
+    assert pe_fault(["-p=mods"]) == "invalid flag: -p=mods"
+    assert pe_fault(["--module-path:mods"]) == "invalid flag: --module-path:mods"
+
+    // Empty and colon-only values yield an empty module_path (not refused, allowed on target 8).
+    let empty_o = pe_parse(["--module-path=", "-d", "out", "A.java"])
+    assert empty_o.module_path.is_empty()
+    assert paths_refused(empty_o, path_opts(empty_o.extra_flags)) is .None
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--module-path=", "A.java"], 24u16) == ""
+
+    assert pe_parse(["--module-path", "::", "A.java"]).module_path.is_empty()
+    assert pe_parse(["-p", ":m1::m2:", "A.java"]).module_path == ["m1", "m2"]
+
+    // Duplicates inside a value are kept; repeated flag keeps last; wildcards are preserved.
+    assert pe_parse(["--module-path=m1:m1", "A.java"]).module_path == ["m1", "m1"]
+    assert pe_parse(["-p", "old", "--module-path=new1:new2", "A.java"]).module_path == ["new1", "new2"]
+    let wild_o = pe_parse(["--module-path=mods/*", "A.java"])
+    assert wild_o.module_path == ["mods/*"]
+    assert paths_refused(wild_o, path_opts(wild_o.extra_flags)) is .Some("module path")
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--module-path", "mods", "A.java"], 24u16) == "2: error: option --module-path not allowed with target 8\n"
+
+    // path_opts does not own --module-path, so direct calls pass it through to rest.
+    let direct_sep = path_opts(["--module-path", "mods"])
+    assert !direct_sep.given.contains("--module-path")
+    assert direct_sep.rest == ["--module-path", "mods"]
+    let direct_eq = path_opts(["--module-path=mods"])
+    assert !direct_eq.given.contains("--module-path")
+    assert direct_eq.rest == ["--module-path=mods"]
+}
+
+test "add-exports edge cases: =value, separate arg, duplicates, wildcards, malformed mod/pkg=target" {
+    assert pe_fault(["--add-exports"]) == "--add-exports requires an argument"
+    assert pe_fault(["--add-exports:m/p=t"]) == "invalid flag: --add-exports:m/p=t"
+
+    let o = pe_parse(["--add-exports", "m/p=t", "--add-exports=m/p=t", "--add-exports=m/a/b=*", "A.java"])
+    assert o.opaque
+    let p = path_opts(o.extra_flags)
+    assert p.given.contains("--add-exports")
+    assert p.add_exports == ["m/p=t", "m/p=t", "m/a/b=*"]
+    assert p.error == ""
+    assert paths_refused(o, p) is .Some("option --add-exports")
+
+    // Extra '=' stays in target and multiple comma-separated targets are preserved.
+    let extra = path_opts(["--add-exports", "m/p=t1,t2", "--add-exports=m/q=a=b"])
+    assert extra.add_exports == ["m/p=t1,t2", "m/q=a=b"]
+    assert extra.error == ""
+
+    // Malformed mod/pkg=target values.
+    assert path_opts(["--add-exports"]).error == "error: --add-exports requires an argument\n$USAGE_2"
+    assert path_opts(["--add-exports="]).error == "error: bad value for --add-exports option: ''\n$USAGE_2"
+    assert path_opts(["--add-exports", ""]).error == "error: bad value for --add-exports option: ''\n$USAGE_2"
+    assert path_opts(["--add-exports", "m/p"]).error == "error: bad value for --add-exports option: 'm/p'\n$USAGE_2"
+    assert path_opts(["--add-exports", "m/p="]).error == "error: bad value for --add-exports option: 'm/p='\n$USAGE_2"
+    assert path_opts(["--add-exports", "=t"]).error == "error: bad value for --add-exports option: '=t'\n$USAGE_2"
+    assert path_opts(["--add-exports", "mp=t"]).error == "error: bad value for --add-exports option: 'mp=t'\n$USAGE_2"
+    assert path_opts(["--add-exports", "/p=t"]).error == "error: bad value for --add-exports option: '/p=t'\n$USAGE_2"
+    assert path_opts(["--add-exports", "m/=t"]).error == "error: bad value for --add-exports option: 'm/=t'\n$USAGE_2"
+    assert path_opts(["--add-exports", "/=t"]).error == "error: bad value for --add-exports option: '/=t'\n$USAGE_2"
+    assert path_opts(["--add-exports", "m/p/="]).error == "error: bad value for --add-exports option: 'm/p/='\n$USAGE_2"
+
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--add-exports=m/p=t", "A.java"], 24u16) == "2: error: option --add-exports not allowed with target 8\n"
+}
+
+test "add-reads edge cases: =value, separate arg, duplicates, wildcards, malformed pairs" {
+    assert pe_fault(["--add-reads"]) == "--add-reads requires an argument"
+    assert pe_fault(["--add-reads:m=t"]) == "invalid flag: --add-reads:m=t"
+
+    let o = pe_parse(["--add-reads", "m=ALL-UNNAMED", "--add-reads=m=ALL-UNNAMED", "--add-reads=m=*", "A.java"])
+    assert o.opaque
+    let p = path_opts(o.extra_flags)
+    assert p.given.contains("--add-reads")
+    assert p.add_reads == ["m=ALL-UNNAMED", "m=ALL-UNNAMED", "m=*"]
+    assert p.error == ""
+    assert paths_refused(o, p) is .Some("option --add-reads")
+
+    assert path_opts(["--add-reads=m=t1,t2", "--add-reads", "n=a=b"]).add_reads == ["m=t1,t2", "n=a=b"]
+
+    assert path_opts(["--add-reads"]).error == "error: --add-reads requires an argument\n$USAGE_2"
+    assert path_opts(["--add-reads="]).error == "error: bad value for --add-reads option: ''\n$USAGE_2"
+    assert path_opts(["--add-reads", ""]).error == "error: bad value for --add-reads option: ''\n$USAGE_2"
+    assert path_opts(["--add-reads", "m"]).error == "error: bad value for --add-reads option: 'm'\n$USAGE_2"
+    assert path_opts(["--add-reads", "=t"]).error == "error: bad value for --add-reads option: '=t'\n$USAGE_2"
+    assert path_opts(["--add-reads", "m="]).error == "error: bad value for --add-reads option: 'm='\n$USAGE_2"
+    assert path_opts(["--add-reads", "="]).error == "error: bad value for --add-reads option: '='\n$USAGE_2"
+
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--add-reads=m=t", "A.java"], 24u16) == "2: error: option --add-reads not allowed with target 8\n"
+}
+
+test "add-modules and limit-modules edge cases: empty, commas, duplicates, wildcards, target 8" {
+    assert pe_fault(["--add-modules"]) == "--add-modules requires an argument"
+    assert pe_fault(["--limit-modules"]) == "--limit-modules requires an argument"
+    assert pe_fault(["--add-modules:ALL-DEFAULT"]) == "invalid flag: --add-modules:ALL-DEFAULT"
+    assert pe_fault(["--limit-modules:java.base"]) == "invalid flag: --limit-modules:java.base"
+
+    // --add-modules errors on empty or comma-only values; --limit-modules yields Some([]).
+    assert path_opts(["--add-modules"]).error == "error: --add-modules requires an argument\n$USAGE_2"
+    assert path_opts(["--add-modules="]).error == "error: no value for --add-modules option\n$USAGE_2"
+    assert path_opts(["--add-modules", ""]).error == "error: no value for --add-modules option\n$USAGE_2"
+    assert path_opts(["--add-modules", ",,"]).error == "error: no value for --add-modules option\n$USAGE_2"
+
+    let am_err = path_opts(["--add-modules", "a", "--add-modules=", "--add-modules", "b"])
+    assert am_err.error == "error: no value for --add-modules option\n$USAGE_2"
+    assert am_err.add_modules == ["a", "b"]
+
+    // --add-modules skips empty comma segments, keeps duplicates, and appends across occurrences.
+    let am_o = pe_parse(["--add-modules", ",ALL-MODULE-PATH,,ALL-DEFAULT,a,a,", "--add-modules=ALL-SYSTEM,java.*,a", "A.java"])
+    assert am_o.opaque
+    let am_p = path_opts(am_o.extra_flags)
+    assert am_p.given.contains("--add-modules")
+    assert am_p.add_modules == ["ALL-MODULE-PATH", "ALL-DEFAULT", "a", "a", "ALL-SYSTEM", "java.*", "a"]
+    assert am_p.error == ""
+    assert paths_refused(am_o, am_p) is .Some("option --add-modules")
+
+    // --limit-modules accepts empty and comma-only values, keeps in-arg duplicates, and last flag wins.
+    assert path_opts(["--limit-modules"]).error == "error: --limit-modules requires an argument\n$USAGE_2"
+    let lm_empty = path_opts(["--limit-modules="])
+    assert pe_joined(lm_empty.limit) == ""
+    assert lm_empty.given.contains("--limit-modules")
+    assert lm_empty.error == ""
+    assert pe_joined(path_opts(["--limit-modules", ",,"]).limit) == ""
+
+    let lm_o = pe_parse(["--limit-modules", "a,b", "--limit-modules=,java.*,ALL-SYSTEM,,a,a,", "A.java"])
+    assert lm_o.opaque
+    let lm_p = path_opts(lm_o.extra_flags)
+    assert pe_joined(lm_p.limit) == "[java.*][ALL-SYSTEM][a][a]"
+    assert lm_p.error == ""
+    assert paths_refused(lm_o, lm_p) is .Some("option --limit-modules")
+
+    // Single disallowed module option gives exact error; multiple give None ("not certain").
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--add-modules", "java.sql", "A.java"], 24u16) == "2: error: option --add-modules not allowed with target 8\n"
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--limit-modules", "java.base", "A.java"], 24u16) == "2: error: option --limit-modules not allowed with target 8\n"
+    assert pe_said(["-source", "8", "-target", "8", "-nowarn", "--add-modules", "a", "--limit-modules", "b", "A.java"], 24u16) == "not certain"
+}
+
+test "is_dotted edge cases for module and package names" {
+    assert is_dotted("a") && is_dotted("_$$") && is_dotted("a0.b9")
+    assert !is_dotted(".a") && !is_dotted("a.") && !is_dotted("a-b") && !is_dotted("a/b")
+}

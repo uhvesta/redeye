@@ -437,11 +437,11 @@ pub fn handle_work_request_pure(
         .Ok(v) => v,
         .Err(msg) => return make_error_result(req.request_id, 2, msg),
     }
-    let opts = match parse_flags(expanded) {
+    let opts = match parse_flags(without_jvm_options(expanded)) {
         .Ok(o) => o,
         .Err(msg) => return make_error_result(req.request_id, 2, msg),
     }
-    if opts.sources.len() == 0 {
+    if opts.sources.len() == 0 && opts.class_names.len() == 0 {
         return make_error_result(req.request_id, 2, "no source files")
     }
 
@@ -901,16 +901,16 @@ priv fn handle_work_request_fs(
             was_cancelled: false,
         },
     }
-    let opts = match parse_flags(expanded) {
+    let opts = match parse_flags(without_jvm_options(expanded)) {
         .Ok(o) => o,
         .Err(msg) => return redeye.worker.WorkResponse {
             exit_code: 2,
-            output: "redeye: ${msg}\n",
+            output: "${msg}\n",
             request_id: req.request_id,
             was_cancelled: false,
         },
     }
-    if opts.sources.len() == 0 {
+    if opts.sources.len() == 0 && opts.class_names.len() == 0 {
         return redeye.worker.WorkResponse {
             exit_code: 2,
             output: "redeye: no source files\n",
@@ -927,12 +927,12 @@ priv fn handle_work_request_fs(
 
     // Route Hotish / Normal (or targets with advanced flags)
     // directly to the warm helper JVM with full .jar / Turbine .ijar / .jdeps generation.
-    let direct_reason: Option<str> = match tier {
+    let direct_reason: Option<str> = if native_first(opts, tier) { .None } else { match tier {
         .Hottest => .None
         .Hot => .Some("Lombok and ErrorProne run in javac")
         .Hotish => .Some("annotation processors")
         .Normal => .Some("compiler plugin")
-    }
+    } }
     if direct_reason is .Some(reason) {
         return compile_worker_via_helper(opts, req, target_key, reason)
     }
@@ -943,6 +943,22 @@ priv fn handle_work_request_fs(
         .None => "no JDK"
         .Some(java_home) => match compile_request(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}", input_digests(req.inputs)) {
             .Refused(why) => why
+            .Rejected(diags) => {
+                let r = render_diagnostics(diags, diag_opts_from_compile_opts(opts))
+                if r.stdout_path is .Some(p) {
+                    let out_path = match resolve_sandbox_path(req.sandbox_dir, p) {
+                        .Ok(rp) => rp
+                        .Err(msg) => return redeye.worker.WorkResponse { exit_code: 2, output: "redeye: $msg\n", request_id: req.request_id, was_cancelled: false }
+                    }
+                    if write_worker_file(out_path, std.bytes.of_str(r.text)) is .Err(msg) {
+                        return redeye.worker.WorkResponse { exit_code: 2, output: "redeye: $msg\n", request_id: req.request_id, was_cancelled: false }
+                    }
+                    return redeye.worker.WorkResponse { exit_code: r.exit_code.to_i32(), output: "", request_id: req.request_id, was_cancelled: false }
+                }
+                return redeye.worker.WorkResponse { exit_code: r.exit_code.to_i32(), output: r.text, request_id: req.request_id, was_cancelled: false }
+            }
+            .Failed(_, said) => return redeye.worker.WorkResponse { exit_code: 1, output: said, request_id: req.request_id, was_cancelled: false }
+            .Fatal(text) => return redeye.worker.WorkResponse { exit_code: 2, output: text, request_id: req.request_id, was_cancelled: false }
             .Done(classes, by_javac, said) => {
                 let failed = write_worker_outputs(opts, req, target_key, classes)
                 let output = match failed {

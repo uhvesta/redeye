@@ -1,0 +1,800 @@
+/// Native javac lint warnings (`-Xlint`, `-Werror`, `-Xmaxwarns`, `-nowarn`, `-deprecation`)
+/// and module-path / multi-module option planning and validation (`--module-path`,
+/// `--module-source-path`, `--add-exports`, `--add-reads`, `--add-modules`,
+/// `--limit-modules`, `--patch-module`, `--module`, `--module-version`).
+///
+/// Formats and exit codes follow black-box `javac 24` behavior and the JLS/JVMS;
+/// anything not known for certain is refused so javac handles it.
+namespace redeye
+
+// ---- 3C.4: lint warnings and -Werror
+
+/// Which warnings to tell in full, how many, and whether warnings fail the compile.
+pub struct LintAsk {
+    pub on: u64
+    pub max: u64
+    pub werror: bool
+}
+
+/// Warnings that javac at least summarizes with a `Note:`, even when disabled.
+const LINT_NOTED: [u8; 4] = [
+    langserve.JL_DEPRECATION,
+    langserve.JL_REMOVAL,
+    langserve.JL_UNCHECKED,
+    langserve.JL_PREVIEW,
+]
+
+fn lint_default() -> u64 {
+    langserve.jl_bit(langserve.JL_DEP_ANN)
+        | langserve.jl_bit(langserve.JL_STRICTFP)
+        | langserve.jl_bit(langserve.JL_SYNCHRONIZATION)
+        | langserve.jl_bit(langserve.JL_REMOVAL)
+        | langserve.jl_bit(langserve.JL_PREVIEW)
+}
+
+/// Categories that langserve `2313c241` reports completely.
+fn lint_native() -> u64 {
+    lint_default()
+        | langserve.jl_bit(langserve.JL_DEPRECATION)
+        | langserve.jl_bit(langserve.JL_UNCHECKED)
+        | langserve.jl_bit(langserve.JL_RAWTYPES)
+}
+
+fn lint_mandatory_mask() -> u64 {
+    let m = 0u64
+    for k in LINT_NOTED { m |= langserve.jl_bit(k) }
+    m
+}
+
+/// Computes what warnings the options ask for, or why javac must answer instead.
+pub fn lint_ask(opts: CompileOpts) -> Result<LintAsk, str> {
+    let (all, none, given, not) = (false, opts.nowarn, 0u64, 0u64)
+    let keys: Vec<str> = opts.xlint.clone()
+    let max: u64 = 100u64
+    let i: u64 = 0u64
+    while i < opts.extra_flags.len() {
+        let f = opts.extra_flags[i].clone()
+        if f == "-deprecation" { keys.push("deprecation") }
+        if f == "-Xmaxwarns" {
+            if i + 1u64 >= opts.extra_flags.len() { return .Err("-Xmaxwarns") }
+            let raw = opts.extra_flags[i + 1u64].clone()
+            let v = std.text.parse_u64(raw) ?? return .Err("-Xmaxwarns $raw")
+            if v == 0u64 { return .Err("-Xmaxwarns 0") }
+            max = v
+            i += 1u64
+        }
+        i += 1u64
+    }
+    for k in keys {
+        if k == "all" { all = true; continue }
+        if k == "none" { none = true; continue }
+        let (minus, name) = if k.starts_with("-") {
+            (true, k[1u64..k.len()].clone())
+        } else {
+            (false, k.clone())
+        }
+        let bit = 0u64
+        for j in 0..langserve.JL_NAMES.len {
+            if langserve.JL_NAMES[j] == name { bit = 1u64 << j }
+        }
+        if bit == 0u64 { return .Err("-Xlint:$k") }
+        if minus { not |= bit } else { given |= bit }
+    }
+    // Combining `all` with `none` keeps only mandatory categories from `all`; defer to javac.
+    if all && none { return .Err("-Xlint:all with -Xlint:none") }
+    let mandatory = lint_mandatory_mask()
+    let on = if all {
+        ((1u64 << langserve.JL_NAMES.len) - 1u64) & ~not | given
+    } else if none {
+        given & mandatory
+    } else {
+        lint_default() & ~not | given
+    }
+    let unsupported = on & ~lint_native()
+    for j in 0..langserve.JL_NAMES.len {
+        if unsupported & (1u64 << j) != 0u64 {
+            return .Err("-Xlint:${langserve.JL_NAMES[j]}")
+        }
+    }
+    if !none { on |= langserve.jl_bit(langserve.JL_INEXACT) }
+    .Ok(LintAsk { on, max, werror: opts.werror })
+}
+
+/// A source file of the compilation with the warnings found in it.
+pub struct LintSource {
+    pub path: str
+    pub src: Vec<u8>
+    pub found: langserve.JLintFile
+}
+
+/// Formatted diagnostics and whether `-Werror` failed the compilation.
+pub struct LintSaid {
+    pub text: str
+    pub failed: bool
+}
+
+/// Conservative cross-file order guard for langserve `2313c241` (which does not expose
+/// `java_lint_order_unsure` or `JLintFile.early`). Defers when more than one file emits
+/// import-level warnings because javac checks imports lazily on demand.
+pub fn lint_order_unsure(files: [(u32, langserve.JLintFile)]) -> str {
+    let heads: u32 = 0u32
+    for f in files {
+        if f.1.steps.len() > 0u64 && f.1.steps[0].what == 0u8 {
+            heads += 1u32
+        }
+    }
+    if heads > 1u32 { return "the order of warnings about imports" }
+    ""
+}
+
+/// Formats all warnings, `Note:` summaries, `-Werror` error, and totals in javac's order.
+pub fn lint_text(ask: LintAsk, files: Vec<LintSource>, o: langserve.JLintOrder) -> LintSaid {
+    let out = ""
+    let order = o.all.clone()
+    let failed = ask.werror && order.len() > 0u64
+    let seen = 0u64
+    let (told, lost) = (0u64, 0u64)
+    let said: Vec<(u8, u32)> = []
+    let kept: Vec<(u8, u32)> = []
+    for k in LINT_NOTED {
+        for i in 0..files.len() {
+            if files[i].found.notes & langserve.jl_bit(k) != 0u64 {
+                kept.push((k, i.to_u32()))
+            }
+        }
+    }
+    for x in order {
+        if failed && seen == o.first {
+            out.push("error: warnings found and -Werror specified\n")
+        }
+        seen += 1u64
+        let f = files[x.0.to_u64()]
+        let w = f.found.out[x.1.to_u64()]
+        if told >= ask.max {
+            if lint_is_noted(w.key) {
+                if !kept.contains((w.key, x.0)) { kept.push((w.key, x.0)) }
+            } else {
+                lost += 1u64
+            }
+            continue
+        }
+        told += 1u64
+        if lint_is_noted(w.key) && !said.contains((w.key, x.0)) {
+            said.push((w.key, x.0))
+        }
+        lint_one(mut out, f, w)
+    }
+    if failed && seen == o.first {
+        out.push("error: warnings found and -Werror specified\n")
+    }
+    for k in LINT_NOTED {
+        let at: Vec<u32> = []
+        for x in kept {
+            if x.0 == k { at.push(x.1) }
+        }
+        if at.len() == 0u64 { continue }
+        let full = ask.on & langserve.jl_bit(k) != 0u64
+        let one = files[at[0].to_u64()].path.clone()
+        out.push(if at.len() > 1u64 {
+            "Note: Some input files ${if full { "additionally " } else { "" }}${lint_note_of(k, "")}\n"
+        } else if full && said.contains((k, at[0])) {
+            "Note: $one ${lint_note_more(k)}\n"
+        } else {
+            "Note: $one ${lint_note_of(k, "s")}\n"
+        })
+        if !full {
+            out.push("Note: Recompile with -Xlint:${langserve.JL_NAMES[k.to_u64()]} for details.\n")
+        }
+    }
+    if failed { out.push("1 error\n") }
+    if told > 0u64 {
+        out.push(if told == 1u64 { "1 warning\n" } else { "$told warnings\n" })
+    }
+    if lost > 0u64 {
+        out.push("only showing the first $told warnings, of ${told + lost} total; use -Xmaxwarns if you would like to see more\n")
+    }
+    LintSaid { text: out, failed }
+}
+
+fn lint_is_noted(k: u8) -> bool {
+    k == LINT_NOTED[0] || k == LINT_NOTED[1] || k == LINT_NOTED[2] || k == LINT_NOTED[3]
+}
+
+fn lint_note_of(k: u8, s: str) -> str {
+    if k == langserve.JL_DEPRECATION { "use$s or override$s a deprecated API." }
+    else if k == langserve.JL_REMOVAL { "use$s or override$s a deprecated API that is marked for removal." }
+    else if k == langserve.JL_UNCHECKED { "use$s unchecked or unsafe operations." }
+    else { "use$s preview features of Java SE." }
+}
+
+fn lint_note_more(k: u8) -> str {
+    if k == langserve.JL_UNCHECKED { "has additional unchecked or unsafe operations." }
+    else if k == langserve.JL_PREVIEW { "has additional uses of preview features of Java SE." }
+    else { "has additional ${lint_note_of(k, "").replace("use or override", "uses or overrides of")}" }
+}
+
+/// Appends one warning: `path:line: warning: [key]first`, source line, UTF-16 caret, and continuation lines.
+fn lint_one(mut out: str, f: LintSource, w: langserve.JLint) {
+    let src = f.src.view_of()
+    let at = w.at.to_u64()
+    if at > src.len { at = src.len }
+    // Treat an offset on the `\n` of a `\r\n` terminator as the end of the terminated line
+    // so it matches LF/CR handling without leaking a raw `\r` or printing a bogus empty line.
+    if at > 0u64 && at < src.len && src[at - 1u64] == 13u8 && src[at] == 10u8 {
+        at -= 1u64
+    }
+    let (line, from, i) = (1u64, 0u64, 0u64)
+    while i < at {
+        let c = src[i]
+        i += 1u64
+        if c == 13u8 && i < src.len && src[i] == 10u8 {
+            i += 1u64
+        }
+        if c == 13u8 || c == 10u8 { line += 1u64; from = i }
+    }
+    let to = at
+    while to < src.len && src[to] != 10u8 && src[to] != 13u8 { to += 1u64 }
+    let cut = (try std.text.find(w.msg, "\n")).ok()
+    let first = if cut is .Some(n) { w.msg[0u64..n].clone() } else { w.msg.clone() }
+    let key = if w.key.to_u64() < langserve.JL_NAMES.len { "[${langserve.JL_NAMES[w.key.to_u64()]}] " } else { "" }
+    out.push("${f.path}:$line: warning: $key$first\n${std.text.from_utf8_lossy(src[from..to])}\n")
+    // One column per UTF-16 code unit; preserve tabs literally.
+    for k in from..at {
+        let c = src[k]
+        if c == 9u8 { out.push("\t") }
+        else if c < 128u8 || c >= 192u8 { out.push(if c >= 240u8 { "  " } else { " " }) }
+    }
+    out.push("^\n")
+    if cut is .Some(n) { out.push(w.msg[n + 1u64..w.msg.len()]); out.push("\n") }
+}
+
+/// Filters `all` down to classes belonging to top-level classes completed before `-Werror` triggered.
+pub fn lint_werror_classes(
+    w: langserve.World,
+    lints: Vec<(u32, langserve.JLintFile)>,
+    before: Set<(u32, u32)>,
+    all: Vec<(str, Vec<u8>)>,
+    out_prefix: str = "",
+) -> Vec<(str, Vec<u8>)> {
+    let tops: Vec<str> = []
+    for x in before.items_view() {
+        let fi = x.0.to_u64()
+        let si = x.1.to_u64()
+        if fi >= lints.len() { continue }
+        let found = lints[fi].1
+        if si >= found.steps.len() { continue }
+        let ci = found.steps[si].i.to_u64()
+        if ci >= found.classes.len() { continue }
+        let sym = found.classes[ci].sym
+        if sym != langserve.NONE {
+            tops.push(lint_top_class(w, lints[fi].0, sym))
+        }
+    }
+    let some: Vec<(str, Vec<u8>)> = []
+    for c in all {
+        for t in tops {
+            let full = "$out_prefix$t"
+            if c.0 == "$full.class" || c.0.starts_with("$full$$") {
+                some.push((c.0.clone(), c.1.clone()))
+                break
+            }
+        }
+    }
+    some
+}
+
+fn lint_top_class(w: langserve.World, file: u32, sym: u32) -> str {
+    let f = w.x.files[file.to_u64()].file
+    let p = f.str_of(f.pkg).replace(".", "/")
+    let n = w.x.name(langserve.Ref { file, sym })
+    if p == "" { n.clone() } else { "$p/$n" }
+}
+
+// ---- 3C.3b: module-path and multi-module planning / validation
+
+const MOD_USAGE: str = "Usage: javac <options> <source files>\nuse --help for a list of possible options\n"
+
+/// Parsed module-path, multi-module, and sourcepath options extracted from `CompileOpts`.
+/// Uses `mod_*` helper names to stay collision-free when merged with `cli/paths.blood`.
+pub struct ModulePlan {
+    pub path: Vec<str> = []
+    pub add_modules: Vec<str> = []
+    pub limit_modules: Option<Vec<str>> = .None
+    pub add_exports: Vec<str> = []
+    pub add_reads: Vec<str> = []
+    pub patches: Vec<str> = []
+    pub module_source_path: Vec<str> = []
+    pub only_modules: Option<Vec<str>> = .None
+    pub module_version: Option<str> = .None
+    pub source_path: Option<Vec<str>> = .None
+    pub prefer_source: bool = false
+    pub implicit: bool = true
+    pub given: Set<str> = Set.new()
+    pub error: str = ""
+}
+
+fn mod_long_name(a: str) -> str {
+    match a {
+        "-sourcepath" => "--source-path"
+        "-m" => "--module"
+        "-p" => "--module-path"
+        _ => a.clone()
+    }
+}
+
+fn mod_split_flag(a: str) -> (str, Option<str>) {
+    if a.starts_with("-Xprefer:") {
+        return ("-Xprefer:", .Some(a[9u64..a.len()].clone()))
+    }
+    if a.starts_with("--") {
+        if (try std.text.find(a, "=")).ok() is .Some(i) {
+            return (a[0u64..i].clone(), .Some(a[i + 1u64..a.len()].clone()))
+        }
+    }
+    (mod_long_name(a), .None)
+}
+
+fn mod_path_list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in v.split(":") { if p != "" { out.push(p.clone()) } }
+    out
+}
+
+fn mod_comma_list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in v.split(",") { if p != "" { out.push(p.clone()) } }
+    out
+}
+
+fn mod_is_dotted(s: str) -> bool {
+    for part in s.split(".") {
+        if part == "" { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 0x80
+            if !letter && !(i > 0u64 && c >= '0' && c <= '9') { return false }
+        }
+    }
+    true
+}
+
+fn mod_pair(v: str) -> Option<(str, str)> {
+    let i = (try std.text.find(v, "=")).ok() ?? return .None
+    if i == 0u64 || i + 1u64 == v.len() { return .None }
+    .Some((v[0u64..i].clone(), v[i + 1u64..v.len()].clone()))
+}
+
+fn ModulePlan.wrong(mut p: ModulePlan, text: str) {
+    if p.error == "" { p.error = "error: $text\n$MOD_USAGE" }
+}
+
+fn mod_is_plan_flag(name: str) -> bool {
+    for f in [
+        "--source-path", "--module", "--module-version", "--module-source-path",
+        "--patch-module", "--add-modules", "--limit-modules", "--add-exports",
+        "--add-reads", "-Xprefer:",
+    ] {
+        if f == name { return true }
+    }
+    false
+}
+
+/// Returns true for `=`-joined or `:`-joined flags handled by `extract_module_plan`
+/// so `harmless` in `cli/typed.blood` accepts them without requiring a separate value arg.
+pub fn is_module_inline_flag(a: str) -> bool {
+    for p in [
+        "--add-modules=", "--limit-modules=", "--add-exports=", "--add-reads=",
+        "--patch-module=", "--module-source-path=", "--module=", "--module-version=",
+        "--source-path=", "-Xprefer:",
+    ] {
+        if a.starts_with(p) { return true }
+    }
+    false
+}
+
+/// Returns true if the option name takes a separate argument and is handled by module planning.
+pub fn is_module_value_flag(a: str) -> bool {
+    let name = mod_long_name(a)
+    name == "--add-modules"
+        || name == "--limit-modules"
+        || name == "--add-exports"
+        || name == "--add-reads"
+        || name == "--patch-module"
+        || name == "--module-source-path"
+        || name == "--module"
+        || name == "--module-version"
+}
+
+/// Extracts and syntactically validates module-path and sourcepath options from `opts`.
+pub fn extract_module_plan(opts: CompileOpts) -> ModulePlan {
+    let p = ModulePlan { path: opts.module_path.clone() }
+    if opts.module_path.len() > 0u64 { p.given.insert("--module-path") }
+    if opts.implicit_mode is .None { p.implicit = false }
+    let patched: Set<str> = Set.new()
+    let flags = filter_javac_extra_flags(opts.extra_flags)
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let a = flags[i].clone()
+        i += 1u64
+        if a == "-implicit:none" || a == "-implicit:class" {
+            p.implicit = a == "-implicit:class"
+            continue
+        }
+        let (name, inside) = mod_split_flag(a)
+        if !mod_is_plan_flag(name) {
+            if takes_value(a) && i < flags.len() { i += 1u64 }
+            continue
+        }
+        let v = inside ?? {
+            if i >= flags.len() { p.wrong("$name requires an argument"); break }
+            i += 1u64
+            flags[i - 1u64].clone()
+        }
+        p.given.insert(name.clone())
+        match name {
+            "--source-path" => p.source_path = .Some(mod_path_list(v))
+            "-Xprefer:" => if v == "source" || v == "newer" {
+                p.prefer_source = v == "source"
+            } else {
+                p.wrong("invalid flag: $a")
+            }
+            "--limit-modules" => p.limit_modules = .Some(mod_comma_list(v))
+            "--module" => p.only_modules = .Some(mod_comma_list(v))
+            "--module-version" => p.module_version = .Some(v)
+            "--add-modules" => {
+                let ms = mod_comma_list(v)
+                if ms.is_empty() { p.wrong("no value for --add-modules option") }
+                for m in ms { p.add_modules.push(m.clone()) }
+            }
+            "--module-source-path" => p.module_source_path.push(v)
+            "--patch-module" => match mod_pair(v) {
+                .Some(x) => {
+                    if !patched.insert(x.0.clone()) {
+                        p.wrong("--patch-module specified more than once for module ${x.0}")
+                    }
+                    p.patches.push(v)
+                }
+                .None => p.wrong("bad value for --patch-module option: '$v'")
+            }
+            "--add-reads" => {
+                if mod_pair(v) is .Some(_) { p.add_reads.push(v) }
+                else { p.wrong("bad value for --add-reads option: '$v'") }
+            }
+            "--add-exports" => {
+                let ok = false
+                if mod_pair(v) is .Some(x) {
+                    if (try std.text.find(x.0, "/")).ok() is .Some(s) {
+                        ok = s > 0u64 && s + 1u64 < x.0.len()
+                    }
+                }
+                if ok { p.add_exports.push(v) }
+                else { p.wrong("bad value for --add-exports option: '$v'") }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Returns true if `-m`/`--module` is present so `cli/main.blood` accepts zero explicit source args.
+pub fn has_module_source_mode(opts: CompileOpts) -> bool {
+    for a in opts.extra_flags {
+        if a == "-m" || a == "--module" || a.starts_with("--module=") { return true }
+    }
+    false
+}
+
+/// Returns a fatal javac error message (exit code 2) for invalid module option combinations.
+pub fn module_option_fatal(opts: CompileOpts, p: ModulePlan, jdk_version: u16) -> Option<str> {
+    if p.error != "" { return .Some(p.error.clone()) }
+    let target = opts.release ?? (opts.target_ver ?? jdk_version)
+    if target < 9u16 {
+        let bad: Vec<str> = []
+        for o in [
+            "--module-path", "--add-modules", "--limit-modules",
+            "--module-source-path", "--patch-module", "--add-exports", "--add-reads",
+        ] {
+            if p.given.contains(o) || (o == "--module-path" && opts.module_path.len() > 0u64) {
+                bad.push(o.clone())
+            }
+        }
+        // Ordering among multiple disallowed module flags on target < 9 is left to javac.
+        if bad.len() == 1u64 {
+            return .Some("error: option ${bad[0]} not allowed with target $target\n")
+        }
+    }
+    if p.given.contains("--module") {
+        let msp = p.given.contains("--module-source-path")
+        let wrong = if !msp && opts.output_dir is .Some(_) {
+            "module source path must be specified if -m option is used"
+        } else if msp && opts.output_dir is .None {
+            "class output directory must be specified if -m option is used"
+        } else if msp && p.source_path is .Some(_) {
+            "cannot specify both --source-path and --module-source-path"
+        } else {
+            ""
+        }
+        if wrong != "" { return .Some("error: $wrong\n") }
+    }
+    .None
+}
+
+/// Returns why module options must fall back to javac, or None if native handling supports them.
+pub fn module_flags_refused(opts: CompileOpts, p: ModulePlan) -> Option<str> {
+    let old = (opts.release ?? (opts.source_ver ?? 9u16)) < 9u16
+    if old && (opts.module_path.len() > 0u64 || p.given.contains("--add-modules") || p.given.contains("--add-exports") || p.given.contains("--add-reads") || p.given.contains("--limit-modules") || p.given.contains("--patch-module") || p.given.contains("--module-source-path")) {
+        return .Some("module options before release 9")
+    }
+    if p.module_version is .Some(_) {
+        // Remove once merged with fix/3c3-options gen/module.blood (which emits module_version_index).
+        return .Some("--module-version")
+    }
+    .None
+}
+
+/// Converts a validated `ModulePlan` into `langserve.ModuleOpts`.
+pub fn module_opts_from_plan(opts: CompileOpts, p: ModulePlan, output: str) -> Result<langserve.ModuleOpts, str> {
+    if p.error != "" { return .Err(p.error.clone()) }
+    let m = langserve.ModuleOpts {
+        path: opts.module_path.clone(),
+        add: p.add_modules.clone(),
+        limit: p.limit_modules.clone(),
+        output: output.clone(),
+    }
+    for a in p.add_modules {
+        if !mod_is_dotted(a) && !a.starts_with("ALL-") { return .Err("--add-modules $a") }
+    }
+    for e in p.add_exports {
+        let (from, to) = mod_pair(e) ?? return .Err("--add-exports $e")
+        let i = (try std.text.find(from, "/")).ok() ?? return .Err("--add-exports $e")
+        let (name, pkg) = (from[0u64..i].clone(), from[i + 1u64..from.len()].clone())
+        let tos = mod_comma_list(to)
+        if !mod_is_dotted(name) || !mod_is_dotted(pkg) || tos.is_empty() {
+            return .Err("--add-exports $e")
+        }
+        for t in tos {
+            if t != "ALL-UNNAMED" && !mod_is_dotted(t) { return .Err("--add-exports $e") }
+        }
+        if opts.release is .Some(_) { return .Err("--add-exports with --release") }
+        m.exports.push((name, pkg, tos))
+    }
+    for r in p.add_reads {
+        let (name, to) = mod_pair(r) ?? return .Err("--add-reads $r")
+        let tos = mod_comma_list(to)
+        if tos.is_empty() { return .Err("--add-reads $r") }
+        m.reads.push((name, tos))
+    }
+    if p.patches.len() > 1u64 { return .Err("--patch-module for several modules") }
+    for x in p.patches {
+        let (name, at) = mod_pair(x) ?? return .Err("--patch-module $x")
+        m.patch = name
+        m.patch_dirs = mod_path_list(at)
+        for f in opts.sources {
+            let below = false
+            for d in m.patch_dirs {
+                let prefix = if d.ends_with("/") { d.clone() } else { "$d/" }
+                if f.starts_with(prefix) { below = true; break }
+            }
+            if !below { return .Err("$f is not in the directories of --patch-module") }
+        }
+    }
+    .Ok(m)
+}
+
+/// Validates `--module-version`: `""` when absent, `"?"` when not plainly accepted by `ModuleDescriptor.Version`.
+pub fn module_plain_version(raw: Option<str>) -> str {
+    let v = raw ?? return ""
+    if v == "" || v.byte(0u64) < '0' || v.byte(0u64) > '9' { return "?" }
+    let dashes: u64 = 0u64
+    let gap = false
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        let sep = c == '.' || c == '-'
+        if c == '-' { dashes += 1u64 }
+        if (sep && gap) || (!sep && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')) {
+            return "?"
+        }
+        gap = sep
+    }
+    if gap || dashes > 1u64 { "?" } else { v }
+}
+
+/// Accepts plain `--module-source-path` entries or patterns with a single `*` (no `=`, braces, or multiple `*`).
+pub fn module_source_spec_ok(spec: str) -> bool {
+    if spec == "" || spec.contains("=") || spec.contains("{") || spec.contains("}") {
+        return false
+    }
+    let stars: u64 = 0u64
+    for i in 0..spec.len() {
+        if spec.byte(i) == '*' { stars += 1u64 }
+    }
+    stars <= 1u64
+}
+
+/// Expands a plain or single-`*` `--module-source-path` pattern for module `mod_name`.
+pub fn module_source_expand(spec: str, mod_name: str) -> Option<str> {
+    if !module_source_spec_ok(spec) || !mod_is_dotted(mod_name) { return .None }
+    if (try std.text.find(spec, "*")).ok() is .Some(i) {
+        return .Some("${spec[0u64..i]}$mod_name${spec[i + 1u64..spec.len()]}")
+    }
+    let base = if spec.ends_with("/") { spec[0u64..spec.len() - 1u64].clone() } else { spec.clone() }
+    .Some("$base/$mod_name")
+}
+
+/// Resolves `--module-source-path` + `-m <single-module>` to `(module_name, source_files)`.
+/// Multi-module builds, brace/module-specific specs, symlinks, or explicit source mixes return `.Ok(.None)`
+/// so javac handles full multi-module compilation.
+pub fn module_resolve_single_sources(
+    opts: CompileOpts,
+    p: ModulePlan,
+    dir: str,
+) -> Result<Option<(str, Vec<str>)>, str> needs { std.sys.Fs } {
+    if p.module_source_path.is_empty() && p.only_modules is .None { return .Ok(.None) }
+    let ms = p.only_modules ?? return .Ok(.None)
+    if ms.len() != 1u64 || opts.sources.len() > 0u64 || p.module_source_path.len() != 1u64 {
+        return .Ok(.None)
+    }
+    let mod_name = ms[0].clone()
+    let mod_root = module_source_expand(p.module_source_path[0], mod_name) ?? return .Ok(.None)
+    let abs_root = at_dir(dir, mod_root)
+    let mod_info_abs = join_path(abs_root, "module-info.java")
+    if !module_is_there(mod_info_abs) { return .Ok(.None) }
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while (try todo.pop()).ok() is .Some(rel) {
+        let cur_abs = if rel == "" { abs_root.clone() } else { join_path(abs_root, rel) }
+        let entries = std.sys.Fs.list(cur_abs) ?? return .Err("--module-source-path $mod_root")
+        for e in entries {
+            if e.kind is .Symlink { return .Err("symlink under --module-source-path") }
+            let next_rel = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind is .Dir {
+                if !e.name.contains(".") { todo.push(next_rel) }
+            } else if e.kind is .File && e.name.ends_with(".java") {
+                out.push(join_path(mod_root, next_rel))
+            }
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    if out.is_empty() { return .Ok(.None) }
+    .Ok(.Some((mod_name, out)))
+}
+
+/// Resolves `m.path` and `m.patch_dirs` against `dir`; refuses non-jar/non-jmod regular files on `--module-path`.
+pub fn module_check_path_entries(mut m: langserve.ModuleOpts, dir: str) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..m.path.len() {
+        let resolved = at_dir(dir, m.path[i])
+        m.path[i] = resolved.clone()
+        if !resolved.ends_with(".jar") && !resolved.ends_with(".jmod") {
+            if (try std.sys.Fs.stat(resolved)).ok() is .Some(st) {
+                if st.kind is .File { return .Some("$resolved on the module path") }
+            }
+        }
+    }
+    for i in 0..m.patch_dirs.len() {
+        m.patch_dirs[i] = at_dir(dir, m.patch_dirs[i])
+    }
+    .None
+}
+
+/// Checks whether a module declaration exists in `output` or `sourcepath` when not compiling a named module,
+/// or whether named-module sources fall outside `sourcepath`.
+pub fn module_elsewhere(
+    paths: Vec<str>,
+    output: str,
+    sourcepath: Option<Vec<str>>,
+    named: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if !named {
+        if output != "" && module_is_there(join_path(output, "module-info.class")) {
+            return .Some("the output directory has a module")
+        }
+        if sourcepath is .Some(ss) {
+            for s in ss {
+                if module_is_there(join_path(s, "module-info.java")) {
+                    return .Some("the source path has a module")
+                }
+            }
+        }
+        return .None
+    }
+    let ss = sourcepath ?? return .None
+    for p in paths {
+        let ok = false
+        for s in ss {
+            let prefix = if s.ends_with("/") { s.clone() } else { "$s/" }
+            if p.starts_with(prefix) { ok = true; break }
+        }
+        if !ok { return .Some("$p is not on the source path") }
+    }
+    .None
+}
+
+pub fn module_is_there(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) ?? false
+}
+
+pub fn module_jdk_slot_key(library: u32, java_home: str, jdk_text: str, more: Vec<str>) -> str {
+    let key = jdk_slot_key(library, java_home, jdk_text)
+    for m in more {
+        key.push("|${m.len()}:$m")
+    }
+    key
+}
+
+/// Opens (or reuses) the JDK layer with extra root modules `more` for `langserve.resolve_modules`.
+pub fn module_open_jdk(
+    mut keep: TypedKeep,
+    java_home: str,
+    library: u32,
+    jdk_text: str,
+    more: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let key = module_jdk_slot_key(library, java_home, jdk_text, more)
+    let big = if keep.jdks.get_view_str(key) is .Some(slot) {
+        slot.size() > keep.most / 4u64
+    } else {
+        false
+    }
+    if keep.jdks.get_view_str(key) is .Some(_) && !big { return .None }
+    match java_frontend.Jdk.open(java_home, library, more) {
+        .Ok(j) => {
+            let jb = j.layer.bytes
+            keep.now += 1u64
+            keep.jdks.insert(key.clone(), KeptJdk { jdk: .Some(j), used: keep.now, bytes: jb })
+            keep.shrink("", key)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+fn mod_u2_at(b: [u8], i: u64) -> u64 {
+    (b[i].to_u64() << 8) | b[i + 1u64].to_u64()
+}
+
+/// Lists internal class names referenced by `CONSTANT_Class` entries in a compiled class file.
+/// Used in modular mode to refuse when generated bytecode references a hidden class.
+pub fn module_class_refs(b: Vec<u8>) -> Vec<str> {
+    let bv = b.view_of()
+    if bv.len < 10u64 { return [] }
+    let n = mod_u2_at(bv, 8u64)
+    if n == 0u64 { return [] }
+    let at: Vec<u64> = Vec.filled(n, 0u64)
+    let names: Vec<u64> = []
+    let i: u64 = 10u64
+    let k: u64 = 1u64
+    while k < n && i < bv.len {
+        at[k] = i
+        let t = bv[i]
+        let size: u64 = match t {
+            1u8 => {
+                if i + 3u64 > bv.len { return [] }
+                3u64 + mod_u2_at(bv, i + 1u64)
+            }
+            5u8 | 6u8 => 9u64
+            7u8 | 8u8 | 16u8 | 19u8 | 20u8 => 3u64
+            15u8 => 4u64
+            _ => 5u64
+        }
+        if i + size > bv.len { return [] }
+        if t == 7u8 { names.push(mod_u2_at(bv, i + 1u64)) }
+        if t == 5u8 || t == 6u8 { k += 1u64 }
+        k += 1u64
+        i += size
+    }
+    let out: Vec<str> = []
+    for x in names {
+        if x == 0u64 || x >= n { continue }
+        let a = at[x]
+        if a == 0u64 || a + 3u64 > bv.len || bv[a] != 1u8 { continue }
+        let len = mod_u2_at(bv, a + 1u64)
+        if a + 3u64 + len > bv.len { continue }
+        let s = std.text.from_utf8_lossy(bv[a + 3u64..a + 3u64 + len])
+        while s.starts_with("[") { s = s[1u64..s.len()].clone() }
+        if s.len() > 2u64 && s.starts_with("L") && s.ends_with(";") {
+            s = s[1u64..s.len() - 1u64].clone()
+        }
+        if s.contains("/") { out.push(s) }
+    }
+    out
+}

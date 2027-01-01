@@ -1,0 +1,167 @@
+/// Pure cached unit tests for pure helper functions touched by or related to `6645119`:
+/// constructor prologue call-site detection (`ctor_call_at`, `starts_with`),
+/// serializable lambda hex formatting (`hex`), method filter flags (`S_STATIC | S_PRIVATE | S_BODY`),
+/// and pure type/modifier/line helpers in `gen/gen.blood`.
+namespace redeye.gen
+
+priv fn sbh_assert_ctor_call(src: str, want_kind: u8, want_at: u64) {
+    let d = langserve.Doc.open(0u32, .Java, std.bytes.of_str(src))
+    let a = langserve.JAttr.open(0u32, std.bytes.of_str(src))
+    let count = a.c.tree.nodes.len()
+    let found = false
+    for i in 0..count {
+        let n = a.c.tree.nodes[i]
+        if n.k == langserve.J_METHOD && (n.f & langserve.JF_CTOR) != 0u8 && (n.f & langserve.JF_BODY) != 0u8 {
+            assert n.n > 0u32
+            let b_id = a.c.tree.kid(n, (n.n - 1u32).to_u64())
+            let bn = a.c.tree.node(b_id)
+            let got = ctor_call_at(d.cx(), a, bn)
+            assert got.0 == want_kind
+            assert got.1 == want_at
+            assert starts_with(d.cx(), a, bn) == want_kind
+            found = true
+            break
+        }
+    }
+    assert found
+}
+
+priv fn sbh_mods(src: str) -> u16 {
+    let d = langserve.Doc.open(0u32, .Java, std.bytes.of_str(src))
+    let n = d.toks.len().to_u32()
+    written_mods(d.cx(), 0u32, n)
+}
+
+test "gen/sbh_ctor_call_at_leading_and_absent" {
+    sbh_assert_ctor_call("class T { T() {} }", 0u8, 0u64)
+    sbh_assert_ctor_call("class T { T() { super(); } }", 1u8, 0u64)
+    sbh_assert_ctor_call("class T { T() { this(1); } }", 2u8, 0u64)
+    sbh_assert_ctor_call("class T { int x; T() { this.x = 1; } }", 0u8, 0u64)
+    sbh_assert_ctor_call("class T { T() { check(); } }", 0u8, 0u64)
+}
+
+test "gen/sbh_ctor_call_at_flexible_prologue" {
+    sbh_assert_ctor_call("class T { T(int x) { int y = x + 1; super(y); } }", 1u8, 1u64)
+    sbh_assert_ctor_call("class T { T(int x) { int y = x + 1; check(y); this(y); } }", 2u8, 2u64)
+    sbh_assert_ctor_call("class T { T(boolean ok) { if (ok) { check(1); } super(1); } }", 1u8, 1u64)
+    sbh_assert_ctor_call("class T { T() { ; super(); } }", 1u8, 1u64)
+    sbh_assert_ctor_call("class Sub extends Outer.Base { Sub(Outer o) { int y = 1; o.super(); } }", 1u8, 1u64)
+    sbh_assert_ctor_call("class T { T(boolean ok) { if (ok) { check(1); } } }", 0u8, 0u64)
+}
+
+test "gen/sbh_serial_hex_formatting" {
+    assert hex(0u32) == "0"
+    assert hex(9u32) == "9"
+    assert hex(10u32) == "a"
+    assert hex(15u32) == "f"
+    assert hex(16u32) == "10"
+    assert hex(0x00000100u32) == "100"
+    assert hex(0x1a2bu32) == "1a2b"
+    assert hex(0xdeadbeefu32) == "deadbeef"
+    assert hex(0xffffffffu32) == "ffffffff"
+}
+
+test "gen/sbh_serial_method_filter_mask" {
+    let skip = langserve.S_STATIC | langserve.S_PRIVATE | langserve.S_BODY
+    assert (0u16 & skip) == 0u16
+    assert (langserve.S_STATIC & skip) != 0u16
+    assert (langserve.S_PRIVATE & skip) != 0u16
+    assert (langserve.S_BODY & skip) != 0u16
+    assert ((langserve.S_STATIC | langserve.S_PRIVATE) & skip) != 0u16
+    assert ((langserve.S_PRIVATE | langserve.S_BODY) & skip) != 0u16
+    assert ((langserve.S_STATIC | langserve.S_BODY) & skip) != 0u16
+}
+
+test "gen/sbh_type_predicates_and_opcode_offsets" {
+    let ref_ty = langserve.JT_NULL + 1u32
+    assert !is_ref(langserve.JT_UNK)
+    assert !is_ref(langserve.JT_INT)
+    assert !is_ref(langserve.JT_VOID)
+    assert is_ref(langserve.JT_NULL)
+    assert is_ref(ref_ty)
+
+    assert is_intlike(langserve.JT_INT)
+    assert is_intlike(langserve.JT_BYTE)
+    assert is_intlike(langserve.JT_CHAR)
+    assert is_intlike(langserve.JT_SHORT)
+    assert !is_intlike(langserve.JT_BOOL)
+    assert !is_intlike(langserve.JT_LONG)
+    assert !is_intlike(langserve.JT_FLOAT)
+    assert !is_intlike(langserve.JT_DOUBLE)
+    assert !is_intlike(langserve.JT_NULL)
+
+    assert is_num(langserve.JT_INT)
+    assert is_num(langserve.JT_BYTE)
+    assert is_num(langserve.JT_CHAR)
+    assert is_num(langserve.JT_SHORT)
+    assert is_num(langserve.JT_LONG)
+    assert is_num(langserve.JT_FLOAT)
+    assert is_num(langserve.JT_DOUBLE)
+    assert !is_num(langserve.JT_BOOL)
+    assert !is_num(langserve.JT_VOID)
+    assert !is_num(langserve.JT_NULL)
+    assert !is_num(ref_ty)
+
+    assert is_wide(langserve.JT_LONG)
+    assert is_wide(langserve.JT_DOUBLE)
+    assert !is_wide(langserve.JT_INT)
+    assert !is_wide(langserve.JT_FLOAT)
+    assert !is_wide(langserve.JT_BOOL)
+    assert !is_wide(ref_ty)
+
+    assert fam(langserve.JT_INT) == 0u8
+    assert fam(langserve.JT_BYTE) == 0u8
+    assert fam(langserve.JT_CHAR) == 0u8
+    assert fam(langserve.JT_SHORT) == 0u8
+    assert fam(langserve.JT_BOOL) == 0u8
+    assert fam(langserve.JT_LONG) == 1u8
+    assert fam(langserve.JT_FLOAT) == 2u8
+    assert fam(langserve.JT_DOUBLE) == 3u8
+
+    assert elem(langserve.JT_INT) == 0u8
+    assert elem(langserve.JT_LONG) == 1u8
+    assert elem(langserve.JT_FLOAT) == 2u8
+    assert elem(langserve.JT_DOUBLE) == 3u8
+    assert elem(langserve.JT_NULL) == 4u8
+    assert elem(ref_ty) == 4u8
+    assert elem(langserve.JT_BYTE) == 5u8
+    assert elem(langserve.JT_BOOL) == 5u8
+    assert elem(langserve.JT_CHAR) == 6u8
+    assert elem(langserve.JT_SHORT) == 7u8
+}
+
+test "gen/sbh_written_mods_flags" {
+    let empty_doc = langserve.Doc.open(0u32, .Java, std.bytes.of_str("public static final"))
+    assert written_mods(empty_doc.cx(), 0u32, 0u32) == 0u16
+    assert sbh_mods("public static final") == 0x0019u16
+    assert sbh_mods("private volatile transient") == 0x00C2u16
+    assert sbh_mods("protected synchronized native abstract strictfp") == 0x0D24u16
+    assert sbh_mods("default void f() {}") == 0u16
+    assert sbh_mods("class Foo sealed") == 0u16
+}
+
+test "gen/sbh_line_starts_and_line_at" {
+    let empty_bytes = std.bytes.of_str("")
+    let empty_lines = line_starts(empty_bytes.view_of())
+    assert empty_lines.len() == 1
+    assert empty_lines[0] == 0u32
+    let empty_tbl = lines_of(empty_bytes.view_of(), [])
+    assert line_at(empty_tbl, 0u32) == 1u32
+
+    let mixed_bytes = std.bytes.of_str("a\nb\r\nc\rd")
+    let lines = line_starts(mixed_bytes.view_of())
+    assert lines.len() == 4
+    assert lines[0] == 0u32
+    assert lines[1] == 2u32
+    assert lines[2] == 5u32
+    assert lines[3] == 7u32
+    let tbl = lines_of(mixed_bytes.view_of(), [])
+    assert line_at(tbl, 0u32) == 1u32
+    assert line_at(tbl, 1u32) == 1u32
+    assert line_at(tbl, 2u32) == 2u32
+    assert line_at(tbl, 4u32) == 2u32
+    assert line_at(tbl, 5u32) == 3u32
+    assert line_at(tbl, 6u32) == 3u32
+    assert line_at(tbl, 7u32) == 4u32
+    assert line_at(tbl, 100u32) == 4u32
+}

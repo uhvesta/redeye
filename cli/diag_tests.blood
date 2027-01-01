@@ -1,0 +1,192 @@
+namespace redeye
+
+priv fn err_diag(file: str, file_order: u64, line: u32, col: u32, code: str, message: str, source_line: str) -> NativeDiag {
+    NativeDiag {
+        file,
+        file_order,
+        line,
+        col,
+        severity: .Error,
+        lint_key: "",
+        code,
+        message,
+        source_line,
+        sure: true,
+    }
+}
+
+priv fn warn_diag(file: str, file_order: u64, line: u32, col: u32, lint_key: str, message: str, source_line: str) -> NativeDiag {
+    NativeDiag {
+        file,
+        file_order,
+        line,
+        col,
+        severity: .Warning,
+        lint_key,
+        code: "warning",
+        message,
+        source_line,
+        sure: true,
+    }
+}
+
+priv fn must_parse_for_diag(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+test "single error matches javac 24 format with source line and caret" {
+    let d = err_diag("A.java", 0u64, 2u32, 13u32, "type-mismatch", "incompatible types: String cannot be converted to int", "    int x = \"hello\";")
+    let r = render_diagnostics([d], default_diag_opts())
+    let want = "A.java:2: error: incompatible types: String cannot be converted to int\n    int x = \"hello\";\n            ^\n1 error\n"
+    assert r.text == want
+    assert r.exit_code == 1u8
+    assert r.use_stderr
+    assert r.stdout_path is .None
+    assert r.shown_errors == 1u64 && r.total_errors == 1u64
+    assert r.shown_warnings == 0u64 && r.total_warnings == 0u64
+}
+
+test "caret indentation preserves tabs and counts UTF-8 characters" {
+    assert caret_indent("\tint x = \"a\";", 10u32) == "\t        "
+    assert caret_indent("  \t  String s = \"é\"; int x = \"a\";", 30u32) == "  \t                          "
+    assert caret_indent("abc", 1u32) == ""
+    assert caret_indent("abc", 0u32) == ""
+    let d = err_diag("T.java", 0u64, 2u32, 10u32, "type-mismatch", "bad", "\tint x = \"a\";\r\n")
+    let r = render_diagnostics([d], default_diag_opts())
+    assert r.text == "T.java:2: error: bad\n\tint x = \"a\";\n\t        ^\n1 error\n"
+}
+
+test "deterministic ordering follows CLI file order then line then col and mixes warnings" {
+    let diags: Vec<NativeDiag> = [
+        err_diag("A2.java", 1u64, 1u32, 10u32, "type-mismatch", "err in A2", "class A2 {}"),
+        warn_diag("Z.java", 0u64, 3u32, 3u32, "rawtypes", "found raw type: List", "  List m;"),
+        err_diag("Z.java", 0u64, 2u32, 32u32, "type-mismatch", "second on line 2", "  List l; int x = \"a\"; int y = \"b\";"),
+        err_diag("Z.java", 0u64, 2u32, 19u32, "type-mismatch", "first on line 2", "  List l; int x = \"a\"; int y = \"b\";"),
+        warn_diag("Z.java", 0u64, 2u32, 3u32, "rawtypes", "found raw type: List", "  List l; int x = \"a\"; int y = \"b\";"),
+    ]
+    let r = render_diagnostics(diags, default_diag_opts())
+    let want = "Z.java:2: warning: [rawtypes] found raw type: List\n  List l; int x = \"a\"; int y = \"b\";\n  ^\nZ.java:2: error: first on line 2\n  List l; int x = \"a\"; int y = \"b\";\n                  ^\nZ.java:2: error: second on line 2\n  List l; int x = \"a\"; int y = \"b\";\n                               ^\nZ.java:3: warning: [rawtypes] found raw type: List\n  List m;\n  ^\nA2.java:1: error: err in A2\nclass A2 {}\n         ^\n3 errors\n2 warnings\n"
+    assert r.text == want
+    assert r.exit_code == 1u8
+    assert r.shown_errors == 3u64 && r.total_errors == 3u64
+    assert r.shown_warnings == 2u64 && r.total_warnings == 2u64
+}
+
+test "Xmaxerrs and Xmaxwarns defaults, limits, unlimited, and invalid values" {
+    assert parse_max_diags("100") is .Some(.Limit(100u64))
+    assert parse_max_diags("1") is .Some(.Limit(1u64))
+    assert parse_max_diags("0") is .Some(.Unlimited)
+    assert parse_max_diags("-1") is .Some(.Unlimited)
+    assert parse_max_diags("abc") is .None
+    assert parse_max_diags("") is .None
+    assert parse_max_diags("-") is .None
+
+    let opts = diag_opts_from_compile_opts(must_parse_for_diag(["-Xmaxerrs", "2", "-Xmaxerrs", "1", "-Xmaxerrs", "abc", "-Xmaxwarns", "0", "-Xstdout", "out.log", "A.java"]))
+    assert opts.max_errs is .Limit(1u64)
+    assert opts.max_warns is .Unlimited
+    assert opts.stdout_path is .Some("out.log")
+
+    let dopts = default_diag_opts()
+    assert dopts.max_errs is .Limit(100u64)
+    assert dopts.max_warns is .Limit(100u64)
+}
+
+test "default limit of 100 errors emits exact javac truncation message" {
+    let diags: Vec<NativeDiag> = []
+    let i: u32 = 1u32
+    while i <= 105u32 {
+        diags.push(err_diag("E105.java", 0u64, i, 3u32, "type-mismatch", "e", "  int v = \"x\";"))
+        i += 1u32
+    }
+    let r = render_diagnostics(diags, default_diag_opts())
+    assert r.exit_code == 1u8
+    assert r.shown_errors == 100u64 && r.total_errors == 105u64
+    assert r.text.contains("100 errors\nonly showing the first 100 errors, of 105 total; use -Xmaxerrs if you would like to see more\n")
+    assert !r.text.contains("E105.java:101:")
+}
+
+test "Xmaxerrs 1 and Xmaxwarns 1 keep plural wording in truncation notes" {
+    let diags: Vec<NativeDiag> = [
+        warn_diag("Both.java", 0u64, 3u32, 3u32, "rawtypes", "w1", "  List a;"),
+        err_diag("Both.java", 0u64, 4u32, 3u32, "type-mismatch", "e1", "  int x = \"1\";"),
+        warn_diag("Both.java", 0u64, 5u32, 3u32, "rawtypes", "w2", "  List b;"),
+        err_diag("Both.java", 0u64, 6u32, 3u32, "type-mismatch", "e2", "  int y = \"2\";"),
+    ]
+    let opts = diag_opts_from_compile_opts(must_parse_for_diag(["-Xmaxerrs", "1", "-Xmaxwarns", "1", "Both.java"]))
+    let r = render_diagnostics(diags, opts)
+    assert r.text.ends_with("1 error\n1 warning\nonly showing the first 1 errors, of 2 total; use -Xmaxerrs if you would like to see more\nonly showing the first 1 warnings, of 2 total; use -Xmaxwarns if you would like to see more\n")
+    assert r.exit_code == 1u8
+    assert r.shown_errors == 1u64 && r.total_errors == 2u64
+    assert r.shown_warnings == 1u64 && r.total_warnings == 2u64
+
+    let unlim = diag_opts_from_compile_opts(must_parse_for_diag(["-Xmaxerrs", "0", "-Xmaxwarns", "-1", "Both.java"]))
+    let r2 = render_diagnostics(diags, unlim)
+    assert r2.shown_errors == 2u64 && r2.shown_warnings == 2u64
+    assert !r2.text.contains("only showing")
+}
+
+test "warnings-only, nowarn, Werror, and stream selection parity" {
+    let warns: Vec<NativeDiag> = [
+        warn_diag("W.java", 0u64, 3u32, 3u32, "rawtypes", "found raw type: List", "  List a;"),
+    ]
+    let r_warn = render_diagnostics(warns, default_diag_opts())
+    assert r_warn.exit_code == 0u8
+    assert r_warn.use_stderr
+    assert r_warn.text.ends_with("1 warning\n")
+
+    let nowarn_opts = diag_opts_from_compile_opts(must_parse_for_diag(["-nowarn", "-Werror", "W.java"]))
+    let r_nowarn = render_diagnostics([warn_diag("W.java", 0u64, 3u32, 3u32, "rawtypes", "found raw type: List", "  List a;")], nowarn_opts)
+    assert r_nowarn.exit_code == 0u8
+    assert r_nowarn.text == ""
+
+    let werr_opts = diag_opts_from_compile_opts(must_parse_for_diag(["-Werror", "-Xstdout", "diag.txt", "W.java"]))
+    let r_werr = render_diagnostics([warn_diag("W.java", 0u64, 3u32, 3u32, "rawtypes", "found raw type: List", "  List a;")], werr_opts)
+    assert r_werr.exit_code == 1u8
+    assert !r_werr.use_stderr
+    assert r_werr.stdout_path is .Some("diag.txt")
+    assert r_werr.text.ends_with("error: warnings found and -Werror specified\n1 error\n1 warning\n")
+
+    // When a real error is already present, -Werror does not synthesize the extra error line.
+    let werr_with_err = diag_opts_from_compile_opts(must_parse_for_diag(["-Werror", "WE.java"]))
+    let r_both = render_diagnostics([
+        warn_diag("WE.java", 0u64, 3u32, 3u32, "rawtypes", "found raw type: List", "  List a;"),
+        err_diag("WE.java", 0u64, 4u32, 3u32, "type-mismatch", "bad", "  int x = \"1\";"),
+    ], werr_with_err)
+    assert r_both.exit_code == 1u8
+    assert !r_both.text.contains("warnings found and -Werror specified")
+    assert r_both.text.ends_with("1 error\n1 warning\n")
+
+    assert diag_stream_for_cli(true, false, false) == (false, 0u8)
+    assert diag_stream_for_cli(false, true, false) == (false, 0u8)
+    assert diag_stream_for_cli(false, false, true) == (false, 2u8)
+    assert diag_stream_for_cli(false, false, false) == (true, 2u8)
+}
+
+test "all_diags_sure accepts only sure semantic errors and refuses uncertain codes" {
+    assert !all_diags_sure([])
+    assert all_diags_sure([err_diag("A.java", 0u64, 2u32, 5u32, "type-mismatch", "bad", "int x = \"a\";")])
+    assert !all_diags_sure([err_diag("A.java", 0u64, 2u32, 5u32, "syntax", "';' expected", "int x = 1")])
+    assert !all_diags_sure([err_diag("A.java", 0u64, 2u32, 5u32, "undefined", "'foo' is not defined", "foo();")])
+    assert !all_diags_sure([err_diag("A.java", 0u64, 2u32, 5u32, "ambiguous", "ambiguous", "f(null);")])
+    assert !all_diags_sure([
+        err_diag("A.java", 0u64, 2u32, 5u32, "type-mismatch", "bad", "int x = \"a\";"),
+        NativeDiag {
+            file: "B.java",
+            file_order: 1u64,
+            line: 2u32,
+            col: 5u32,
+            severity: .Error,
+            lint_key: "",
+            code: "type-mismatch",
+            message: "doubted",
+            source_line: "int y = \"b\";",
+            sure: false,
+        },
+    ])
+}

@@ -1,0 +1,226 @@
+/// The text Lombok's annotations stand for, and what is left to javac.
+namespace redeye
+
+fn body(java: str) -> str { unlombok("import lombok.*; import lombok.extern.slf4j.*; import lombok.experimental.*;\n$java").text }
+
+fn left(java: str) -> str { unlombok("import lombok.*; import lombok.extern.slf4j.*; import lombok.experimental.*;\n$java").left }
+
+fn blur(java: str) -> str { unlombok("import lombok.*; import lombok.extern.slf4j.*; import lombok.experimental.*;\n$java").blur }
+
+test "a getter is on the line of its field and reads it" {
+    let u = unlombok("import lombok.Getter;\n@Getter\nclass A {\n    int x;\n}")
+    assert u.left == ""
+    assert u.text.contains("@lombok.Generated public int getX() { return this.x; }")
+    assert u.spans.len() == 1
+    assert u.spans[0].2 == 4u32
+    assert u.text[u.spans[0].0.to_u64()..(u.spans[0].0 + u.spans[0].1).to_u64()].trim().ends_with("return this.x; }")
+}
+
+test "names of accessors" {
+    let t = body("@Data class A { boolean isOk; Boolean isBo; int aB; boolean on; static int s; int $$$$d; final int f = 1; }")
+    for m in ["boolean isOk()", "void setOk(final boolean isOk)", "Boolean getIsBo()", "int getAB()", "boolean isOn()", "int getF()"] { assert t.contains(m) }
+    for m in ["getS()", "getD()", "setF("] { assert !t.contains(m) }
+}
+
+test "a method that is there is not made" {
+    assert !body("@Getter class A { int x; int getX() { return 1; } }").contains("this.x")
+    assert blur("@Getter class A { int x; int getx() { return 1; } }") != ""
+    assert !body("@Data class A { A(int q) { } int x; }").contains("public A(")
+}
+
+test "constructors take what they have to" {
+    let t = body("@RequiredArgsConstructor @AllArgsConstructor(access = AccessLevel.PRIVATE) class A { final int a; @NonNull String n; int b; final int c = 1; }")
+    assert t.contains("public A(final int a, @NonNull final String n) { if (n == null)")
+    assert t.contains("private A(final int a, @NonNull final String n, final int b) {")
+}
+
+test "the text of toString" {
+    assert body("@ToString class A { int a; long[] b; String[] c; }").contains("return \"A(a=\" + this.a + \", b=\" + java.util.Arrays.toString(this.b) + \", c=\" + java.util.Arrays.deepToString(this.c) + \")\"; }")
+    assert body("@ToString class A { }").contains("return \"A()\"; }")
+}
+
+test "a value class is closed" {
+    let t = body("@Value class A { int a; public int b; }")
+    assert t.contains("final class A { private final int a; public final int b;")
+}
+
+test "annotations of others stay" {
+    let src = "import org.springframework.beans.factory.annotation.Value;\nimport lombok.Getter;\nclass A { @Value(\"x\") @Getter String a; }"
+    let u = unlombok(src)
+    assert u.left == ""
+    assert u.text.contains("getA()")
+    assert !u.text.contains("private final")
+}
+
+test "what is not known is left" {
+    assert left("class A { @SneakyThrows void f() { } }") != ""
+    assert blur("class A { @SneakyThrows void f() { } }") == ""
+    assert left("class A { void f() { val x = 1; } }") != ""
+    assert blur("@SuperBuilder class A { int a; }") != ""
+    assert blur("@Accessors(prefix = \"m\") @Data class A { int a; }") != ""
+    assert left("@Getter(onMethod_ = @Deprecated) class A { int a; }") != ""
+    assert left("@EqualsAndHashCode class A extends B { int a; }") != ""
+    assert blur("@Getter class A { @other.Nullable String a; }") != ""
+}
+
+test "checks of parameters" {
+    let t = body("class A extends B { A(@NonNull String a) { super(a); f(); } void g(@NonNull String b) { f(); } }")
+    assert t.contains("super(a); if (a == null)")
+    assert t.contains("{ if (b == null)")
+    let made = "b is marked non-null"
+    assert body("class A { void g(@NonNull String b) { if (b == null) return; } }").contains(made)
+    assert !body("class A { void g(@NonNull String b) { if (b == null) throw new X(); } }").contains(made)
+    assert !body("class A { void g(@NonNull String b, String c) { Objects.requireNonNull(c); assert b != null; } }").contains(made)
+    assert body("class A { void g(@NonNull String b) { h(); assert b != null; } }").contains(made)
+    assert left("class A { void g(@NonNull String b) { x = requireNonNull(b); } }") != ""
+}
+
+test "a builder" {
+    let t = body("@Builder class A<T> { T t; int n; }")
+    assert t.contains("public static class ABuilder<T> {")
+    assert t.contains("public A.ABuilder<T> n(final int n) { this.n = n; return this; }")
+    assert t.contains("public static <T> A.ABuilder<T> builder() { return new A.ABuilder<T>(); }")
+    assert blur("@Builder class A { @Singular java.util.List<String> sheep; }") != ""
+}
+
+test "a file that does not use Lombok is as it was" {
+    let u = unlombok("class A { int x; }")
+    assert u.text == "class A { int x; }"
+    assert u.spans.len() == 0
+}
+
+test "configuration that changes nothing" {
+    assert plain_config("# text\nconfig.stopBubbling = true\nlombok.addLombokGeneratedAnnotation = true\n")
+    assert !plain_config("lombok.accessors.chain = true\n")
+}
+
+test "chains, copies and lazy values" {
+    assert body("@Setter @Accessors(chain = true) class A<T> { T a; }").contains("public A<T> setA(final T a) { this.a = a; return this; }")
+    assert body("@Data @Accessors(fluent = true) class A { int a; }").contains("public int a() { return this.a; }")
+    assert body("class A { @With int a; int b; A(int a, int b) { } }").contains("return this.a == a ? this : new A(a, this.b); }")
+    let t = body("class A { @Getter(lazy = true) private final int a = f() - -1; }")
+    assert t.contains("private final  java.util.concurrent.atomic.AtomicReference<java.lang.Object> a = new java.util.concurrent.atomic.AtomicReference<java.lang.Object>();")
+    assert t.contains("final int actualValue = f() - -1 ; $$value = actualValue; this.a.set($$value);")
+    assert t.contains("return (java.lang.Integer) $$value; }")
+}
+
+test "a utility class" {
+    let t = body("@UtilityClass class A { int a; static int b; void f() { } class B { } enum C { } }")
+    assert t.contains("final class A { static int a; static int b; static void f() { } static class B { } enum C { }")
+    assert t.contains("private A() { throw new java.lang.UnsupportedOperationException(")
+}
+
+test "bodies in locks and with cleanup" {
+    let t = body("class A { @Synchronized void f() { g(); } }")
+    assert t.contains("private final java.lang.Object $$lock = new java.lang.Object[0];")
+    assert t.contains("f() { synchronized (this.$$lock) { g(); } }")
+    let c = body("class A { void f() { @Cleanup B b = g(); b.h(); } }")
+    assert c.contains("B b = g(); try { b.h();  } finally { if (java.util.Collections.singletonList(b).get(0) != null) { b.close(); } }")
+}
+
+test "exceptions that nobody declares" {
+    let t = body("class A { @SneakyThrows A(@NonNull String a) { this(); g(); } @SneakyThrows({X.class, b.Y.class}) void f() { g(); } }")
+    assert t.contains("this(); try { if (a == null) { throw new java.lang.NullPointerException(\"a is marked non-null but is null\"); }  g(); } catch (final java.lang.Throwable $$ex) { throw lombok.Lombok.sneakyThrow($$ex); } }")
+    assert t.contains("f() { try { try { g(); } catch (final X $$ex) { throw lombok.Lombok.sneakyThrow($$ex); } } catch (final b.Y $$ex) {")
+}
+
+test "elements one by one" {
+    let t = body("@Builder class A { @Singular java.util.Set<String> names; }")
+    assert t.contains("public A.ABuilder name(final String name) { if (this.names == null) this.names = new java.util.ArrayList<String>(); this.names.add(name); return this; }")
+    assert t.contains("return new A(names); }")
+    assert singular("series") == ""
+    assert singular("events") == "event"
+}
+
+test "builders of methods, and fields of classes without a name" {
+    let t = body("class A { @Builder static <T> B<T> of(T a, int... b) throws X { return null; } }")
+    assert t.contains("public B<T> build() throws X { return A.<T>of(this.a, this.b); }")
+    assert t.contains("public static <T> A.BBuilder<T> builder() { return new A.BBuilder<T>(); }")
+    assert body("class A { Object o = new Object() { @Getter int q; }; }").contains("public int getQ() { return this.q; }}; }")
+}
+
+test "a log in an enum, and what toString shows" {
+    assert body("@Slf4j enum A { B, C }").contains("B, C  ; ")
+    assert body("@ToString class A { int a; @ToString.Include(name = \"q\", rank = 1) String b() { return null; } }").contains("return \"A(q=\" + this.b() + \", a=\" + this.a + \")\"; }")
+}
+
+test "what Lombok warns about is native only when nobody wants to hear it" {
+    let src = "@lombok.EqualsAndHashCode class A extends B { int a; }"
+    assert unlombok(src).left != ""
+    assert unlombok(src, true).left == ""
+}
+
+test "corpus audit: missing annotations are refused or blurred, never guessed" {
+    assert blur("class A { @Delegate Runnable r; }") != ""
+    assert blur("@FieldNameConstants class A { int a; }") != ""
+    assert blur("@StandardException class E extends Exception { }") != ""
+    assert blur("@WithBy class A { int a; }") != ""
+    assert blur("class A { @Locked void f() { } }") != ""
+    assert left("class A { void f() { var x = 1; } }") != ""
+    assert left("@Setter(onMethod_ = @Deprecated) class A { int a; }") != ""
+    assert left("@CustomLog class A { }") != ""
+    assert blur("@CustomLog class A { }") == ""
+    let jack = unlombok("import lombok.extern.jackson.Jacksonized;\n@Jacksonized class A { int a; }")
+    assert jack.left != ""
+    assert jack.blur == ""
+}
+
+test "wildcard import of Jacksonized is refused cleanly" {
+    let cls = unlombok("import lombok.extern.jackson.*;\n@Jacksonized class A { int a; }")
+    assert cls.left == "lombok.extern.jackson.Jacksonized"
+    assert cls.blur == ""
+    let bld = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\n@Builder @Jacksonized class A { int a; }")
+    assert bld.left == "lombok.extern.jackson.Jacksonized"
+    assert bld.blur == ""
+    let mth = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass A { @Builder @Jacksonized static A of(int a) { return null; } }")
+    assert mth.left == "lombok.extern.jackson.Jacksonized"
+    assert mth.blur == ""
+}
+
+test "deprecated @Wither matches @With and guards class+field combos" {
+    let cls = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; String b; A(int a, String b) { } }")
+    assert cls.left == ""
+    assert cls.blur == ""
+    assert cls.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b); }")
+    assert cls.text.contains("public A withB(final String b) { return this.b == b ? this : new A(this.a, b); }")
+    let fld = body("class A { @Wither int a; @Wither(AccessLevel.PRIVATE) String b; A(int a, String b) { } }")
+    assert fld.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b); }")
+    assert fld.contains("private A withB(final String b) { return this.b == b ? this : new A(this.a, b); }")
+    let mixed = unlombok("import lombok.*;\nimport lombok.experimental.Wither;\n@Wither class A { int a; @With(AccessLevel.NONE) int b; @With(AccessLevel.PRIVATE) int c; A(int a, int b, int c) { } }")
+    assert mixed.left == ""
+    assert mixed.text.contains("public A withA(")
+    assert !mixed.text.contains("withB(")
+    assert mixed.text.contains("private A withC(")
+    let val_w = body("@Value @Wither class A<T> { @NonNull T x; boolean isOk; }")
+    assert val_w.contains("public A<T> withX(@NonNull final T x) { if (x == null)")
+    assert val_w.contains("public A<T> withOk(final boolean isOk) { return this.isOk == isOk ? this : new A<T>(this.x, isOk); }")
+    assert blur("@Wither class A { int a; @Wither(AccessLevel.NONE) int b; A(int a, int b) { } }") != ""
+    assert blur("@With class A { int a; @Wither(AccessLevel.PRIVATE) int b; A(int a, int b) { } }") != ""
+    assert left("class A { @Wither final int x = 1; }") != ""
+    assert left("class A { @Wither static int x; }") != ""
+}
+
+test "qualified lombok.val and var are refused without imports" {
+    let qval = unlombok("class A { void f() { lombok.val x = 1; } }")
+    assert qval.left == "lombok.val"
+    assert qval.blur == ""
+    let qvar = unlombok("class A { void f() { lombok.var x = 1; } }")
+    assert qvar.left == "lombok.var"
+    assert qvar.blur == ""
+    let qevar = unlombok("class A { void f() { lombok.experimental.var x = 1; } }")
+    assert qevar.left == "lombok.experimental.var"
+    assert qevar.blur == ""
+    let plain = unlombok("import lombok.Getter;\nclass A { void f() { var x = 1; foo.val y = 2; } }")
+    assert plain.left == ""
+    assert plain.blur == ""
+}
+
+test "corpus audit: unsupported lombok.config keys and directives fall back" {
+    assert !plain_config("lombok.copyableAnnotations += org.example.Nested\n")
+    assert !plain_config("lombok.accessors.prefix += m_\n")
+    assert !plain_config("lombok.addJavaxGeneratedAnnotation = false\n")
+    assert !plain_config("lombok.addNullAnnotations = jspecify\n")
+    assert !plain_config("lombok.anyConstructor.addConstructorProperties = true\n")
+    assert !plain_config("import other.config\n")
+    assert !plain_config("clear lombok.accessors.chain\n")
+}

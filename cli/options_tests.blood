@@ -1,0 +1,214 @@
+/// Tests for javac command-line parsing, launcher helpers, charsets, path options, and option diagnostics.
+namespace redeye
+
+priv fn opt_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn opt_joined(v: Option<Vec<str>>) -> str {
+    let ws = v ?? return "none"
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn opt_fault(args: Vec<str>) -> str {
+    let o = parse_command(args)
+    if o.unsure != "" { "?" } else { o.fault.clone() }
+}
+
+priv fn opt_said(args: Vec<str>) -> str {
+    let o = opt_parse(args)
+    let s = options_said(o, path_opts(o.extra_flags), 24u16) ?? return "not certain"
+    if s.fatal { "2: ${s.text}" } else { s.text }
+}
+
+test "the words of an argument file" {
+    assert opt_joined(argfile_words("-d out\tA.java\r\nB.java")) == "[-d][out][A.java][B.java]"
+    assert opt_joined(argfile_words("# all\n-d out #x\nA.java#y")) == "[-d][out][A.java#y]"
+    assert opt_joined(argfile_words("\"a b\" 'c d' e\"f g\"h")) == "[a b][c d][ef gh]"
+    assert opt_joined(argfile_words("a\\b \"c\\\\d\" \"e\\tf\"")) == "[a\\b][c\\d][e\tf]"
+    assert opt_joined(argfile_words("\"a\\\n   b\" \"\"")) == "[ab][]"
+    assert opt_joined(argfile_words("\"open here\nB.java")) == "[open here][B.java]"
+}
+
+test "the words of JDK_JAVAC_OPTIONS" {
+    assert opt_joined(env_words(" -d \"o u\" 'x y'z ")) == "[-d][o u][x yz]"
+    assert opt_joined(env_words("a\\b # c")) == "[a\\b][#][c]"
+    assert opt_joined(env_words("'open")) == "none"
+}
+
+test "options that javac refuses" {
+    assert opt_fault(["-cp"]) == "--class-path requires an argument"
+    assert opt_fault(["-foo:bar", "A.java"]) == "?"
+    assert opt_fault(["-proc:foo"]) == "invalid flag: -proc:foo"
+    assert opt_fault(["-g:LINES"]) == "invalid flag: -g:LINES"
+    assert opt_fault(["-d=x"]) == "invalid flag: -d=x"
+    // Of several releases javac judges the last, and that after everything else.
+    assert parse_flags(["--release", "08", "A.java"]) is .Err(_)
+    assert parse_flags(["--release", "08", "--release", "17", "A.java"]) is .Ok(_)
+    assert opt_fault(["-source", "x"]) == "invalid source release: x"
+    assert opt_fault(["-A"]) == "-A requires an argument; use '-Akey' or '-Akey=value'"
+    assert opt_fault(["-g:lines,,vars", "-Akey=1", "A.java"]) == ""
+    assert opt_fault(["-Akey=", "A.java"]) == "?"
+    assert opt_fault(["-Akey==1", "A.java"]) == "?"
+    assert opt_fault(["-Akey=a b", "A.java"]) == "?"
+    // The first mistake counts.
+    assert opt_fault(["-proc:foo", "-g:foo"]) == "invalid flag: -proc:foo"
+}
+
+test "a JVM that runs already gets no -J options" {
+    assert without_jvm_options(["-J-Xmx1g", "-d", "o", "A.java"]) == ["-d", "o", "A.java"]
+    assert jvm_option_is_idle("-Xmx2g")
+    assert jvm_option_is_idle("-Xss4m")
+    assert jvm_option_is_idle("--add-opens=jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED")
+    assert !jvm_option_is_idle("-Xmx128m")
+    assert !jvm_option_is_idle("-Dfile.encoding=UTF-8")
+    // -J is a launcher flag; parse_command treats it as unsure when passed directly.
+    assert opt_fault(["-J-Xmx1g", "A.java"]) == "?"
+    let o = opt_parse(["-d", "out", "A.java"])
+    o.jvm = ["-J-Xmx1g"]
+    let args = build_javac_args_for_helper(o, "out")
+    assert args.len() > 0u64 && args[0] == "-J-Xmx1g"
+}
+
+test "of options given twice the last counts" {
+    let o = parse_command(["-d", "a", "-cp", "x.jar", "-d", "b", "--class-path=y.jar:", "--release", "17", "--release=21", "A.java"])
+    assert o.output_dir is .Some("b")
+    assert o.classpath == ["y.jar", "."]
+    assert o.release is .Some(21)
+    assert o.fault == "" && o.unsure == ""
+}
+
+test "the options for debug information add up" {
+    assert parse_command(["-g:none", "-g"]).debug_info is .None
+    assert parse_command(["-g", "-g:none"]).debug_info is .None
+    assert parse_command(["-g:lines", "-g:none", "-g:vars", "-g"]).debug_info is .Custom("lines,vars")
+}
+
+test "bytes become text as the character set says" {
+    assert decode([99u8, 0xE9u8], charset_named("latin1") ?? .Utf8) is .Some("cé")
+    assert decode([0x80u8], charset_named("windows-1252") ?? .Utf8) is .Some("€")
+    assert decode([0xE9u8], charset_named("US-ASCII") ?? .Utf8) is .None
+    assert decode([0xFFu8, 0xFEu8, 0x61u8, 0u8], charset_named("UTF-16") ?? .Utf8) is .Some("a")
+    assert decode([0u8, 0x61u8], charset_named("utf-16") ?? .Utf8) is .Some("a")
+    assert charset_named("nonesuch") is .None
+}
+
+test "values of the path options stand in the same argument or in the next" {
+    let p = path_opts(["-sourcepath", "a::b", "--add-exports=m/p=ALL-UNNAMED", "-Xprefer:source", "-implicit:none", "-h", "inc", "-Xdiags:verbose"])
+    assert p.sourcepath == .Some(["a", "b"])
+    assert p.add_exports == ["m/p=ALL-UNNAMED"]
+    assert p.prefer_source && !p.implicit
+    assert p.header_dir == .Some("inc")
+    assert p.rest == ["-Xdiags:verbose"]
+    assert p.error == ""
+}
+
+test "wrong values of the path options are what javac says" {
+    assert path_opts(["--add-reads", "foo"]).error == "error: bad value for --add-reads option: 'foo'\n$USAGE_2"
+    assert path_opts(["--patch-module", "a=x", "--patch-module", "a=y"]).error == "error: --patch-module specified more than once for module a\n$USAGE_2"
+    assert path_opts(["--patch-module", "a="]).error == "error: bad value for --patch-module option: 'a='\n$USAGE_2"
+    assert path_opts(["-sourcepath"]).error == "error: --source-path requires an argument\n$USAGE_2"
+}
+
+test "options that --release excludes" {
+    assert opt_said(["--release", "17", "--system", "x", "-source", "17", "A.java"]) == "2: error: option --source cannot be used together with --release\nerror: option --system cannot be used together with --release\n$USAGE_2"
+    assert opt_said(["--release", "17", "A.java"]) == ""
+}
+
+test "the warning about a missing location of system modules" {
+    let w = "warning: [options] location of system modules is not set in conjunction with -source 17\n  not setting the location of system modules may lead to class files that cannot run on JDK 17\n    --release 17 is recommended instead of -source 17 -target 17 because it sets the location of system modules automatically\n"
+    assert opt_said(["-source", "17", "-target", "17", "A.java"]) == w
+    assert opt_said(["-source", "17", "-target", "17", "-nowarn", "A.java"]) == ""
+    assert opt_said(["-source", "17", "-target", "17", "-Xlint:-options", "A.java"]) == ""
+    assert opt_said(["-source", "17", "-target", "17", "--system", "sys", "A.java"]) == ""
+    assert opt_said(["-source", "24", "A.java"]) == ""
+}
+
+test "names in modules" {
+    assert is_dotted("a.b1._c") && !is_dotted("a..b") && !is_dotted("1a") && !is_dotted("")
+}
+
+test "an option that names modules needs no source file" {
+    let o = opt_parse(["-d", "o", "--module-source-path", "s", "-m", "a.m"])
+    assert names_modules(o)
+    let p = opt_parse(["-d", "o", "A.java"])
+    assert !names_modules(p)
+}
+
+test "version and help flags stay distinct from redeye flags" {
+    let jv = opt_parse(["-version", "--version"])
+    assert !jv.show_version && !jv.show_help
+    assert jv.steps.len() == 1u64 && jv.steps[0].kind is .Show("--version")
+    let jh = opt_parse(["-?", "-help", "--help"])
+    assert !jh.show_help
+    assert jh.steps.len() == 1u64 && jh.steps[0].kind is .Show("--help")
+    let jx = opt_parse(["-X"])
+    assert jx.steps.len() == 1u64 && jx.steps[0].kind is .Show("--help-extra")
+    let jl = opt_parse(["--help-lint"])
+    assert jl.steps.len() == 1u64 && jl.steps[0].kind is .Show("--help-lint")
+    assert opt_parse(["--redeye-version"]).show_version
+    assert opt_parse(["--redeye-help"]).show_help
+}
+
+test "patch-module, source-path, h, system, and add-opens handling" {
+    assert takes_value("--patch-module")
+    assert takes_value("--source-path")
+    assert takes_value("-h")
+    assert takes_value("--system")
+    assert takes_value("--add-opens")
+
+    let pm = opt_parse(["--patch-module", "m=src", "-d", "out", "A.java"])
+    assert pm.opaque
+    assert paths_refused(pm, path_opts(pm.extra_flags)) is .Some("option --patch-module")
+    let pm_args = build_javac_args_for_helper(pm, "out")
+    assert pm_args.contains("--patch-module") && pm_args.contains("m=src")
+
+    let sp = opt_parse(["--source-path", "src:gen", "-h", "inc", "-d", "out", "A.java"])
+    assert !sp.show_help
+    assert paths_refused(sp, path_opts(sp.extra_flags)) is .None
+    assert typed_options_refused(sp, 24u16) is .None
+
+    let sys_ok = opt_parse(["-source", "17", "--system", "jdk17", "-d", "out", "A.java"])
+    assert paths_refused(sys_ok, path_opts(sys_ok.extra_flags)) is .None
+    assert typed_options_refused(sys_ok, 24u16) is .None
+
+    let sys_rel = opt_parse(["--release", "17", "--system", "jdk17", "-d", "out", "A.java"])
+    assert paths_refused(sys_rel, path_opts(sys_rel.extra_flags)) is .Some("option --system")
+    assert typed_options_refused(sys_rel, 24u16) is .Some(_)
+
+    let sys_none = opt_parse(["-source", "17", "--system", "none", "-d", "out", "A.java"])
+    assert paths_refused(sys_none, path_opts(sys_none.extra_flags)) is .Some("option --system")
+
+    let sys_8 = opt_parse(["-source", "8", "--system", "jdk17", "-d", "out", "A.java"])
+    assert paths_refused(sys_8, path_opts(sys_8.extra_flags)) is .Some("option --system")
+
+    let ao_w = "warning: [options] --add-opens has no effect at compile time\n"
+    assert opt_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "A.java"]) == ao_w
+    assert opt_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:-options", "A.java"]) == ""
+    let ao = opt_parse(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert paths_refused(ao, path_opts(ao.extra_flags)) is .Some("option --add-opens")
+}
+
+test "part_flags drops output-only options and helper replay keeps implicit mode" {
+    assert part_flags(["--help", "--version", "-Xstdout", "log.txt", "--patch-module", "m=src", "-h", "inc", "-d", "out"]) == ["--patch-module", "m=src", "-h", "inc", "-d", "out"]
+
+    let o = opt_parse(["--release", "21", "--patch-module", "m=src", "-implicit:none", "-implicit:class", "-d", "old", "-cp", "a.jar", "A.java"])
+    assert o.implicit_mode is .Class
+    let args = build_javac_args_for_helper(o, "new")
+    let count_imp = 0u64
+    for a in args { if a.starts_with("-implicit:") { count_imp += 1u64 } }
+    assert count_imp == 1u64
+    assert args.contains("-implicit:class")
+    assert args.contains("--patch-module") && args.contains("m=src")
+    assert args.contains("-d") && args.contains("new") && !args.contains("old")
+    assert args.contains("-cp") && args.contains("a.jar")
+    assert args.contains("A.java")
+}

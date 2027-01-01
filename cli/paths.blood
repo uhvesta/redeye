@@ -1,0 +1,245 @@
+/// The options that say where code comes from: source path, module path, the platform's classes, and native headers.
+/// What they mean and what javac says of them is taken from its documentation and from what it prints.
+///
+/// Module-graph resolution (`module_opts`) is deferred until langserve 98ee8440 (`ModuleOpts`/`resolve_modules`/`JavaPlaces`)
+/// is pinned in redeye.
+namespace redeye
+
+pub struct PathOpts {
+    /// None: sources are looked for on the class path.
+    pub sourcepath: Option<Vec<str>> = .None
+    /// Whether sources found that way get class files.
+    pub implicit: bool = true
+    pub prefer_source: bool = false
+    pub header_dir: Option<str> = .None
+    pub system: Option<str> = .None
+    pub upgrade: Option<Vec<str>> = .None
+    pub limit: Option<Vec<str>> = .None
+    pub add_modules: Vec<str> = []
+    pub add_exports: Vec<str> = []
+    pub add_reads: Vec<str> = []
+    pub patches: Vec<str> = []
+    pub module_source: Vec<str> = []
+    pub only_modules: Option<Vec<str>> = .None
+    pub version: Option<str> = .None
+    /// The long names of all of these that were given.
+    pub given: Set<str> = Set.new()
+    /// The other options, each with its value behind it if it takes one.
+    pub rest: Vec<str> = []
+    /// The first mistake in one of them, as javac prints it.
+    pub error: str = ""
+}
+
+const USAGE_2: str = "Usage: javac <options> <source files>\nuse --help for a list of possible options\n"
+
+/// The options of this file with a value, and the name that javac gives them in messages.
+fn long_name(a: str) -> str {
+    match a {
+        "-sourcepath" => "--source-path"
+        "-bootclasspath" => "--boot-class-path"
+        "-m" => "--module"
+        "-p" => "--module-path"
+        "-cp" => "--class-path"
+        "-classpath" => "--class-path"
+        "-processorpath" => "--processor-path"
+        "-Djava.ext.dirs" => "-extdirs"
+        "-Djava.endorsed.dirs" => "-endorseddirs"
+        _ => a.clone()
+    }
+}
+
+const PATH_FLAGS: [str; 23] = [
+    "--source-path", "--boot-class-path", "--module", "-extdirs", "-endorseddirs", "-h", "-profile", "--system", "--module-version",
+    "--module-source-path", "--upgrade-module-path", "--processor-module-path", "--patch-module", "--add-modules", "--limit-modules",
+    "--add-exports", "--add-opens", "--add-reads", "--default-module-for-created-files", "-Xbootclasspath:", "-Xbootclasspath/a:", "-Xbootclasspath/p:", "-Xprefer:",
+]
+
+/// Takes one option apart: its long name, and its value if that is in the same argument.
+fn split_flag(a: str) -> (str, Option<str>) {
+    for p in ["-Xbootclasspath:", "-Xbootclasspath/a:", "-Xbootclasspath/p:", "-Xprefer:"] { if a.starts_with(p) { return (p.clone(), .Some(a[p.len()..a.len()].clone())) } }
+    for p in ["-Djava.ext.dirs=", "-Djava.endorsed.dirs="] { if a.starts_with(p) { return (long_name(a[0..p.len() - 1].clone()), .Some(a[p.len()..a.len()].clone())) } }
+    if a.starts_with("--") { if (try std.text.find(a, "=")).ok() is .Some(i) { return (a[0..i].clone(), .Some(a[i + 1..a.len()].clone())) } }
+    (long_name(a), .None)
+}
+
+pub fn path_list(v: str, dot: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in v.split(":") { if p != "" { out.push(p.clone()) } else if dot { out.push(".") } }
+    out
+}
+
+fn comma_list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in v.split(",") { if p != "" { out.push(p.clone()) } }
+    out
+}
+
+/// Whether `s` is a name of a module or a package: identifiers with dots between them.
+pub fn is_dotted(s: str) -> bool {
+    for part in s.split(".") {
+        if part == "" { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 0x80
+            if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
+        }
+    }
+    true
+}
+
+/// The value `a=b` of an option, none of the two empty.
+fn pair(v: str) -> Option<(str, str)> {
+    let i = std.text.find(v, "=") ?? return .None
+    if i == 0 || i + 1 == v.len() { return .None }
+    .Some((v[0..i].clone(), v[i + 1..v.len()].clone()))
+}
+
+fn PathOpts.wrong(mut p: PathOpts, text: str, usage: bool) { if p.error == "" { p.error = if usage { "error: $text\n$USAGE_2" } else { "error: $text\n" } } }
+
+/// Sorts `flags`, options outside `parse_flags`'s core fields.
+pub fn path_opts(flags: Vec<str>) -> PathOpts {
+    let p = PathOpts {}
+    let patched: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < flags.len() {
+        let a = flags[i].clone()
+        i += 1
+        let (name, inside) = split_flag(a)
+        if a == "-implicit:none" || a == "-implicit:class" { p.implicit = a == "-implicit:class"; continue }
+        let ours = false
+        for f in PATH_FLAGS { if f == name { ours = true; break } }
+        if !ours {
+            p.rest.push(a.clone())
+            if takes_value(a) && i < flags.len() { p.rest.push(flags[i].clone()); i += 1 }
+            continue
+        }
+        let v = inside ?? {
+            if i >= flags.len() { p.wrong("$name requires an argument", true); break }
+            i += 1
+            flags[i - 1].clone()
+        }
+        p.given.insert(name.clone())
+        match name {
+            "--source-path" => p.sourcepath = .Some(path_list(v, false))
+            "-Xprefer:" => if v == "source" || v == "newer" { p.prefer_source = v == "source" } else { p.wrong("invalid flag: $a", true) }
+            "-h" => p.header_dir = .Some(v)
+            "--system" => p.system = .Some(v)
+            "--upgrade-module-path" => p.upgrade = .Some(path_list(v, false))
+            "--limit-modules" => {
+                let ms = comma_list(v)
+                if ms.is_empty() { p.wrong("no value for --limit-modules option", true) } else { p.limit = .Some(ms) }
+            }
+            "--module" => p.only_modules = .Some(comma_list(v))
+            "--module-version" => p.version = .Some(v)
+            "--add-modules" => {
+                let ms = comma_list(v)
+                if ms.is_empty() { p.wrong("no value for --add-modules option", true) }
+                for m in ms { p.add_modules.push(m.clone()) }
+            }
+            "--module-source-path" => p.module_source.push(v)
+            "--patch-module" => match pair(v) {
+                .Some(x) => { if !patched.insert(x.0.clone()) { p.wrong("--patch-module specified more than once for module ${x.0}", true) }; p.patches.push(v) }
+                .None => p.wrong("bad value for --patch-module option: '$v'", true)
+            }
+            "--add-reads" => if pair(v) is .Some(_) { p.add_reads.push(v) } else { p.wrong("bad value for --add-reads option: '$v'", true) }
+            "--add-exports" => {
+                let ok = false
+                if pair(v) is .Some(x) { if (try std.text.find(x.0, "/")).ok() is .Some(s) { ok = s > 0 && s + 1 < x.0.len() } }
+                if ok { p.add_exports.push(v) } else { p.wrong("bad value for --add-exports option: '$v'", true) }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+/// What javac says of the options before it reads a source: the text, how many warnings that are, and whether it ends there
+/// with exit code 2.
+pub struct OptionsSaid { pub text: str = "", pub warnings: u64 = 0, pub fatal: bool = false }
+
+/// The warnings of the lint category `options` are on unless something turns them off.
+fn options_lint(opts: CompileOpts) -> bool {
+    if opts.nowarn { return false }
+    for x in opts.xlint { if x == "none" || x == "-options" { return false } }
+    true
+}
+
+/// None when it is not certain. `jdk` is the version of the JDK.
+pub fn options_said(opts: CompileOpts, p: PathOpts, jdk: u16) -> Option<OptionsSaid> {
+    if p.error != "" { return .Some(OptionsSaid { text: p.error.clone(), fatal: true }) }
+    if opts.release is .Some(_) {
+        let out = ""
+        let boot = ""
+        for o in ["-Xbootclasspath:", "-Xbootclasspath/a:", "-Xbootclasspath/p:"] { if p.given.contains(o) { if boot != "" { return .None }; boot = o.clone() } }
+        for o in ["--boot-class-path", boot, "-endorseddirs", "-extdirs", "--source", "--target", "--system", "--upgrade-module-path"] {
+            let there = match o { "--source" => opts.source_ver is .Some(_), "--target" => opts.target_ver is .Some(_), "" => false, _ => p.given.contains(o) }
+            if there { out.push("error: option $o cannot be used together with --release\n") }
+        }
+        if out != "" { return .Some(OptionsSaid { text: "$out$USAGE_2", fatal: true }) }
+    }
+    let source = opts.release ?? (opts.source_ver ?? jdk)
+    let target = opts.release ?? (opts.target_ver ?? jdk)
+    if source > jdk || target > jdk || source < 8 { return .None }
+    if target < source {
+        let of = if opts.source_ver is .Some(_) { "specified" } else { "default" }
+        if jdk < 22 { return .None }
+        return .Some(OptionsSaid { text: "error: specified target release $target is too old for the $of source release $source\n  --release $target is recommended when compiling code to run on JDK $target\n", fatal: true })
+    }
+    let out = OptionsSaid {}
+    let lint = options_lint(opts)
+    let boots = p.given.contains("--boot-class-path") || p.given.contains("-Xbootclasspath:") || p.given.contains("-Xbootclasspath/a:") || p.given.contains("-Xbootclasspath/p:")
+    if lint && opts.release is .None && source < jdk && (if source < 9 { !boots } else { p.system is .None }) {
+        if jdk < 22 { return .None }
+        let what = if source < 9 { "bootstrap class path" } else { "location of system modules" }
+        let instead = if opts.target_ver is .Some(_) { "-source $source -target ${if opts.target_text == "" { "$target" } else { opts.target_text }}" } else { "-source $source" }
+        out.text.push("warning: [options] $what is not set in conjunction with -source $source\n  not setting the $what may lead to class files that cannot run on JDK $source\n    --release $source is recommended instead of $instead because it sets the $what automatically\n")
+        out.warnings += 1
+    }
+    let old = lint && jdk >= 20 && source == 8
+    if old && jdk < 22 { return .None }
+    if old { out.text.push("warning: [options] source value 8 is obsolete and will be removed in a future release\n"); out.warnings += 1 }
+    if old && target == 8 { out.text.push("warning: [options] target value 8 is obsolete and will be removed in a future release\n"); out.warnings += 1 }
+    // The order that javac has among the first ones is not known when several are given.
+    let bad: Vec<str> = []
+    let not_allowed = if target >= 9 { ["--boot-class-path", "-Xbootclasspath:", "-Xbootclasspath/p:", "-Xbootclasspath/a:", "-endorseddirs", "-extdirs", "-profile"] }
+        else { ["--module-path", "--add-modules", "--limit-modules", "--module-source-path", "--patch-module", "--add-exports", "--add-reads"] }
+    for o in not_allowed { if p.given.contains(o) || o == "--module-path" && opts.module_path.len() > 0 { bad.push(o.clone()) } }
+    if target < 9 { for o in ["--system", "--upgrade-module-path"] { if p.given.contains(o) { bad.push(o.clone()) } } }
+    if target < 9 && bad.len() > 1 { return .None }
+    if p.given.contains("-Xbootclasspath:") && (p.given.contains("-Xbootclasspath/p:") || p.given.contains("-Xbootclasspath/a:")) { return .None }
+    for o in bad { out.text.push("error: option $o not allowed with target $target\n") }
+    if lint && p.given.contains("--add-opens") {
+        if out.warnings > 0 || bad.len() > 0 { return .None }
+        out.text.push("warning: [options] --add-opens has no effect at compile time\n")
+        out.warnings += 1
+    }
+    if old { out.text.push("warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.\n"); out.warnings += 1 }
+    out.fatal = bad.len() > 0
+    if p.given.contains("--module") {
+        let msp = p.given.contains("--module-source-path")
+        let wrong = if !msp && opts.output_dir is .Some(_) { "module source path must be specified if -m option is used" }
+            else if msp && opts.output_dir is .None { "class output directory must be specified if -m option is used" }
+            else if msp && p.sourcepath is .Some(_) { "cannot specify both --source-path and --module-source-path" } else { "" }
+        if wrong != "" { if out.text != "" { return .None }; return .Some(OptionsSaid { text: "error: $wrong\n", fatal: true }) }
+    }
+    .Some(out)
+}
+
+/// Whether an option says which modules to compile, so that no source has to be named.
+pub fn names_modules(opts: CompileOpts) -> bool {
+    for a in opts.extra_flags { if a == "-m" || a == "--module" || a.starts_with("--module=") { return true } }
+    false
+}
+
+/// Says why an option needs javac that this file reads and the native compiler (on langserve 16c67e0e) does not handle yet.
+pub fn paths_refused(opts: CompileOpts, p: PathOpts) -> Option<str> {
+    let old = (opts.release ?? (opts.source_ver ?? 9u16)) < 9u16
+    if opts.module_path.len() > 0 { return .Some("module path") }
+    for o in p.given.items() {
+        if o == "--source-path" || o == "-h" { continue }
+        if !old && opts.release is .None && o == "--system" && p.system != .Some("none") { continue }
+        if o == "--processor-module-path" && opts.proc_mode is .None { continue }
+        return .Some("option $o")
+    }
+    .None
+}

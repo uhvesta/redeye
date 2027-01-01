@@ -1,0 +1,726 @@
+namespace redeye.ap
+
+// Pure, cached edge-case tests for `redeye.ap` helpers (zero host effects).
+
+priv fn edge_is_lower_hex_with_prefix(s: str, prefix: str) -> bool {
+    if !s.starts_with(prefix) {
+        return false
+    }
+    let expected_len = prefix.len() + 16
+    if s.len() != expected_len {
+        return false
+    }
+    let bs = std.bytes.of_str(s)
+    let i = prefix.len()
+    while i < bs.len() {
+        let b = bs[i]
+        let is_digit = b >= 48 && b <= 57
+        let is_af = b >= 97 && b <= 102
+        if !is_digit && !is_af {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn edge_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+priv fn edge_push_raw_str(mut buf: Vec<u8>, raw: [u8]) {
+    edge_push_u32_be(mut buf, raw.len().to_u32())
+    for b in raw {
+        buf.push(b)
+    }
+}
+
+priv fn edge_count_byte(bs: [u8], target: u8) -> u64 {
+    let count: u64 = 0
+    for b in bs {
+        if b == target {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn edge_all_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+test "ap version and protocol constants are distinct and aligned" {
+    assert(AP_VERSION == 1)
+    assert(SHM_MAGIC == 0x52454441)
+    assert(SHM_VERSION == 1)
+
+    // Handle kinds 1..4 are distinct.
+    assert(HANDLE_TYPE_ELEMENT == 1)
+    assert(HANDLE_EXECUTABLE_ELEMENT == 2)
+    assert(HANDLE_VARIABLE_ELEMENT == 3)
+    assert(HANDLE_DECLARED_TYPE == 4)
+
+    // Opcodes 1..8 are distinct and contiguous.
+    assert(OP_RUN_AP == 1)
+    assert(OP_RUN_JAVAC_FALLBACK == 2)
+    assert(OP_CLEAR_CP == 3)
+    assert(OP_GET_ELEMENTS == 4)
+    assert(OP_GET_ENCLOSED == 5)
+    assert(OP_GET_TYPE == 6)
+    assert(OP_PING == 7)
+    assert(OP_SHUTDOWN == 8)
+
+    // Diagnostic severities 0..2 are distinct.
+    assert(DIAG_NOTE == 0)
+    assert(DIAG_WARNING == 1)
+    assert(DIAG_ERROR == 2)
+
+    // Lifecycle thresholds.
+    assert(IDLE_GC_MS == 15000)
+    assert(IDLE_EXIT_MS == 180000)
+    assert(IDLE_GC_MS < IDLE_EXIT_MS)
+    assert(RECYCLE_MAX_REQS == 64)
+    assert(RECYCLE_MAX_METASPACE_MB == 256)
+}
+
+test "redeye_helper_java_source is deterministic, balanced, and protocol-aligned" {
+    let src1 = redeye_helper_java_source()
+    let src2 = redeye_helper_java_source()
+    assert(src1 == src2)
+    assert(src1.len() > 10000)
+    assert(src1.starts_with("import java.io.*;\n"))
+    assert(src1.ends_with("}\n"))
+    assert(helper_source_hash(src1) == helper_source_hash(src2))
+
+    // Delimiters are balanced across the generated Java source.
+    let bs = std.bytes.of_str(src1)
+    let open_braces = edge_count_byte(bs.view_of(), 123)
+    let close_braces = edge_count_byte(bs.view_of(), 125)
+    let open_parens = edge_count_byte(bs.view_of(), 40)
+    let close_parens = edge_count_byte(bs.view_of(), 41)
+    assert(open_braces > 20)
+    assert(open_braces == close_braces)
+    assert(open_parens > 50)
+    assert(open_parens == close_parens)
+
+    // SHM protocol, checksum, and lifecycle constants match Blood modules.
+    assert(src1.contains("private static final int SHM_MAGIC = 0x52454441;"))
+    assert(src1.contains("private static final short SHM_VERSION = 1;"))
+    assert(src1.contains("private static final short OP_RUN_AP = 1;"))
+    assert(src1.contains("private static final short OP_RUN_JAVAC_FALLBACK = 2;"))
+    assert(src1.contains("private static final short OP_CLEAR_CP = 3;"))
+    assert(src1.contains("private static final short OP_GET_ELEMENTS = 4;"))
+    assert(src1.contains("private static final short OP_GET_ENCLOSED = 5;"))
+    assert(src1.contains("private static final short OP_GET_TYPE = 6;"))
+    assert(src1.contains("private static final short OP_PING = 7;"))
+    assert(src1.contains("private static final short OP_SHUTDOWN = 8;"))
+    assert(src1.contains("private static final long IDLE_GC_MS = 15_000L;"))
+    assert(src1.contains("private static final long IDLE_EXIT_MS = 180_000L;"))
+    assert(src1.contains("private static final int RECYCLE_MAX_REQS = 64;"))
+    assert(src1.contains("private static final long RECYCLE_MAX_METASPACE_BYTES = 256L * 1024L * 1024L;"))
+    assert(src1.contains("0x811C9DC5"))
+    assert(src1.contains("0x01000193"))
+
+    // Java 8 compatibility: ProcessHandle is accessed via reflection only.
+    assert(src1.contains("Class.forName(\"java.lang.ProcessHandle\")"))
+    assert(src1.contains("ReflectiveOperationException"))
+    assert(src1.contains("parent.isPresent()"))
+    assert(!src1.contains("import java.lang.ProcessHandle"))
+    assert(!src1.contains("var "))
+}
+
+test "redeye_helper_java_source includes option escaping, path resolution, and daemon safety" {
+    let src = redeye_helper_java_source()
+
+    // Path resolution helpers and regex-safe separator splitting.
+    assert(src.contains("resolveSinglePath(File base, String p)"))
+    assert(src.contains("resolvePathList(File base, String list)"))
+    assert(src.contains("resolveArgsForCwd(String cwd, List<String> args)"))
+    assert(src.contains("Pattern.quote(sep)"))
+
+    // Single-path, path-list, and value-taking options.
+    assert(src.contains("\"-d\".equals(a) || \"-s\".equals(a) || \"-h\".equals(a)"))
+    assert(src.contains("\"-d\".equals(a) || \"-s\".equals(a)"))
+    assert(src.contains("\"-cp\".equals(a)"))
+    assert(src.contains("\"-classpath\".equals(a)"))
+    assert(src.contains("\"--class-path\".equals(a)"))
+    assert(src.contains("\"-processorpath\".equals(a)"))
+    assert(src.contains("\"--processor-path\".equals(a)"))
+    assert(src.contains("\"--module-path\".equals(a)"))
+    assert(src.contains("\"-sourcepath\".equals(a)"))
+    assert(src.contains("\"--source-path\".equals(a)"))
+    assert(src.contains("\"--release\".equals(a)"))
+    assert(src.contains("\"-encoding\".equals(a)"))
+    assert(src.contains("\"--add-exports\".equals(a)"))
+    assert(src.contains("\"--add-reads\".equals(a)"))
+    assert(src.contains("\"--add-modules\".equals(a)"))
+    assert(src.contains("\"--limit-modules\".equals(a)"))
+
+    // Equals-joined path lists and @argfile resolution.
+    assert(src.contains("\"--class-path=\""))
+    assert(src.contains("\"--processor-path=\""))
+    assert(src.contains("\"--module-path=\""))
+    assert(src.contains("a.startsWith(\"@\") && a.length() > 1"))
+
+    // Loopback-only socket, atomic port-file move, timeout, and payload cap.
+    assert(src.contains("InetAddress.getLoopbackAddress()"))
+    assert(src.contains("StandardCopyOption.ATOMIC_MOVE"))
+    assert(src.contains("AtomicMoveNotSupportedException"))
+    assert(src.contains("64 * 1024 * 1024"))
+    assert(src.contains("setSoTimeout(30_000)"))
+}
+
+test "javac request preserves empty args, option escaping, literal dollar, and utf8" {
+    let empty_enc = encode_javac_request("", [])
+    let (empty_cwd, empty_args) = decode_javac_request(empty_enc.view_of()).value()?
+    assert(empty_cwd == "")
+    assert(empty_args.len() == 0)
+
+    let special_args: Vec<str> = [
+        "-Akey=val with spaces",
+        "-Aquote=\"hello\"",
+        "-Awin=C:\\tmp\\dir",
+        "-Apkg=com.example.Outer$$Inner",
+        "@path with spaces/javac.args",
+        "--class-path=lib/a.jar:lib/b.jar",
+        "",
+        "src/café/Main.java",
+    ]
+    let encoded = encode_javac_request("/work/my proj/sub", special_args)
+    let (cwd, dec_args) = decode_javac_request(encoded.view_of()).value()?
+    assert(cwd == "/work/my proj/sub")
+    assert(dec_args.len() == 8)
+    assert(dec_args[0] == "-Akey=val with spaces")
+    assert(dec_args[1] == "-Aquote=\"hello\"")
+    assert(dec_args[2] == "-Awin=C:\\tmp\\dir")
+    assert(dec_args[3] == "-Apkg=com.example.Outer$$Inner")
+    assert(dec_args[4] == "@path with spaces/javac.args")
+    assert(dec_args[5] == "--class-path=lib/a.jar:lib/b.jar")
+    assert(dec_args[6] == "")
+    assert(dec_args[7] == "src/café/Main.java")
+}
+
+test "javac response big-endian wire layout and exit codes" {
+    let r0 = encode_javac_response(0, "")
+    assert(r0.len() == 8)
+    assert(r0[0] == 0 && r0[1] == 0 && r0[2] == 0 && r0[3] == 0)
+    assert(r0[4] == 0 && r0[5] == 0 && r0[6] == 0 && r0[7] == 0)
+
+    let r1 = encode_javac_response(1, "E")
+    assert(r1.len() == 9)
+    assert(r1[0] == 0 && r1[1] == 0 && r1[2] == 0 && r1[3] == 1)
+    assert(r1[4] == 0 && r1[5] == 0 && r1[6] == 0 && r1[7] == 1)
+    assert(r1[8] == 69)
+
+    let r127 = encode_javac_response(127, "")
+    let (rc127, d127) = decode_javac_response(r127.view_of()).value()?
+    assert(rc127 == 127)
+    assert(d127 == "")
+
+    let r255 = encode_javac_response(255, "err")
+    assert(r255[3] == 255)
+    let (rc255, d255) = decode_javac_response(r255.view_of()).value()?
+    assert(rc255 == 255)
+    assert(d255 == "err")
+
+    let r258 = encode_javac_response(258, "")
+    assert(r258[2] == 1 && r258[3] == 2)
+    let (rc258, _) = decode_javac_response(r258.view_of()).value()?
+    assert(rc258 == 258)
+}
+
+test "javac request and response decode errors and lossy utf8" {
+    // decode_javac_request truncation errors.
+    let empty: Vec<u8> = []
+    assert(decode_javac_request(empty.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    let short3: Vec<u8> = [0, 0, 1]
+    assert(decode_javac_request(short3.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    let trunc_cwd: Vec<u8> = [0, 0, 0, 5, 65, 66]
+    assert(decode_javac_request(trunc_cwd.view_of()) is .Err(msg) && msg == "truncated string")
+
+    let missing_argc: Vec<u8> = [0, 0, 0, 0]
+    assert(decode_javac_request(missing_argc.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    let missing_arg1: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 65]
+    assert(decode_javac_request(missing_arg1.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    // Invalid UTF-8 in live request args is decoded lossily instead of failing.
+    let lossy_req: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0xFF, 0xFE]
+    let (lcwd, largs) = decode_javac_request(lossy_req.view_of()).value()?
+    assert(lcwd == "")
+    assert(largs.len() == 1)
+
+    // decode_javac_response truncation errors.
+    assert(decode_javac_response(empty.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    let missing_diag_len: Vec<u8> = [0, 0, 0, 1]
+    assert(decode_javac_response(missing_diag_len.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    let trunc_diag: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 5, 65]
+    assert(decode_javac_response(trunc_diag.view_of()) is .Err(msg) && msg == "truncated string")
+
+    // Invalid UTF-8 in live response diagnostics is decoded lossily.
+    let lossy_resp: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 2, 0xFF, 0xFE]
+    let (lrc, _) = decode_javac_response(lossy_resp.view_of()).value()?
+    assert(lrc == 0)
+}
+
+test "resolve_cache_root trims whitespace and normalizes trailing slashes" {
+    assert(resolve_cache_root(.Some(""), .Some("/home/u")) == "/home/u/.cache")
+    assert(resolve_cache_root(.Some("\t\n  "), .Some("/home/u")) == "/home/u/.cache")
+    assert(resolve_cache_root(.Some("  /var/cache/redeye  "), .Some("/home/u")) == "/var/cache/redeye")
+    assert(resolve_cache_root(.None, .Some("")) == "/tmp/.cache")
+    assert(resolve_cache_root(.None, .Some(" \t ")) == "/tmp/.cache")
+    assert(resolve_cache_root(.None, .Some("  /home/u  ")) == "/home/u/.cache")
+    assert(resolve_cache_root(.None, .Some("/home/u/")) == "/home/u/.cache")
+    assert(resolve_cache_root(.None, .Some("/")) == "/.cache")
+    assert(resolve_cache_root(.None, .None) == "/tmp/.cache")
+}
+
+test "helper_cache_dir, helper_port_file, and helper_source_hash formatting" {
+    assert(helper_cache_dir("/tmp/cache", "jdk-abc") == "/tmp/cache/redeye/helper/jdk-abc")
+    assert(helper_cache_dir("/tmp/cache/", "jdk-abc") == "/tmp/cache/redeye/helper/jdk-abc")
+    assert(helper_cache_dir("/", "jdk-abc") == "/redeye/helper/jdk-abc")
+
+    assert(helper_port_file("/tmp/cache/redeye/helper/jdk-abc", 0) == "/tmp/cache/redeye/helper/jdk-abc/helper-0.port")
+    assert(helper_port_file("/tmp/cache/redeye/helper/jdk-abc/", 999999) == "/tmp/cache/redeye/helper/jdk-abc/helper-999999.port")
+    assert(helper_port_file("/", 1) == "/helper-1.port")
+
+    let h_empty = helper_source_hash("")
+    let h_a = helper_source_hash("a")
+    let h_space = helper_source_hash(" ")
+    assert(edge_is_lower_hex_with_prefix(h_empty, "src-"))
+    assert(edge_is_lower_hex_with_prefix(h_a, "src-"))
+    assert(edge_is_lower_hex_with_prefix(h_space, "src-"))
+    assert(h_empty != h_a)
+    assert(h_a != h_space)
+    assert(h_empty != h_space)
+    assert(helper_source_hash(redeye_helper_java_source()) == helper_source_hash(redeye_helper_java_source()))
+    assert(edge_is_lower_hex_with_prefix(helper_source_hash(redeye_helper_java_source()), "src-"))
+}
+
+test "parse_port_file accepts boundaries and rejects malformed inputs" {
+    assert(parse_port_file("1") is .Some(1))
+    assert(parse_port_file("65535") is .Some(65535))
+    assert(parse_port_file("00001") is .Some(1))
+    assert(parse_port_file("00080") is .Some(80))
+    assert(parse_port_file("\t\n 42 \r\n") is .Some(42))
+
+    assert(parse_port_file("") is .None)
+    assert(parse_port_file("   \n\t") is .None)
+    assert(parse_port_file("0") is .None)
+    assert(parse_port_file("00000") is .None)
+    assert(parse_port_file("65536") is .None)
+    assert(parse_port_file("99999") is .None)
+    assert(parse_port_file("100000") is .None)
+    assert(parse_port_file("000001") is .None)
+    assert(parse_port_file("-1") is .None)
+    assert(parse_port_file("+80") is .None)
+    assert(parse_port_file("80a") is .None)
+    assert(parse_port_file("80 90") is .None)
+    assert(parse_port_file("80.0") is .None)
+    assert(parse_port_file("12:34") is .None)
+}
+
+test "parse_jvm_dir_version handles legacy, modern, and out-of-range names" {
+    assert(parse_jvm_dir_version("") == 0)
+    assert(parse_jvm_dir_version("no-digits-here") == 0)
+    assert(parse_jvm_dir_version("java-7-openjdk-amd64") == 0)
+    assert(parse_jvm_dir_version("java-1.7.0-openjdk-amd64") == 0)
+    assert(parse_jvm_dir_version("java-1.8.0-openjdk-amd64") == 8)
+    assert(parse_jvm_dir_version("java-1.8.0_412") == 8)
+    assert(parse_jvm_dir_version("java-8-openjdk") == 8)
+    assert(parse_jvm_dir_version("java-11-openjdk-arm64") == 11)
+    assert(parse_jvm_dir_version("java-1.11.0-openjdk") == 11)
+    assert(parse_jvm_dir_version("java-17.0.12") == 17)
+    assert(parse_jvm_dir_version("foo-021") == 21)
+    assert(parse_jvm_dir_version("zulu-21.38.21-ca-jdk21.0.5") == 21)
+    assert(parse_jvm_dir_version("corretto-24.0.1") == 24)
+    assert(parse_jvm_dir_version("openjdk-25") == 25)
+    assert(parse_jvm_dir_version("jdk-99") == 99)
+    assert(parse_jvm_dir_version("jdk-100") == 0)
+    assert(parse_jvm_dir_version("jdk-1000") == 0)
+    assert(parse_jvm_dir_version("jdk-0") == 0)
+    assert(parse_jvm_dir_version("jdk-00") == 0)
+    assert(parse_jvm_dir_version("jdk-1") == 0)
+    assert(parse_jvm_dir_version("jdk-1.") == 0)
+    assert(parse_jvm_dir_version("jdk-1.a") == 0)
+}
+
+test "select_best_jvm_candidate ranking, tie-breaking, and no-release fallback" {
+    // default-java beats unknown non-versioned name.
+    let named: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/custom-jdk", name: "custom-jdk", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/default-java", name: "default-java", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(named) is .Some("/usr/lib/jvm/default-java"))
+
+    // Versioned JDK 8 beats default-java.
+    let v8_vs_default: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/default-java", name: "default-java", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-8-openjdk-amd64", name: "java-8-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(v8_vs_default) is .Some("/usr/lib/jvm/java-8-openjdk-amd64"))
+
+    // Canonical name beats legacy -1. naming for the same feature version.
+    let canon_vs_legacy: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/java-1.21.0-openjdk-amd64", name: "java-1.21.0-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-21-openjdk-amd64", name: "java-21-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(canon_vs_legacy) is .Some("/usr/lib/jvm/java-21-openjdk-amd64"))
+
+    // Exact score tie breaks lexicographically by path (shorter prefix wins).
+    let path_tie: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/jdk-21-extra", name: "jdk-21", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/jdk-21", name: "jdk-21", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(path_tie) is .Some("/usr/lib/jvm/jdk-21"))
+
+    // Falls back to highest version without release while skipping has_javac=false.
+    let no_release: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/jdk-24", name: "jdk-24", has_javac: false, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/jdk-17", name: "jdk-17", has_javac: true, has_release: false },
+        JvmCandidate { path: "/usr/lib/jvm/jdk-21", name: "jdk-21", has_javac: true, has_release: false },
+    ]
+    assert(select_best_jvm_candidate(no_release) is .Some("/usr/lib/jvm/jdk-21"))
+}
+
+test "jdk_pool_key format, empty-release fallback, and seed separation" {
+    let rel = "JAVA_VERSION=\"21.0.5\"\n"
+    let k_rel = jdk_pool_key("/opt/jdk21", rel)
+    assert(edge_is_lower_hex_with_prefix(k_rel, "jdk-"))
+    assert(k_rel == jdk_pool_key("/different/path/jdk21", rel))
+
+    let k_rel_mod = jdk_pool_key("/opt/jdk21", "JAVA_VERSION=\"21.0.6\"\n")
+    assert(k_rel != k_rel_mod)
+
+    // Empty release falls back to hashing jdk_home with a distinct seed.
+    let k_home_a = jdk_pool_key("/opt/jdk21", "")
+    let k_home_b = jdk_pool_key("/opt/jdk22", "")
+    assert(edge_is_lower_hex_with_prefix(k_home_a, "jdk-"))
+    assert(k_home_a == jdk_pool_key("/opt/jdk21", ""))
+    assert(k_home_a != k_home_b)
+
+    // Same string passed as release vs home must differ because of seed ^ 0x1.
+    let k_as_release = jdk_pool_key("/unused", "/opt/jdk21")
+    assert(k_as_release != k_home_a)
+}
+
+test "wyhash empty, block boundary, tail, and seed sensitivity" {
+    let empty: Vec<u8> = []
+    let e1 = wyhash(empty.view_of(), 0)
+    let e2 = wyhash(empty.view_of(), 1)
+    assert(e1 == wyhash(empty.view_of(), 0))
+    assert(e1 != e2)
+
+    let b7: Vec<u8> = [1, 2, 3, 4, 5, 6, 7]
+    let b8: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let b8_mod: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 9]
+    let b9: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let b9_mod: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 10]
+    let b9_zero: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 0]
+
+    assert(wyhash(b7.view_of(), 42) != wyhash(b8.view_of(), 42))
+    assert(wyhash(b8.view_of(), 42) != wyhash(b8_mod.view_of(), 42))
+    assert(wyhash(b8.view_of(), 42) != wyhash(b9.view_of(), 42))
+    assert(wyhash(b9.view_of(), 42) != wyhash(b9_mod.view_of(), 42))
+    assert(wyhash(b8.view_of(), 42) != wyhash(b9_zero.view_of(), 42))
+}
+
+test "processor_cp_key empty, ordering, path sensitivity, and literal dollar" {
+    let k_empty = processor_cp_key([])
+    assert(k_empty == 0x50524F4343504B59)
+
+    let k_single = processor_cp_key([("a.jar", 1)])
+    assert(k_single != k_empty)
+
+    let k_ab = processor_cp_key([("a.jar", 1), ("b.jar", 2)])
+    let k_ba = processor_cp_key([("b.jar", 2), ("a.jar", 1)])
+    assert(k_ab != k_ba)
+
+    let k_path1 = processor_cp_key([("a.jar", 123)])
+    let k_path2 = processor_cp_key([("b.jar", 123)])
+    assert(k_path1 != k_path2)
+
+    let k_dollar = processor_cp_key([("outer$$inner.jar", 99)])
+    let k_under = processor_cp_key([("outer_inner.jar", 99)])
+    assert(k_dollar == processor_cp_key([("outer$$inner.jar", 99)]))
+    assert(k_dollar != k_under)
+}
+
+test "lifecycle thresholds enforce exact >= and > boundaries" {
+    assert(!should_idle_gc(IDLE_GC_MS - 1))
+    assert(should_idle_gc(IDLE_GC_MS))
+
+    assert(!should_idle_exit(IDLE_EXIT_MS - 1))
+    assert(should_idle_exit(IDLE_EXIT_MS))
+
+    // Requests recycle at >= RECYCLE_MAX_REQS; metaspace recycles strictly at > RECYCLE_MAX_METASPACE_MB.
+    assert(!should_recycle(RECYCLE_MAX_REQS - 1, RECYCLE_MAX_METASPACE_MB))
+    assert(should_recycle(RECYCLE_MAX_REQS, 0))
+    assert(should_recycle(0, RECYCLE_MAX_METASPACE_MB + 1))
+}
+
+test "mmap_bridge ring wrap-around, saturation, and zero capacity" {
+    let fresh = mmap_bridge_new(4096)
+    assert(fresh.ring_capacity == 4096)
+    assert(fresh.head == 0)
+    assert(fresh.tail == 0)
+    assert(fresh.next_seq == 1)
+    assert(mmap_bridge_used(fresh) == 0)
+    assert(mmap_bridge_available(fresh) == 4096)
+
+    let linear = MmapBridge { ring_capacity: 256, head: 100, tail: 40, next_seq: 2 }
+    assert(mmap_bridge_used(linear) == 60)
+    assert(mmap_bridge_available(linear) == 196)
+
+    let wrapped = MmapBridge { ring_capacity: 256, head: 20, tail: 240, next_seq: 3 }
+    assert(mmap_bridge_used(wrapped) == 36)
+    assert(mmap_bridge_available(wrapped) == 220)
+
+    let full = MmapBridge { ring_capacity: 256, head: 256, tail: 0, next_seq: 4 }
+    assert(mmap_bridge_used(full) == 256)
+    assert(mmap_bridge_available(full) == 0)
+
+    let over = MmapBridge { ring_capacity: 256, head: 300, tail: 0, next_seq: 5 }
+    assert(mmap_bridge_used(over) == 300)
+    assert(mmap_bridge_available(over) == 0)
+
+    let zero = mmap_bridge_new(0)
+    assert(mmap_bridge_used(zero) == 0)
+    assert(mmap_bridge_available(zero) == 0)
+}
+
+test "frame_checksum matches FNV-1a 32-bit standard vectors" {
+    let empty: Vec<u8> = []
+    assert(frame_checksum(empty.view_of()) == 0x811C9DC5)
+
+    let z: Vec<u8> = [0x00]
+    assert(frame_checksum(z.view_of()) == 0x050C5D1F)
+
+    let reda = std.bytes.of_str("REDA")
+    assert(frame_checksum(reda.view_of()) == 0x3B38DE87)
+
+    let foobar = std.bytes.of_str("foobar")
+    assert(frame_checksum(foobar.view_of()) == 0xBF9CF968)
+
+    let foobaz = std.bytes.of_str("foobaz")
+    assert(frame_checksum(foobar.view_of()) != frame_checksum(foobaz.view_of()))
+}
+
+test "encode_frame wire header layout and decode_frame error paths" {
+    let payload: Vec<u8> = [0xAA, 0xBB]
+    let f = encode_frame(OP_GET_ENCLOSED, 0x12345678, payload.view_of())
+    assert(f.len() == 22)
+    // Magic "REDA".
+    assert(f[0] == 0x52 && f[1] == 0x45 && f[2] == 0x44 && f[3] == 0x41)
+    // Version 1 BE.
+    assert(f[4] == 0x00 && f[5] == 0x01)
+    // Opcode 5 BE.
+    assert(f[6] == 0x00 && f[7] == 0x05)
+    // Seq BE.
+    assert(f[8] == 0x12 && f[9] == 0x34 && f[10] == 0x56 && f[11] == 0x78)
+    // Payload length 2 BE.
+    assert(f[12] == 0x00 && f[13] == 0x00 && f[14] == 0x00 && f[15] == 0x02)
+    assert(f[16] == 0xAA && f[17] == 0xBB)
+
+    // Round-trip all opcodes and seq boundaries.
+    let opcodes: Vec<u16> = [
+        OP_RUN_AP, OP_RUN_JAVAC_FALLBACK, OP_CLEAR_CP, OP_GET_ELEMENTS,
+        OP_GET_ENCLOSED, OP_GET_TYPE, OP_PING, OP_SHUTDOWN,
+    ]
+    for op in opcodes {
+        let enc = encode_frame(op, 0, [])
+        let dec = decode_frame(enc.view_of()).value()?
+        assert(dec.opcode == op)
+        assert(dec.seq == 0)
+        assert(dec.payload.len() == 0)
+    }
+    let max_seq = encode_frame(OP_PING, 0xFFFFFFFF, [])
+    let max_dec = decode_frame(max_seq.view_of()).value()?
+    assert(max_dec.seq == 0xFFFFFFFF)
+
+    // Exact error messages for every failure path.
+    let empty: Vec<u8> = []
+    assert(decode_frame(empty.view_of()) is .Err(msg) && msg == "frame too short")
+    let short19 = edge_all_zeros(19)
+    assert(decode_frame(short19.view_of()) is .Err(msg) && msg == "frame too short")
+
+    let bad_magic = encode_frame(OP_PING, 1, [])
+    bad_magic[0] = 0x58
+    assert(decode_frame(bad_magic.view_of()) is .Err(msg) && msg == "invalid SHM_MAGIC")
+
+    let bad_ver = encode_frame(OP_PING, 1, [])
+    bad_ver[5] = 0x02
+    assert(decode_frame(bad_ver.view_of()) is .Err(msg) && msg == "unsupported SHM_VERSION")
+
+    let extra_byte = encode_frame(OP_PING, 1, [])
+    extra_byte.push(0x00)
+    assert(decode_frame(extra_byte.view_of()) is .Err(msg) && msg == "frame length mismatch")
+
+    let declared_too_long = encode_frame(OP_PING, 1, [])
+    declared_too_long[15] = 0x05
+    assert(decode_frame(declared_too_long.view_of()) is .Err(msg) && msg == "frame length mismatch")
+
+    let bad_op_csum = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    let orig_op = bad_op_csum[7]
+    bad_op_csum[7] = orig_op ^ 0x01
+    assert(decode_frame(bad_op_csum.view_of()) is .Err(msg) && msg == "frame checksum mismatch")
+
+    let bad_seq_csum = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    let orig_seq = bad_seq_csum[11]
+    bad_seq_csum[11] = orig_seq ^ 0x01
+    assert(decode_frame(bad_seq_csum.view_of()) is .Err(msg) && msg == "frame checksum mismatch")
+
+    let bad_pay_csum = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    let orig_pay = bad_pay_csum[16]
+    bad_pay_csum[16] = orig_pay ^ 0xFF
+    assert(decode_frame(bad_pay_csum.view_of()) is .Err(msg) && msg == "frame checksum mismatch")
+
+    let bad_tail_csum = encode_frame(OP_RUN_AP, 1, payload.view_of())
+    let last_idx = bad_tail_csum.len() - 1
+    let orig_tail = bad_tail_csum[last_idx]
+    bad_tail_csum[last_idx] = orig_tail ^ 0xFF
+    assert(decode_frame(bad_tail_csum.view_of()) is .Err(msg) && msg == "frame checksum mismatch")
+}
+
+test "ap_request codec handles empty collections, boundary values, and errors" {
+    let empty_req = ApRequest {
+        processor_cp_key: 0,
+        processor_classes: [],
+        source_paths: [],
+        options: [],
+        handles: [],
+    }
+    let e_bytes = encode_ap_request(empty_req)
+    let e_dec = decode_ap_request(e_bytes.view_of()).value()?
+    assert(e_dec.processor_cp_key == 0)
+    assert(e_dec.processor_classes.len() == 0)
+    assert(e_dec.source_paths.len() == 0)
+    assert(e_dec.options.len() == 0)
+    assert(e_dec.handles.len() == 0)
+
+    let handles: Vec<HandleEntry> = [
+        HandleEntry {
+            handle: 0xFFFFFFFF,
+            kind: HANDLE_TYPE_ELEMENT,
+            name: "com.example.Outer$$Inner",
+            owner_handle: 0,
+        },
+    ]
+    let full_req = ApRequest {
+        processor_cp_key: 0xFFFFFFFFFFFFFFFF,
+        processor_classes: ["com.example.Proc$$Impl"],
+        source_paths: ["src/Outer$$Inner.java"],
+        options: ["", "-Afoo=bar baz"],
+        handles: handles,
+    }
+    let f_bytes = encode_ap_request(full_req)
+    let f_dec = decode_ap_request(f_bytes.view_of()).value()?
+    assert(f_dec.processor_cp_key == 0xFFFFFFFFFFFFFFFF)
+    assert(f_dec.processor_classes[0] == "com.example.Proc$$Impl")
+    assert(f_dec.source_paths[0] == "src/Outer$$Inner.java")
+    assert(f_dec.options[0] == "")
+    assert(f_dec.options[1] == "-Afoo=bar baz")
+    assert(f_dec.handles[0].handle == 0xFFFFFFFF)
+    assert(f_dec.handles[0].name == "com.example.Outer$$Inner")
+
+    // Error paths.
+    let empty: Vec<u8> = []
+    assert(decode_ap_request(empty.view_of()) is .Err(msg) && msg == "truncated u64")
+    let seven = edge_all_zeros(7)
+    assert(decode_ap_request(seven.view_of()) is .Err(msg) && msg == "truncated u64")
+    let eight = edge_all_zeros(8)
+    assert(decode_ap_request(eight.view_of()) is .Err(msg) && msg == "truncated u32")
+
+    // cp_key (8) + cls_count=1 (4) + len=5 (4) + "ab" (2) => truncated string.
+    let trunc_str = edge_all_zeros(8)
+    edge_push_u32_be(mut trunc_str, 1)
+    edge_push_u32_be(mut trunc_str, 5)
+    trunc_str.push(97)
+    trunc_str.push(98)
+    assert(decode_ap_request(trunc_str.view_of()) is .Err(msg) && msg == "truncated string")
+
+    // cp_key (8) + cls_count=1 (4) + invalid UTF-8 bytes.
+    let bad_utf8 = edge_all_zeros(8)
+    edge_push_u32_be(mut bad_utf8, 1)
+    let invalid_bytes: Vec<u8> = [0xFF, 0xFE]
+    edge_push_raw_str(mut bad_utf8, invalid_bytes.view_of())
+    assert(decode_ap_request(bad_utf8.view_of()) is .Err(msg) && msg == "invalid utf8 string")
+
+    // Missing handle kind byte.
+    let trunc_kind = edge_all_zeros(8)
+    edge_push_u32_be(mut trunc_kind, 0)
+    edge_push_u32_be(mut trunc_kind, 0)
+    edge_push_u32_be(mut trunc_kind, 0)
+    edge_push_u32_be(mut trunc_kind, 1)
+    edge_push_u32_be(mut trunc_kind, 42)
+    assert(decode_ap_request(trunc_kind.view_of()) is .Err(msg) && msg == "truncated handle kind")
+}
+
+test "handle_query and ap_response codecs cover empty, utf8, and truncation errors" {
+    let q = HandleQuery {
+        target_handle: 0xFFFFFFFF,
+        filter_kind: HANDLE_VARIABLE_ELEMENT,
+        query_name: "field$$1",
+    }
+    let qb = encode_handle_query(q)
+    let qd = decode_handle_query(qb.view_of()).value()?
+    assert(qd.target_handle == 0xFFFFFFFF)
+    assert(qd.filter_kind == HANDLE_VARIABLE_ELEMENT)
+    assert(qd.query_name == "field$$1")
+
+    let q_empty = HandleQuery { target_handle: 0, filter_kind: HANDLE_TYPE_ELEMENT, query_name: "" }
+    let qed = decode_handle_query(encode_handle_query(q_empty).view_of()).value()?
+    assert(qed.target_handle == 0)
+    assert(qed.query_name == "")
+
+    let empty: Vec<u8> = []
+    assert(decode_handle_query(empty.view_of()) is .Err(msg) && msg == "truncated u32")
+    let q4: Vec<u8> = [0, 0, 0, 1]
+    assert(decode_handle_query(q4.view_of()) is .Err(msg) && msg == "truncated handle query")
+    let q5: Vec<u8> = [0, 0, 0, 1, 2]
+    assert(decode_handle_query(q5.view_of()) is .Err(msg) && msg == "truncated u32")
+    let q_bad_utf8: Vec<u8> = [0, 0, 0, 1, 2, 0, 0, 0, 2, 0xFF, 0xFE]
+    assert(decode_handle_query(q_bad_utf8.view_of()) is .Err(msg) && msg == "invalid utf8 string")
+
+    // ap_response ok=false and multi-severity diagnostics.
+    let gen: Vec<GeneratedSource> = [
+        GeneratedSource { path: "p/Outer$$Gen.java", content: "" },
+    ]
+    let diags: Vec<ApDiagnostic> = [
+        ApDiagnostic { severity: DIAG_NOTE, message: "n", file_path: "A.java", line: 1, col: 2 },
+        ApDiagnostic { severity: DIAG_WARNING, message: "w", file_path: "B.java", line: 3, col: 4 },
+        ApDiagnostic { severity: DIAG_ERROR, message: "e", file_path: "C.java", line: 5, col: 6 },
+    ]
+    let resp = ApResponse { ok: false, generated: gen, diagnostics: diags }
+    let rd = decode_ap_response(encode_ap_response(resp).view_of()).value()?
+    assert(!rd.ok)
+    assert(rd.generated.len() == 1)
+    assert(rd.generated[0].path == "p/Outer$$Gen.java")
+    assert(rd.generated[0].content == "")
+    assert(rd.diagnostics.len() == 3)
+    assert(rd.diagnostics[0].severity == DIAG_NOTE)
+    assert(rd.diagnostics[1].severity == DIAG_WARNING)
+    assert(rd.diagnostics[2].severity == DIAG_ERROR)
+    assert(rd.diagnostics[2].line == 5 && rd.diagnostics[2].col == 6)
+
+    assert(decode_ap_response(empty.view_of()) is .Err(msg) && msg == "empty response")
+    let r1: Vec<u8> = [1]
+    assert(decode_ap_response(r1.view_of()) is .Err(msg) && msg == "truncated u32")
+    let r_trunc_sev: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert(decode_ap_response(r_trunc_sev.view_of()) is .Err(msg) && msg == "truncated diagnostic severity")
+    let r_bad_utf8: Vec<u8> = [1, 0, 0, 0, 1, 0, 0, 0, 2, 0xFF, 0xFE]
+    assert(decode_ap_response(r_bad_utf8.view_of()) is .Err(msg) && msg == "invalid utf8 string")
+}

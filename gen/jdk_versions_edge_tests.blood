@@ -1,0 +1,650 @@
+/// Pure cached edge-case unit tests for JDK 17/21/24/25 version gates and bytecode differences (3C.1c).
+namespace redeye.gen
+
+priv fn jve_stubs() -> Vec<(str, str)> {
+    let extra: Vec<(str, str)> = [
+        ("java/lang/IncompatibleClassChangeError.java", r#"package java.lang;
+public class IncompatibleClassChangeError extends RuntimeException {
+    public IncompatibleClassChangeError() {}
+}
+"#),
+        ("java/lang/StringBuilder.java", r#"package java.lang;
+public final class StringBuilder implements CharSequence {
+    public StringBuilder() {}
+    public int length() { return 0; }
+    public char charAt(int i) { return '\0'; }
+    public CharSequence subSequence(int s, int e) { return ""; }
+    public String toString() { return ""; }
+}
+"#),
+    ]
+    concat_stubs([box_stubs(), enum_stubs(), record_stubs(), objects_stubs(), extra])
+}
+
+priv fn jve_ok(src: str, major: u16, opts: Opts) -> Vec<ClassOut> {
+    match gen_compile_full([("T.java", src.clone())], jve_stubs().view_of(), major, opts) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn jve_ok_files(files: [(str, str)], major: u16, opts: Opts) -> Vec<ClassOut> {
+    match gen_compile_full(files, jve_stubs().view_of(), major, opts) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn jve_find(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+priv fn jve_u16(b: Vec<u8>, at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn jve_u32(b: Vec<u8>, at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+/// Parses `MethodParameters` entries of method `(target, target_desc)` (`target_desc == ""` matches any descriptor).
+/// Returns `.None` if the method has no `MethodParameters` attribute, or `.Some([(name, is_named, access_flags), ...])`.
+priv fn jve_method_params(b: Vec<u8>, target: str, target_desc: str) -> Option<Vec<(str, bool, u16)>> {
+    let cp_count = jve_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        if tag == 1u8 {
+            let n = jve_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            i += 1
+        }
+        i += 1
+    }
+    p += 6 // access, this, super
+    let ifaces = jve_u16(b, p).to_u64()
+    p += 2 + ifaces * 2
+    let fields = jve_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..fields {
+        p += 6
+        let ac = jve_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac { let al = jve_u32(b, p + 2).to_u64(); p += 6 + al }
+    }
+    let methods = jve_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..methods {
+        let mname = utf8[jve_u16(b, p + 2).to_u64()].clone()
+        let mdesc = utf8[jve_u16(b, p + 4).to_u64()].clone()
+        p += 6
+        let ac = jve_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac {
+            let an = utf8[jve_u16(b, p).to_u64()].clone()
+            let al = jve_u32(b, p + 2).to_u64()
+            let body = p + 6
+            if mname == target && (target_desc == "" || mdesc == target_desc) && an == "MethodParameters" {
+                let cnt = b[body].to_u64()
+                let out: Vec<(str, bool, u16)> = []
+                for k in 0..cnt {
+                    let ni = jve_u16(b, body + 1 + k * 4).to_u64()
+                    let fl = jve_u16(b, body + 3 + k * 4)
+                    let pname = if ni == 0 { "" } else { utf8[ni].clone() }
+                    out.push((pname, ni != 0, fl))
+                }
+                return .Some(out)
+            }
+            p = body + al
+        }
+    }
+    .None
+}
+
+/// Returns the class name of the first `append_frame` Object local in `StackMapTable` for method `target`.
+priv fn jve_first_append_local(b: Vec<u8>, target: str) -> str {
+    let cp_count = jve_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let cls_name_idx: Vec<u16> = [0u16]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        cls_name_idx.push(0u16)
+        if tag == 1u8 {
+            let n = jve_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 {
+            cls_name_idx[i] = jve_u16(b, p)
+            p += 2
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            cls_name_idx.push(0u16)
+            i += 1
+        }
+        i += 1
+    }
+    p += 6
+    let ifaces = jve_u16(b, p).to_u64()
+    p += 2 + ifaces * 2
+    let fields = jve_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..fields {
+        p += 6
+        let ac = jve_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac { let al = jve_u32(b, p + 2).to_u64(); p += 6 + al }
+    }
+    let methods = jve_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..methods {
+        let mname = utf8[jve_u16(b, p + 2).to_u64()].clone()
+        p += 6
+        let ac = jve_u16(b, p).to_u64()
+        p += 2
+        for _ in 0..ac {
+            let an = utf8[jve_u16(b, p).to_u64()].clone()
+            let al = jve_u32(b, p + 2).to_u64()
+            let body = p + 6
+            if mname == target && an == "Code" {
+                let cl = jve_u32(b, body + 4).to_u64()
+                let ep = body + 8 + cl
+                let el = jve_u16(b, ep).to_u64()
+                let cp = ep + 2 + el * 8
+                let cac = jve_u16(b, cp).to_u64()
+                let q = cp + 2
+                for _ in 0..cac {
+                    let can = utf8[jve_u16(b, q).to_u64()].clone()
+                    let cal = jve_u32(b, q + 2).to_u64()
+                    if can == "StackMapTable" && jve_u16(b, q + 6) > 0u16 {
+                        let ft = b[q + 8]
+                        if ft >= 252u8 && ft <= 254u8 && b[q + 11] == 7u8 {
+                            let ci = jve_u16(b, q + 12).to_u64()
+                            return utf8[cls_name_idx[ci].to_u64()].clone()
+                        }
+                    }
+                    q += 6 + cal
+                }
+                return ""
+            }
+            p = body + al
+        }
+    }
+    ""
+}
+
+priv fn jve_req_info(javac: u16, own_jdk: bool, modules: [(str, str)], name: str, flags: u16) -> Option<(u16, u16, str)> {
+    let g = Gen.new()
+    g.opts.javac = javac
+    g.opts.own_jdk = own_jdk
+    for m in modules { g.opts.modules.push((m.0.clone(), m.1.clone())) }
+    let o = redeye.classfile.Blob.new()
+    if !g.requires(mut o, name, flags) { return .None }
+    o.resolve(mut g.w.cp)
+    let got_flags = (o.bytes[2].to_u16() << 8u16) | o.bytes[3].to_u16()
+    let ver_idx = (o.bytes[4].to_u16() << 8u16) | o.bytes[5].to_u16()
+    let ver_str = if ver_idx == 0u16 { "" } else { g.slot_text(ver_idx) }
+    .Some((got_flags, ver_idx, ver_str))
+}
+
+priv fn jve_assert_params(got: Option<Vec<(str, bool, u16)>>, want: [(str, bool, u16)]) {
+    match got {
+        .Some(ps) => {
+            assert ps.len() == want.len()
+            for i in 0..want.len() {
+                assert ps[i].0 == want[i].0
+                assert ps[i].1 == want[i].1
+                assert ps[i].2 == want[i].2
+            }
+        }
+        .None => { assert false },
+    }
+}
+
+priv fn jve_assert_req_zero(got: Option<(u16, u16, str)>, want_flags: u16) {
+    match got {
+        .Some((fl, idx, ver)) => {
+            assert fl == want_flags
+            assert idx == 0u16
+            assert ver == ""
+        }
+        .None => { assert false },
+    }
+}
+
+priv fn jve_assert_req_ver(got: Option<(u16, u16, str)>, want_flags: u16, want_ver: str) {
+    match got {
+        .Some((fl, idx, ver)) => {
+            assert fl == want_flags
+            assert idx != 0u16
+            assert ver == want_ver
+        }
+        .None => { assert false },
+    }
+}
+
+priv fn jve_join_check(pairs: [(str, str, str)]) {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in jve_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let tbytes = std.bytes.of_str("class T {}\n")
+        let tparsed = langserve.parse(.Java, tbytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/T.java", move tparsed, false, .Some(move tbytes), 0, 0)
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let g = Gen.new()
+        g.file_id = fid
+        for p in pairs {
+            match g.join_names(mut q, p.0.clone(), p.1.clone()) {
+                .Some(got) => { assert got == p.2 },
+                .None => { assert false },
+            }
+        }
+    }
+}
+
+test "gen/jdk_edge_version_predicates_full_matrix" {
+    let g = Gen.new()
+    assert g.opts.javac == 24u16
+
+    for v in [0u16, 16u16, 17u16, 20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16] {
+        g.opts.javac = v
+        assert g.own_enum_switch_map() == (v < 21u16)
+        assert g.mandated_method_params() == (v >= 21u16)
+        assert g.module_base_version() == (v >= 22u16)
+        assert g.pattern_switch_erased_subject() == (v >= 23u16)
+        assert g.prim_pattern_check() == (v >= 23u16)
+        assert g.cond_lub_frames() == (v >= 25u16)
+    }
+}
+
+test "gen/jdk_edge_mandated_method_params_flags_and_names" {
+    let src = r#"class T {
+    int y = 7;
+    class In {
+        final int x;
+        In(int x) { this.x = x + y; }
+    }
+    private class PrivIn {
+        final int x;
+        PrivIn(int x) { this.x = x + y; }
+    }
+    static class Plain {
+        final int x;
+        Plain(int x) { this.x = x; }
+    }
+    enum E {
+        A(1) { int v() { return 1; } },
+        B(2) { int v() { return 2; } };
+        final int x;
+        E(final int x) { this.x = x; }
+        abstract int v();
+    }
+}
+"#
+    // Without -parameters on version 17: omitted everywhere.
+    let c17 = jve_ok(src, 61u16, Opts { javac: 17u16 })
+    if jve_find(c17, "T$$E") is .Some(b) {
+        assert jve_method_params(b, "valueOf", "(Ljava/lang/String;)LT$$E;") is .None
+        assert jve_method_params(b, "<init>", "(Ljava/lang/String;II)V") is .None
+    } else { assert false }
+    if jve_find(c17, "T$$E$$1") is .Some(b) {
+        assert jve_method_params(b, "<init>", "(Ljava/lang/String;II)V") is .None
+    } else { assert false }
+    if jve_find(c17, "T$$In") is .Some(b) {
+        assert jve_method_params(b, "<init>", "(LT;I)V") is .None
+    } else { assert false }
+    if jve_find(c17, "T$$PrivIn") is .Some(b) {
+        assert jve_method_params(b, "<init>", "(LT;I)V") is .None
+    } else { assert false }
+    if jve_find(c17, "T$$Plain") is .Some(b) {
+        assert jve_method_params(b, "<init>", "(I)V") is .None
+    } else { assert false }
+
+    // Without -parameters on versions 21, 24, 25: unnamed entries with exact mandated/synthetic/final flags.
+    for v in [21u16, 24u16, 25u16] {
+        let cv = jve_ok(src, 61u16, Opts { javac: v })
+        if jve_find(cv, "T$$E") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "valueOf", "(Ljava/lang/String;)LT$$E;"), [("", false, 0x8000u16)])
+            jve_assert_params(jve_method_params(b, "<init>", "(Ljava/lang/String;II)V"), [("", false, 0x1000u16), ("", false, 0x1000u16), ("", false, 0x0010u16)])
+        } else { assert false }
+        if jve_find(cv, "T$$E$$1") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(Ljava/lang/String;II)V"), [("", false, 0x1000u16), ("", false, 0x1000u16), ("", false, 0x0010u16)])
+        } else { assert false }
+        if jve_find(cv, "T$$In") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(LT;I)V"), [("", false, 0x8010u16), ("", false, 0x0000u16)])
+        } else { assert false }
+        if jve_find(cv, "T$$PrivIn") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(LT;I)V"), [("", false, 0x1010u16), ("", false, 0x0000u16)])
+        } else { assert false }
+        if jve_find(cv, "T$$Plain") is .Some(b) {
+            assert jve_method_params(b, "<init>", "(I)V") is .None
+        } else { assert false }
+    }
+
+    // With -parameters on versions 17, 21, 24, 25: named entries with matching flags.
+    for v in [17u16, 21u16, 24u16, 25u16] {
+        let cp = jve_ok(src, 61u16, Opts { javac: v, params: true })
+        if jve_find(cp, "T$$E") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "valueOf", "(Ljava/lang/String;)LT$$E;"), [("name", true, 0x8000u16)])
+            jve_assert_params(jve_method_params(b, "<init>", "(Ljava/lang/String;II)V"), [("$$enum$$name", true, 0x1000u16), ("$$enum$$ordinal", true, 0x1000u16), ("x", true, 0x0010u16)])
+        } else { assert false }
+        if jve_find(cp, "T$$E$$1") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(Ljava/lang/String;II)V"), [("$$enum$$name", true, 0x1000u16), ("$$enum$$ordinal", true, 0x1000u16), ("x", true, 0x0010u16)])
+        } else { assert false }
+        if jve_find(cp, "T$$In") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(LT;I)V"), [("this$$0", true, 0x8010u16), ("x", true, 0x0000u16)])
+        } else { assert false }
+        if jve_find(cp, "T$$PrivIn") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(LT;I)V"), [("this$$0", true, 0x1010u16), ("x", true, 0x0000u16)])
+        } else { assert false }
+        if jve_find(cp, "T$$Plain") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(I)V"), [("x", true, 0x0000u16)])
+        } else { assert false }
+    }
+}
+
+test "gen/jdk_edge_record_and_anon_method_params" {
+    let recs = r#"class T {
+    record Compact(int a, String b) {
+        Compact { }
+    }
+    record Explicit(int a, String b) {
+        Explicit(final int a, String b) {
+            this.a = a;
+            this.b = b;
+        }
+        Explicit(int a) {
+            this(a, "");
+        }
+    }
+}
+"#
+    for v in [17u16, 21u16, 24u16, 25u16] {
+        let cv = jve_ok(recs, 61u16, Opts { javac: v })
+        if jve_find(cv, "T$$Compact") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(ILjava/lang/String;)V"), [("a", true, 0x8000u16), ("b", true, 0x8000u16)])
+        } else { assert false }
+        if jve_find(cv, "T$$Explicit") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(ILjava/lang/String;)V"), [("a", true, 0x0010u16), ("b", true, 0x0000u16)])
+            assert jve_method_params(b, "<init>", "(I)V") is .None
+        } else { assert false }
+    }
+    let recp = jve_ok(recs, 61u16, Opts { javac: 17u16, params: true })
+    if jve_find(recp, "T$$Explicit") is .Some(b) {
+        jve_assert_params(jve_method_params(b, "<init>", "(I)V"), [("a", true, 0x0000u16)])
+    } else { assert false }
+
+    let anon_static = r#"class T {
+    static Object mkStatic() {
+        return new Object() {
+            int f() { return 1; }
+        };
+    }
+}
+"#
+    for v in [17u16, 25u16] {
+        let cs = jve_ok(anon_static, 61u16, Opts { javac: v })
+        if jve_find(cs, "T$$1") is .Some(b) {
+            assert jve_method_params(b, "<init>", "()V") is .None
+        } else { assert false }
+    }
+
+    let anon_inst = r#"class T {
+    int y = 42;
+    Object mkInst() {
+        return new Object() {
+            int f() { return y; }
+        };
+    }
+}
+"#
+    let a17 = jve_ok(anon_inst, 61u16, Opts { javac: 17u16 })
+    if jve_find(a17, "T$$1") is .Some(b) {
+        assert jve_method_params(b, "<init>", "(LT;)V") is .None
+    } else { assert false }
+    let a17p = jve_ok(anon_inst, 61u16, Opts { javac: 17u16, params: true })
+    if jve_find(a17p, "T$$1") is .Some(b) {
+        jve_assert_params(jve_method_params(b, "<init>", "(LT;)V"), [("this$$0", true, 0x8010u16)])
+    } else { assert false }
+    for v in [21u16, 24u16, 25u16] {
+        let av = jve_ok(anon_inst, 61u16, Opts { javac: v })
+        if jve_find(av, "T$$1") is .Some(b) {
+            jve_assert_params(jve_method_params(b, "<init>", "(LT;)V"), [("", false, 0x8010u16)])
+        } else { assert false }
+    }
+}
+
+test "gen/jdk_edge_enum_switch_full_javac_major_matrix" {
+    let src = r#"class T {
+    enum E { P, Q }
+    static int withNull(E e) {
+        return switch (e) {
+            case P -> 1;
+            case Q -> 2;
+            case null -> 0;
+        };
+    }
+}
+"#
+    for v in [21u16, 22u16] {
+        for maj in [65u16, 66u16, 67u16, 68u16, 69u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            let bsms = class_bsms(cs, "T")
+            assert bsms.contains("SwitchBootstraps.enumSwitch")
+            assert !bsms.contains("SwitchBootstraps.typeSwitch")
+            assert !bsms.contains("Enum$$EnumDesc")
+            assert bsms.contains("\"P\"")
+            assert bsms.contains("\"Q\"")
+            assert method_code(cs, "T", "withNull").contains("enumSwitch:(LT$$E;I)I")
+        }
+    }
+
+    for v in [23u16, 24u16, 25u16] {
+        for maj in [65u16, 66u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            let bsms = class_bsms(cs, "T")
+            assert bsms.contains("SwitchBootstraps.typeSwitch")
+            assert !bsms.contains("SwitchBootstraps.enumSwitch")
+            assert bsms.contains("Enum$$EnumDesc")
+            assert method_code(cs, "T", "withNull").contains("typeSwitch:(Ljava/lang/Object;I)I")
+        }
+        for maj in [67u16, 68u16, 69u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            let bsms = class_bsms(cs, "T")
+            assert bsms.contains("SwitchBootstraps.enumSwitch")
+            assert !bsms.contains("SwitchBootstraps.typeSwitch")
+            assert !bsms.contains("Enum$$EnumDesc")
+            assert bsms.contains("\"P\"")
+            assert bsms.contains("\"Q\"")
+            assert method_code(cs, "T", "withNull").contains("enumSwitch:(LT$$E;I)I")
+        }
+    }
+}
+
+test "gen/jdk_edge_sealed_pattern_switch_subject_frame_matrix" {
+    let src = r#"class T {
+    sealed interface S permits A { }
+    record A(int x) implements S { }
+    static int f(S s) {
+        return switch (s) {
+            case A(int x) -> x;
+        };
+    }
+}
+"#
+    for v in [21u16, 22u16] {
+        for maj in [65u16, 66u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            assert method_code(cs, "T", "f").contains("typeSwitch:(Ljava/lang/Object;I)I")
+            if jve_find(cs, "T") is .Some(b) {
+                assert jve_first_append_local(b, "f") == "T$$S"
+            } else { assert false }
+        }
+    }
+    for v in [23u16, 24u16, 25u16] {
+        for maj in [65u16, 66u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            assert method_code(cs, "T", "f").contains("typeSwitch:(Ljava/lang/Object;I)I")
+            if jve_find(cs, "T") is .Some(b) {
+                assert jve_first_append_local(b, "f") == "java/lang/Object"
+            } else { assert false }
+        }
+    }
+    for v in [21u16, 22u16, 23u16, 24u16, 25u16] {
+        for maj in [67u16, 68u16] {
+            let cs = jve_ok(src, maj, Opts { javac: v })
+            assert method_code(cs, "T", "f").contains("typeSwitch:(LT$$S;I)I")
+            if jve_find(cs, "T") is .Some(b) {
+                assert jve_first_append_local(b, "f") == "T$$S"
+            } else { assert false }
+        }
+    }
+}
+
+test "gen/jdk_edge_external_enum_pattern_switch_bootstrap" {
+    let files: Vec<(str, str)> = [
+        ("E.java", "enum E { X, Y }\n"),
+        ("T.java", r#"class T {
+    static int f(E e) {
+        return switch (e) {
+            case X -> 10;
+            case Y -> 20;
+            case null -> -1;
+        };
+    }
+}
+"#),
+    ]
+    let c21 = jve_ok_files(files.view_of(), 65u16, Opts { javac: 21u16 })
+    assert class_bsms(c21, "T").contains("SwitchBootstraps.enumSwitch")
+    assert method_code(c21, "T", "f").contains("enumSwitch:(LE;I)I")
+
+    for v in [24u16, 25u16] {
+        let c65 = jve_ok_files(files.view_of(), 65u16, Opts { javac: v })
+        let b65 = class_bsms(c65, "T")
+        assert b65.contains("SwitchBootstraps.typeSwitch")
+        assert b65.contains("Enum$$EnumDesc")
+        assert method_code(c65, "T", "f").contains("typeSwitch:(Ljava/lang/Object;I)I")
+    }
+    let c24_67 = jve_ok_files(files.view_of(), 67u16, Opts { javac: 24u16 })
+    assert class_bsms(c24_67, "T").contains("SwitchBootstraps.enumSwitch")
+    assert method_code(c24_67, "T", "f").contains("enumSwitch:(LE;I)I")
+
+    let c25_69 = jve_ok_files(files.view_of(), 69u16, Opts { javac: 25u16 })
+    assert class_bsms(c25_69, "T").contains("SwitchBootstraps.enumSwitch")
+    assert method_code(c25_69, "T", "f").contains("enumSwitch:(LE;I)I")
+}
+
+test "gen/jdk_edge_cond_lub_frames_switch_and_ternary" {
+    let src = r#"class T {
+    static Object swObj(int k, String s, Integer n) {
+        return switch (k) {
+            case 1 -> s;
+            case 2 -> n;
+            default -> null;
+        };
+    }
+    static Object condStrNull(boolean z, String s) {
+        return z ? s : null;
+    }
+    static <U extends java.io.Serializable> U swBound(int k, U a, U b) {
+        return switch (k) {
+            case 1 -> a;
+            default -> b;
+        };
+    }
+}
+"#
+    for v in [17u16, 21u16, 24u16] {
+        let cv = jve_ok(src, 61u16, Opts { javac: v })
+        let sf = method_frames(cv, "T", "swObj")
+        assert sf.contains("class java/lang/Object")
+        assert !sf.contains("class java/io/Serializable")
+
+        let cf = method_frames(cv, "T", "condStrNull")
+        assert cf.contains("class java/lang/Object")
+        assert !cf.contains("class java/lang/String")
+
+        assert method_code(cv, "T", "swBound").contains("checkcast java/io/Serializable")
+    }
+
+    let c25 = jve_ok(src, 61u16, Opts { javac: 25u16 })
+    assert method_frames(c25, "T", "swObj").contains("class java/io/Serializable")
+    assert method_frames(c25, "T", "condStrNull").contains("class java/lang/String")
+    assert !method_code(c25, "T", "swBound").contains("checkcast java/io/Serializable")
+}
+
+test "gen/jdk_edge_join_names_pure_cases" {
+    jve_join_check([
+        ("java/lang/String", "java/lang/String", "java/lang/String"),
+        ("java/lang/String", "java/lang/Object", "java/lang/Object"),
+        ("java/lang/Object", "java/lang/Integer", "java/lang/Object"),
+        ("[I", "[Ljava/lang/String;", "java/io/Serializable"),
+        ("[I", "[D", "java/io/Serializable"),
+        ("[Ljava/lang/String;", "java/lang/Cloneable", "java/lang/Cloneable"),
+        ("java/io/Serializable", "[I", "java/io/Serializable"),
+        ("[Ljava/lang/String;", "[Ljava/lang/Integer;", "[Ljava/io/Serializable;"),
+        ("java/lang/String", "java/lang/CharSequence", "java/lang/CharSequence"),
+        ("java/lang/Integer", "java/lang/Number", "java/lang/Number"),
+        ("java/lang/String", "java/lang/Integer", "java/io/Serializable"),
+    ])
+}
+
+test "gen/jdk_edge_module_requires_entries_and_flags" {
+    // Missing module returns None.
+    assert jve_req_info(24u16, false, [("java.base", "24")], "java.sql", 0x8000u16) is .None
+
+    // java.base omitted below version 22 without own_jdk, preserved with own_jdk or from 22+.
+    jve_assert_req_zero(jve_req_info(17u16, false, [("java.base", "17")], "java.base", 0x8000u16), 0x8000u16)
+    jve_assert_req_zero(jve_req_info(21u16, false, [("java.base", "21")], "java.base", 0x8000u16), 0x8000u16)
+    jve_assert_req_ver(jve_req_info(21u16, true, [("java.base", "21.0.13.0.3")], "java.base", 0x8000u16), 0x8000u16, "21.0.13.0.3")
+    jve_assert_req_ver(jve_req_info(22u16, false, [("java.base", "17")], "java.base", 0x8000u16), 0x8000u16, "17")
+    jve_assert_req_ver(jve_req_info(25u16, false, [("java.base", "11")], "java.base", 0x8000u16), 0x8000u16, "11")
+
+    // Empty version always writes #0 even from 22+ and with own_jdk.
+    jve_assert_req_zero(jve_req_info(24u16, true, [("java.base", "")], "java.base", 0x8000u16), 0x8000u16)
+
+    // Non-java.base modules stamp version whenever non-empty, preserving flags.
+    jve_assert_req_ver(jve_req_info(17u16, false, [("java.logging", "17")], "java.logging", 0x0060u16), 0x0060u16, "17")
+    jve_assert_req_zero(jve_req_info(17u16, false, [("java.logging", "")], "java.logging", 0x0020u16), 0x0020u16)
+}
