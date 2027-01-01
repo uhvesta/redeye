@@ -110,11 +110,37 @@ fn Gen.canonical_sig(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langse
     if need { o } else { "" }
 }
 
+/// Whether a Java type span ends with a variable-arity `...` token outside annotations and type arguments.
+fn type_has_varargs(bytes: [u8]) -> bool {
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, bytes, mut toks)
+    let last_ellipsis = false
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == langserve.T_EOF { break }
+        if i + 1 < toks.len() && is_punct(t, P_AT) && toks[i + 1].kind == langserve.T_IDENT && toks[i + 1].h != langserve.hash_str("interface") {
+            let next = langserve.past_ann(toks.view_of(), i)
+            i = if next > i { next } else { i + 1 }
+            continue
+        }
+        if is_punct(t, P_LT) {
+            let next = langserve.past_angles(toks.view_of(), i)
+            i = if next > i { next } else { i + 1 }
+            last_ellipsis = false
+            continue
+        }
+        last_ellipsis = is_punct(t, langserve.ELLIPSIS)
+        i += 1
+    }
+    last_ellipsis
+}
+
 /// Whether the last component is one of variable arity.
 fn Gen.comp_spreads(g: Gen, q: langserve.Q) -> bool {
     if g.comps.len() == 0 { return false }
     let r = g.comps[g.comps.len() - 1].f
-    q.w.x.files[r.file.to_u64()].file.str_of(q.w.x.sym(r).ty).contains("...")
+    type_has_varargs(q.w.x.files[r.file.to_u64()].file.bytes(q.w.x.sym(r).ty))
 }
 
 /// The private final fields.
@@ -229,18 +255,31 @@ fn Gen.record_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: l
 /// The `Record` attribute.
 fn Gen.record_attr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
     let all: Vec<Marks> = []
-    for c in g.comps.clone() { all.push(g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_RECORD_COMPONENT)) }
+    let descs: Vec<str> = []
+    let sigs: Vec<str> = []
+    for c in g.comps.clone() {
+        let r = c.f
+        let d = q.jattr_method_desc(r) ?? ""
+        if d.is_empty() { g.no(cx, n, "record component descriptor not certain"); return }
+        let ty = q.java_sig(r)
+        let s = ""
+        if is_generic(ty) {
+            if !sig_of(mut q, ty, mut s) || s.is_empty() { g.no(cx, n, "signature not certain"); return }
+        }
+        descs.push(d)
+        sigs.push(s)
+        all.push(g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_RECORD_COMPONENT))
+    }
     g.w.attrs.begin_attr(mut g.w.cp, "Record")
     g.w.attrs.count(g.comps.len())
     for i in 0..g.comps.len() {
         let r = g.comps[i].f
         let nk = g.w.cp.sym(q.w.x.name(r))
         g.w.attrs.ref(nk)
-        let dk = g.w.cp.sym(q.jattr_method_desc(r) ?? "")
+        let dk = g.w.cp.sym(descs[i])
         g.w.attrs.ref(dk)
         g.w.attrs.begin_attrs()
-        let ty = q.java_sig(r)
-        if is_generic(ty) { let s = ""; let _ = sig_of(mut q, ty, mut s); let sk = g.w.cp.sym(s); g.w.attrs.ref_attr(mut g.w.cp, "Signature", sk) }
+        if !sigs[i].is_empty() { let sk = g.w.cp.sym(sigs[i]); g.w.attrs.ref_attr(mut g.w.cp, "Signature", sk) }
         put_marks(mut g.w.attrs, mut g.w.cp, all[i])
         g.w.attrs.end_attrs()
     }
@@ -254,12 +293,53 @@ fn Gen.shelve(mut g: Gen, mut to: redeye.classfile.Blob) {
     g.w.methods.clear()
 }
 
+/// Finds the contextual `permits` keyword in a class/interface header after `name_tok`,
+/// skipping annotations, `<...>` type parameters/arguments, and `extends`/`implements` type names.
+/// Returns `end` if the header has no `permits` clause.
+fn find_permits(cx: langserve.Cx, name_tok: u32, end: u64) -> u64 {
+    let i = name_tok.to_u64() + 1
+    let expect_type = false
+    while i < end {
+        if is_anno(cx, i) {
+            let next = langserve.past_ann(cx.toks, i)
+            i = if next > i { next } else { i + 1 }
+            continue
+        }
+        if is_punct(cx.toks[i], P_LT) {
+            let next = langserve.past_angles(cx.toks, i)
+            i = if next > i { next } else { i + 1 }
+            expect_type = false
+            continue
+        }
+        if is_punct(cx.toks[i], P_DOT) || is_punct(cx.toks[i], 44u32) {
+            expect_type = true
+            i += 1
+            continue
+        }
+        if cx.toks[i].kind == langserve.T_IDENT {
+            if expect_type {
+                expect_type = false
+                i += 1
+                continue
+            }
+            let h = cx.toks[i].h
+            if h == langserve.hash_str("extends") || h == langserve.hash_str("implements") {
+                expect_type = true
+                i += 1
+                continue
+            }
+            if h == langserve.hash_str("permits") { return i }
+        }
+        i += 1
+    }
+    end
+}
+
 /// The classes a sealed one permits: those in its header, or else those in this file that extend it.
 fn Gen.permitted(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, n: langserve.JNode, r: langserve.Ref) -> Vec<langserve.Ref> needs { langserve.Stop } {
     let out: Vec<langserve.Ref> = []
     let end = body_at(cx, n.t)
-    let i = n.t.to_u64() + 1
-    while i < end && !(cx.toks[i].kind == langserve.T_IDENT && cx.toks[i].h == langserve.hash_str("permits")) { i += 1 }
+    let i = find_permits(cx, n.t, end)
     if i < end {
         while i < end {
             let from = i + 1

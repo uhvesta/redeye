@@ -1,0 +1,429 @@
+/// Pure cached unit tests for gen/class.blood, gen/record.blood, and gen/module.blood fixes (B1-B9).
+namespace redeye.gen
+
+priv const CRM_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String { }
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+"#
+
+priv const CRM_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const CRM_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn crm_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn crm_compile_multi(
+    files: Vec<(str, str)>,
+    target_path: str,
+    target_source: str,
+    major: u16,
+    level: u16,
+    modules: Vec<(str, str)>,
+) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 65u16 { 21 } else { 17 }
+    crm_put(mut w, "/jdk/src/java/lang/Lang.java", CRM_LANG)
+    crm_put(mut w, "/jdk/src/java/io/Serializable.java", CRM_IO)
+    crm_put(mut w, "/jdk/src/java/util/Objects.java", CRM_UTIL)
+    let target_text = ""
+    for f in files {
+        if f.0 == target_path { target_text = f.1.clone() }
+        crm_put(mut w, f.0, f.1)
+    }
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find(target_path) ?? return .Err("no file")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(target_text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(target_text))
+    let g = Gen.new()
+    g.opts.level = level
+    for m in modules { g.opts.modules.push((m.0.clone(), m.1.clone())) }
+    if !g.file(mut q, d.cx(), mut a, major, target_source) { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn crm_compile(text: str, major: u16) -> Result<Vec<ClassOut>, str> {
+    crm_compile_multi([("/w/T.java", text)], "/w/T.java", "T.java", major, 0u16, [])
+}
+
+priv fn crm_find(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+priv fn crm_expect_ok(r: Result<Vec<ClassOut>, str>, name: str) -> Vec<u8> {
+    match r {
+        .Ok(outs) => match crm_find(outs, name) {
+            .Some(b) => b,
+            .None => { assert false; [] },
+        },
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn crm_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn crm_expect_some_u16(o: Option<u16>) -> u16 {
+    match o {
+        .Some(v) => v,
+        .None => { assert false; 0u16 },
+    }
+}
+
+priv fn crm_expect_some_u64(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => { assert false; 0u64 },
+    }
+}
+
+priv fn crm_u16(b: Vec<u8>, at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn crm_u32(b: Vec<u8>, at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+priv fn crm_parse_cp(b: Vec<u8>) -> (Vec<str>, Vec<u16>, u64) {
+    let cp_count = crm_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let cls_name: Vec<u16> = [0u16]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        cls_name.push(0u16)
+        if tag == 1u8 {
+            let n = crm_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 {
+            cls_name[i] = crm_u16(b, p)
+            p += 2
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            cls_name.push(0u16)
+            i += 1
+        } else {
+            p += 4
+        }
+        i += 1
+    }
+    (utf8, cls_name, p)
+}
+
+priv fn crm_skip_members(b: Vec<u8>, start: u64) -> u64 {
+    let count = crm_u16(b, start).to_u64()
+    let p = start + 2
+    for _ in 0..count {
+        let ac = crm_u16(b, p + 6).to_u64()
+        p += 8
+        for _ in 0..ac {
+            let al = crm_u32(b, p + 2).to_u64()
+            p += 6 + al
+        }
+    }
+    p
+}
+
+priv fn crm_class_access(b: Vec<u8>) -> u16 {
+    let (_, _, p) = crm_parse_cp(b.clone())
+    crm_u16(b, p)
+}
+
+priv fn crm_method_access(b: Vec<u8>, name: str, desc: str) -> Option<u16> {
+    let (utf8, _, p) = crm_parse_cp(b.clone())
+    let ic = crm_u16(b, p + 6).to_u64()
+    p = crm_skip_members(b.clone(), p + 8 + ic * 2)
+    let mc = crm_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..mc {
+        let acc = crm_u16(b, p)
+        let mn = utf8[crm_u16(b, p + 2).to_u64()].clone()
+        let md = utf8[crm_u16(b, p + 4).to_u64()].clone()
+        if mn == name && md == desc { return .Some(acc) }
+        let ac = crm_u16(b, p + 6).to_u64()
+        p += 8
+        for _ in 0..ac {
+            let al = crm_u32(b, p + 2).to_u64()
+            p += 6 + al
+        }
+    }
+    .None
+}
+
+priv fn crm_class_attr_pos(b: Vec<u8>, target: str) -> (Vec<str>, Vec<u16>, Option<u64>) {
+    let (utf8, cls_name, p) = crm_parse_cp(b.clone())
+    let ic = crm_u16(b, p + 6).to_u64()
+    p = crm_skip_members(b.clone(), p + 8 + ic * 2)
+    p = crm_skip_members(b.clone(), p)
+    let ac = crm_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..ac {
+        let an = utf8[crm_u16(b, p).to_u64()].clone()
+        let al = crm_u32(b, p + 2).to_u64()
+        if an == target { return (utf8, cls_name, .Some(p + 6)) }
+        p += 6 + al
+    }
+    (utf8, cls_name, .None)
+}
+
+priv fn crm_permits_next(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let d = langserve.Doc.open(0u32, .Java, bytes.clone())
+    let cx = d.cx()
+    let k: u64 = 0
+    while k < cx.toks.len() {
+        let t = cx.toks[k]
+        if t.kind == langserve.T_IDENT && (t.h == langserve.hash_str("class") || t.h == langserve.hash_str("interface")) { break }
+        k += 1
+    }
+    let name_tok = (k + 1).to_u32()
+    let end = body_at(cx, name_tok)
+    let p = find_permits(cx, name_tok, end)
+    if p >= end || p + 1 >= cx.toks.len() { return "" }
+    let tok = cx.toks[p + 1]
+    let out: Vec<u8> = []
+    for idx in tok.at.to_u64()..tok.end.to_u64() { out.push(bytes[idx]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// B1: Gen.bridges skips package-private superclass methods from another package.
+test "gen/b1_bridges_skip_cross_package_package_private" {
+    let files1: Vec<(str, str)> = [
+        ("/w/p1/Base.java", "package p1;\npublic class Base<T> { void f(T x) { } }\n"),
+        ("/w/p2/Sub.java", "package p2;\npublic class Sub extends p1.Base<String> { public void f(String s) { } }\n"),
+    ]
+    let sub_cls = crm_expect_ok(crm_compile_multi(files1, "/w/p2/Sub.java", "Sub.java", 61u16, 0u16, []), "p2/Sub")
+    assert crm_method_access(sub_cls.clone(), "f", "(Ljava/lang/String;)V") is .Some(_)
+    assert crm_method_access(sub_cls, "f", "(Ljava/lang/Object;)V") is .None
+
+    let files2: Vec<(str, str)> = [
+        ("/w/p1/Base.java", "package p1;\npublic class Base<T> { void f(T x) { } }\n"),
+        ("/w/p1/SameSub.java", "package p1;\npublic class SameSub extends Base<String> { public void f(String s) { } }\n"),
+    ]
+    let same_cls = crm_expect_ok(crm_compile_multi(files2, "/w/p1/SameSub.java", "SameSub.java", 61u16, 0u16, []), "p1/SameSub")
+    assert crm_method_access(same_cls, "f", "(Ljava/lang/Object;)V") is .Some(_)
+
+    let files3: Vec<(str, str)> = [
+        ("/w/p1/Base2.java", "package p1;\npublic class Base2 { void f(Object x) { } }\n"),
+        ("/w/p2/I.java", "package p2;\npublic interface I<T> { void f(T x); }\n"),
+        ("/w/p2/Sub2.java", "package p2;\npublic abstract class Sub2 extends p1.Base2 implements I<String> { }\n"),
+    ]
+    let sub2_cls = crm_expect_ok(crm_compile_multi(files3, "/w/p2/Sub2.java", "Sub2.java", 61u16, 0u16, []), "p2/Sub2")
+    assert crm_method_access(sub2_cls, "f", "(Ljava/lang/String;)V") is .None
+}
+
+// B2: enum_is_abstract handles re-abstracted default methods and matches (name, desc).
+test "gen/b2_enum_is_abstract_reabstract_and_desc_match" {
+    let e1 = crm_expect_ok(crm_compile(r#"
+interface I1 { default void f() { } }
+enum E1 implements I1 { A { public void f() { } }; public abstract void f(); }
+"#, 61u16), "E1")
+    assert crm_class_access(e1) & 0x0400u16 != 0u16
+
+    let e2 = crm_expect_ok(crm_compile(r#"
+interface I2 { default void f() { } }
+interface J2 extends I2 { void f(); }
+enum E2 implements J2 { A { public void f() { } }; }
+"#, 61u16), "E2")
+    assert crm_class_access(e2) & 0x0400u16 != 0u16
+
+    let e3 = crm_expect_ok(crm_compile(r#"
+interface Eq { boolean equals(String s); }
+enum E3 implements Eq { A { public boolean equals(String s) { return true; } }; }
+"#, 61u16), "E3")
+    assert crm_class_access(e3) & 0x0400u16 != 0u16
+
+    let e4 = crm_expect_ok(crm_compile(r#"
+interface I4 { void f(); }
+interface J4 extends I4 { default void f() { } }
+enum E4 implements J4 { A { } }
+"#, 61u16), "E4")
+    assert crm_class_access(e4) & 0x0400u16 == 0u16
+}
+
+// B3: find_permits skips type parameters, annotations, and extends/implements type names.
+test "gen/b3_find_permits_skips_non_clause_idents" {
+    assert crm_permits_next("class Foo<permits> extends Bar { }") == ""
+    assert crm_permits_next("class Foo extends p.permits { }") == ""
+    assert crm_permits_next("interface I extends @Ann(permits = 1) Base { }") == ""
+    assert crm_permits_next("class Foo extends A, permits permits Sub { }") == "Sub"
+    assert crm_permits_next("class Foo<permits extends Bar> extends Outer<permits>.permits permits Sub { }") == "Sub"
+    assert crm_permits_next("class Foo extends @Ann(permits = 1) Base permits Sub { }") == "Sub"
+}
+
+// B4: Gen.ctor_desc returns empty string for empty or malformed descriptors instead of panicking.
+test "gen/b4_ctor_desc_guards_empty_and_malformed" { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 17
+    crm_put(mut w, "/jdk/src/java/lang/Lang.java", CRM_LANG)
+    let src = "class T { T() { } }"
+    crm_put(mut w, "/w/T.java", src)
+    let q = langserve.Q.new(w)
+    match q.w.x.find("/w/T.java") {
+        .Some(fid) => {
+            let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src))
+            let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+            let r = langserve.Ref { file: fid, sym: 0u32 }
+            let g = Gen.new()
+            assert g.ctor_desc(mut q, d.cx(), mut a, r, "") == ""
+            assert g.ctor_desc(mut q, d.cx(), mut a, r, "()") == ""
+            assert g.ctor_desc(mut q, d.cx(), mut a, r, "()I") == ""
+            assert g.ctor_desc(mut q, d.cx(), mut a, r, "x") == ""
+            assert g.ctor_desc(mut q, d.cx(), mut a, r, "()V") == "()V"
+        },
+        .None => { assert false },
+    }
+} }
+
+// B5: Gen.record_attr emits valid Record component descriptor and Signature for generic/non-generic records.
+test "gen/b5_record_attr_descriptor_and_signature" {
+    let cls1 = crm_expect_ok(crm_compile("record R<T>(T x) { }", 61u16), "R")
+    let (utf8_1, _, pos1) = crm_class_attr_pos(cls1.clone(), "Record")
+    let at1 = crm_expect_some_u64(pos1)
+    assert crm_u16(cls1.clone(), at1) == 1u16
+    assert utf8_1[crm_u16(cls1.clone(), at1 + 2).to_u64()] == "x"
+    assert utf8_1[crm_u16(cls1.clone(), at1 + 4).to_u64()] == "Ljava/lang/Object;"
+    assert crm_u16(cls1.clone(), at1 + 6) == 1u16
+    assert utf8_1[crm_u16(cls1.clone(), at1 + 8).to_u64()] == "Signature"
+    assert utf8_1[crm_u16(cls1, at1 + 14).to_u64()] == "TT;"
+
+    let cls2 = crm_expect_ok(crm_compile("record P(int a) { }", 61u16), "P")
+    let (utf8_2, _, pos2) = crm_class_attr_pos(cls2.clone(), "Record")
+    let at2 = crm_expect_some_u64(pos2)
+    assert crm_u16(cls2.clone(), at2) == 1u16
+    assert utf8_2[crm_u16(cls2.clone(), at2 + 2).to_u64()] == "a"
+    assert utf8_2[crm_u16(cls2.clone(), at2 + 4).to_u64()] == "I"
+    assert crm_u16(cls2, at2 + 6) == 0u16
+}
+
+// B6: type_has_varargs ignores "..." inside annotations, type arguments, and comments.
+test "gen/b6_type_has_varargs_skips_annotations_and_type_args" {
+    let cases_false: Vec<str> = [
+        "List<@Note(\"...\") String>",
+        "String @Note(\"...\") []",
+        "String /* ... */",
+        "String[]",
+        "String",
+    ]
+    for s in cases_false {
+        let b = std.bytes.of_str(s)
+        assert !type_has_varargs(b.view_of())
+    }
+    let cases_true: Vec<str> = [
+        "String...",
+        "String @Note(\"a\") ...",
+        "List<@Note(\"...\") String>...",
+        "Outer.@Note(\"...\") Inner...",
+    ]
+    for s in cases_true {
+        let b = std.bytes.of_str(s)
+        assert type_has_varargs(b.view_of())
+    }
+
+    let rc = crm_expect_ok(crm_compile("record R(String[] x) { }", 61u16), "R")
+    assert crm_expect_some_u16(crm_method_access(rc, "<init>", "([Ljava/lang/String;)V")) & 0x0080u16 == 0u16
+
+    let vc = crm_expect_ok(crm_compile("record V(String... x) { }", 61u16), "V")
+    assert crm_expect_some_u16(crm_method_access(vc, "<init>", "([Ljava/lang/String;)V")) & 0x0080u16 != 0u16
+}
+
+// B7: module java.base omits implicit requires mandated java.base.
+test "gen/b7_module_java_base_omits_implicit_requires" {
+    let base_cls = crm_expect_ok(crm_compile_multi(
+        [("/w/module-info.java", "module java.base { }\n")],
+        "/w/module-info.java",
+        "module-info.java",
+        53u16,
+        0u16,
+        [],
+    ), "module-info")
+    let (_, _, bp) = crm_class_attr_pos(base_cls.clone(), "Module")
+    assert crm_u16(base_cls, crm_expect_some_u64(bp) + 6) == 0u16
+
+    let app_cls = crm_expect_ok(crm_compile_multi(
+        [("/w/module-info.java", "module app { }\n")],
+        "/w/module-info.java",
+        "module-info.java",
+        53u16,
+        0u16,
+        [("java.base", "9")],
+    ), "module-info")
+    let (_, _, ap) = crm_class_attr_pos(app_cls.clone(), "Module")
+    let at = crm_expect_some_u64(ap)
+    assert crm_u16(app_cls.clone(), at + 6) == 1u16
+    assert crm_u16(app_cls, at + 10) == 0x8000u16
+}
+
+// B8: module-info.java refuses major < 53 or explicit level < 53.
+test "gen/b8_module_info_requires_java_9" {
+    let files: Vec<(str, str)> = [("/w/module-info.java", "module app { }\n")]
+    let mods: Vec<(str, str)> = [("java.base", "9")]
+
+    crm_expect_err(crm_compile_multi(files.clone(), "/w/module-info.java", "module-info.java", 52u16, 0u16, mods.clone()), "modules require Java 9")
+    crm_expect_err(crm_compile_multi(files.clone(), "/w/module-info.java", "module-info.java", 53u16, 52u16, mods.clone()), "modules require Java 9")
+    crm_expect_err(crm_compile_multi(files.clone(), "/w/module-info.java", "module-info.java", 52u16, 53u16, mods.clone()), "modules require Java 9")
+
+    let cls = crm_expect_ok(crm_compile_multi(files, "/w/module-info.java", "module-info.java", 53u16, 53u16, mods), "module-info")
+    assert crm_u16(cls, 6) == 53u16
+}
+
+// B9: PermittedSubclasses validates binary name before k_class and emits valid entries.
+test "gen/b9_sealed_permitted_subclasses_valid" {
+    let sc = crm_expect_ok(crm_compile("sealed class S permits A { } final class A extends S { }", 61u16), "S")
+    let (utf8, cls_name, pos) = crm_class_attr_pos(sc.clone(), "PermittedSubclasses")
+    let at = crm_expect_some_u64(pos)
+    assert crm_u16(sc.clone(), at) == 1u16
+    let ci = crm_u16(sc, at + 2).to_u64()
+    assert utf8[cls_name[ci].to_u64()] == "A"
+}
