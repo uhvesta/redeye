@@ -1,0 +1,106 @@
+/// The text of source files in the charsets that `-encoding` can name.
+namespace redeye
+
+/// A charset that is decoded here. `Bytes` holds the upper half of a single-byte charset.
+pub enum Charset {
+    Utf8
+    /// Big-endian unless a byte order mark says otherwise.
+    Utf16
+    Utf16Be
+    Utf16Le
+    Bytes([u16; 128])
+}
+
+/// The charset with this name or alias, as Java knows it; none if it is not decoded here.
+pub fn charset_named(raw: str) -> Option<Charset> {
+    let n = std.text.ascii_lower_str(raw)
+    if n == "" || n.contains(" ") { return .None }
+    if has_word("utf-8 utf8 unicode-1-1-utf-8", n) { return .Some(.Utf8) }
+    if has_word("utf-16 utf16 utf_16 unicode unicodebig", n) { return .Some(.Utf16) }
+    if has_word("utf-16be utf_16be x-utf-16be iso-10646-ucs-2 unicodebigunmarked", n) { return .Some(.Utf16Be) }
+    if has_word("utf-16le utf_16le x-utf-16le unicodelittleunmarked", n) { return .Some(.Utf16Le) }
+    for t in byte_charsets() {
+        if !has_word(t.0, n) { continue }
+        let hex = std.bytes.of_str(t.1)
+        let upper: [u16; 128] = [0u16; 128]
+        for i in 0u64..512u64 {
+            let b = hex[i]
+            let nib = (if b >= 97u8 { b - 87u8 } else { b - 48u8 }).to_u16()
+            upper[i / 4u64] = (upper[i / 4u64] << 4u16) | nib
+        }
+        return .Some(.Bytes(upper))
+    }
+    .None
+}
+
+fn push_scalar(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 { out.push(c.to_u8()); return }
+    if c < 0x800u32 { out.push((0xC0u32 | (c >> 6u32)).to_u8()) }
+    else {
+        if c < 0x10000u32 { out.push((0xE0u32 | (c >> 12u32)).to_u8()) }
+        else { out.push((0xF0u32 | (c >> 18u32)).to_u8()); out.push((0x80u32 | ((c >> 12u32) & 63u32)).to_u8()) }
+        out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+    }
+    out.push((0x80u32 | (c & 63u32)).to_u8())
+}
+
+/// The text of `bytes`; none if they are not all characters of the charset, which is an error in javac.
+pub fn decode(bytes: Vec<u8>, set: Charset) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let n = bytes.len()
+    match set {
+        .Utf8 => return utf8_text(bytes)
+        .Bytes(upper) => {
+            for b in bytes {
+                if b < 0x80u8 { out.push(b); continue }
+                let c = upper[(b - 0x80u8).to_u64()]
+                if c == 0xFFFDu16 { return .None }
+                push_scalar(mut out, c.to_u32())
+            }
+        }
+        _ => {
+            if n % 2u64 != 0u64 { return .None }
+            let little = set is .Utf16Le
+            let i: u64 = 0u64
+            if set is .Utf16 && n >= 2u64 {
+                if bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 { i = 2u64 }
+                else if bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 { i = 2u64; little = true }
+            }
+            let high = 0u32
+            while i < n {
+                let (x, y) = (bytes[i].to_u32(), bytes[i + 1u64].to_u32())
+                let u = if little { (y << 8u32) | x } else { (x << 8u32) | y }
+                i += 2u64
+                if high != 0u32 {
+                    if u < 0xDC00u32 || u > 0xDFFFu32 { return .None }
+                    push_scalar(mut out, 0x10000u32 + ((high - 0xD800u32) << 10u32) + (u - 0xDC00u32))
+                    high = 0u32
+                } else if u >= 0xD800u32 && u <= 0xDBFFu32 { high = u }
+                else if u >= 0xDC00u32 && u <= 0xDFFFu32 { return .None }
+                else { push_scalar(mut out, u) }
+            }
+            if high != 0u32 { return .None }
+        }
+    }
+    utf8_text(out)
+}
+
+fn utf8_text(bytes: Vec<u8>) -> Option<str> {
+    try {
+        .Some(str.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Reads a source file as javac does with the last `-encoding`, or says why javac has to.
+pub fn read_source(path: str, encoding: Option<str>, jdk_version: u16) -> Result<str, str> needs { std.sys.Fs } {
+    let set: Charset = .Utf8
+    if encoding is .Some(e) { set = charset_named(e) ?? return .Err("encoding $e") }
+    let bytes = std.sys.Fs.read(path) ?? return .Err("$path cannot be read")
+    // Until JDK 18 the default depends on the machine.
+    if jdk_version < 18u16 && encoding is .None { for b in bytes { if b >= 0x80u8 { return .Err("$path: the default encoding of JDK $jdk_version") } } }
+    let text = decode(bytes, set) ?? return .Err("$path has bytes that are no characters")
+    if text.starts_with("\u{FEFF}") { return .Err("$path starts with a byte order mark") }
+    .Ok(text)
+}

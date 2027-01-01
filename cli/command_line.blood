@@ -1,0 +1,495 @@
+/// javac's command line: its options with the values they take, argument files, and what is wrong with an option.
+///
+/// The names come from `javac --help`, `--help-extra` and the manual page, the rest from running the javac of JDK 18 to 25;
+/// tools/flags_test.py compares all of it.
+namespace redeye
+
+enum Takes {
+    Nothing
+    /// The next argument; after a name with two dashes also `=value`.
+    Value
+    /// One of these words after the colon that ends the name.
+    One(str)
+    /// Some of these words after that colon, separated by commas.
+    Some(str)
+    /// Whatever follows the name in the same argument.
+    Rest
+}
+
+struct JavacOption {
+    /// All spellings; messages use the first.
+    names: str
+    takes: Takes
+}
+
+const LINT_KEYS: str = "all none auxiliaryclass cast classfile deprecation dep-ann divzero empty exports fallthrough finally missing-explicit-ctor module opens options overloads overrides path processing rawtypes removal requires-automatic requires-transitive-automatic serial static strictfp synchronization text-blocks try unchecked varargs preview dangling-doc-comments incubating lossy-conversions output-file-clash this-escape restricted"
+
+fn javac_options() -> Vec<JavacOption> {
+    [
+        JavacOption { names: "--class-path -classpath -cp", takes: .Value },
+        JavacOption { names: "-d", takes: .Value },
+        JavacOption { names: "--release", takes: .Value },
+        JavacOption { names: "--source -source", takes: .Value },
+        JavacOption { names: "--target -target", takes: .Value },
+        JavacOption { names: "-nowarn", takes: .Nothing },
+        JavacOption { names: "-proc:", takes: .One("none only full") },
+        JavacOption { names: "-encoding", takes: .Value },
+        JavacOption { names: "-g", takes: .Nothing },
+        JavacOption { names: "-g:", takes: .Some("lines vars source") },
+        JavacOption { names: "-parameters", takes: .Nothing },
+        JavacOption { names: "-Xlint", takes: .Nothing },
+        JavacOption { names: "-Xlint:", takes: .Rest },
+        JavacOption { names: "-Werror", takes: .Nothing },
+        JavacOption { names: "-deprecation", takes: .Nothing },
+        JavacOption { names: "--processor-path -processorpath", takes: .Value },
+        JavacOption { names: "-processor", takes: .Value },
+        JavacOption { names: "-A", takes: .Rest },
+        JavacOption { names: "-s", takes: .Value },
+        JavacOption { names: "-h", takes: .Value },
+        JavacOption { names: "--source-path -sourcepath", takes: .Value },
+        JavacOption { names: "--module-path -p", takes: .Value },
+        JavacOption { names: "--help -help -?", takes: .Nothing },
+        JavacOption { names: "--help-extra -X", takes: .Nothing },
+        JavacOption { names: "--help-lint", takes: .Nothing },
+        JavacOption { names: "--version -version", takes: .Nothing },
+        JavacOption { names: "--full-version -fullversion", takes: .Nothing },
+        JavacOption { names: "-verbose", takes: .Nothing },
+        JavacOption { names: "--enable-preview", takes: .Nothing },
+        JavacOption { names: "-implicit:", takes: .One("none class") },
+        JavacOption { names: "-Xmaxerrs", takes: .Value },
+        JavacOption { names: "-Xmaxwarns", takes: .Value },
+        JavacOption { names: "-Xstdout", takes: .Value },
+        JavacOption { names: "-Xpkginfo:", takes: .One("always legacy nonempty") },
+        JavacOption { names: "-Xprefer:", takes: .One("source newer") },
+        JavacOption { names: "-Xdiags:", takes: .One("compact verbose") },
+        JavacOption { names: "-XD", takes: .Rest },
+        JavacOption { names: "-Xplugin:", takes: .Rest },
+        JavacOption { names: "--should-stop=", takes: .Rest },
+        JavacOption { names: "-Xdoclint", takes: .Nothing },
+        JavacOption { names: "-Xdoclint:", takes: .Rest },
+        JavacOption { names: "-Xdoclint/package:", takes: .Rest },
+        JavacOption { names: "-Xprint", takes: .Nothing },
+        JavacOption { names: "-XprintRounds", takes: .Nothing },
+        JavacOption { names: "-XprintProcessorInfo", takes: .Nothing },
+        JavacOption { names: "--disable-line-doc-comments", takes: .Nothing },
+        JavacOption { names: "-profile", takes: .Value },
+        JavacOption { names: "--module -m", takes: .Value },
+        JavacOption { names: "--add-modules", takes: .Value },
+        JavacOption { names: "--limit-modules", takes: .Value },
+        JavacOption { names: "--add-exports", takes: .Value },
+        JavacOption { names: "--add-reads", takes: .Value },
+        JavacOption { names: "--add-opens", takes: .Value },
+        JavacOption { names: "--patch-module", takes: .Value },
+        JavacOption { names: "--module-source-path", takes: .Value },
+        JavacOption { names: "--module-version", takes: .Value },
+        JavacOption { names: "--processor-module-path", takes: .Value },
+        JavacOption { names: "--upgrade-module-path", takes: .Value },
+        JavacOption { names: "--system", takes: .Value },
+        JavacOption { names: "--default-module-for-created-files", takes: .Value },
+        JavacOption { names: "--boot-class-path -bootclasspath", takes: .Value },
+        JavacOption { names: "-extdirs", takes: .Value },
+        JavacOption { names: "-endorseddirs", takes: .Value },
+        JavacOption { names: "-Xbootclasspath:", takes: .Rest },
+        JavacOption { names: "-Xbootclasspath/a:", takes: .Rest },
+        JavacOption { names: "-Xbootclasspath/p:", takes: .Rest },
+        JavacOption { names: "-Djava.ext.dirs=", takes: .Rest },
+        JavacOption { names: "-Djava.endorsed.dirs=", takes: .Rest },
+    ]
+}
+
+/// What an argument that starts with `-` is to javac.
+enum Meaning {
+    /// The option's first name and its value; whether the value is the next argument.
+    Known(str, str, bool)
+    /// An option that javac has, but not so: it answers `invalid flag`.
+    Wrong
+    /// No option that is documented. javac may still have it.
+    Unknown
+}
+
+fn has_word(words: str, w: str) -> bool { w != "" && words.split(" ").contains(w) }
+
+fn meaning(a: str) -> Meaning {
+    let wrong = false
+    for o in javac_options() {
+        let names = o.names.split(" ")
+        for n in names {
+            match o.takes {
+                .Nothing => {
+                    if a == n { return .Known(names[0].clone(), "", false) }
+                    if a.starts_with("$n=") || a.starts_with("$n:") { wrong = true }
+                }
+                .Value => {
+                    if a == n { return .Known(names[0].clone(), "", true) }
+                    if a.starts_with("$n=") {
+                        if n.starts_with("--") { return .Known(names[0].clone(), a[n.len() + 1..a.len()].clone(), false) }
+                        wrong = true
+                    }
+                    if a.starts_with("$n:") { wrong = true }
+                }
+                .One(words) => {
+                    if a.starts_with(n) { return if has_word(words, a[n.len()..a.len()].clone()) { .Known(n.clone(), a[n.len()..a.len()].clone(), false) } else { .Wrong } }
+                    if a == n[0..n.len() - 1] { wrong = true }
+                }
+                .Some(words) => {
+                    if !a.starts_with(n) { continue }
+                    let value = a[n.len()..a.len()].clone()
+                    if value == "none" { return .Known(n.clone(), value, false) }
+                    let some = false
+                    for w in value.split(",") { if has_word(words, w) { some = true } else if w != "" { return .Wrong } }
+                    return if some { .Known(n.clone(), value, false) } else if value == "" { .Wrong } else { .Unknown }
+                }
+                .Rest => {
+                    if a.starts_with(n) { return .Known(n.clone(), a[n.len()..a.len()].clone(), false) }
+                }
+            }
+        }
+    }
+    if wrong { .Wrong } else { .Unknown }
+}
+
+/// The value of `-source` or `-target`, or what is wrong with it; `Err(false)` is for javac to say.
+fn level(raw: str) -> Result<u16, bool> {
+    let bs = std.bytes.of_str(raw)
+    if bs.len() == 0u64 { return .Err(true) }
+    for b in bs { if (b < 48u8 || b > 57u8) && b != 46u8 { return .Err(true) } }
+    let r = if raw.starts_with("1.") { raw[2..raw.len()].clone() } else { raw.clone() }
+    if r.contains(".") || r.len() > 2u64 { return .Err(false) }
+    if r == "" || r.starts_with("0") { return .Err(raw.starts_with("0")) }
+    let v = parse_java_version(r) ?? return .Err(false)
+    // Which of the old and the new ones there are depends on the JDK, and `1.11` is none.
+    if v < 5u16 || (raw.starts_with("1.") && v > 10u16) { return .Err(false) }
+    .Ok(v)
+}
+
+/// The value of `--release`: only digits, and none before the number.
+fn release_of(raw: str) -> Option<u16> {
+    if raw == "" || raw.starts_with("0") || raw.len() > 3u64 { return .None }
+    for b in std.bytes.of_str(raw) { if b < 48u8 || b > 57u8 { return .None } }
+    parse_java_version(raw)
+}
+
+const KEYWORDS: str = "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while _ true false null"
+
+/// Whether `s` is identifiers with dots between; none if only javac can tell.
+fn dotted(s: str) -> Option<bool> {
+    let sure = true
+    for part in s.split(".") {
+        let bs = std.bytes.of_str(part)
+        if bs.len() == 0u64 { return .Some(false) }
+        for i in 0..bs.len() {
+            let b = bs[i]
+            let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+            let digit = b >= 48u8 && b <= 57u8
+            if b >= 128u8 { sure = false } else if !letter && !(digit && i > 0u64) { return .Some(false) }
+        }
+        if has_word(KEYWORDS, part) { sure = false }
+    }
+    if sure { .Some(true) } else { .None }
+}
+
+/// Something to do at the place in the command line where it stands.
+pub enum StepKind {
+    /// Print what javac prints for this option.
+    Show(str)
+    /// Send everything from here on to this file.
+    Log(str)
+    /// A release, `--source` or `--target` level that not every JDK has: the option and the value as given.
+    Level(str, str)
+    /// An option that JDKs before this one do not have.
+    Since(u16, str)
+}
+
+pub struct Step {
+    /// How many sources stand before it.
+    pub after: u64
+    pub kind: StepKind
+}
+
+/// The class path as javac takes it: the last option counts, and an empty entry is the working directory.
+fn path_entries(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in raw.split(":") { out.push(if p == "" { "." } else { p.clone() }) }
+    out
+}
+
+fn full_entries(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in raw.split(":") { if p != "" { out.push(p.clone()) } }
+    out
+}
+
+/// Whether `-Xlint:value` has only keys that all JDKs know.
+fn lint_known(value: str) -> bool {
+    for k in value.split(",") {
+        let key = if k.starts_with("-") { k[1..k.len()].clone() } else { k.clone() }
+        if !has_word(LINT_KEYS, key) { return false }
+    }
+    true
+}
+
+/// Reads the arguments after the options of redeye itself have been taken out: fills in what javac would, up to the first
+/// thing that is wrong, which goes to `fault`. What only javac can judge is named in `unsure`; the rest is then read as well
+/// as it can be.
+pub fn parse_command(args: Vec<str>) -> CompileOpts {
+    let opts = default_opts()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if redeye_flag(args, a, mut i, mut opts) { continue }
+        let sources = opts.sources.len()
+        if !a.starts_with("-") {
+            if a.ends_with(".java") { opts.sources.push(a); continue }
+            // `module/package.Class` names a class too.
+            let named: Option<bool> = if a.contains("/") { .None } else { dotted(a) }
+            match named {
+                .Some(true) => {}
+                .Some(false) => opts.wrong("invalid flag: $a")
+                .None => opts.doubt("class name $a")
+            }
+            if opts.fault != "" { return opts }
+            opts.class_names.push(a)
+            continue
+        }
+        match meaning(a) {
+            .Known(name, joined, next) => {
+                opts.given.push(a.clone())
+                let value = joined
+                if next {
+                    if i >= args.len() { opts.wrong("$name requires an argument"); return opts }
+                    value = args[i].clone()
+                    i += 1u64
+                    opts.given.push(value.clone())
+                }
+                opts.take(name, value, a, sources)
+            }
+            .Wrong => { opts.given.push(a.clone()); opts.wrong("invalid flag: $a") }
+            .Unknown => {
+                // A name that javac does not have ends in `invalid flag`, but its options need not all be documented.
+                opts.given.push(a.clone())
+                opts.extra_flags.push(a.clone())
+                opts.doubt("option $a")
+            }
+        }
+        if opts.fault != "" { return opts }
+    }
+    opts
+}
+
+/// Notes what is wrong with the command line, unless something before it needs javac's judgement.
+fn CompileOpts.wrong(mut o: CompileOpts, what: str) {
+    if o.unsure != "" { return }
+    if o.opaque { o.unsure = "command line: $what" } else { o.fault = what.clone() }
+}
+
+fn CompileOpts.doubt(mut o: CompileOpts, what: str) { if o.unsure == "" && o.fault == "" { o.unsure = what.clone() } }
+
+fn CompileOpts.step(mut o: CompileOpts, after: u64, move kind: StepKind) { o.steps.push(Step { after, kind }) }
+
+/// Option `name` with its value; `a` is how it was written.
+fn CompileOpts.take(mut o: CompileOpts, name: str, value: str, a: str, at: u64) {
+    if name == "--class-path" { o.classpath = path_entries(value); o.classpath_given = true }
+    else if name == "-d" { o.output_dir = .Some(if value == "" { "." } else { value.clone() }) }
+    else if name == "-s" { o.source_out_dir = .Some(value.clone()) }
+    else if name == "--release" {
+        o.release = release_of(value)
+        o.release_text = .Some(value.clone())
+    } else if name == "--source" || name == "--target" {
+        let kind = if name == "--source" { "source" } else { "target" }
+        match level(value) {
+            .Ok(v) => {
+                if name == "--source" { o.source_ver = .Some(v) } else { o.target_ver = .Some(v); o.target_text = value.clone() }
+                if v > 17u16 { o.step(at, .Level(name.clone(), value.clone())) }
+                if v < 8u16 { o.doubt("$name $value") }
+            }
+            .Err(sure) => if sure { o.wrong("invalid $kind release: $value") } else { o.doubt("$name $value") }
+        }
+    }
+    else if name == "-nowarn" { o.nowarn = true }
+    else if name == "-Werror" { o.werror = true }
+    else if name == "-parameters" { o.parameters = true }
+    // In whatever order they come, keys add up and count more than `none`, and that more than `-g` alone.
+    else if name == "-g" { if o.debug_info is .Default { o.debug_info = .All } }
+    else if name == "-g:" {
+        let keys = if o.debug_info is .Custom(k) { "$k," } else { "" }
+        if value != "none" { o.debug_info = .Custom("$keys$value") } else if keys == "" { o.debug_info = .None }
+    }
+    else if name == "-proc:" {
+        if value == "none" { o.proc_mode = .None }
+        if value == "only" { o.proc_mode = .Only }
+        if value == "full" { o.proc_mode = .Full; o.step(at, .Since(21u16, a.clone())) }
+        o.proc_given = value != "none"
+    }
+    else if name == "-implicit:" {
+        o.implicit_mode = if value == "none" { .None } else { .Class }
+    }
+    else if name == "--module-path" { o.module_path = full_entries(value) }
+    else if name == "--processor-path" {
+        o.processor_path = full_entries(value)
+        o.proc_path_given = true
+        if path_entries(value).len() != o.processor_path.len() && value != "" { o.doubt("empty entries in the processor path") }
+    }
+    else if name == "-processor" { o.processors = []; for p in value.split(",") { if p != "" { o.processors.push(p.clone()) } else { o.doubt("-processor $value") } } }
+    else if name == "-Xlint" { o.xlint.push("all") }
+    else if name == "-Xlint:" {
+        if value == "" { o.wrong("invalid flag: $a") } else if !lint_known(value) { o.doubt("option $a") }
+        for k in value.split(",") { if k != "" { o.xlint.push(k.clone()) } }
+    }
+    else if name == "-Xplugin:" { o.xplugins.push(value.clone()); o.opaque = true }
+    else if name == "-A" {
+        if value == "" { o.wrong("-A requires an argument; use '-Akey' or '-Akey=value'"); return }
+        let key = value.split("=")[0].clone()
+        match dotted(key) {
+            .Some(true) => {
+                if value.ends_with("=") || value.contains("==") || value.contains(" ") { o.doubt("option $a") }
+                o.extra_flags.push(a.clone())
+            }
+            .Some(false) => o.wrong("key in annotation processor option '$a' is not a dot-separated sequence of identifiers")
+            .None => o.doubt("option $a")
+        }
+    }
+    else if name == "--help" || name == "--help-extra" || name == "--help-lint" || name == "--version" || name == "--full-version" {
+        // Asked twice, javac answers once.
+        for s in o.steps { if s.kind is .Show(n) { if n == name { return } } }
+        o.step(at, .Show(name.clone()))
+    }
+    else if name == "-Xstdout" { o.step(at, .Log(value.clone())) }
+    else if name == "-profile" && !has_word("compact1 compact2 compact3", value) { o.wrong("invalid profile: $value") }
+    else {
+        // It changes every message.
+        if a.starts_with("-XDrawDiagnostics") { o.doubt("option $a") }
+        if name == "--disable-line-doc-comments" { o.step(at, .Since(23u16, a.clone())) }
+        if name.starts_with("-Xdoclint") && !(name == "-Xdoclint" || value == "all" || value == "none") { o.doubt("option $a") }
+        // These have values with rules of their own, and javac may stop at one before it reaches a later mistake.
+        if has_word("--module --add-modules --limit-modules --add-exports --add-reads --add-opens --patch-module --module-source-path --module-version --upgrade-module-path --system --default-module-for-created-files --boot-class-path -extdirs -endorseddirs -Xbootclasspath: -Xbootclasspath/a: -Xbootclasspath/p: -Djava.ext.dirs= -Djava.endorsed.dirs= --processor-module-path", name) { o.opaque = true }
+        // The name and its value apart, however they were written.
+        if takes_value(name) {
+            o.extra_flags.push(if a.starts_with("$name=") { name.clone() } else { a.clone() })
+            o.extra_flags.push(value.clone())
+        } else { o.extra_flags.push(a.clone()) }
+    }
+}
+
+/// An option of redeye itself or of Bazel's JavaBuilder. Moves `i` past its value.
+fn redeye_flag(args: Vec<str>, a: str, mut i: u64, mut opts: CompileOpts) -> bool {
+    if !a.starts_with("--") { return false }
+    if a == "--persistent_worker" { opts.persistent_worker = true; return true }
+    if a == "--incremental" { opts.incremental = true; return true }
+    if a == "--verbose" { opts.verbose = true; return true }
+    if a == "--explain-tier" { opts.explain_tier = true; return true }
+    if a == "--redeye-help" { opts.show_help = true; return true }
+    if a == "--redeye-version" { opts.show_version = true; return true }
+    if is_bazel_metadata_flag(a) {
+        opts.extra_flags.push(a.clone())
+        if takes_value(a) && i < args.len() { opts.extra_flags.push(args[i].clone()); i += 1u64 }
+        return true
+    }
+    for n in ["--ijar", "--output_header", "--jdeps", "--output_deps_proto", "--output"] {
+        let value = ""
+        if a == n {
+            if i >= args.len() { opts.wrong("$n requires an argument"); return true }
+            value = args[i].clone()
+            i += 1u64
+        } else if a.starts_with("$n=") { value = a[n.len() + 1u64..a.len()].clone() } else { continue }
+        if n == "--output" { opts.output_jar = .Some(value.clone()) }
+        else if n == "--jdeps" || n == "--output_deps_proto" { opts.jdeps_path = .Some(value.clone()) }
+        else { opts.ijar_path = .Some(value.clone()) }
+        return true
+    }
+    false
+}
+
+/// Whether the outputs are more than javac's own.
+pub fn CompileOpts.packs(o: CompileOpts) -> bool { o.output_jar is .Some(_) || o.ijar_path is .Some(_) || o.jdeps_path is .Some(_) }
+
+/// The arguments in an argument file. Outside quotes a backslash is itself; `#` starts a comment only where an argument could.
+/// None where the text ends in a way that only javac can answer.
+pub fn argfile_words(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(text)
+    let cur: Vec<u8> = []
+    let inside = false
+    let quote = 0u8
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        i += 1u64
+        let space = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+        if quote != 0u8 {
+            if b == 10u8 || b == 13u8 {
+                // The quote was never closed.
+                out.push(std.text.from_utf8_lossy(cur)); cur.clear(); inside = false; quote = 0u8
+            } else if b == 92u8 {
+                if i >= bs.len() { return .None }
+                let c = bs[i]
+                i += 1u64
+                if c == 10u8 || c == 13u8 {
+                    // The argument goes on after the white space of the lines that follow.
+                    while i < bs.len() && (bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 10u8 || bs[i] == 13u8 || bs[i] == 12u8) { i += 1u64 }
+                } else { cur.push(if c == 110u8 { 10u8 } else if c == 116u8 { 9u8 } else if c == 114u8 { 13u8 } else if c == 102u8 { 12u8 } else { c }) }
+            } else if b == quote { quote = 0u8 } else { cur.push(b) }
+        } else if space {
+            if inside { out.push(std.text.from_utf8_lossy(cur)); cur.clear(); inside = false }
+        } else if b == 35u8 && !inside {
+            while i < bs.len() && bs[i] != 10u8 && bs[i] != 13u8 { i += 1u64 }
+        } else {
+            inside = true
+            if b == 34u8 || b == 39u8 { quote = b } else { cur.push(b) }
+        }
+    }
+    if inside { out.push(std.text.from_utf8_lossy(cur)) }
+    .Some(out)
+}
+
+/// The arguments in JDK_JAVAC_OPTIONS: quotes, but neither escapes nor comments. None if a quote is not closed.
+pub fn env_words(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let inside = false
+    let quote = 0u8
+    for b in std.bytes.of_str(text) {
+        if quote != 0u8 { if b == quote { quote = 0u8 } else { cur.push(b) } }
+        else if b == 32u8 || (b >= 9u8 && b <= 13u8 && b != 11u8) { if inside { out.push(std.text.from_utf8_lossy(cur)); cur.clear(); inside = false } }
+        else { inside = true; if b == 34u8 || b == 39u8 { quote = b } else { cur.push(b) } }
+    }
+    if quote != 0u8 { return .None }
+    if inside { out.push(std.text.from_utf8_lossy(cur)) }
+    .Some(out)
+}
+
+/// Whether an option for the Java virtual machine cannot change what javac does or prints.
+pub fn jvm_option_is_idle(o: str) -> bool {
+    if o == "-ea" || o == "-server" || o == "-Xshare:auto" || o == "-Xshare:off" || o == "-XX:TieredStopAtLevel=1" || o == "-XX:+UseSerialGC" || o == "-XX:+UseParallelGC" || o == "-XX:+UseG1GC" { return true }
+    for p in ["-Xmx", "-Xss"] {
+        if !o.starts_with(p) { continue }
+        let v = o[4..o.len()].clone()
+        let unit = if v.ends_with("m") || v.ends_with("M") { 1u64 } else if v.ends_with("g") || v.ends_with("G") { 1024u64 } else { return false }
+        let n = parse_java_version(v[0..v.len() - 1u64].clone()) ?? return false
+        let mb = n.to_u64() * unit
+        // Less memory than this may not be enough for javac, more stack than this not for a thread.
+        return if p == "-Xss" { mb >= 1u64 && mb <= 512u64 } else { mb >= 512u64 && mb <= 65536u64 }
+    }
+    // What Lombok, Error Prone and google-java-format ask for.
+    for p in ["--add-opens=", "--add-exports="] {
+        if !o.starts_with(p) { continue }
+        let v = o[p.len()..o.len()].clone()
+        for pkg in ["api", "code", "comp", "file", "main", "model", "parser", "processing", "tree", "util", "jvm"] { if v == "jdk.compiler/com.sun.tools.javac.$pkg=ALL-UNNAMED" { return true } }
+    }
+    false
+}
+
+/// The options for the part of a request that javac compiles: without those that print something, or send output elsewhere.
+fn part_flags(given: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < given.len() {
+        let a = given[i].clone()
+        i += 1u64
+        let (name, next) = match meaning(a) { .Known(n, _, next) => (n, next), _ => ("", false) }
+        let drop = name == "--help" || name == "--help-extra" || name == "--help-lint" || name == "--version" || name == "--full-version" || name == "-Xstdout"
+        if !drop { out.push(a) }
+        if next && i < given.len() { if !drop { out.push(given[i].clone()) }; i += 1u64 }
+    }
+    out
+}

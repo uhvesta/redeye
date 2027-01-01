@@ -1,0 +1,205 @@
+/// `-h`: the C header for a class with native methods or `@Native` fields. The names are those of the JNI specification
+/// ("Resolving Native Method Names"), the layout is that of the files that javac writes.
+namespace redeye.gen
+
+/// The UTF-16 code units of `s`, as Java counts characters.
+fn utf16(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let (n, c) = if b < 0x80u32 { (1u64, b) } else if b < 0xe0u32 { (2u64, b & 0x1fu32) } else if b < 0xf0u32 { (3u64, b & 0x0fu32) } else { (4u64, b & 0x07u32) }
+        for k in 1u64..n { if i + k < s.len() { c = (c << 6u32) | (s.byte(i + k).to_u32() & 0x3fu32) } }
+        i += n
+        if c < 0x10000u32 { out.push(c) } else { out.push(0xd800u32 + ((c - 0x10000u32) >> 10u32)); out.push(0xdc00u32 + ((c - 0x10000u32) & 0x3ffu32)) }
+    }
+    out
+}
+
+fn push_ascii(mut o: str, c: u32) {
+    o.push(std.text.from_utf8_lossy([c.to_u8()]))
+}
+
+/// Escapes `s` for a C name. In the name of a function `_`, `;` and `[` are escaped too; in that
+/// of a file's class a `$` is replaced by `dollar` instead when non-empty.
+pub fn c_name(s: str, function: bool, dollar: str) -> str {
+    let o = ""
+    for c in utf16(s) {
+        if (c >= 0x30u32 && c <= 0x39u32) || (c >= 0x41u32 && c <= 0x5au32) || (c >= 0x61u32 && c <= 0x7au32) { push_ascii(mut o, c); continue }
+        if c == 0x5fu32 { o.push(if function { "_1" } else { "_" }); continue }
+        if c == 0x2fu32 || c == 0x2eu32 { o.push("_"); continue }
+        if c == 0x3bu32 && function { o.push("_2"); continue }
+        if c == 0x5bu32 && function { o.push("_3"); continue }
+        if c == 0x24u32 && dollar != "" { o.push(dollar); continue }
+        o.push("_0")
+        for k in [12u32, 8u32, 4u32, 0u32] { let d = (c >> k) & 15u32; push_ascii(mut o, if d < 10u32 { 0x30u32 + d } else { 0x57u32 + d }) }
+    }
+    o
+}
+
+/// The value of a constant as the header has it; none for a string, and for what is no constant.
+fn c_value(q: langserve.Q, c: langserve.JConst) -> Option<str> {
+    match c {
+        .Int(v) => .Some("${v}L")
+        .Char(v) => .Some("${v}L")
+        .Byte(v) => .Some("${v}L")
+        .Short(v) => .Some("${v}L")
+        .Bool(v) => .Some(if v { "1L" } else { "0L" })
+        .Long(v) => .Some("${v}LL")
+        .Float(_) => {
+            let t = q.jattr_const_text(c)?
+            .Some(if t == "Infinity" { "Inff" } else if t == "-Infinity" { "-Inff" } else { "${t}f" })
+        }
+        .Double(_) => {
+            let t = q.jattr_const_text(c)?
+            .Some(if t == "Infinity" { "InfD" } else if t == "-Infinity" { "-InfD" } else { t })
+        }
+        _ => .None
+    }
+}
+
+/// The name of a class with `sep` between the classes it is in.
+fn nested_name(mut q: langserve.Q, r: langserve.Ref, sep: str) -> str needs { langserve.Stop } {
+    let p = q.w.x.sym(r).parent
+    if p == langserve.NONE { return q.jattr_binary(r) }
+    let up = nested_name(mut q, langserve.Ref { file: r.file, sym: p }, sep)
+    if up == "" { "" } else { "$up$sep${q.w.x.name(r)}" }
+}
+
+/// A type in the comment above a function: a descriptor, but with `/` before the name of a nested class.
+fn c_sig(mut q: langserve.Q, t: langserve.Ty) -> str needs { langserve.Stop } {
+    if t.k == langserve.TY_BUILTIN && t.name == "array" && t.args.len() == 1u64 { let e = c_sig(mut q, t.args[0]); return if e == "" { "" } else { "[$e" } }
+    if t.k != langserve.TY_INST { return q.jattr_desc(t) ?? "" }
+    let n = nested_name(mut q, t.r, "/")
+    if n == "" { "" } else { "L$n;" }
+}
+
+/// Whether class `r` is `Throwable` or below it.
+fn is_thrown(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    let c = r
+    for _i in 0..200 {
+        if q.jattr_binary(c) == "java/lang/Throwable" { return true }
+        c = bases_of(mut q, c).0 ?? return false
+    }
+    false
+}
+
+/// The type of JNI for an erased type.
+fn c_type(mut q: langserve.Q, t: langserve.Ty) -> str needs { langserve.Stop } {
+    if t.k == langserve.TY_BUILTIN {
+        if t.name == "void" { return "void" }
+        if t.name != "array" { return "j${t.name}" }
+        if t.args.len() == 1u64 { if t.args[0].k == langserve.TY_BUILTIN && t.args[0].name != "array" { return "j${t.args[0].name}Array" } }
+        return "jobjectArray"
+    }
+    if t.k != langserve.TY_INST { return "" }
+    let n = q.jattr_binary(t.r)
+    if n == "" { "" } else if n == "java/lang/String" { "jstring" } else if n == "java/lang/Class" { "jclass" } else if is_thrown(mut q, t.r) { "jthrowable" } else { "jobject" }
+}
+
+struct Native { r: langserve.Ref, is_static: bool }
+
+/// The headers of the classes in the file that was just compiled, by file name. None when one is not certain.
+pub fn Gen.headers(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) -> Option<Vec<ClassOut>> needs { langserve.Stop } {
+    let out: Vec<ClassOut> = []
+    let (native_h, anno_h) = (langserve.hash_str("native"), langserve.hash_str("Native"))
+    let (some, marked) = (false, false)
+    for t in cx.toks { if t.h == native_h { some = true }; if t.h == anno_h { marked = true } }
+    if !some && !marked { return .Some(out) }
+    // In the order written: the classes, and for each its native methods.
+    let of: Vec<(langserve.Ref, Vec<Native>)> = []
+    for id in g.all {
+        let tok = a.c.tree.node(id).t
+        if tok == langserve.NONE { continue }
+        let r = g.declared(cx, tok)
+        if r.sym != langserve.NONE && !within_body(q, r) { of.push((r, [])) }
+    }
+    let wanted: Set<u32> = Set.new()
+    for i in 0..a.c.tree.nodes.len() {
+        let n = a.c.tree.nodes[i]
+        if n.k == langserve.J_METHOD && some && (n.f & langserve.JF_CTOR) == 0u8 {
+            if n.t == langserve.NONE { continue }
+            let mods = written_mods(cx, n.a, mods_end(cx, n.a).to_u32())
+            if (mods & 0x0100u16) == 0u16 { continue }
+            let r = g.declared(cx, n.t)
+            if r.sym == langserve.NONE { continue }
+            let c = q.w.x.sym(r).parent
+            for k in 0..of.len() { if of[k].0.sym == c { of[k].1.push(Native { r, is_static: (mods & 0x0008u16) != 0u16 }); wanted.insert(c) } }
+        } else if n.k == langserve.J_FIELDS && marked && has_anno(cx, n.a.to_u64(), mods_end(cx, n.a)) {
+            let native_one = false
+            for x in g.annos_of(mut q, cx, mut a, n.a, langserve.AT_FIELD)? { if q.jattr_binary(x.r) == "java/lang/annotation/Native" { native_one = true } }
+            if !native_one { continue }
+            for k in kids(a, n) {
+                let v = a.c.tree.node(k)
+                if v.t == langserve.NONE { continue }
+                let r = g.declared(cx, v.t)
+                if r.sym != langserve.NONE { if q.w.x.sym(r).kind == langserve.K_FIELD { wanted.insert(q.w.x.sym(r).parent) } }
+            }
+        }
+    }
+    for c in of { if wanted.contains(c.0.sym) { out.push(header(mut q, c.0, c.1.clone())?) } }
+    .Some(out)
+}
+
+/// Whether class `r` is declared in a body, or in a class that is.
+fn within_body(q: langserve.Q, r: langserve.Ref) -> bool {
+    let p = q.w.x.sym(r).parent
+    while p != langserve.NONE { let y = q.w.x.sym(langserve.Ref { file: r.file, sym: p }); if !langserve.is_type_kind(y.kind) { return true }; p = y.parent }
+    false
+}
+
+fn header(mut q: langserve.Q, c: langserve.Ref, ms: Vec<Native>) -> Option<ClassOut> needs { langserve.Stop } {
+    let binary = q.jattr_binary(c)
+    if binary == "" { return .None }
+    let me = c_name(nested_name(mut q, c, "/"), false, "__")
+    let o = "/* DO NOT EDIT THIS FILE - it is machine generated */\n#include <jni.h>\n/* Header for class $me */\n\n#ifndef _Included_$me\n#define _Included_$me\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+    // The superclass at the top comes first.
+    let line: Vec<langserve.Ref> = [c]
+    while bases_of(mut q, line[line.len() - 1]).0 is .Some(up) { if line.len() > 200u64 { return .None }; line.push(up) }
+    let i = line.len()
+    while i > 0u64 {
+        i -= 1u64
+        let k = line[i]
+        let e = q.w.x.files[k.file.to_u64()].file.syms.len()
+        for s in (k.sym.to_u64() + 1u64)..e {
+            let y = q.w.x.files[k.file.to_u64()].file.syms[s]
+            if y.parent != k.sym || y.kind != langserve.K_FIELD || (y.flags & langserve.S_STATIC) == 0u16 { continue }
+            let r = langserve.Ref { file: k.file, sym: s.to_u32() }
+            let v = q.jattr_field_const(r)
+            if v is .Unknown { return .None }
+            if v is .Str(_) || v is .None { continue }
+            let n = "${me}_${c_name(q.w.x.name(r), false, "_00024")}"
+            o.push("#undef $n\n#define $n ${c_value(q, v)?}\n")
+        }
+    }
+    let names: Map<str, u32> = Map.new()
+    for m in ms {
+        let n = q.w.x.name(m.r)
+        let prev = names.lookup(n) ?? 0u32
+        names.insert(n.clone(), prev + 1u32)
+    }
+    for m in ms {
+        let n = q.w.x.name(m.r).clone()
+        let params = ""
+        let sig = ""
+        for p in q.java_params_of(m.r) {
+            let e = q.java_erased(p)
+            let (t, s) = (c_type(mut q, e), c_sig(mut q, e))
+            if t == "" || s == "" { return .None }
+            params.push(", $t")
+            sig.push(s)
+        }
+        let back = q.java_erased(q.java_sig(m.r))
+        let (t, s) = (c_type(mut q, back), c_sig(mut q, back))
+        if t == "" || s == "" { return .None }
+        let f = "Java_${c_name(binary, true, "")}_${c_name(n, true, "")}"
+        if (names.lookup(n) ?? 0u32) > 1u32 {
+            let d = q.jattr_method_desc(m.r)?
+            let close = std.text.find(d, ")") ?? return .None
+            f.push("__${c_name(d[1..close], true, "")}")
+        }
+        o.push("/*\n * Class:     $me\n * Method:    ${c_name(n, false, "_00024")}\n * Signature: ($sig)$s\n */\nJNIEXPORT $t JNICALL $f\n  (JNIEnv *, ${if m.is_static { "jclass" } else { "jobject" }}$params);\n\n")
+    }
+    o.push("#ifdef __cplusplus\n}\n#endif\n#endif\n")
+    .Some(ClassOut { name: "${binary.replace("/", "_").replace("$$", "_")}.h", bytes: std.bytes.of_str(o) })
+}

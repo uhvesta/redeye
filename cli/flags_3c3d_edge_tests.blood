@@ -1,0 +1,547 @@
+/// Additional pure unit tests for CLI flag parsing, argfile tokenization, `-fullversion`,
+/// JDK 24 `-Xlint` keys, `--limit-modules`, legacy `-Djava.*` dirs, charsets, and JNI `c_name`.
+namespace redeye
+
+priv fn c3d_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn c3d_tokens(v: Option<Vec<str>>) -> str {
+    let ws = v ?? return "none"
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn c3d_join(ws: Vec<str>) -> str {
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn c3d_meaning(a: str) -> str {
+    match meaning(a) {
+        .Known(name, value, next) => {
+            let mode = if next { "next" } else { "here" }
+            "known:$name:$value:$mode"
+        }
+        .Wrong => "wrong"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn c3d_level(raw: str) -> str {
+    match level(raw) {
+        .Ok(v) => "ok:$v"
+        .Err(sure) => if sure { "err:sure" } else { "err:ask" }
+    }
+}
+
+priv fn c3d_split_flag(a: str) -> str {
+    let (name, val) = split_flag(a)
+    match val {
+        .Some(v) => "$name=$v"
+        .None => name
+    }
+}
+
+priv fn c3d_pair(v: str) -> str {
+    match pair(v) {
+        .Some(p) => "${p.0}|${p.1}"
+        .None => "none"
+    }
+}
+
+priv fn c3d_said(args: Vec<str>, jdk: u16) -> str {
+    let o = c3d_parse(args)
+    let s = options_said(o, path_opts(o.extra_flags), jdk) ?? return "uncertain"
+    if s.fatal { "fatal:${s.warnings}:${s.text}" } else { "ok:${s.warnings}:${s.text}" }
+}
+
+priv fn c3d_charset_kind(raw: str) -> str {
+    match charset_named(raw) {
+        .Some(.Utf8) => "utf8"
+        .Some(.Utf16) => "utf16"
+        .Some(.Utf16Be) => "utf16be"
+        .Some(.Utf16Le) => "utf16le"
+        .Some(.Bytes(_)) => "bytes"
+        .None => "none"
+    }
+}
+
+priv fn c3d_dotted(s: str) -> str {
+    match dotted(s) {
+        .Some(true) => "true"
+        .Some(false) => "false"
+        .None => "none"
+    }
+}
+
+test "3c3d: argfile_words and tokenize_argfile continuation, CR, form-feed, and quote edges" {
+    let ff = std.text.from_utf8_lossy([12u8])
+    let vt = std.text.from_utf8_lossy([11u8])
+
+    // argfile_words: lone CR and CRLF continuations inside both quote styles, skipping following whitespace and blank lines.
+    assert c3d_tokens(argfile_words("\"a\\\r  \tb\"")) == "[ab]"
+    assert c3d_tokens(argfile_words("'a\\\r\n${ff}\n  b'")) == "[ab]"
+    assert c3d_tokens(argfile_words("\"a\\\"b\" 'c\\'d' \"\\x\"")) == "[a\"b][c'd][x]"
+    assert c3d_tokens(argfile_words("#c1\r\n#c2\r-d out # trailing")) == "[-d][out]"
+    assert c3d_tokens(argfile_words("-d out#trailing")) == "[-d][out#trailing]"
+    assert c3d_tokens(argfile_words("'open\rB.java")) == "[open][B.java]"
+    assert argfile_words("'a\\") is .None
+    assert c3d_tokens(argfile_words("a\r\n${ff}\tb")) == "[a][b]"
+
+    // tokenize_argfile: CR comments, form-feed separators/escapes, continuations inside and outside quotes, EOF backslash.
+    assert c3d_join(tokenize_argfile("# first\r-parameters\r# second\r\nA.java")) == "[-parameters][A.java]"
+    assert c3d_join(tokenize_argfile("-d${ff}out${ff}A.java")) == "[-d][out][A.java]"
+    assert c3d_join(tokenize_argfile("'a\\fb' \"c\\fd\"")) == "[a${ff}b][c${ff}d]"
+    assert c3d_join(tokenize_argfile("\"a\\nb\\rc\\td\"")) == "[a\nb\rc\td]"
+    assert c3d_join(tokenize_argfile("'a\\\r  \tb' \"c\\\r\n${ff}\n  d\"")) == "[ab][cd]"
+    assert c3d_join(tokenize_argfile("a\\\nb c\\\r\nd")) == "[ab][cd]"
+    assert c3d_join(tokenize_argfile("foo#bar")) == "[foo#bar]"
+    assert c3d_join(tokenize_argfile("\"a\\")) == "[a\\]"
+    assert c3d_join(tokenize_argfile("'abc")) == "[abc]"
+    assert c3d_join(tokenize_argfile("\\")) == "[\\]"
+
+    // env_words: backslashes are literal; form-feed splits tokens while vertical tab does not.
+    assert c3d_tokens(env_words("\"a\\nb\" 'c\\td' e\\f")) == "[a\\nb][c\\td][e\\f]"
+    assert c3d_tokens(env_words("a${ff}b${vt}c")) == "[a][b${vt}c]"
+    assert c3d_tokens(env_words("\"\" ''")) == "[][]"
+    assert env_words("\"open") is .None
+}
+
+test "3c3d: -fullversion and --full-version meaning, ordering, dedup, part_flags, and helper replay" {
+    assert c3d_meaning("-fullversion") == "known:--full-version::here"
+    assert c3d_meaning("--full-version") == "known:--full-version::here"
+    assert c3d_meaning("-fullversion=1") == "wrong"
+    assert c3d_meaning("--full-version=1") == "wrong"
+    assert c3d_meaning("-fullversion:foo") == "wrong"
+    assert c3d_meaning("--full-version:foo") == "wrong"
+
+    // Reversed dedup order keeps first step at after == 0.
+    let fv = c3d_parse(["--full-version", "-fullversion"])
+    assert fv.fault == "" && fv.unsure == "" && !fv.show_version
+    assert fv.steps.len() == 1u64
+    assert fv.steps[0].after == 0u64
+    assert fv.steps[0].kind is .Show("--full-version")
+
+    // Step ordering relative to source arguments and -Xstdout log redirection.
+    let ordered = c3d_parse(["A.java", "-fullversion", "B.java", "--full-version", "-Xstdout", "first.log", "-Xstdout", "second.log"])
+    assert ordered.steps.len() == 3u64
+    assert ordered.steps[0].after == 1u64
+    assert ordered.steps[0].kind is .Show("--full-version")
+    assert ordered.steps[1].after == 2u64
+    assert ordered.steps[1].kind is .Log("first.log")
+    assert ordered.steps[2].after == 2u64
+    assert ordered.steps[2].kind is .Log("second.log")
+    assert ordered.log() == "second.log"
+
+    // All five Show flags produce distinct steps and are stripped by part_flags.
+    let all_show = c3d_parse(["--help", "-X", "--help-lint", "-version", "-fullversion"])
+    assert all_show.steps.len() == 5u64
+    assert all_show.steps[0].kind is .Show("--help")
+    assert all_show.steps[1].kind is .Show("--help-extra")
+    assert all_show.steps[2].kind is .Show("--help-lint")
+    assert all_show.steps[3].kind is .Show("--version")
+    assert all_show.steps[4].kind is .Show("--full-version")
+    assert part_flags(["--help", "--help-extra", "--help-lint", "--version", "-fullversion", "-Xstdout", "a.log", "-d", "out", "-source", "21"]) == ["-d", "out", "-source", "21"]
+    assert part_flags(["-Xstdout"]) == []
+
+    // --full-version does not block native compilation checks or mask later invalid flags.
+    let native_ok = c3d_parse(["--release", "21", "--full-version", "-d", "out", "A.java"])
+    assert typed_options_refused(native_ok, 24u16) is .None
+    match parse_flags(["-fullversion", "-proc:foo"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == usage_error("invalid flag: -proc:foo")
+    }
+
+    // Helper replay preserves -fullversion as written.
+    let helper = build_javac_args_for_helper(c3d_parse(["--release", "21", "-fullversion", "-d", "old", "A.java"]), "new")
+    assert helper.contains("-fullversion")
+    assert helper.contains("-d") && helper.contains("new") && !helper.contains("old")
+}
+
+test "3c3d: 6 JDK 24 -Xlint keys in lint_known, options_lint, and typed_options_refused" {
+    let keys: Vec<str> = [
+        "dangling-doc-comments",
+        "incubating",
+        "lossy-conversions",
+        "output-file-clash",
+        "this-escape",
+        "restricted",
+    ]
+    assert lint_known("dangling-doc-comments,incubating,lossy-conversions,output-file-clash,this-escape,restricted")
+    assert lint_known("-dangling-doc-comments,-incubating,-lossy-conversions,-output-file-clash,-this-escape,-restricted")
+    assert lint_known("all,-dangling-doc-comments,this-escape,-options")
+    assert !lint_known("this-escape,,restricted,")
+    assert !lint_known("--restricted")
+    assert !lint_known("")
+
+    for key in keys {
+        assert c3d_meaning("-Xlint:$key") == "known:-Xlint::$key:here"
+        let pos = c3d_parse(["--release", "24", "-Xlint:$key", "-d", "out", "A.java"])
+        assert pos.unsure == "" && pos.xlint == [key.clone()]
+        assert typed_options_refused(pos, 24u16) is .Some(why) && why == "-Xlint:$key"
+
+        let neg = c3d_parse(["--release", "24", "-Xlint:-$key", "-d", "out", "A.java"])
+        assert neg.unsure == "" && neg.xlint == ["-$key"]
+        assert typed_options_refused(neg, 24u16) is .None
+    }
+
+    // All 6 negated together pass native option gating; one positive key triggers refusal naming that key.
+    let all_neg = c3d_parse([
+        "--release", "24",
+        "-Xlint:-dangling-doc-comments,-incubating,-lossy-conversions,-output-file-clash,-this-escape,-restricted",
+        "-d", "out", "A.java",
+    ])
+    assert all_neg.unsure == "" && all_neg.xlint.len() == 6u64
+    assert typed_options_refused(all_neg, 24u16) is .None
+
+    let one_pos = c3d_parse(["--release", "24", "-Xlint:-dangling-doc-comments,restricted", "-d", "out", "A.java"])
+    assert typed_options_refused(one_pos, 24u16) is .Some(why) && why == "-Xlint:restricted"
+
+    // Empty comma elements keep valid keys in xlint while marking unsure because lint_known rejects "".
+    let with_empty = parse_command(["-Xlint:this-escape,,restricted,", "A.java"])
+    assert with_empty.fault == "" && with_empty.unsure == "option -Xlint:this-escape,,restricted,"
+    assert with_empty.xlint == ["this-escape", "restricted"]
+
+    let dbl_dash = parse_command(["-Xlint:--restricted", "A.java"])
+    assert dbl_dash.fault == "" && dbl_dash.unsure != ""
+
+    // Bare -Xlint maps to "all".
+    let bare = c3d_parse(["--release", "24", "-Xlint", "-d", "out", "A.java"])
+    assert bare.xlint == ["all"]
+    assert typed_options_refused(bare, 24u16) is .Some(why) && why == "-Xlint:all"
+
+    // options_lint suppression semantics.
+    assert !options_lint(parse_command(["-Xlint:-options", "-Xlint:options", "A.java"]))
+    assert !options_lint(parse_command(["-Xlint:none", "-Xlint:options", "A.java"]))
+    assert !options_lint(parse_command(["-nowarn", "-Xlint:options", "A.java"]))
+    assert options_lint(parse_command(["-Xlint:all", "A.java"]))
+    assert options_lint(parse_command(["-Xlint:-restricted", "A.java"]))
+}
+
+test "3c3d: --limit-modules, --add-modules, --add-exports, -m, path_list, pair, and is_dotted" {
+    let want_lm = "error: no value for --limit-modules option\n$USAGE_2"
+
+    // Equals form, multiple commas, missing value, and first-error precedence.
+    let eq_empty = path_opts(["--limit-modules="])
+    assert eq_empty.error == want_lm && eq_empty.limit is .None && eq_empty.given.contains("--limit-modules")
+    let commas = path_opts(["--limit-modules", ",,,"])
+    assert commas.error == want_lm && commas.limit is .None
+    let missing = path_opts(["--limit-modules"])
+    assert missing.error == "error: --limit-modules requires an argument\n$USAGE_2"
+    let first_wins = path_opts(["--limit-modules", "", "--add-reads", "bad"])
+    assert first_wins.error == want_lm
+
+    // Non-empty --limit-modules filters empty segments and last flag replaces earlier value.
+    let filtered = path_opts(["--limit-modules", "java.base,,java.sql,"])
+    assert filtered.error == "" && filtered.limit == .Some(["java.base", "java.sql"])
+    let replaced = path_opts(["--limit-modules", "java.base", "--limit-modules", "java.logging"])
+    assert replaced.error == "" && replaced.limit == .Some(["java.logging"])
+
+    // --add-modules accumulates across repeated flags; empty/comma-only rejected.
+    let add_acc = path_opts(["--add-modules", "java.sql", "--add-modules", "java.xml,,java.naming,"])
+    assert add_acc.error == "" && add_acc.add_modules == ["java.sql", "java.xml", "java.naming"]
+    assert path_opts(["--add-modules", ",,"]).error == "error: no value for --add-modules option\n$USAGE_2"
+
+    // Empty --limit-modules flows cleanly through parse_flags -> options_said as fatal.
+    let lm_parsed = c3d_parse(["--release", "21", "--limit-modules=", "A.java"])
+    assert lm_parsed.opaque && lm_parsed.extra_flags == ["--limit-modules", ""]
+    assert c3d_said(["--release", "21", "--limit-modules=", "A.java"], 24u16) == "fatal:0:$want_lm"
+
+    // --limit-modules with target 8 is rejected; paths_refused refuses it on modern targets too.
+    assert c3d_said(["-source", "8", "-target", "8", "-nowarn", "--limit-modules", "java.base", "A.java"], 24u16) == "fatal:0:error: option --limit-modules not allowed with target 8\n"
+    let lm_ok = c3d_parse(["--limit-modules", "java.base", "A.java"])
+    assert paths_refused(lm_ok, path_opts(lm_ok.extra_flags)) is .Some(why) && why == "option --limit-modules"
+
+    // Helper replay keeps both separated and joined forms of --limit-modules.
+    let h_sep = build_javac_args_for_helper(c3d_parse(["--limit-modules", "java.base", "A.java"]), "out")
+    assert h_sep.contains("--limit-modules") && h_sep.contains("java.base")
+    let h_eq = build_javac_args_for_helper(c3d_parse(["--limit-modules=java.base", "A.java"]), "out")
+    assert h_eq.contains("--limit-modules=java.base")
+
+    // --add-exports validation edges.
+    assert path_opts(["--add-exports", "m/p=t"]).error == ""
+    assert path_opts(["--add-exports", "/p=t"]).error != ""
+    assert path_opts(["--add-exports", "m/=t"]).error != ""
+    assert path_opts(["--add-exports", "m/p="]).error != ""
+    assert path_opts(["--add-exports", "=t"]).error != ""
+    assert path_opts(["--add-exports", "mp=t"]).error != ""
+
+    // Module flag (-m / --module) checks in path_opts, names_modules, and options_said.
+    assert path_opts(["-m", "a,b"]).only_modules == .Some(["a", "b"])
+    assert names_modules(c3d_parse(["-m", "a"]))
+    assert names_modules(c3d_parse(["--module", "a"]))
+    assert names_modules(c3d_parse(["--module=a"]))
+    assert c3d_said(["-m", "a.b", "-d", "out"], 24u16) == "fatal:0:error: module source path must be specified if -m option is used\n"
+    assert c3d_said(["-m", "a.b", "--module-source-path", "src"], 24u16) == "fatal:0:error: class output directory must be specified if -m option is used\n"
+    assert c3d_said(["-m", "a.b", "--module-source-path", "src", "--source-path", "src2", "-d", "out"], 24u16) == "fatal:0:error: cannot specify both --source-path and --module-source-path\n"
+
+    // Pure helpers: path_list, comma_list, pair, path_entries, full_entries, is_dotted.
+    assert path_list("a::b:", true) == ["a", ".", "b", "."]
+    assert path_list("a::b:", false) == ["a", "b"]
+    assert path_list("", true) == ["."]
+    assert path_list("", false) == []
+    assert comma_list(",a,,b,") == ["a", "b"]
+    assert comma_list("") == []
+    assert path_entries("") == ["."]
+    assert path_entries(":a::b:") == [".", "a", ".", "b", "."]
+    assert full_entries("") == []
+    assert full_entries(":a::b:") == ["a", "b"]
+
+    assert c3d_pair("a=b") == "a|b"
+    assert c3d_pair("a=b=c") == "a|b=c"
+    assert c3d_pair("=b") == "none"
+    assert c3d_pair("a=") == "none"
+    assert c3d_pair("ab") == "none"
+    assert c3d_pair("") == "none"
+
+    assert is_dotted("a.b")
+    assert is_dotted("_a.$$b.c0")
+    assert is_dotted("é")
+    assert !is_dotted("0a")
+    assert !is_dotted("a.0b")
+    assert !is_dotted("a..b")
+    assert !is_dotted(".a")
+    assert !is_dotted("a.")
+    assert !is_dotted("")
+}
+
+test "3c3d: -Djava.ext.dirs=, -Djava.endorsed.dirs=, legacy bootclasspath, -profile, and options_said edges" {
+    assert c3d_meaning("-Djava.ext.dirs=/tmp/ext") == "known:-Djava.ext.dirs=:/tmp/ext:here"
+    assert c3d_meaning("-Djava.ext.dirs=") == "known:-Djava.ext.dirs=::here"
+    assert c3d_meaning("-Djava.endorsed.dirs=lib/end") == "known:-Djava.endorsed.dirs=:lib/end:here"
+    assert c3d_meaning("-Djava.other=1") == "unknown"
+
+    assert long_name("-Djava.ext.dirs") == "-extdirs"
+    assert long_name("-Djava.endorsed.dirs") == "-endorseddirs"
+    assert c3d_split_flag("-Djava.ext.dirs=lib/ext") == "-extdirs=lib/ext"
+    assert c3d_split_flag("-Djava.endorsed.dirs=lib/end") == "-endorseddirs=lib/end"
+    assert c3d_split_flag("-Djava.ext.dirs=") == "-extdirs="
+    assert c3d_split_flag("-Xbootclasspath/a:a.jar") == "-Xbootclasspath/a:=a.jar"
+    assert c3d_split_flag("-Xbootclasspath/p:p.jar") == "-Xbootclasspath/p:=p.jar"
+    assert c3d_split_flag("-Xbootclasspath:rt.jar") == "-Xbootclasspath:=rt.jar"
+    assert c3d_split_flag("-Xprefer:source") == "-Xprefer:=source"
+
+    let ext_opts = c3d_parse(["-Djava.ext.dirs=lib/ext", "-Djava.endorsed.dirs=lib/end", "A.java"])
+    assert ext_opts.opaque && ext_opts.unsure == ""
+    assert ext_opts.extra_flags == ["-Djava.ext.dirs=lib/ext", "-Djava.endorsed.dirs=lib/end"]
+    let ext_p = path_opts(ext_opts.extra_flags)
+    assert ext_p.error == "" && ext_p.rest.len() == 0u64
+    assert ext_p.given.contains("-extdirs") && ext_p.given.contains("-endorseddirs")
+
+    // options_said conflict checks with --release and target >= 9 preserve canonical option ordering.
+    assert c3d_said(["--release", "17", "-Djava.ext.dirs=ext", "A.java"], 24u16) == "fatal:0:error: option -extdirs cannot be used together with --release\n$USAGE_2"
+    assert c3d_said(["--release", "17", "-Djava.endorsed.dirs=end", "A.java"], 24u16) == "fatal:0:error: option -endorseddirs cannot be used together with --release\n$USAGE_2"
+    assert c3d_said(["--release", "17", "-Djava.ext.dirs=ext", "-Djava.endorsed.dirs=end", "A.java"], 24u16) == "fatal:0:error: option -endorseddirs cannot be used together with --release\nerror: option -extdirs cannot be used together with --release\n$USAGE_2"
+    assert c3d_said(["-Djava.ext.dirs=ext", "-Djava.endorsed.dirs=end", "A.java"], 24u16) == "fatal:0:error: option -endorseddirs not allowed with target 24\nerror: option -extdirs not allowed with target 24\n"
+    assert c3d_said(["-source", "8", "-target", "8", "-nowarn", "-Djava.ext.dirs=ext", "-Djava.endorsed.dirs=end", "A.java"], 24u16) == "ok:0:"
+
+    // paths_refused maps -Djava.* to javac's canonical option names.
+    let only_ext = c3d_parse(["-Djava.ext.dirs=ext", "A.java"])
+    assert paths_refused(only_ext, path_opts(only_ext.extra_flags)) is .Some(w1) && w1 == "option -extdirs"
+    let only_end = c3d_parse(["-Djava.endorsed.dirs=end", "A.java"])
+    assert paths_refused(only_end, path_opts(only_end.extra_flags)) is .Some(w2) && w2 == "option -endorseddirs"
+
+    // Opaque flag converts a later fault into unsure rather than hard fault.
+    let after_opaque = c3d_parse(["-Djava.ext.dirs=ext", "-proc:bad"])
+    assert after_opaque.fault == "" && after_opaque.unsure == "command line: invalid flag: -proc:bad"
+
+    // Helper replay keeps -Djava.* verbatim.
+    let h_ext = build_javac_args_for_helper(ext_opts, "out")
+    assert h_ext.contains("-Djava.ext.dirs=lib/ext") && h_ext.contains("-Djava.endorsed.dirs=lib/end")
+
+    // -Xbootclasspath* interactions and -profile validation.
+    assert c3d_said(["--release", "17", "-Xbootclasspath:rt.jar", "A.java"], 24u16) == "fatal:0:error: option -Xbootclasspath: cannot be used together with --release\n$USAGE_2"
+    assert c3d_said(["--release", "17", "-Xbootclasspath/a:a.jar", "-Xbootclasspath/p:p.jar", "A.java"], 24u16) == "uncertain"
+    assert c3d_said(["-Xbootclasspath:rt.jar", "-Xbootclasspath/a:a.jar", "A.java"], 24u16) == "uncertain"
+
+    assert parse_flags(["-profile", "compact1", "A.java"]) is .Ok(_)
+    match parse_flags(["-profile", "compact4", "A.java"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == usage_error("invalid profile: compact4")
+    }
+    assert c3d_said(["-profile", "compact2", "A.java"], 24u16) == "fatal:0:error: option -profile not allowed with target 24\n"
+    assert c3d_said(["-source", "8", "-target", "8", "-nowarn", "-profile", "compact3", "A.java"], 24u16) == "ok:0:"
+
+    // Target older than source (specified vs default) and JDK < 22 uncertainty.
+    assert c3d_said(["-source", "21", "-target", "17", "A.java"], 24u16) == "fatal:0:error: specified target release 17 is too old for the specified source release 21\n  --release 17 is recommended when compiling code to run on JDK 17\n"
+    assert c3d_said(["-target", "17", "A.java"], 24u16) == "fatal:0:error: specified target release 17 is too old for the default source release 24\n  --release 17 is recommended when compiling code to run on JDK 17\n"
+    assert c3d_said(["-source", "21", "-target", "17", "A.java"], 21u16) == "uncertain"
+    assert c3d_said(["-source", "17", "--system", "jdk17", "--add-opens", "m/p=ALL-UNNAMED", "A.java"], 24u16) == "ok:1:warning: [options] --add-opens has no effect at compile time\n"
+}
+
+test "3c3d: charset_named aliases and decode edge cases" {
+    assert c3d_charset_kind("utf-8") == "utf8"
+    assert c3d_charset_kind("UTF8") == "utf8"
+    assert c3d_charset_kind("unicode-1-1-utf-8") == "utf8"
+    assert c3d_charset_kind("UTF-16") == "utf16"
+    assert c3d_charset_kind("utf16") == "utf16"
+    assert c3d_charset_kind("utf_16") == "utf16"
+    assert c3d_charset_kind("Unicode") == "utf16"
+    assert c3d_charset_kind("UnicodeBig") == "utf16"
+    assert c3d_charset_kind("UTF-16BE") == "utf16be"
+    assert c3d_charset_kind("utf_16be") == "utf16be"
+    assert c3d_charset_kind("x-UTF-16BE") == "utf16be"
+    assert c3d_charset_kind("ISO-10646-UCS-2") == "utf16be"
+    assert c3d_charset_kind("UnicodeBigUnmarked") == "utf16be"
+    assert c3d_charset_kind("UTF-16LE") == "utf16le"
+    assert c3d_charset_kind("utf_16le") == "utf16le"
+    assert c3d_charset_kind("x-UTF-16LE") == "utf16le"
+    assert c3d_charset_kind("UnicodeLittleUnmarked") == "utf16le"
+
+    for alias in ["ISO-8859-1", "8859_1", "l1", "ISO-8859-15", "latin9", "windows-1252", "cp1252", "IBM1252", "US-ASCII", "ascii", "646", "KOI8-R", "windows-1251", "cp437", "cp850", "cp858"] {
+        assert c3d_charset_kind(alias) == "bytes"
+    }
+    for bad in ["", " ", "utf 8", "GBK", "Shift_JIS", "ISO-2022-JP", "UTF-32", "unknown"] {
+        assert c3d_charset_kind(bad) == "none"
+    }
+
+    // Empty inputs across all variants.
+    assert decode([], .Utf8) is .Some("")
+    assert decode([], .Utf16) is .Some("")
+    assert decode([], .Utf16Be) is .Some("")
+    assert decode([], .Utf16Le) is .Some("")
+    assert decode([], charset_named("cp1252") ?? .Utf8) is .Some("")
+
+    // UTF-8 multi-byte and invalid sequences.
+    assert decode([0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8], .Utf8) is .Some("é€\u{1F600}")
+    assert decode([0xC3u8], .Utf8) is .None
+    assert decode([0xFFu8], .Utf8) is .None
+
+    // UTF-16 BOM handling, odd lengths, surrogate pairs, and unpaired surrogates.
+    assert decode([0xFEu8, 0xFFu8, 0x00u8, 0x61u8], .Utf16) is .Some("a")
+    assert decode([0xFFu8, 0xFEu8, 0x61u8, 0x00u8], .Utf16) is .Some("a")
+    assert decode([0xFEu8, 0xFFu8], .Utf16) is .Some("")
+    assert decode([0xFFu8, 0xFEu8], .Utf16) is .Some("")
+    assert decode([0x00u8], .Utf16) is .None
+    assert decode([0xFEu8, 0xFFu8, 0x61u8], .Utf16) is .None
+    assert decode([0xD8u8, 0x3Du8, 0xDEu8, 0x00u8], .Utf16) is .Some("\u{1F600}")
+    assert decode([0xFFu8, 0xFEu8, 0x3Du8, 0xD8u8, 0x00u8, 0xDEu8], .Utf16) is .Some("\u{1F600}")
+    assert decode([0xD8u8, 0x3Du8], .Utf16) is .None
+    assert decode([0xD8u8, 0x3Du8, 0x00u8, 0x61u8], .Utf16) is .None
+    assert decode([0xDEu8, 0x00u8], .Utf16) is .None
+
+    // Explicit BE/LE variants preserve BOM rather than stripping it.
+    assert decode([0xFEu8, 0xFFu8, 0x00u8, 0x61u8], .Utf16Be) is .Some("\u{FEFF}a")
+    assert decode([0xFFu8, 0xFEu8, 0x61u8, 0x00u8], .Utf16Le) is .Some("\u{FEFF}a")
+
+    // Single-byte tables verified against charset_tables.blood entries.
+    let ascii = charset_named("US-ASCII") ?? .Utf8
+    assert decode([0x7Fu8], ascii) is .Some("\u{7F}")
+    assert decode([0x80u8], ascii) is .None
+
+    let cp1252 = charset_named("windows-1252") ?? .Utf8
+    assert decode([0x80u8, 0x8Eu8], cp1252) is .Some("€Ž")
+    assert decode([0x81u8], cp1252) is .None
+
+    let latin9 = charset_named("ISO-8859-15") ?? .Utf8
+    assert decode([0xA4u8, 0xA6u8], latin9) is .Some("€Š")
+
+    let cp858 = charset_named("cp858") ?? .Utf8
+    let cp850 = charset_named("cp850") ?? .Utf8
+    assert decode([0x80u8, 0xD5u8, 0xFFu8], cp858) is .Some("Ç€\u{A0}")
+    assert decode([0x80u8, 0xD5u8, 0xFFu8], cp850) is .Some("Çı\u{A0}")
+
+    // Native option gating accepts supported encodings and rejects empty/unknown ones.
+    assert typed_options_refused(c3d_parse(["--release", "21", "-encoding", "windows-1252", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(c3d_parse(["--release", "21", "-encoding", "ISO-8859-15", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(c3d_parse(["--release", "21", "-encoding", "UTF-16LE", "-d", "out", "A.java"]), 24u16) is .None
+    assert typed_options_refused(c3d_parse(["--release", "21", "-encoding", "", "-d", "out", "A.java"]), 24u16) is .Some(e1) && e1 == "option -encoding"
+    assert typed_options_refused(c3d_parse(["--release", "21", "-encoding", "nonesuch", "-d", "out", "A.java"]), 24u16) is .Some(e2) && e2 == "option -encoding"
+}
+
+test "3c3d: JNI header c_name escaping edge cases" {
+    assert redeye.gen.c_name("", false, "") == ""
+    assert redeye.gen.c_name("com/example/Foo09", true, "") == "com_example_Foo09"
+    assert redeye.gen.c_name("a_b", true, "") == "a_1b"
+    assert redeye.gen.c_name("a_b", false, "") == "a_b"
+    assert redeye.gen.c_name("pkg.sub/Cls", false, "") == "pkg_sub_Cls"
+    assert redeye.gen.c_name("pkg.sub/Cls", true, "") == "pkg_sub_Cls"
+    assert redeye.gen.c_name("[Ljava/lang/String;I", true, "") == "_3Ljava_lang_String_2I"
+    assert redeye.gen.c_name("[Ljava/lang/String;I", false, "") == "_0005bLjava_lang_String_0003bI"
+    assert redeye.gen.c_name("Outer$$Inner", false, "") == "Outer_00024Inner"
+    assert redeye.gen.c_name("Outer$$Inner", false, "__") == "Outer__Inner"
+    assert redeye.gen.c_name("Outer$$Inner", false, "_00024") == "Outer_00024Inner"
+    assert redeye.gen.c_name("a-b+c)", false, "") == "a_0002db_0002bc_00029"
+    assert redeye.gen.c_name("é", false, "") == "_000e9"
+    assert redeye.gen.c_name("\u{1F600}", true, "") == "_0d83d_0de00"
+}
+
+test "3c3d: level, release_of, dotted, jvm_option_is_idle, javac_args, and CompileOpts.packs" {
+    assert c3d_level("") == "err:sure"
+    assert c3d_level("abc") == "err:sure"
+    assert c3d_level("08") == "err:sure"
+    assert c3d_level("1.08") == "err:ask"
+    assert c3d_level("1.8") == "ok:8"
+    assert c3d_level("1.10") == "ok:10"
+    assert c3d_level("1.11") == "err:ask"
+    assert c3d_level("1.4") == "err:ask"
+    assert c3d_level("4") == "err:ask"
+    assert c3d_level("1.2.3") == "err:ask"
+    assert c3d_level("100") == "err:ask"
+
+    assert release_of("") is .None
+    assert release_of("0") is .None
+    assert release_of("08") is .None
+    assert release_of("1.8") is .None
+    assert release_of("1000") is .None
+    assert release_of("8") == .Some(8u16)
+    assert release_of("21") == .Some(21u16)
+    assert release_of("25") == .Some(25u16)
+    assert release_of("99") == .Some(99u16)
+
+    assert c3d_dotted("com.example.Foo") == "true"
+    assert c3d_dotted("a_1.$$b") == "true"
+    assert c3d_dotted("class") == "none"
+    assert c3d_dotted("com.enum.X") == "none"
+    assert c3d_dotted("com._.X") == "none"
+    assert c3d_dotted("café") == "none"
+    assert c3d_dotted("com.1a") == "false"
+    assert c3d_dotted("com..a") == "false"
+    assert c3d_dotted("") == "false"
+
+    // jvm_option_is_idle bounds and allowed module exports/opens.
+    assert jvm_option_is_idle("-Xmx65536m")
+    assert !jvm_option_is_idle("-Xmx65537m")
+    assert jvm_option_is_idle("-Xmx64g")
+    assert !jvm_option_is_idle("-Xmx65g")
+    assert jvm_option_is_idle("-Xmx512M")
+    assert !jvm_option_is_idle("-Xmx511M")
+    assert !jvm_option_is_idle("-Xmx0m")
+    assert !jvm_option_is_idle("-Xmx512k")
+    assert !jvm_option_is_idle("-Xmxabc")
+    assert jvm_option_is_idle("-Xss1M")
+    assert !jvm_option_is_idle("-Xss1024m")
+    assert !jvm_option_is_idle("-Xss1G")
+    assert !jvm_option_is_idle("-Xss0m")
+    assert jvm_option_is_idle("-server")
+    assert jvm_option_is_idle("-Xshare:auto")
+    assert jvm_option_is_idle("-Xshare:off")
+    assert jvm_option_is_idle("-XX:TieredStopAtLevel=1")
+    assert jvm_option_is_idle("-XX:+UseSerialGC")
+    assert jvm_option_is_idle("-XX:+UseParallelGC")
+    assert !jvm_option_is_idle("-XX:+UseZGC")
+    assert !jvm_option_is_idle("-da")
+    assert !jvm_option_is_idle("-esa")
+    for pkg in ["api", "code", "comp", "file", "main", "model", "parser", "processing", "tree", "util", "jvm"] {
+        assert jvm_option_is_idle("--add-opens=jdk.compiler/com.sun.tools.javac.$pkg=ALL-UNNAMED")
+        assert jvm_option_is_idle("--add-exports=jdk.compiler/com.sun.tools.javac.$pkg=ALL-UNNAMED")
+    }
+    assert !jvm_option_is_idle("--add-opens=jdk.compiler/com.sun.tools.javac.other=ALL-UNNAMED")
+    assert !jvm_option_is_idle("--add-exports=java.base/java.lang=ALL-UNNAMED")
+
+    // javac_args strips redeye-only --verbose / --incremental; CompileOpts.packs checks jar/ijar/jdeps outputs.
+    assert javac_args(["--verbose", "-d", "out", "--incremental", "A.java"]) == ["-d", "out", "A.java"]
+    assert !default_opts().packs()
+    assert c3d_parse(["--output", "out.jar", "A.java"]).packs()
+    assert c3d_parse(["--ijar", "h.jar", "A.java"]).packs()
+    assert c3d_parse(["--jdeps", "d.jdeps", "A.java"]).packs()
+}
