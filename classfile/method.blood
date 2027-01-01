@@ -218,8 +218,12 @@ pub struct MethodBuilder {
     priv open_jumps: u32,
     priv frames: Vec<Frame>,
     priv changes: Vec<LocalChange>,
-    /// Per-slot indices into `changes` (strictly increasing).
-    priv slot_changes: Map<u32, Vec<u32>>,
+    /// Per-slot indices into `changes` (strictly increasing), built lazily.
+    priv slot_changes: Vec<Vec<u32>>,
+    /// Number of leading entries of `changes` already indexed in `slot_changes`.
+    priv slot_changes_built: u64,
+    /// One past the highest slot with entries in `slot_changes` since `begin`.
+    priv slot_changes_hi: u64,
     priv labels: Vec<Label>,
     priv switches: Vec<Switch>,
     priv open_switches: u32,
@@ -266,7 +270,9 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         open_jumps: 0u32,
         frames: Vec.with_capacity(128),
         changes: Vec.with_capacity(128),
-        slot_changes: Map.new(),
+        slot_changes: [],
+        slot_changes_built: 0u64,
+        slot_changes_hi: 0u64,
         labels: [],
         switches: [],
         open_switches: 0u32,
@@ -312,7 +318,11 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.open_jumps = 0u32
     m.frames.clear()
     m.changes.clear()
-    m.slot_changes.clear()
+    for i in 0..m.slot_changes_hi {
+        m.slot_changes[i].clear()
+    }
+    m.slot_changes_built = 0u64
+    m.slot_changes_hi = 0u64
     m.labels.clear()
     m.switches.clear()
     m.open_switches = 0u32
@@ -329,9 +339,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
         m.locals.push(v)
         m.seen.push(v)
         m.vars.push(Variable { declared: decl, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
-        let idx = m.changes.len().to_u32()
         m.changes.push(LocalChange { pc: 0u32, slot: 0u32, v: v })
-        m.slot_changes.push_entry(0u32, idx)
     }
     let sig = cp.sig_of(shape.desc)
     m.result = cp.sigs[sig + 2]
@@ -342,9 +350,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
         m.locals.push(v)
         m.seen.push(v)
         m.vars.push(Variable { declared: v, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
-        let idx = m.changes.len().to_u32()
         m.changes.push(LocalChange { pc: 0u32, slot: slot, v: v })
-        m.slot_changes.push_entry(slot, idx)
         if is_wide(v) {
             m.locals.push(V_TOP)
             m.seen.push(V_TOP)
@@ -622,10 +628,7 @@ priv fn MethodBuilder.change_local(mut m: MethodBuilder, slot: u64, v: u32) {
     let pc = m.here()
     let old = m.seen[slot]
     m.seen[slot] = v
-    let idx = m.changes.len().to_u32()
-    let s = slot.to_u32()
-    m.changes.push(LocalChange { pc: pc, slot: s, v: v })
-    m.slot_changes.push_entry(s, idx)
+    m.changes.push(LocalChange { pc: pc, slot: slot.to_u32(), v: v })
     if old == V_TOP {
         m.vars[slot].since = pc
         m.named_values = m.named_values || m.vars[slot].name != 0u32
@@ -1934,6 +1937,7 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
         }
     }
     if frame.guards != start {
+        m.build_slot_changes()
         for s in 0..f.n_locals.to_u64() {
             let want = m.snap_types[f.at.to_u64() + s]
             if want != V_TOP && m.type_before(low, s.to_u32()) != want {
@@ -1993,29 +1997,47 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
     }
 }
 
+/// Indexes any new entries of `changes` into `slot_changes`.
+priv fn MethodBuilder.build_slot_changes(mut m: MethodBuilder) {
+    let n = m.changes.len()
+    while m.slot_changes_built < n {
+        let i = m.slot_changes_built
+        let s = m.changes[i].slot.to_u64()
+        while m.slot_changes.len() <= s {
+            m.slot_changes.push([])
+        }
+        m.slot_changes[s].push(i.to_u32())
+        if s + 1u64 > m.slot_changes_hi {
+            m.slot_changes_hi = s + 1u64
+        }
+        m.slot_changes_built = i + 1u64
+    }
+}
+
 /// The type of a slot after the first `n` changes.
 priv fn MethodBuilder.type_before(m: MethodBuilder, n: u64, slot: u32) -> u32 {
-    if n == 0 {
+    if n == 0u64 {
         return V_TOP
     }
-    if m.slot_changes.get_view(slot) is .Some(v) {
-        let low: u64 = 0
-        let high = v.len()
-        while low < high {
-            let mid = (low + high) / 2
-            if v[mid].to_u64() < n {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        if low == 0 {
-            return V_TOP
-        }
-        let idx = v[low - 1].to_u64()
-        return m.changes[idx].v
+    let s = slot.to_u64()
+    if s >= m.slot_changes_hi {
+        return V_TOP
     }
-    V_TOP
+    let low: u64 = 0u64
+    let high = m.slot_changes[s].len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if m.slot_changes[s][mid].to_u64() < n {
+            low = mid + 1u64
+        } else {
+            high = mid
+        }
+    }
+    if low == 0u64 {
+        return V_TOP
+    }
+    let idx = m.slot_changes[s][low - 1u64].to_u64()
+    m.changes[idx].v
 }
 
 // ---------------------------------------------------------------------------
