@@ -1,0 +1,229 @@
+/// Pure in-memory unit tests for `redeye`-side `JTy`-id fast paths (`desc`, `class_name`,
+/// `erase_simple_j`, `erased_sig_j`) that only depend on `langserve` `16c67e0e` public APIs.
+namespace redeye.gen
+
+priv fn pir_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn pir_world(src: str) -> langserve.Q {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    pir_put(mut w, "/jdk/src/java/lang/Object.java", "package java.lang;\npublic class Object { public Object() { } }\npublic final class String { }\n")
+    pir_put(mut w, "/w/T.java", src)
+    langserve.Q.new(w)
+}
+
+priv fn pir_sym(q: langserve.Q, path: str, name: str) -> langserve.Ref {
+    let fid = q.w.x.find(path) ?? return NOWHERE
+    let f = fid.to_u64()
+    for i in 0..q.w.x.files[f].file.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        if q.w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn pir_ref_desc(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+    let ty = q.jty_to(t)
+    q.jattr_desc(ty) ?? ""
+}
+
+priv fn pir_ref_class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
+    let d = pir_ref_desc(mut q, t)
+    if d.len() > 2 && d.byte(0) == 76u8 && d.byte(d.len() - 1) == 59u8 { d[1..d.len() - 1].clone() } else { d }
+}
+
+test "gen/pf_intern_redeye_desc_and_class_name_primitives" { provide { langserve.Never } {
+    let q = pir_world("class T { }\n")
+    let ids: Vec<u32> = [
+        langserve.JT_UNK,
+        langserve.JT_INT,
+        langserve.JT_LONG,
+        langserve.JT_BOOL,
+        langserve.JT_BYTE,
+        langserve.JT_CHAR,
+        langserve.JT_SHORT,
+        langserve.JT_FLOAT,
+        langserve.JT_DOUBLE,
+        langserve.JT_VOID,
+        langserve.JT_NULL,
+    ]
+    let wants: Vec<str> = ["", "I", "J", "Z", "B", "C", "S", "F", "D", "V", ""]
+    for i in 0..ids.len() {
+        let t = ids[i]
+        let want = wants[i]
+        assert desc(mut q, t) == want
+        assert desc(mut q, t) == pir_ref_desc(mut q, t)
+        assert class_name(mut q, t) == want
+        assert class_name(mut q, t) == pir_ref_class_name(mut q, t)
+    }
+} }
+
+test "gen/pf_intern_redeye_desc_and_class_name_types_arrays_intersections" { provide { langserve.Never } {
+    let q = pir_world("class T { static class Inner { } static class Box<A> { } }\n")
+    let obj_r = pir_sym(q, "/jdk/src/java/lang/Object.java", "Object")
+    let str_r = pir_sym(q, "/jdk/src/java/lang/Object.java", "String")
+    let inner_r = pir_sym(q, "/w/T.java", "Inner")
+    let box_r = pir_sym(q, "/w/T.java", "Box")
+    assert obj_r.sym != langserve.NONE
+    assert str_r.sym != langserve.NONE
+    assert inner_r.sym != langserve.NONE
+    assert box_r.sym != langserve.NONE
+
+    let obj_j = q.jt.inst(obj_r, 0u32, 0u8)
+    let str_j = q.jt.inst(str_r, 0u32, 0u8)
+    let inner_j = q.jt.inst(inner_r, 0u32, 0u8)
+    let inner_ty = q.jt.ty_of(inner_r)
+    let v_box_args: Vec<u32> = [str_j]
+    let box_args = q.jt.list(v_box_args.view_of())
+    let box_str = q.jt.inst(box_r, box_args, 0u8)
+    let arr_int = q.jt.array(langserve.JT_INT, 0u8)
+    let arr2_inner = q.jt.array(q.jt.array(inner_j, 0u8), 0u8)
+    let arr_unk = q.jt.array(langserve.JT_UNK, 0u8)
+    let arr_null = q.jt.array(langserve.JT_NULL, 0u8)
+    let v_inter_list: Vec<u32> = [inner_j, obj_j]
+    let inter_list = q.jt.list(v_inter_list.view_of())
+    let inter_j = q.jt.inter(inter_list, 0u8)
+    let inter_empty = q.jt.inter(0u32, 0u8)
+    let v_inter_arr: Vec<u32> = [arr2_inner, obj_j]
+    let inter_arr = q.jt.inter(q.jt.list(v_inter_arr.view_of()), 0u8)
+    let bad_ref = q.jt.mk(langserve.JTyNode { k: langserve.JK_INST, file: langserve.NONE, sym: langserve.NONE })
+    let tv_j = q.jt.var(box_r, 0u8, 0u8)
+    let arr_tv = q.jt.array(tv_j, 0u8)
+
+    assert desc(mut q, obj_j) == "Ljava/lang/Object;"
+    assert class_name(mut q, obj_j) == "java/lang/Object"
+    assert desc(mut q, inner_j) == "LT$$Inner;"
+    assert class_name(mut q, inner_j) == "T$$Inner"
+    assert desc(mut q, inner_ty) == "LT$$Inner;"
+    assert class_name(mut q, inner_ty) == "T$$Inner"
+    assert desc(mut q, box_str) == "LT$$Box;"
+    assert class_name(mut q, box_str) == "T$$Box"
+    assert desc(mut q, arr_int) == "[I"
+    assert class_name(mut q, arr_int) == "[I"
+    assert desc(mut q, arr2_inner) == "[[LT$$Inner;"
+    assert class_name(mut q, arr2_inner) == "[[LT$$Inner;"
+    assert desc(mut q, arr_unk) == ""
+    assert desc(mut q, arr_null) == ""
+    assert desc(mut q, inter_j) == "LT$$Inner;"
+    assert class_name(mut q, inter_j) == "T$$Inner"
+    assert desc(mut q, inter_empty) == ""
+    assert class_name(mut q, inter_empty) == ""
+    assert desc(mut q, inter_arr) == "[[LT$$Inner;"
+    assert class_name(mut q, inter_arr) == "[[LT$$Inner;"
+    assert desc(mut q, bad_ref) == ""
+    assert class_name(mut q, bad_ref) == ""
+    assert desc(mut q, tv_j) == "Ljava/lang/Object;"
+    assert class_name(mut q, tv_j) == "java/lang/Object"
+    assert desc(mut q, arr_tv) == "[Ljava/lang/Object;"
+    assert class_name(mut q, arr_tv) == "[Ljava/lang/Object;"
+
+    let all: Vec<u32> = [obj_j, str_j, inner_j, inner_ty, box_str, arr_int, arr2_inner, arr_unk, arr_null, inter_j, inter_empty, inter_arr, bad_ref, tv_j, arr_tv]
+    for t in all {
+        assert desc(mut q, t) == pir_ref_desc(mut q, t)
+        assert class_name(mut q, t) == pir_ref_class_name(mut q, t)
+    }
+
+    // Wildcard nodes fall back cleanly through jty_to + jattr_desc.
+    let w_ext = q.jt.inst(str_r, 0u32, langserve.W_EXTENDS)
+    assert desc(mut q, w_ext) == pir_ref_desc(mut q, w_ext)
+    assert class_name(mut q, w_ext) == pir_ref_class_name(mut q, w_ext)
+} }
+
+test "gen/pf_intern_redeye_erase_simple_j_and_erased_sig_j" { provide { langserve.Never } {
+    let q = pir_world(r#"
+class T {
+    static class Box<A> {
+        A value;
+        static int count;
+        Box<String> selfBox() { return null; }
+        String[][] grid() { return null; }
+        void noop() { }
+        <X> X id(X x) { return x; }
+    }
+}
+"#)
+    let str_r = pir_sym(q, "/jdk/src/java/lang/Object.java", "String")
+    let box_r = pir_sym(q, "/w/T.java", "Box")
+    let str_j = q.jt.inst(str_r, 0u32, 0u8)
+    let box_raw = q.jt.inst(box_r, 0u32, 0u8)
+    let v_str_arg: Vec<u32> = [str_j]
+    let box_str = q.jt.inst(box_r, q.jt.list(v_str_arg.view_of()), 0u8)
+    let box_aux = q.jt.mk(langserve.JTyNode { k: langserve.JK_INST, w: 0u8, fl: 0u8, aux: 1u8, file: box_r.file, sym: box_r.sym, list: 0u32 })
+    let box_ty = q.jt.ty_of(box_r)
+    let bad_inst = q.jt.mk(langserve.JTyNode { k: langserve.JK_INST, file: langserve.NONE, sym: langserve.NONE })
+    let bad_ty = q.jt.mk(langserve.JTyNode { k: langserve.JK_TYPE, file: langserve.NONE, sym: langserve.NONE })
+    let arr_box_str = q.jt.array(box_str, 0u8)
+    let arr_box_raw = q.jt.array(box_raw, 0u8)
+    let arr_unk = q.jt.array(langserve.JT_UNK, 0u8)
+    let tv_j = q.jt.var(box_r, 0u8, 0u8)
+    let v_inter_j: Vec<u32> = [box_raw, str_j]
+    let inter_j = q.jt.inter(q.jt.list(v_inter_j.view_of()), 0u8)
+
+    assert erase_simple_j(mut q, langserve.JT_UNK, 0u32) == langserve.JT_UNK
+    assert erase_simple_j(mut q, langserve.JT_INT, 0u32) == langserve.JT_INT
+    assert erase_simple_j(mut q, langserve.JT_DOUBLE, 0u32) == langserve.JT_DOUBLE
+    assert erase_simple_j(mut q, langserve.JT_VOID, 0u32) == langserve.JT_VOID
+    assert erase_simple_j(mut q, langserve.JT_NULL, 0u32) == langserve.JT_NULL
+    assert erase_simple_j(mut q, box_raw, 0u32) == box_raw
+    assert erase_simple_j(mut q, box_str, 0u32) == box_raw
+    assert erase_simple_j(mut q, box_aux, 0u32) == box_raw
+    assert erase_simple_j(mut q, box_ty, 0u32) == box_ty
+    assert erase_simple_j(mut q, bad_inst, 0u32) == langserve.JT_UNK
+    assert erase_simple_j(mut q, bad_ty, 0u32) == langserve.JT_UNK
+    assert erase_simple_j(mut q, arr_box_str, 0u32) == arr_box_raw
+    assert erase_simple_j(mut q, arr_unk, 0u32) == langserve.JT_UNK
+    // Complex forms and depth > 13 return NONE so erased_sig_j falls back.
+    assert erase_simple_j(mut q, tv_j, 0u32) == langserve.NONE
+    assert erase_simple_j(mut q, inter_j, 0u32) == langserve.NONE
+
+    let deep = langserve.JT_INT
+    for _ in 0..15 { deep = q.jt.array(deep, 0u8) }
+    assert erase_simple_j(mut q, deep, 0u32) == langserve.NONE
+
+    let names: Vec<str> = ["value", "count", "selfBox", "grid", "noop", "id"]
+    for nm in names {
+        let r = pir_sym(q, "/w/T.java", nm)
+        assert r.sym != langserve.NONE
+        let fast = erased_sig_j(mut q, r)
+        let slow = erased(mut q, q.java_sig(r))
+        assert fast == slow
+    }
+    // Second call hits sig_j_memo and stays identical.
+    let self_r = pir_sym(q, "/w/T.java", "selfBox")
+    assert erased_sig_j(mut q, self_r) == box_raw
+} }
+
+test "gen/pf_intern_redeye_codegen_parity_bridge_and_fields" {
+    let cs = gen_compile(r#"
+class T {
+    static class Box<A> {
+        A get() { return null; }
+        void set(A x) { }
+    }
+    static class Sub extends Box<String> {
+        static int n = 1;
+        static int bump() {
+            n += 2;
+            return n++;
+        }
+        String get() { return "ok"; }
+        void set(String x) { }
+    }
+}
+"#)
+    let pc = find_parsed(cs, "T$$Sub")
+    assert find_method(pc, "get", "()Ljava/lang/String;").flags == 0u16
+    assert find_method(pc, "get", "()Ljava/lang/Object;").flags == 0x1040u16
+    assert find_method(pc, "set", "(Ljava/lang/String;)V").flags == 0u16
+    assert find_method(pc, "set", "(Ljava/lang/Object;)V").flags == 0x1040u16
+    assert find_method(pc, "bump", "()I").flags == 0x0008u16
+}
