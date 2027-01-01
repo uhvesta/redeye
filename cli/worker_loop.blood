@@ -486,31 +486,144 @@ priv fn build_jdeps_bytes(
 // Live filesystem + stdio Bazel persistent worker loop
 // ----------------------------------------------------------------------------
 
-priv fn expand_argfiles_worker_fs(
-    args: Vec<str>,
-    sandbox_dir: str,
-    depth: u32,
-) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    if depth > 16 {
-        return .Err("argfile expansion exceeded maximum nesting depth (16)")
+/// Returns `true` if `a` is a javac, redeye, or Bazel worker option whose value
+/// occupies the next command-line argument (so a following `@...` stays literal).
+pub fn worker_flag_takes_value(a: str) -> bool {
+    if a == "--output" || a == "--ijar" || a == "--output_header" || a == "--jdeps" || a == "--output_deps_proto" {
+        return true
     }
+    if bazel_flag_takes_separate_value(a) || takes_value(a) {
+        return true
+    }
+    meaning(a) is .Known(_, _, true)
+}
+
+/// Pure Bazel worker `@paramfile` expansion using `redeye.worker` multiline
+/// parsing, `@@` unescaping, active-path cycle detection, depth cap, and
+/// value-taking flag skipping.
+pub fn expand_worker_paramfiles_pure(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+) -> Result<Vec<str>, str> {
+    expand_worker_paramfiles_pure_with_depth(
+        args,
+        resolver,
+        redeye.worker.DEFAULT_MAX_PARAMFILE_DEPTH,
+    )
+}
+
+/// Same as `expand_worker_paramfiles_pure`, with a caller-specified maximum nesting depth.
+pub fn expand_worker_paramfiles_pure_with_depth(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+    max_depth: u32,
+) -> Result<Vec<str>, str> {
+    let guard = redeye.worker.ParamfileGuard.with_max_depth(max_depth)
+    let expect_value = false
+    expand_worker_paramfiles_pure_inner(args, resolver, mut guard, mut expect_value)
+}
+
+priv fn expand_worker_paramfiles_pure_inner(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+    mut guard: redeye.worker.ParamfileGuard,
+    mut expect_value: bool,
+) -> Result<Vec<str>, str> {
     let out: Vec<str> = Vec.new()
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
-        if a.starts_with("@") && a.len() > 1 {
-            let raw_path = a[1..a.len()].clone()
-            let full_path = resolve_sandbox_path(sandbox_dir, raw_path)?
-            let content = std.sys.Fs.read_text(full_path) ?? {
-                return .Err("could not read argfile: $full_path")
-            }
-            let tokens = tokenize_argfile(content)
-            let expanded = expand_argfiles_worker_fs(tokens, sandbox_dir, depth + 1)?
-            for tok in expanded {
-                out.push(tok.clone())
-            }
-        } else {
+        if expect_value {
             out.push(a)
+            expect_value = false
+            i += 1
+            continue
+        }
+        match redeye.worker.classify_bazel_arg(a) {
+            .Literal(lit) => {
+                expect_value = worker_flag_takes_value(lit)
+                out.push(lit)
+            },
+            .Paramfile(raw_path) => {
+                let key = redeye.worker.normalize_paramfile_path(raw_path)
+                guard.enter(key)?
+                let content = match resolver(raw_path) {
+                    .Some(c) => c,
+                    .None => {
+                        guard.leave()
+                        return .Err("could not read argfile: $raw_path")
+                    },
+                }
+                let lines = redeye.worker.split_bazel_multiline_paramfile(content)
+                let expanded = match expand_worker_paramfiles_pure_inner(lines, resolver, mut guard, mut expect_value) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        guard.leave()
+                        return .Err(e)
+                    },
+                }
+                guard.leave()
+                for tok in expanded {
+                    out.push(tok.clone())
+                }
+            },
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn expand_argfiles_worker_fs(
+    args: Vec<str>,
+    sandbox_dir: str,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let guard = redeye.worker.ParamfileGuard.with_max_depth(redeye.worker.DEFAULT_MAX_PARAMFILE_DEPTH)
+    let expect_value = false
+    expand_argfiles_worker_fs_inner(args, sandbox_dir, mut guard, mut expect_value)
+}
+
+priv fn expand_argfiles_worker_fs_inner(
+    args: Vec<str>,
+    sandbox_dir: str,
+    mut guard: redeye.worker.ParamfileGuard,
+    mut expect_value: bool,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if expect_value {
+            out.push(a)
+            expect_value = false
+            i += 1
+            continue
+        }
+        match redeye.worker.classify_bazel_arg(a) {
+            .Literal(lit) => {
+                expect_value = worker_flag_takes_value(lit)
+                out.push(lit)
+            },
+            .Paramfile(raw_path) => {
+                let full_path = resolve_sandbox_path(sandbox_dir, raw_path)?
+                let key = redeye.worker.normalize_paramfile_path(full_path)
+                guard.enter(key)?
+                let content = std.sys.Fs.read_text(full_path) ?? {
+                    guard.leave()
+                    return .Err("could not read argfile: $full_path")
+                }
+                let lines = redeye.worker.split_bazel_multiline_paramfile(content)
+                let expanded = match expand_argfiles_worker_fs_inner(lines, sandbox_dir, mut guard, mut expect_value) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        guard.leave()
+                        return .Err(e)
+                    },
+                }
+                guard.leave()
+                for tok in expanded {
+                    out.push(tok.clone())
+                }
+            },
         }
         i += 1
     }
@@ -576,6 +689,15 @@ priv fn compile_worker_via_helper(
         std.sys.Fs.resolve(".") ?? "."
     }
 
+    if check_worker_output_paths(req.sandbox_dir, opts) is .Err(msg) {
+        return redeye.worker.WorkResponse {
+            exit_code: 2,
+            output: "redeye: ${msg}\n",
+            request_id: req.request_id,
+            was_cancelled: false,
+        }
+    }
+
     let using_staging = (opts.output_dir is .None) && (opts.output_jar is .Some(_) || opts.ijar_path is .Some(_))
     let work_out_dir = match opts.output_dir {
         .Some(d) => match resolve_sandbox_path(req.sandbox_dir, d) {
@@ -589,22 +711,28 @@ priv fn compile_worker_via_helper(
         },
         .None => {
             if using_staging {
-                let tmpdir = std.sys.Env.var("TMPDIR") ?? ""
-                redeye.worker.staging_dir_for_worker_request(
+                let tmpdir = safe_stage_root(std.sys.Env.var("TMPDIR") ?? "")
+                let base_stage = redeye.worker.staging_dir_for_worker_request(
                     req.sandbox_dir,
                     tmpdir,
                     std.sys.Process.pid().to_u64(),
                     req.request_id,
                 )
+                match create_private_stage_dir(base_stage) {
+                    .Ok(d) => d,
+                    .Err(msg) => return redeye.worker.WorkResponse {
+                        exit_code: 2,
+                        output: "redeye: ${msg}\n",
+                        request_id: req.request_id,
+                        was_cancelled: false,
+                    },
+                }
             } else {
                 cwd.clone()
             }
         }
     }
-    if using_staging {
-        let _ = try std.sys.Fs.remove_tree(work_out_dir)
-    }
-    if work_out_dir != "." {
+    if !using_staging && work_out_dir != "." {
         let _ = try std.sys.Fs.make_dir_all(work_out_dir)
     }
 
@@ -757,7 +885,7 @@ priv fn handle_work_request_fs(
         }
     }
 
-    let expanded = match expand_argfiles_worker_fs(req.arguments, req.sandbox_dir, 0) {
+    let expanded = match expand_argfiles_worker_fs(req.arguments, req.sandbox_dir) {
         .Ok(v) => v,
         .Err(msg) => return redeye.worker.WorkResponse {
             exit_code: 2,
@@ -843,16 +971,18 @@ priv fn handle_work_request_fs(
             if sdir_safe {
                 match run_halfb_two_phase(mut state.typed, opts, java_home, req.sandbox_dir, "${req.request_id}", input_digests(req.inputs)) {
                     .Done(classes, combined_diag, generated) => {
-                        if commit_halfb_source_out(req.sandbox_dir, opts.source_out_dir, generated) is .Ok(_) {
-                            if write_worker_outputs(opts, req, target_key, classes) is .Ok(_) {
-                                let output = if is_worker_verbose(opts.verbose, req.verbosity) {
-                                    "[redeye] tier=Hotish two-phase=ok classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$combined_diag"
-                                } else {
-                                    combined_diag.clone()
-                                }
-                                return redeye.worker.WorkResponse { exit_code: 0, output, request_id: req.request_id, was_cancelled: false }
-                            }
+                        if commit_halfb_source_out(req.sandbox_dir, opts.source_out_dir, generated) is .Err(msg) {
+                            return redeye.worker.WorkResponse { exit_code: 1, output: "redeye: $msg\n", request_id: req.request_id, was_cancelled: false }
                         }
+                        if write_worker_outputs(opts, req, target_key, classes) is .Err(msg) {
+                            return redeye.worker.WorkResponse { exit_code: 1, output: "redeye: $msg\n", request_id: req.request_id, was_cancelled: false }
+                        }
+                        let output = if is_worker_verbose(opts.verbose, req.verbosity) {
+                            "[redeye] tier=Hotish two-phase=ok classes=${classes.len()} compiled=${state.typed.stats.compiled - before.compiled} read=${state.typed.stats.read - before.read} jars=${state.typed.jars_opened() - opened}\n$combined_diag"
+                        } else {
+                            combined_diag.clone()
+                        }
+                        return redeye.worker.WorkResponse { exit_code: 0, output, request_id: req.request_id, was_cancelled: false }
                     }
                     .Fallback(why_kind, detail) => {
                         if !(why_kind is .Disabled) {

@@ -141,7 +141,7 @@ pub fn is_valid_diag_limit(s: str) -> bool {
 fn harmless(a: str, value: Option<str>) -> bool {
     if a == "-deprecation" { return true }
     if a == "-encoding" { return charset_named(value ?? "") is .Some(_) }
-    if a.starts_with("-A") || a == "-XprintRounds" || a == "-XprintProcessorInfo" { return true }
+    if is_ap_keyval_option(a) || a == "-XprintRounds" || a == "-XprintProcessorInfo" { return true }
     if a == "--system" {
         let v = value ?? ""
         return v != "" && v != "none"
@@ -166,8 +166,15 @@ fn extra_value(opts: CompileOpts, names: Vec<str>) -> Option<str> {
     let out: Option<str> = .None
     let i: u64 = 0u64
     while i + 1u64 < opts.extra_flags.len() {
-        if names.contains(opts.extra_flags[i]) { out = .Some(opts.extra_flags[i + 1u64].clone()); i += 1u64 }
-        i += 1u64
+        let a = opts.extra_flags[i]
+        if names.contains(a) {
+            out = .Some(opts.extra_flags[i + 1u64].clone())
+            i += 2u64
+        } else if takes_value(a) {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
     }
     out
 }
@@ -442,8 +449,8 @@ pub fn parse_lombok_config(text: str) -> Option<LombokCfg> {
 /// Resolves effective `LombokCfg` above file `path`, respecting `stopBubbling = true` and refusing any unsupported config.
 fn lombok_cfg_above(path: str, mut seen: Map<str, LombokCfgState>) -> LombokCfgState needs { std.sys.Fs } {
     let dir = parent_dir_of(path)
+    let at = lombok_cfg_path_in_dir(dir) ?? { return LombokCfgState {} }
     if seen.lookup(dir) is .Some(s) { return clone_lombok_cfg_state(s) }
-    let at = "$dir/lombok.config"
     let out = LombokCfgState {}
     if std.sys.Fs.exists(at) ?? true {
         match parse_lombok_config_patch(std.sys.Fs.read_text(at) ?? "?") {
@@ -585,15 +592,25 @@ fn sat_add(a: u64, b: u64) -> u64 {
 }
 
 fn jdk_slot_key(library: u32, java_home: str, jdk_text: str) -> str {
-    "$library|${java_home.len()}:$java_home|${jdk_text.len()}:$jdk_text"
+    let h = strip_trailing_slashes(java_home)
+    "$library|${h.len()}:$h|${jdk_text.len()}:$jdk_text"
 }
 
-/// Takes an existing JDK slot or opens a new one without disturbing any cached targets or other JDK slots on failure.
+/// Takes an existing JDK slot or opens a new one without disturbing other JDK slots on failure.
+/// If replacing an empty slot fails, drops any targets bound to `jdk_key` so none remain orphaned.
 fn take_or_open_jdk(mut keep: TypedKeep, jdk_key: str, java_home: str, library: u32) -> Result<java_frontend.Jdk, str> needs { std.sys.Fs } {
+    let replacing = false
     if move keep.jdks.remove(jdk_key) is .Some(slot) {
         if move slot.jdk is .Some(j) { return .Ok(j) }
+        replacing = true
     }
-    java_frontend.Jdk.open(java_home, library)
+    match java_frontend.Jdk.open(java_home, library) {
+        .Ok(j) => .Ok(j)
+        .Err(e) => {
+            if replacing { keep.drop_jdk(jdk_key) }
+            .Err(e)
+        }
+    }
 }
 
 /// A directory on the class path has no mark, and may hold anything the next time.
@@ -817,6 +834,10 @@ fn unit_note_of(u: Unlombok) -> UnitNote {
     if u.delegates.len() > 0u64 {
         if left == "" { left = "lombok.experimental.Delegate" }
         if blur == "" { blur = "lombok.experimental.Delegate" }
+    }
+    // Temporary guard until Wave 4 wires phase-2 lombok.val rewriting.
+    if u.val_sites.len() > 0u64 {
+        if left == "" { left = "lombok.val" }
     }
     UnitNote { written, left, blur, after: u.text.contains("sneakyThrow") }
 }
@@ -1215,7 +1236,8 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
             let loaded = t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants)
             if trace_recheck {
                 trace_buf[0].set_loaded(loaded)
-                emit_recheck_round(label, trace_buf[0], recheck_unresolved_names())
+                let names = recheck_resolve_names(t.ws, jdk.layer, keep.shelf, trace_buf[0])
+                emit_recheck_round(label, trace_buf[0], names)
             }
             if loaded == 0u64 {
                 round = 64u32
@@ -1241,7 +1263,6 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
     let whys: Vec<str> = []
     let why = ""
     let lints: Vec<(u32, langserve.JLintFile)> = Vec.with_capacity(t.files.len())
-    let told: Vec<LintSource> = Vec.with_capacity(t.files.len())
     for i in 0..t.files.len() {
         let f = t.files[i]
         // javac reports warnings for all files or for none.
@@ -1254,14 +1275,18 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
             if why == "" { why = line }
         }
         lints.push((f.fid, f.found.clone()))
-        told.push(LintSource { path: f.path.clone(), src: std.mem.take(mut sources[i].1), found: f.found.clone() })
     }
     let all: Vec<(str, Vec<u8>)> = Vec.with_capacity(seen.len())
     for f in t.files { for c in f.classes { all.push(("${c.0}.class", c.1.clone())) } }
     let order = langserve.java_lint_join(lints.view_of())
     if order.all.len() > 1u64 {
-        let doubt = lint_order_unsure(lints.view_of())
+        let doubt = langserve.java_lint_order_unsure(lints.view_of(), sources.view_of())
         if doubt != "" { return .Refused("warnings: $doubt") }
+    }
+    let told: Vec<LintSource> = Vec.with_capacity(t.files.len())
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        told.push(LintSource { path: f.path.clone(), src: std.mem.take(mut sources[i].1), found: f.found.clone() })
     }
     let before = order.before.clone()
     let said = lint_text(ask, told, order)
@@ -1347,20 +1372,18 @@ fn recheck_note_retry(mut trace_buf: Vec<RecheckRound>, asks: [langserve.Want], 
     trace_buf[0].record_wants(asks, origin, sample_file)
 }
 
-/// Returns the name map passed to `emit_recheck_round`.
-///
-/// NOTE: `langserve` `6bcdb06d` (pinned in `cli/package.blood`) does not expose
-/// `Workspace.java_class_name(l, s, k)` yet, and its backing fields
-/// (`Workspace.on_shelf`, `Workspace.jars`, `Jar.dir`, `JdkLayer.ents`/`names`,
-/// `JarShelf.jars`) are private, so class keys cannot be resolved to binary names
-/// here without bumping the pin. Once `cli/package.blood` includes `langserve`
-/// `5b04ea94` (e.g. `fix/ls-wave2b-sync-triage2`), populate `names` with:
-/// ```blood
-/// let names: Map<u64, str> = Map.new()
-/// for k in trace.keys() {
-///     names.insert(k, t.ws.java_class_name(jdk.layer, keep.shelf, k))
-/// }
-/// ```
+/// Resolves each distinct `class_key` recorded in `round` to its binary name
+/// via `langserve.Workspace.java_class_name`.
+fn recheck_resolve_names(ws: langserve.Workspace, layer: langserve.JdkLayer, shelf: langserve.JarShelf, round: RecheckRound) -> Map<u64, str> {
+    let names: Map<u64, str> = Map.new()
+    let keys = round.keys()
+    for k in keys {
+        names.insert(k, ws.java_class_name(layer, shelf, k))
+    }
+    names
+}
+
+/// Returns an empty name map for callers/tests without a `Workspace`/`JdkLayer`/`JarShelf`.
 fn recheck_unresolved_names() -> Map<u64, str> {
     Map.new()
 }
@@ -1686,6 +1709,7 @@ fn compile_modular_with(
     let why = ""
     let left: u64 = 0u64
     let lints: Vec<(u32, langserve.JLintFile)> = []
+    let texts: Vec<(u32, Vec<u8>)> = []
     let told: Vec<LintSource> = []
     for i in 0..done_classes.len() {
         if !compiled[i] { continue }
@@ -1704,11 +1728,12 @@ fn compile_modular_with(
         }
         let src: Vec<u8> = if s.ws.w.x.files[fids[i].to_u64()].text is .Some(x) { x.clone() } else { [] }
         lints.push((fids[i], done_found[i].clone()))
+        texts.push((fids[i], src.clone()))
         told.push(LintSource { path: paths[i].clone(), src, found: done_found[i].clone() })
     }
     let order = langserve.java_lint_join(lints.view_of())
     if order.all.len() > 1u64 {
-        let doubt = lint_order_unsure(lints.view_of())
+        let doubt = langserve.java_lint_order_unsure(lints.view_of(), texts.view_of())
         if doubt != "" { return .Refused("warnings: $doubt") }
     }
     let before = order.before.clone()
@@ -1759,7 +1784,10 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let headers = false
     if extra_value(opts, ["-h"]) is .Some(raw_h) {
         if raw_h == "" { return .Refused("-h \"\"") }
-        let hdir = at_dir(dir, raw_h)
+        let hdir = match check_sandbox_output_path(dir, "-h", raw_h) {
+            .Ok(p) => p
+            .Err(msg) => return .Refused(msg)
+        }
         if what_is(hdir) is .File { return .Fatal("error: not a directory: $raw_h\n") }
         headers = true
         build.headers = true
@@ -1792,7 +1820,13 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
         found_any = found.found_any
         claims = found.claims
         // javac asks for the directory of `-s` when processors run.
-        if opts.source_out_dir is .Some(d) { if !(std.sys.Fs.exists(at_dir(dir, d)) ?? false) { return .Refused("-s names no directory") } }
+        if opts.source_out_dir is .Some(d) {
+            let sdir = match check_sandbox_output_path(dir, "-s", d) {
+                .Ok(p) => p
+                .Err(msg) => return .Refused(msg)
+            }
+            if !(std.sys.Fs.exists(sdir) ?? false) { return .Refused("-s names no directory") }
+        }
         if lombok { for f in opts.extra_flags { if f.starts_with("-XDcompilePolicy") { return .Refused("$f with Lombok") } } }
     }
     let own_version = module_plain_version(plan.module_version)
@@ -1894,7 +1928,7 @@ fn at_dir(dir: str, path: str) -> str {
 /// A jar of the class files, or of what other targets need of them.
 pub fn jar_of(classes: Vec<(str, Vec<u8>)>, headers: bool) -> Vec<u8> {
     if !headers {
-        return redeye.classfile.build_jar_from_classes(classes, true)
+        return redeye.classfile.build_jar_from_classes(classes, false)
     }
     let jb = redeye.classfile.JarBuilder.new()
     jb.set_manifest("", [])
@@ -1982,6 +2016,10 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
         .Joined(c, n, said) => return .Done(c, n, said)
         .Classes(c, hdrs, said) => {
             for h in hdrs {
+                if dir != "" && !redeye.worker.is_within_sandbox(dir, h.0) {
+                    return .Refused("header path escapes sandbox: ${h.0}")
+                }
+                if refuse_symlink_target(h.0) is .Err(e) { return .Refused(e) }
                 if write_file_ensuring_parent(h.0, h.1) is .Err(e) { return .Refused(e) }
             }
             return .Done(c, 0u64, said)
@@ -1993,15 +2031,19 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
         .Partly(p) => { if p.said != "" { return .Refused(p.why) }; p }
     }
     if opts.verbose { for w in part.whys { std.sys.Stdio.eprintln("[redeye] javac compiles $w") } }
-    let root = std.sys.Env.var("TMPDIR") ?? ""
-    let tmp = redeye.worker.staging_dir_for_request(dir, root, std.sys.Process.pid().to_u64(), tag)
+    let root = safe_stage_root(std.sys.Env.var("TMPDIR") ?? "")
+    let base_tmp = redeye.worker.staging_dir_for_request(dir, root, std.sys.Process.pid().to_u64(), tag)
+    let tmp = match create_private_stage_dir(base_tmp) {
+        .Ok(d) => d
+        .Err(e) => return .Refused(e)
+    }
     let out = "$tmp/out"
-    std.sys.Fs.make_dir_all(out) ?? {
+    std.sys.Fs.create_dir_mode(out, PRIVATE_DIR_MODE) ?? {
         let _ = try std.sys.Fs.remove_tree(tmp)
         return .Refused("no temporary directory")
     }
     let jar = "$tmp/native.jar"
-    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) {
+    if write_file_create_new_no_symlink(tmp, "native.jar", jar, jar_of(part.classes, false)) is .Err(e) {
         let _ = try std.sys.Fs.remove_tree(tmp)
         return .Refused(e)
     }
@@ -2037,8 +2079,7 @@ fn TypedKeep.record_theirs(mut keep: TypedKeep, lbl: str, theirs: Vec<(str, Vec<
         new_bytes = t.size()
         active_jdk = t.jdk_key.clone()
     }
-    if has_lbl {
-        let _ = keep.targets.modify(lbl, { mut t => t.bytes = new_bytes })
-    }
+    if !has_lbl { return }
+    let _ = keep.targets.modify(lbl, { mut t => t.bytes = new_bytes })
     keep.shrink(lbl, active_jdk)
 }

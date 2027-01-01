@@ -121,6 +121,16 @@ def check_gp_cp_limit(cp: str, gp: str = "gp-f") -> None:
         )
 
 
+def quote_argfile_arg(arg: str) -> str:
+    """Quote a single argument for a javac/redeye @argfile."""
+    if not arg:
+        return '""'
+    if arg.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
+
+
 def write_cp_argfile(path: str | pathlib.Path, cp: str) -> str:
     """Write a javac/redeye @argfile for -cp to avoid Linux MAX_ARG_STRLEN limits."""
     p = pathlib.Path(path)
@@ -128,12 +138,7 @@ def write_cp_argfile(path: str | pathlib.Path, cp: str) -> str:
     cp_clean = cp.strip().replace("\r", "").replace("\n", "")
     if not cp_clean:
         cp_clean = str(empty_dir())
-    if cp_clean.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp_clean):
-        escaped = cp_clean.replace("\\", "\\\\").replace('"', '\\"')
-        body = f'-cp\n"{escaped}"\n'
-    else:
-        body = f"-cp\n{cp_clean}\n"
-    p.write_text(body, encoding="utf-8")
+    p.write_text(f"-cp\n{quote_argfile_arg(cp_clean)}\n", encoding="utf-8")
     return "@" + str(p)
 
 

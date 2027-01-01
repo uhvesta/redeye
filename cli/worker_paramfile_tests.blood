@@ -1,0 +1,270 @@
+namespace redeye
+
+// ============================================================================
+// Pure unit tests for Bazel worker @paramfile expansion in worker_loop.blood
+// (backed by worker/bazel_paramfile.blood).
+// ============================================================================
+
+priv fn wpf_expect_ok(res: Result<Vec<str>, str>) -> Vec<str> {
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert(false)
+            Vec.new()
+        },
+    }
+}
+
+priv fn wpf_expect_err(res: Result<Vec<str>, str>) -> str {
+    match res {
+        .Ok(_) => {
+            assert(false)
+            ""
+        },
+        .Err(msg) => msg.clone(),
+    }
+}
+
+priv fn wpf_literal_resolver(path: str) -> Option<str> {
+    if path == "outer.params" {
+        return .Some("@@literal.flag\r\n@@@triple.params\r\n@\r\n@@\r\n@inner.params\r\n")
+    }
+    if path == "inner.params" {
+        return .Some("src/O'Brien/My App.java\n#not-a-comment\n\"quoted arg\"\n'single quoted'\nback\\slash\\path\nsrc/Out$$Inner.java\n\n")
+    }
+    .None
+}
+
+priv fn wpf_cycle_resolver(path: str) -> Option<str> {
+    if path == "self.params" {
+        return .Some("--release\n21\n@self.params\n")
+    }
+    if path == "norm.params" {
+        return .Some("@./norm.params\n")
+    }
+    if path == "entry.params" {
+        return .Some("@a.params\n")
+    }
+    if path == "a.params" {
+        return .Some("@b.params\n")
+    }
+    if path == "b.params" {
+        return .Some("@sub/../a.params\n")
+    }
+    .None
+}
+
+priv fn wpf_dag_resolver(path: str) -> Option<str> {
+    if path == "top.params" {
+        return .Some("@left.params\n@right.params\n")
+    }
+    if path == "left.params" {
+        return .Some("L.java\n@shared.params\n")
+    }
+    if path == "right.params" {
+        return .Some("R.java\n@shared.params\n")
+    }
+    if path == "shared.params" {
+        return .Some("S.java\n")
+    }
+    .None
+}
+
+priv fn wpf_flag_resolver(path: str) -> Option<str> {
+    if path == "srcs.params" {
+        return .Some("A.java\n-d\n@inner_dir\nB.java\n")
+    }
+    if path == "inner_dir" {
+        return .Some("SHOULD_NOT_EXPAND.java\n")
+    }
+    if path == "ends_with_flag.params" {
+        return .Some("-s\n")
+    }
+    if path == "dir" {
+        return .Some("SHOULD_NOT_EXPAND_DIR.java\n")
+    }
+    if path == "out.jar" {
+        return .Some("SHOULD_NOT_EXPAND_OUT.java\n")
+    }
+    if path == "cp.jar" {
+        return .Some("SHOULD_NOT_EXPAND_CP.java\n")
+    }
+    if path == "gen" {
+        return .Some("SHOULD_NOT_EXPAND_GEN.java\n")
+    }
+    if path == "rel" {
+        return .Some("SHOULD_NOT_EXPAND_REL.java\n")
+    }
+    if path == "//pkg:target" {
+        return .Some("SHOULD_NOT_EXPAND_LABEL.java\n")
+    }
+    if path == "deps.jdeps" {
+        return .Some("SHOULD_NOT_EXPAND_JDEPS.java\n")
+    }
+    .None
+}
+
+priv fn wpf_depth_chain_resolver(path: str) -> Option<str> {
+    if path == "d0.params" { return .Some("@d1.params\n") }
+    if path == "d1.params" { return .Some("@d2.params\n") }
+    if path == "d2.params" { return .Some("@d3.params\n") }
+    if path == "d3.params" { return .Some("@d4.params\n") }
+    if path == "d4.params" { return .Some("@d5.params\n") }
+    if path == "d5.params" { return .Some("@d6.params\n") }
+    if path == "d6.params" { return .Some("@d7.params\n") }
+    if path == "d7.params" { return .Some("@d8.params\n") }
+    if path == "d8.params" { return .Some("@d9.params\n") }
+    if path == "d9.params" { return .Some("@d10.params\n") }
+    if path == "d10.params" { return .Some("@d11.params\n") }
+    if path == "d11.params" { return .Some("@d12.params\n") }
+    if path == "d12.params" { return .Some("@d13.params\n") }
+    if path == "d13.params" { return .Some("@d14.params\n") }
+    if path == "d14.params" { return .Some("@d15.params\n") }
+    if path == "d15.params" { return .Some("leaf-16.java\n") }
+    if path == "d16.params" { return .Some("too-deep.java\n") }
+    .None
+}
+
+priv fn wpf_depth_overflow_resolver(path: str) -> Option<str> {
+    if path == "d15.params" { return .Some("@d16.params\n") }
+    wpf_depth_chain_resolver(path)
+}
+
+test "worker paramfile expansion unescapes @@ literals and preserves spaces, quotes, and #" {
+    let args: Vec<str> = Vec.new()
+    args.push("@@top")
+    args.push("@outer.params")
+
+    let expanded = wpf_expect_ok(expand_worker_paramfiles_pure(args, wpf_literal_resolver))
+    assert(expanded.len() == 12)
+    assert(expanded[0] == "@top")
+    assert(expanded[1] == "@literal.flag")
+    assert(expanded[2] == "@@triple.params")
+    assert(expanded[3] == "@")
+    assert(expanded[4] == "@")
+    assert(expanded[5] == "src/O'Brien/My App.java")
+    assert(expanded[6] == "#not-a-comment")
+    assert(expanded[7] == "\"quoted arg\"")
+    assert(expanded[8] == "'single quoted'")
+    assert(expanded[9] == "back\\slash\\path")
+    assert(expanded[10] == "src/Out$$Inner.java")
+    assert(expanded[11] == "")
+}
+
+test "worker paramfile expansion detects direct, normalized, and indirect cycles" {
+    let self_args: Vec<str> = Vec.new()
+    self_args.push("@self.params")
+    let self_err = wpf_expect_err(expand_worker_paramfiles_pure(self_args, wpf_cycle_resolver))
+    assert(self_err == "argfile cycle detected: self.params -> self.params")
+
+    let norm_args: Vec<str> = Vec.new()
+    norm_args.push("@norm.params")
+    let norm_err = wpf_expect_err(expand_worker_paramfiles_pure(norm_args, wpf_cycle_resolver))
+    assert(norm_err == "argfile cycle detected: norm.params -> norm.params")
+
+    let ind_args: Vec<str> = Vec.new()
+    ind_args.push("@entry.params")
+    let ind_err = wpf_expect_err(expand_worker_paramfiles_pure(ind_args, wpf_cycle_resolver))
+    assert(ind_err == "argfile cycle detected: a.params -> b.params -> a.params")
+
+    // Sibling and diamond DAG reuse succeeds without false cycle errors.
+    let dag_args: Vec<str> = Vec.new()
+    dag_args.push("@top.params")
+    let dag = wpf_expect_ok(expand_worker_paramfiles_pure(dag_args, wpf_dag_resolver))
+    assert(dag.len() == 4)
+    assert(dag[0] == "L.java")
+    assert(dag[1] == "S.java")
+    assert(dag[2] == "R.java")
+    assert(dag[3] == "S.java")
+}
+
+test "worker paramfile expansion does not expand @ after value-taking flags" {
+    assert(worker_flag_takes_value("-d"))
+    assert(worker_flag_takes_value("-s"))
+    assert(worker_flag_takes_value("-cp"))
+    assert(worker_flag_takes_value("-classpath"))
+    assert(worker_flag_takes_value("--class-path"))
+    assert(worker_flag_takes_value("--release"))
+    assert(worker_flag_takes_value("--output"))
+    assert(worker_flag_takes_value("--ijar"))
+    assert(worker_flag_takes_value("--output_header"))
+    assert(worker_flag_takes_value("--jdeps"))
+    assert(worker_flag_takes_value("--output_deps_proto"))
+    assert(worker_flag_takes_value("--target_label"))
+    assert(worker_flag_takes_value("--rule_label"))
+    assert(!worker_flag_takes_value("--verbose"))
+    assert(!worker_flag_takes_value("--incremental"))
+    assert(!worker_flag_takes_value("--compress_jar"))
+    assert(!worker_flag_takes_value("--output=@out.jar"))
+    assert(!worker_flag_takes_value("--release=21"))
+
+    let args: Vec<str> = Vec.new()
+    args.push("-d")
+    args.push("@dir")
+    args.push("-cp")
+    args.push("@cp.jar")
+    args.push("--release")
+    args.push("@rel")
+    args.push("--output")
+    args.push("@out.jar")
+    args.push("--target_label")
+    args.push("@//pkg:target")
+    args.push("--output_deps_proto")
+    args.push("@deps.jdeps")
+    args.push("-d")
+    args.push("@@dir")
+    args.push("--output=@out.jar")
+    args.push("--verbose")
+    args.push("@srcs.params")
+    args.push("@ends_with_flag.params")
+    args.push("@gen")
+
+    let expanded = wpf_expect_ok(expand_worker_paramfiles_pure(args, wpf_flag_resolver))
+    assert(expanded.len() == 22)
+    assert(expanded[0] == "-d")
+    assert(expanded[1] == "@dir")
+    assert(expanded[2] == "-cp")
+    assert(expanded[3] == "@cp.jar")
+    assert(expanded[4] == "--release")
+    assert(expanded[5] == "@rel")
+    assert(expanded[6] == "--output")
+    assert(expanded[7] == "@out.jar")
+    assert(expanded[8] == "--target_label")
+    assert(expanded[9] == "@//pkg:target")
+    assert(expanded[10] == "--output_deps_proto")
+    assert(expanded[11] == "@deps.jdeps")
+    assert(expanded[12] == "-d")
+    assert(expanded[13] == "@@dir")
+    assert(expanded[14] == "--output=@out.jar")
+    assert(expanded[15] == "--verbose")
+    assert(expanded[16] == "A.java")
+    assert(expanded[17] == "-d")
+    assert(expanded[18] == "@inner_dir")
+    assert(expanded[19] == "B.java")
+    assert(expanded[20] == "-s")
+    assert(expanded[21] == "@gen")
+}
+
+test "worker paramfile expansion enforces exact depth limit and missing file errors" {
+    let start: Vec<str> = Vec.new()
+    start.push("@d0.params")
+
+    // Exactly 16 nested paramfiles (d0..d15) succeeds.
+    let ok = wpf_expect_ok(expand_worker_paramfiles_pure(start, wpf_depth_chain_resolver))
+    assert(ok.len() == 1)
+    assert(ok[0] == "leaf-16.java")
+
+    // 17th nested paramfile (d16) fails cleanly at max depth 16.
+    let over_err = wpf_expect_err(expand_worker_paramfiles_pure(start, wpf_depth_overflow_resolver))
+    assert(over_err == "argfile expansion exceeded maximum nesting depth (16)")
+
+    // max_depth == 0 rejects even the first paramfile.
+    let zero_err = wpf_expect_err(expand_worker_paramfiles_pure_with_depth(start, wpf_depth_chain_resolver, 0))
+    assert(zero_err == "argfile expansion exceeded maximum nesting depth (0)")
+
+    // Missing paramfile returns a clear error.
+    let miss: Vec<str> = Vec.new()
+    miss.push("@missing.params")
+    let miss_err = wpf_expect_err(expand_worker_paramfiles_pure(miss, wpf_literal_resolver))
+    assert(miss_err == "could not read argfile: missing.params")
+}

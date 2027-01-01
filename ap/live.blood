@@ -93,24 +93,38 @@ pub fn decode_javac_response(bytes: [u8]) -> Result<(i32, str), str> {
     .Ok((rc_u32.to_i32(), diag))
 }
 
+fn cache_path_has_nul(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Resolves `${XDG_CACHE_HOME:-~/.cache}` purely from optional env values.
-pub fn resolve_cache_root(xdg_cache_home: Option<str>, home_dir: Option<str>) -> str {
+/// Returns `.None` instead of falling back to a shared predictable directory
+/// like `/tmp/.cache` when neither variable provides a valid absolute path.
+pub fn resolve_cache_root(xdg_cache_home: Option<str>, home_dir: Option<str>) -> Option<str> {
     if xdg_cache_home is .Some(x) {
         let t = std.text.trim(x)
-        if t.len() > 0 {
-            return t
+        if t.len() > 0 && t.starts_with("/") && !cache_path_has_nul(t) {
+            return .Some(t)
         }
     }
     if home_dir is .Some(h) {
         let t = std.text.trim(h)
-        if t.len() > 0 {
+        if t.len() > 0 && t.starts_with("/") && !cache_path_has_nul(t) {
             if t.ends_with("/") {
-                return "${t}.cache"
+                return .Some("${t}.cache")
             }
-            return "${t}/.cache"
+            return .Some("${t}/.cache")
         }
     }
-    "/tmp/.cache"
+    .None
 }
 
 /// Computes `${cache_root}/redeye/helper/<pool_key>`.
@@ -537,7 +551,9 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
     let cache_root = resolve_cache_root(
         std.sys.Env.var("XDG_CACHE_HOME"),
         std.sys.Env.var("HOME"),
-    )
+    ) ?? {
+        return .Err("no safe cache directory: set XDG_CACHE_HOME or HOME")
+    }
     let src = redeye_helper_java_source()
     let expected_hash = helper_source_hash(src)
     // Each version of the helper has its own directory, so that two versions of redeye do not overwrite each other's.
@@ -556,10 +572,19 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
     std.sys.Fs.make_dir_all(parent) ?? {
         return .Err("could not create helper cache parent dir: ${parent}")
     }
-    let stage_dir = path_join(parent, ".stage-${expected_hash}-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
-    let _ = try std.sys.Fs.remove_tree(stage_dir)
-    std.sys.Fs.make_dir_all(stage_dir) ?? {
-        return .Err("could not create helper staging dir: ${stage_dir}")
+    let stage_base = path_join(parent, ".stage-${expected_hash}-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let stage_dir = ""
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let cand = "${stage_base}-${attempt}"
+        if (try std.sys.Fs.create_dir_mode(cand, 448u32)).ok() is .Some(_) {
+            stage_dir = cand
+            break
+        }
+        attempt += 1u64
+    }
+    if stage_dir == "" {
+        return .Err("could not create helper staging dir under: ${parent}")
     }
     let stage_java = path_join(stage_dir, "RedeyeHelper.java")
     let stage_hash = path_join(stage_dir, "RedeyeHelper.sha")

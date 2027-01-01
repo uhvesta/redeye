@@ -341,3 +341,48 @@ test "wb22 max depth cap and missing file error handling" {
     assert(zero_res is .Err("argfile expansion exceeded maximum nesting depth (0)"))
     assert(zero_guard.depth() == 0)
 }
+
+priv fn dag_bomb_resolver(path: str) -> Option<str> {
+    if path == "b0.args" { return .Some("@b1.args\n@b1.args\n") }
+    if path == "b1.args" { return .Some("@b2.args\n@b2.args\n") }
+    if path == "b2.args" { return .Some("@b3.args\n@b3.args\n") }
+    if path == "b3.args" { return .Some("@b4.args\n@b4.args\n") }
+    if path == "b4.args" { return .Some("@b5.args\n@b5.args\n") }
+    if path == "b5.args" { return .Some("@b6.args\n@b6.args\n") }
+    if path == "b6.args" { return .Some("@b7.args\n@b7.args\n") }
+    if path == "b7.args" { return .Some("@b8.args\n@b8.args\n") }
+    if path == "b8.args" { return .Some("@b9.args\n@b9.args\n") }
+    if path == "b9.args" { return .Some("@b10.args\n@b10.args\n") }
+    if path == "b10.args" { return .Some("@b11.args\n@b11.args\n") }
+    if path == "b11.args" { return .Some("@b12.args\n@b12.args\n") }
+    if path == "b12.args" { return .Some("@b13.args\n@b13.args\n") }
+    if path == "b13.args" { return .Some("@b14.args\n@b14.args\n") }
+    if path == "b14.args" { return .Some("@b15.args\n@b15.args\n") }
+    if path == "b15.args" { return .Some("leaf\n") }
+    .None
+}
+
+test "acyclic DAG bomb fails cleanly when exceeding total-reads budget" {
+    let start: Vec<str> = Vec.new()
+    start.push("@b0.args")
+    let trace = ParamfileTrace.new()
+    let err = expect_err(expand_bazel_paramfiles_traced(
+        start,
+        dag_bomb_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut trace,
+    ))
+    assert(err == "argfile expansion exceeded maximum read count (4096)")
+    assert(trace.reads.len() == DEFAULT_MAX_PARAMFILE_READS)
+
+    // Direct ParamfileGuard read-budget boundary check
+    let guard = ParamfileGuard.with_limits(DEFAULT_MAX_PARAMFILE_DEPTH, 2u64)
+    assert(guard.enter("r1.args") is .Ok(()))
+    guard.leave()
+    assert(guard.enter("r2.args") is .Ok(()))
+    guard.leave()
+    assert(guard.reads == 2u64)
+    assert(guard.enter("r3.args") is .Err("argfile expansion exceeded maximum read count (2)"))
+    assert(guard.reads == 2u64)
+    assert(guard.depth() == 0)
+}

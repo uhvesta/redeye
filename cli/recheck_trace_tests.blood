@@ -140,3 +140,48 @@ test "RecheckRound.format handles missing, empty, and unresolved names without s
     let want = "[redeye:recheck] target=miss round=3 jobs=2 retried=1 check=0 gen=1 unique_wants=3 loaded=0\n  <missing> count=1 (check=0 gen=1)\n  <missing> count=1 (check=0 gen=1)\n  <unresolved> count=1 (check=0 gen=1)"
     assert got == want
 }
+
+test "RecheckRound.keys deduplicates class wants in order for name resolution" {
+    let trace_buf = recheck_begin_round(true, 1u32, 3u64)
+    let asks_a: Vec<langserve.Want> = [.Jars, .Class(20u64), .Class(20u64), .Class(10u64)]
+    let asks_b: Vec<langserve.Want> = [.Class(20u64), .Class(30u64)]
+    recheck_note_retry(mut trace_buf, asks_a.view_of(), .Check, "src/A.java")
+    recheck_note_retry(mut trace_buf, asks_b.view_of(), .Generate, "src/B.java")
+    trace_buf[0].set_loaded(2u64)
+
+    let keys = trace_buf[0].keys()
+    assert keys.len() == 3u64
+    assert keys[0] == 20u64
+    assert keys[1] == 10u64
+    assert keys[2] == 30u64
+
+    let names: Map<u64, str> = Map.new()
+    for k in keys {
+        if k == 20u64 {
+            names.insert(k, "java/lang/String")
+        } else if k == 10u64 {
+            names.insert(k, "pkg/Outer$$Inner")
+        } else {
+            names.insert(k, "<missing>")
+        }
+    }
+
+    let got = trace_buf[0].format("app", names)
+    let want = "[redeye:recheck] target=app round=1 jobs=3 retried=2 check=1 gen=1 unique_wants=3 loaded=2\n  java/lang/String count=2 (check=1 gen=1) sample=src/A.java\n  <missing> count=1 (check=0 gen=1) sample=src/B.java\n  pkg/Outer$$Inner count=1 (check=1 gen=0) sample=src/A.java"
+    assert got == want
+}
+
+test "RecheckRound.keys is empty for jars-only retry and disabled round" {
+    let trace_buf = recheck_begin_round(true, 0u32, 2u64)
+    let jars_only: Vec<langserve.Want> = [.Jars]
+    recheck_note_retry(mut trace_buf, jars_only.view_of(), .Generate, "src/J.java")
+    assert trace_buf[0].retried == 1u64
+    assert trace_buf[0].gen_retries == 1u64
+    assert trace_buf[0].unique_wants() == 0u64
+    assert trace_buf[0].keys().len() == 0u64
+
+    let disabled = RecheckRound.new(false, 0u32, 2u64)
+    let asks: Vec<langserve.Want> = [.Class(99u64)]
+    disabled.record_wants(asks.view_of(), .Check, "src/D.java")
+    assert disabled.keys().len() == 0u64
+}

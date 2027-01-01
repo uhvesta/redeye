@@ -1,0 +1,263 @@
+namespace redeye.classfile
+
+priv fn fake_jar_entry(name: str) -> JarEntryMeta {
+    JarEntryMeta {
+        name: name,
+        compression_method: ZIP_METHOD_STORE,
+        crc32: 0u32,
+        compressed_size: 0u32,
+        uncompressed_size: 0u32,
+        local_header_offset: 0u32,
+    }
+}
+
+priv fn find_cp_utf8(cp: Vec<CpEntry>, target: str) -> Option<u64> {
+    let i: u64 = 1
+    while i < cp.len() {
+        match cp[i] {
+            .Utf8(s) => {
+                if s == target {
+                    return .Some(i)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+test "ct_sym_matches_release stops at '-' in first segment" {
+    assert ct_sym_matches_release("8BL/java/io/Closeable.sig", '8')
+    assert ct_sym_matches_release("8BL/java/io/Closeable.sig", 'B')
+    assert ct_sym_matches_release("8BL/java/io/Closeable.sig", 'L')
+    assert ct_sym_matches_release("H/java/lang/Foo.sig", 'H')
+    assert ct_sym_matches_release("89AB/java/lang/Foo.sig", '8')
+    assert ct_sym_matches_release("89AB/java/lang/Foo.sig", '9')
+    assert ct_sym_matches_release("89AB/java/lang/Foo.sig", 'A')
+    assert ct_sym_matches_release("89AB/java/lang/Foo.sig", 'B')
+    assert !ct_sym_matches_release("L/java/lang/Record.sig", '8')
+
+    // Metadata segments containing '-' must not falsely match letters before or after '-'.
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'M')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'E')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'T')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'A')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'I')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'N')
+    assert !ct_sym_matches_release("META-INF/java/lang/Foo.sig", 'F')
+    assert !ct_sym_matches_release("H-base/java/lang/Foo.sig", 'H')
+    assert !ct_sym_matches_release("X-L/java/lang/Object.sig", 'L')
+    assert !ct_sym_matches_release("META-8BL/system-modules", '8')
+    assert !ct_sym_matches_release("META-8BL/system-modules", 'L')
+
+    // Entries without a '/' terminator must not match.
+    assert !ct_sym_matches_release("L", 'L')
+}
+
+test "select_ct_sym_entries and parse_ct_sym_cd_map do not fall back on missing release" {
+    let entries: Vec<JarEntryMeta> = [
+        fake_jar_entry("8BL/java/io/Closeable.sig"),
+        fake_jar_entry("L/system-modules"),
+        fake_jar_entry("L/java/lang/Record.sig"),
+        fake_jar_entry("META-INF/java/lang/Ghost.sig"),
+    ]
+
+    // Matching release 21 ('L') selects only L-tagged .sig entries (not system-modules or META-INF).
+    let sel21 = select_ct_sym_entries(entries, 21u32)
+    assert sel21.len() == 2
+    assert sel21[0].name == "8BL/java/io/Closeable.sig"
+    assert sel21[1].name == "L/java/lang/Record.sig"
+
+    // Missing release 25 ('P') returns empty instead of mixing historical releases.
+    let sel25 = select_ct_sym_entries(entries, 25u32)
+    assert sel25.len() == 0
+
+    // Out-of-range releases (code == 0u8) also return empty.
+    let sel0 = select_ct_sym_entries(entries, 0u32)
+    assert sel0.len() == 0
+    let sel99 = select_ct_sym_entries(entries, 99u32)
+    assert sel99.len() == 0
+
+    // Release 24 ('O') when ct.sym only has 'O/system-modules' (no .sig) and '8BL/...' returns empty.
+    let jb = JarBuilder.new()
+    jb.add_entry("8BL/java/io/Closeable.sig", std.bytes.of_str("dummy"))
+    jb.add_entry("O/system-modules", std.bytes.of_str("java.base"))
+    jb.add_entry("META-INF/java/lang/Ghost.sig", std.bytes.of_str("dummy"))
+    let zip = jb.finish()
+
+    let cd = zip_cd_slice(zip)
+    let map21 = parse_ct_sym_cd_map(cd, 21u32)
+    assert map21.len() == 1
+    assert map21.get_view("java/io/Closeable") is .Some(_)
+
+    let map24 = parse_ct_sym_cd_map(cd, 24u32)
+    assert map24.len() == 0
+
+    let map18 = parse_ct_sym_cd_map(cd, 18u32) // 'I' must not match META-INF/...
+    assert map18.len() == 0
+
+    let map0 = parse_ct_sym_cd_map(cd, 0u32)
+    assert map0.len() == 0
+}
+
+test "is_jdk_public_api_name allows com/sun/source/ and filters anonymous/internal names" {
+    assert is_jdk_public_api_name(std.bytes.of_str("java/lang/String"))
+    assert is_jdk_public_api_name(std.bytes.of_str("javax/lang/model/element/Element"))
+    assert is_jdk_public_api_name(std.bytes.of_str("org/w3c/dom/Node"))
+    assert is_jdk_public_api_name(std.bytes.of_str("com/sun/source/tree/CompilationUnitTree"))
+    assert is_jdk_public_api_name(std.bytes.of_str("com/sun/source/util/Trees"))
+
+    assert !is_jdk_public_api_name(std.bytes.of_str("com/sun/source/"))
+    assert !is_jdk_public_api_name(std.bytes.of_str("com/sun/tools/javac/Main"))
+    assert !is_jdk_public_api_name(std.bytes.of_str("jdk/internal/misc/Unsafe"))
+    assert !is_jdk_public_api_name(std.bytes.of_str("com/sun/source/tree/Foo$$1"))
+}
+
+test "writer resolves Code constants before method attributes" {
+    let m = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "OrderCheck", "java/lang/Object")
+    let owner = m.cp.k_class("OrderCheck")
+    let desc = m.cp.sym("()V")
+    let mb = MethodBuilder.new()
+    mb.begin(mut m.cp, MethodShape { is_static: true, owner: owner, desc: desc, major: JAVA_21 })
+    mb.line(7u32)
+    mb.emit(OP_RETURN)
+    let code = Blob.new()
+    assert mb.finish(mut m.cp, mut code, .{ lines: true }).is_ok()
+
+    m.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "run",
+        descriptor: "()V",
+        code: .Some(code),
+        attributes: [.Signature("()V")],
+    })
+
+    let .Ok(bytes) = try_emit_class(mut m) else {
+        assert false
+        return
+    }
+    let .Some(ci) = read_class(bytes) else {
+        assert false
+        return
+    }
+    let .Some(code_idx) = find_cp_utf8(ci.cp, "Code") else {
+        assert false
+        return
+    }
+    let .Some(lnt_idx) = find_cp_utf8(ci.cp, "LineNumberTable") else {
+        assert false
+        return
+    }
+    let .Some(sig_idx) = find_cp_utf8(ci.cp, "Signature") else {
+        assert false
+        return
+    }
+    assert code_idx < sig_idx
+    assert lnt_idx < sig_idx
+}
+
+test "try_emit_class reports constant pool fault and table/attribute overflows" {
+    // 1. Pre-existing ConstPool fault propagates verbatim.
+    let m_fault = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "Faulted", "java/lang/Object")
+    m_fault.cp.note(.PoolTooLarge)
+    assert try_emit_class(mut m_fault) is .Err(e) && e.fault == .PoolTooLarge && e.pc == 0u32
+
+    // 2. code_attr.too_large fails try_emit_class, while try_emit_header_class strips Code and succeeds.
+    let bad_code = Blob.new()
+    bad_code.too_large = true
+    let m_code = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "BadCode", "java/lang/Object")
+    m_code.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "m",
+        descriptor: "()V",
+        code: .Some(bad_code),
+        attributes: [],
+    })
+    assert try_emit_class(mut m_code) is .Err(e) && e.fault == .TableTooLarge
+
+    let bad_code_hdr = Blob.new()
+    bad_code_hdr.too_large = true
+    let m_code_hdr = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "BadCode", "java/lang/Object")
+    m_code_hdr.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "m",
+        descriptor: "()V",
+        code: .Some(bad_code_hdr),
+        attributes: [],
+    })
+    assert try_emit_header_class(mut m_code_hdr).is_ok()
+
+    // 3. Too many interfaces (> 65535).
+    let m_ifaces = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyIfaces", "java/lang/Object")
+    for _ in 0..65536 {
+        m_ifaces.interfaces.push("I")
+    }
+    assert try_emit_class(mut m_ifaces) is .Err(e) && e.fault == .TableTooLarge
+
+    // 4. Too many fields (> 65535).
+    let m_fields = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyFields", "java/lang/Object")
+    for _ in 0..65536 {
+        m_fields.fields.push(FieldModel {
+            access_flags: ACC_PUBLIC,
+            name: "f",
+            descriptor: "I",
+            attributes: [],
+        })
+    }
+    assert try_emit_class(mut m_fields) is .Err(e) && e.fault == .TableTooLarge
+
+    // 5. Too many methods (> 65535).
+    let m_methods = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyMethods", "java/lang/Object")
+    for _ in 0..65536 {
+        m_methods.methods.push(MethodModel {
+            access_flags: ACC_PUBLIC,
+            name: "m",
+            descriptor: "()V",
+            code: .None,
+            attributes: [],
+        })
+    }
+    assert try_emit_class(mut m_methods) is .Err(e) && e.fault == .TableTooLarge
+
+    // 6. Too many class attributes (> 65535).
+    let m_cattrs = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyClassAttrs", "java/lang/Object")
+    for _ in 0..65536 {
+        m_cattrs.attributes.push(.Raw("X", []))
+    }
+    assert try_emit_class(mut m_cattrs) is .Err(e) && e.fault == .TableTooLarge
+
+    // 7. Method attributes + Code == 65536 overflows u2 attributes_count in try_emit_class,
+    //    while try_emit_header_class strips Code leaving 65535 and succeeds.
+    let m_mattrs = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyMethodAttrs", "java/lang/Object")
+    let mattrs: Vec<Attr> = Vec.with_capacity(65535)
+    for _ in 0..65535 {
+        mattrs.push(.Raw("X", []))
+    }
+    let tiny_code = Blob.new()
+    tiny_code.u1(OP_RETURN)
+    m_mattrs.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "m",
+        descriptor: "()V",
+        code: .Some(tiny_code),
+        attributes: mattrs,
+    })
+    assert try_emit_class(mut m_mattrs) is .Err(e) && e.fault == .TableTooLarge
+
+    let m_mattrs_hdr = ClassModel.new(JAVA_21, ACC_PUBLIC | ACC_SUPER, "TooManyMethodAttrs", "java/lang/Object")
+    let mattrs_hdr: Vec<Attr> = Vec.with_capacity(65535)
+    for _ in 0..65535 {
+        mattrs_hdr.push(.Raw("X", []))
+    }
+    let tiny_code_hdr = Blob.new()
+    tiny_code_hdr.u1(OP_RETURN)
+    m_mattrs_hdr.methods.push(MethodModel {
+        access_flags: ACC_PUBLIC | ACC_STATIC,
+        name: "m",
+        descriptor: "()V",
+        code: .Some(tiny_code_hdr),
+        attributes: mattrs_hdr,
+    })
+    assert try_emit_header_class(mut m_mattrs_hdr).is_ok()
+}

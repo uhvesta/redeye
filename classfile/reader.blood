@@ -203,6 +203,17 @@ priv fn cp_utf8(cp: Vec<CpEntry>, idx: u16) -> Option<str> {
     }
 }
 
+priv fn cp_utf8_eq(cp: Vec<CpEntry>, idx: u16, want: str) -> bool {
+    let i = idx.to_u64()
+    if i == 0 || i >= cp.len() {
+        return false
+    }
+    match cp[i] {
+        .Utf8(s) => s == want
+        _ => false
+    }
+}
+
 priv fn cp_class_name(cp: Vec<CpEntry>, idx: u16) -> Option<str> {
     let i = idx.to_u64()
     if i == 0 || i >= cp.len() {
@@ -290,13 +301,12 @@ priv fn skip_element_value(bytes: [u8], mut cur: Cursor, limit: u64, depth: u32)
     }
 }
 
-priv fn parse_annotations_attr(bytes: [u8], cp: Vec<CpEntry>, start: u64, limit: u64) -> Vec<AnnotationInfo> {
-    let out: Vec<AnnotationInfo> = []
+priv fn parse_annotations_attr(bytes: [u8], cp: Vec<CpEntry>, start: u64, limit: u64, mut out: Vec<AnnotationInfo>) {
     let cur = Cursor { pos: start }
     if cur.pos + 2 > limit {
-        return out
+        return
     }
-    let .Some(num_anns) = read_u2_be_opt(bytes, mut cur) else { return out }
+    let .Some(num_anns) = read_u2_be_opt(bytes, mut cur) else { return }
     for _ in 0..num_anns.to_u64() {
         if cur.pos + 4 > limit {
             break
@@ -333,7 +343,6 @@ priv fn parse_annotations_attr(bytes: [u8], cp: Vec<CpEntry>, start: u64, limit:
             break
         }
     }
-    out
 }
 
 // ============================================================================
@@ -503,22 +512,18 @@ pub fn read_class(bytes: [u8]) -> Option<ClassInfo> {
             if attr_end > bytes.len() {
                 return .None
             }
-            let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
-            if attr_name == "Signature" && attr_len == 2 {
+            if attr_len == 2 && cp_utf8_eq(cp, attr_name_cp, "Signature") {
                 let ac = Cursor { pos: attr_start }
                 if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
                     f_sig = cp_utf8(cp, sig_cp)
                 }
-            } else if attr_name == "ConstantValue" && attr_len == 2 {
+            } else if attr_len == 2 && cp_utf8_eq(cp, attr_name_cp, "ConstantValue") {
                 let ac = Cursor { pos: attr_start }
                 if read_u2_be_opt(bytes, mut ac) is .Some(val_cp) {
                     f_const = cp_constant_val(cp, val_cp)
                 }
-            } else if attr_name == "RuntimeVisibleAnnotations" {
-                let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
-                for a in parsed {
-                    f_anns.push(a.clone())
-                }
+            } else if attr_len >= 2 && cp_utf8_eq(cp, attr_name_cp, "RuntimeVisibleAnnotations") {
+                parse_annotations_attr(bytes, cp, attr_start, attr_end, mut f_anns)
             }
             cur.pos = attr_end
         }
@@ -558,30 +563,28 @@ pub fn read_class(bytes: [u8]) -> Option<ClassInfo> {
             if attr_end > bytes.len() {
                 return .None
             }
-            let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
-            if attr_name == "Signature" && attr_len == 2 {
+            if attr_len == 2 && cp_utf8_eq(cp, attr_name_cp, "Signature") {
                 let ac = Cursor { pos: attr_start }
                 if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
                     m_sig = cp_utf8(cp, sig_cp)
                 }
-            } else if attr_name == "Exceptions" && attr_len >= 2 {
-                let ac = Cursor { pos: attr_start }
-                if read_u2_be_opt(bytes, mut ac) is .Some(exc_count) {
-                    for _ in 0..exc_count.to_u64() {
-                        if ac.pos + 2 > attr_end {
-                            break
-                        }
-                        if read_u2_be_opt(bytes, mut ac) is .Some(ecp) {
-                            if cp_class_name(cp, ecp) is .Some(ename) {
-                                m_excs.push(ename)
+            } else if attr_len >= 2 {
+                if cp_utf8_eq(cp, attr_name_cp, "Exceptions") {
+                    let ac = Cursor { pos: attr_start }
+                    if read_u2_be_opt(bytes, mut ac) is .Some(exc_count) {
+                        for _ in 0..exc_count.to_u64() {
+                            if ac.pos + 2 > attr_end {
+                                break
+                            }
+                            if read_u2_be_opt(bytes, mut ac) is .Some(ecp) {
+                                if cp_class_name(cp, ecp) is .Some(ename) {
+                                    m_excs.push(ename)
+                                }
                             }
                         }
                     }
-                }
-            } else if attr_name == "RuntimeVisibleAnnotations" {
-                let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
-                for a in parsed {
-                    m_anns.push(a.clone())
+                } else if cp_utf8_eq(cp, attr_name_cp, "RuntimeVisibleAnnotations") {
+                    parse_annotations_attr(bytes, cp, attr_start, attr_end, mut m_anns)
                 }
             }
             cur.pos = attr_end
@@ -612,22 +615,18 @@ pub fn read_class(bytes: [u8]) -> Option<ClassInfo> {
         if attr_end > bytes.len() {
             return .None
         }
-        let attr_name = cp_utf8(cp, attr_name_cp) ?? ""
-        if attr_name == "Signature" && attr_len == 2 {
+        if attr_len == 2 && cp_utf8_eq(cp, attr_name_cp, "Signature") {
             let ac = Cursor { pos: attr_start }
             if read_u2_be_opt(bytes, mut ac) is .Some(sig_cp) {
                 c_sig = cp_utf8(cp, sig_cp)
             }
-        } else if attr_name == "SourceFile" && attr_len == 2 {
+        } else if attr_len == 2 && cp_utf8_eq(cp, attr_name_cp, "SourceFile") {
             let ac = Cursor { pos: attr_start }
             if read_u2_be_opt(bytes, mut ac) is .Some(src_cp) {
                 c_src = cp_utf8(cp, src_cp)
             }
-        } else if attr_name == "RuntimeVisibleAnnotations" {
-            let parsed = parse_annotations_attr(bytes, cp, attr_start, attr_end)
-            for a in parsed {
-                c_anns.push(a.clone())
-            }
+        } else if attr_len >= 2 && cp_utf8_eq(cp, attr_name_cp, "RuntimeVisibleAnnotations") {
+            parse_annotations_attr(bytes, cp, attr_start, attr_end, mut c_anns)
         }
         cur.pos = attr_end
     }
@@ -734,9 +733,7 @@ pub fn read_zip_cd_from_file(path: str, allow_jmod: bool) -> Option<(str, u64, V
 priv fn decompress_zip_entry(data: [u8], method: u16, uncompressed_size: u32) -> Option<Vec<u8>> {
     if method == ZIP_METHOD_STORE {
         let out: Vec<u8> = Vec.with_capacity(data.len())
-        for b in data {
-            out.push(b)
-        }
+        out.push_bytes(data)
         .Some(out)
     } else if method == ZIP_METHOD_DEFLATE {
         let max_out = if uncompressed_size > 0u32 {
@@ -823,9 +820,7 @@ pub fn read_jar_entry_bytes(jar_bytes: [u8], entry: JarEntryMeta) -> Option<Vec<
 
     if entry.compression_method == ZIP_METHOD_STORE {
         let out: Vec<u8> = Vec.with_capacity(data_end - data_start)
-        for i in data_start..data_end {
-            out.push(jar_bytes[i])
-        }
+        out.push_bytes(jar_bytes[data_start..data_end])
         .Some(out)
     } else if entry.compression_method == ZIP_METHOD_DEFLATE {
         let max_out = if entry.uncompressed_size > 0u32 {

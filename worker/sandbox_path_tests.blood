@@ -126,3 +126,38 @@ test "staging_dir_for_request prefers sandbox_dir and falls back to TMPDIR" {
     // Worker request convenience wrapper
     assert(staging_dir_for_worker_request("/work/sb", "/var/tmp", 10u64, 15) == "/work/sb/.redeye-tmp/redeye-stage-10-15")
 }
+
+test "parent-relative sandbox_dir rejects .. escapes and allows contained paths" {
+    assert(is_within_sandbox("..", ".."))
+    assert(is_within_sandbox("..", "../foo"))
+    assert(is_within_sandbox("..", "../..hidden"))
+    assert(!is_within_sandbox("..", "../.."))
+    assert(!is_within_sandbox("..", "../../foo"))
+    assert(!is_within_sandbox("../..", "../../../foo"))
+
+    assert(resolve_contained_sandbox_path("..", "../foo") is .None)
+    assert(resolve_contained_sandbox_path("..", "..") is .None)
+    assert(resolve_contained_sandbox_path("..", "foo") is .Some("../foo"))
+    assert(resolve_contained_sandbox_path("..", ".") is .Some(".."))
+}
+
+test "staging_dir_for_request rejects relative TMPDIR and caps tag length" {
+    let f_rel = staging_dir_for_request("", "rel/tmp", 42u64, "3")
+    assert(f_rel == "/tmp/redeye-stage-42-3")
+    let f_dot = staging_dir_for_request("", ".", 42u64, "3")
+    assert(f_dot == "/tmp/redeye-stage-42-3")
+
+    let long_bs: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 200u64 {
+        long_bs.push(97u8)
+        i += 1u64
+    }
+    let long_tag = std.text.from_utf8_lossy(long_bs)
+    let safe_tag = sanitize_staging_tag(long_tag)
+    assert(safe_tag.len() == MAX_STAGING_TAG_LEN)
+
+    let s_long = staging_dir_for_request("/work/sb", "/var/tmp", 7u64, long_tag)
+    assert(s_long == "/work/sb/.redeye-tmp/redeye-stage-7-${safe_tag}")
+    assert(is_within_sandbox("/work/sb", s_long))
+}

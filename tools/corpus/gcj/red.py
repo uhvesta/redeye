@@ -13,7 +13,7 @@ _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import check_gp_cp_limit, detect_java_home, gcj_dir, write_cp_argfile  # noqa: E402
+from common import check_gp_cp_limit, detect_java_home, empty_dir, gcj_dir, write_cp_argfile  # noqa: E402
 
 G = str(gcj_dir())
 J = str(detect_java_home())
@@ -54,11 +54,13 @@ def ok(s):
     def gp():
         # External gp-f has no verified @argfile support; cp is a single argv element.
         gp_exe = os.environ.get("GP", G + "/gp-f")
-        check_gp_cp_limit(cp, gp_exe)
+        gp_cp = cp or str(empty_dir())
+        check_gp_cp_limit(gp_cp, gp_exe)
         return subprocess.run(
-            [gp_exe, J, cp, rel, tmp + "/b", f],
+            [gp_exe, J, gp_cp, rel, tmp + "/b", f],
             capture_output=True,
             text=True,
+            env=dict(os.environ, JAVA_HOME=J),
         )
 
     if kind == "refuse":

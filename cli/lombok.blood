@@ -40,6 +40,8 @@ pub struct Unlombok {
     pub blur: str
     /// `@Delegate` fields queued in pass 1 with byte offsets shifted into `text`; empty when untouched or `left != ""`.
     pub delegates: Vec<PendingDelegate>
+    /// `lombok.val` declaration sites extracted in pass 1 with byte offsets shifted into `text`; empty when untouched or `left != ""`.
+    pub val_sites: Vec<ValSite> = []
 }
 
 struct LEdit { at: u64, cut: u64, text: str, line: u32, close: bool = false }
@@ -124,6 +126,8 @@ struct Un {
     pkg: str
     /// `@Delegate` fields queued in pass 1 (source offsets, shifted in `Un.finish`).
     delegates: Vec<PendingDelegate>
+    /// `lombok.val` declaration sites extracted in pass 1 (source offsets, shifted in `Un.finish`).
+    val_sites: Vec<ValSite>
     left: str
     blur: str
 }
@@ -131,14 +135,14 @@ struct Un {
 /// What Lombok makes of `source`. A file without its name is as it was.
 /// `quiet` is `-nowarn`: without it Lombok has something to say about some classes, and javac has to say it.
 pub fn unlombok(source: str, quiet: bool = false, cfg: LombokCfg = LombokCfg {}) -> Unlombok {
-    if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "", delegates: [] } }
+    if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "", delegates: [], val_sites: [] } }
     let src = std.bytes.of_str(source)
     let toks: Vec<langserve.Tok> = []
     langserve.lex(.Java, src, mut toks)
     let tree = langserve.java_tree(toks.view_of())
     let starts: Vec<u32> = [0u32]
     for i in 0..src.len() { if src[i] == 10u8 || src[i] == 13u8 && !(i + 1 < src.len() && src[i + 1] == 10u8) { starts.push((i + 1).to_u32()) } }
-    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new(), cfg: clone_lombok_cfg(cfg), pkg: "", delegates: [] }
+    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new(), cfg: clone_lombok_cfg(cfg), pkg: "", delegates: [], val_sites: [] }
     if u.tree.bad.len() > 0 || u.tree.bad_semi.len() > 0 || u.tree.bad_syn.len() > 0 { u.no("the source cannot be read"); return u.finish() }
     u.pkg = u.package_name()
     u.imports()
@@ -833,7 +837,16 @@ fn Un.members_of(mut u: Un, c: LClass) {
             // Deliberately check only field-level `@With` (not `@Wither`) to match Lombok's behavior:
             // field `@With` cleanly overrides class `@With`/`@Wither`, while field `@Wither` on a class
             // carrying `@With`/`@Wither` is intentionally blurred below to avoid duplicate/divergent methods.
-            "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) { for f in c.fields { if wants(f, "lombok.With") && !(f.set && f.mods & LM_FINAL != 0u16) { u.wither(c, f, u.access(a, "value"), f.line) } } }
+            "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) {
+                let acc = u.access(a, "value")
+                if acc == "?" {
+                    u.vague("@With with these arguments")
+                } else if acc != "none" && (c.kind != "class" || u.is_abstract(c)) {
+                    u.vague("@With on ${c.kind}")
+                } else {
+                    for f in c.fields { if wants(f, "lombok.With") && !(f.set && f.mods & LM_FINAL != 0u16) { u.wither(c, f, acc.clone(), f.line) } }
+                }
+            }
             "lombok.experimental.UtilityClass" => u.utility(c, a)
             _ => if a.name.starts_with("lombok.extern.") { u.log(c, a) }
         }
@@ -1619,6 +1632,221 @@ fn Un.log(mut u: Un, c: LClass, a: LAnno) {
     u.edits.push(LEdit { at: c.open, cut: 0, text: " ${lg}private static final $kind log = $get;", line: a.line })
 }
 
+/// Parsed structural metadata for a `J_LOCAL` or `J_FOREACH` declaration head used by `Un.rest`.
+struct ValDecl {
+    /// `VAL_LOCAL`, `VAL_FOREACH`, `VAL_TRY_RES`, or `0u8` for classic `for (...)` init.
+    kind: u8
+    has_final: bool
+    ty_a: u64
+    ty_b: u64
+    decls: u32
+    has_type_brackets: bool
+    var_t: u64
+    var_n: u32
+    var_x: u32
+}
+
+/// Skips leading `@Ann(...)` annotations inside a `J_TYPE` token range `[a, b)`.
+/// Mirrors `langserve`'s `val_type_skip_anns` so `ValSite.type_at` matches `Q.java_val_types`.
+fn Un.skip_type_anns(u: Un, a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b && u.is(i, "@") {
+        let k = i + 1
+        if !u.name_at(k) { break }
+        while u.is(k + 1, ".") && u.name_at(k + 2) { k += 2 }
+        k += 1
+        if u.is(k, "(") { k = u.past(k) }
+        if k <= i { break }
+        i = k
+    }
+    i
+}
+
+/// Returns `true` if `[a, b)` contains an array bracket `[` outside annotation argument lists.
+fn Un.type_has_brackets(u: Un, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if u.is(i, "@") {
+            let k = i + 1
+            if u.name_at(k) {
+                while u.is(k + 1, ".") && u.name_at(k + 2) { k += 2 }
+                k += 1
+                if u.is(k, "(") { k = u.past(k) }
+                if k > i { i = k; continue }
+            }
+        }
+        if u.is(i, "[") { return true }
+        i += 1
+    }
+    false
+}
+
+/// Returns `true` if any source gap between consecutive tokens in `[a, b]` contains `//` or `/*`.
+fn Un.span_has_comment(u: Un, a: u64, b: u64) -> bool {
+    let bs = std.bytes.of_str(u.src)
+    let j = a
+    while j < b {
+        let gap_a = u.toks[j].end.to_u64()
+        let gap_b = u.toks[j + 1].at.to_u64()
+        let p = gap_a
+        while p + 1u64 < gap_b {
+            if bs[p] == 47u8 && (bs[p + 1u64] == 47u8 || bs[p + 1u64] == 42u8) { return true }
+            p += 1u64
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Returns `true` if the `<...>` type parameter list starting at token `lt` declares a type parameter named `val`.
+fn Un.tparams_contain_val(u: Un, lt: u64) -> bool {
+    let (deep, j, fresh): (i64, u64, bool) = (0, lt, true)
+    loop {
+        if j >= u.toks.len() { break }
+        if u.is(j, "@") && deep == 1 {
+            let k = j + 1
+            if u.name_at(k) {
+                while u.is(k + 1, ".") && u.name_at(k + 2) { k += 2 }
+                k += 1
+                if u.is(k, "(") { k = u.past(k) }
+                if k > j { j = k; continue }
+            }
+        }
+        if u.is(j, "<") { deep += 1 }
+        else if u.is(j, ">") { deep -= 1 }
+        else if u.is(j, ">>") { deep -= 2 }
+        else if u.is(j, ">>>") { deep -= 3 }
+        else if u.is(j, "(") || u.is(j, "{") || u.is(j, "[") { j = u.past(j); continue }
+        else if deep == 1 && u.is(j, ",") { fresh = true }
+        else if deep == 1 && fresh && u.name_at(j) {
+            if u.word(j) == "val" { return true }
+            fresh = false
+        }
+        j += 1
+        if deep <= 0 { break }
+    }
+    false
+}
+
+/// Returns `true` if an in-scope enclosing method or class type parameter is named `val`.
+fn Un.tp_shadows_val(u: Un, tok: u64) -> bool {
+    let scopes: Vec<(u64, u32)> = []
+    for id_u in 0..u.tree.nodes.len() {
+        let n = u.tree.nodes[id_u]
+        if (n.k == langserve.J_CLASS || n.k == langserve.J_METHOD || n.k == langserve.J_INIT || n.k == langserve.J_FIELDS) && n.a.to_u64() <= tok && tok < n.b.to_u64() {
+            scopes.push((n.a.to_u64(), id_u.to_u32()))
+        }
+    }
+    scopes.sort()
+    let idx = scopes.len()
+    while idx > 0 {
+        idx -= 1
+        let n = u.tree.node(scopes[idx].1)
+        if n.k == langserve.J_INIT || n.k == langserve.J_FIELDS {
+            if n.f & langserve.JF_STATIC != 0u8 { break }
+            continue
+        }
+        let annos: Vec<LAnno> = []
+        let (mods, kw) = u.head(n.a.to_u64(), mut annos)
+        if n.k == langserve.J_METHOD {
+            if u.is(kw, "<") && u.tparams_contain_val(kw) { return true }
+            if mods & LM_STATIC != 0u16 { break }
+        } else {
+            let lt = n.t.to_u64() + 1
+            if u.is(lt, "<") && u.tparams_contain_val(lt) { return true }
+            if (mods & LM_STATIC != 0u16) || !u.is(kw, "class") { break }
+        }
+    }
+    false
+}
+
+/// Indexes all `J_LOCAL` and `J_FOREACH` declarations in `u.tree` by their first non-annotation type token index.
+fn Un.collect_val_decls(u: Un) -> (Vec<ValDecl>, Map<u64, u64>) {
+    let try_res: Set<u32> = Set.new()
+    let for_locals: Set<u32> = Set.new()
+    for n in u.tree.nodes {
+        if n.k == langserve.J_TRY {
+            let rs = (n.x >> 16).to_u64()
+            for j in 0..rs {
+                if j >= n.n.to_u64() { break }
+                let kid_id = u.tree.kid(n, j)
+                if u.tree.node(kid_id).k == langserve.J_LOCAL { try_res.insert(kid_id) }
+            }
+        } else if n.k == langserve.J_FOR && n.n >= 1u32 {
+            let init = u.tree.node(u.tree.kid(n, 0))
+            if init.k == langserve.J_BLOCK {
+                for j in 0..init.n.to_u64() {
+                    let kid_id = u.tree.kid(init, j)
+                    if u.tree.node(kid_id).k == langserve.J_LOCAL { for_locals.insert(kid_id) }
+                }
+            }
+        }
+    }
+    let decls: Vec<ValDecl> = []
+    let at_map: Map<u64, u64> = Map.new()
+    for id_u in 0..u.tree.nodes.len() {
+        let id = id_u.to_u32()
+        let n = u.tree.nodes[id_u]
+        if n.k == langserve.J_LOCAL {
+            if n.n == 0u32 { continue }
+            let tn = u.tree.node(u.tree.kid(n, 0))
+            if tn.k != langserve.J_TYPE || tn.b <= tn.a || tn.b.to_u64() > u.toks.len() { continue }
+            let ti = u.skip_type_anns(tn.a.to_u64(), tn.b.to_u64())
+            if ti >= tn.b.to_u64() { continue }
+            let count = n.n - 1u32
+            let var_t: u64 = u.toks.len()
+            let var_n: u32 = 0u32
+            let var_x: u32 = 0u32
+            if count >= 1u32 {
+                let v = u.tree.node(u.tree.kid(n, 1))
+                var_t = v.t.to_u64()
+                var_n = v.n
+                var_x = v.x
+            }
+            let kind = if try_res.contains(id) { VAL_TRY_RES } else if for_locals.contains(id) { 0u8 } else { VAL_LOCAL }
+            let has_final = n.f & langserve.JF_FINAL != 0u8
+            let has_type_brackets = u.type_has_brackets(ti, tn.b.to_u64())
+            at_map.insert(ti, decls.len())
+            decls.push(ValDecl { kind, has_final, ty_a: ti, ty_b: tn.b.to_u64(), decls: count, has_type_brackets, var_t, var_n, var_x })
+        } else if n.k == langserve.J_FOREACH {
+            if n.n == 0u32 { continue }
+            let p = u.tree.node(u.tree.kid(n, 0))
+            if p.k != langserve.J_PARAM || p.n == 0u32 { continue }
+            let tn = u.tree.node(u.tree.kid(p, 0))
+            if tn.k != langserve.J_TYPE || tn.b <= tn.a || tn.b.to_u64() > u.toks.len() { continue }
+            let ti = u.skip_type_anns(tn.a.to_u64(), tn.b.to_u64())
+            if ti >= tn.b.to_u64() { continue }
+            let has_final = p.f & langserve.JF_FINAL != 0u8
+            let has_type_brackets = u.type_has_brackets(ti, tn.b.to_u64())
+            at_map.insert(ti, decls.len())
+            decls.push(ValDecl { kind: VAL_FOREACH, has_final, ty_a: ti, ty_b: tn.b.to_u64(), decls: 1u32, has_type_brackets, var_t: p.t.to_u64(), var_n: 1u32, var_x: p.x })
+        }
+    }
+    (decls, at_map)
+}
+
+/// Validates and records a `lombok.val` declaration spanning tokens `[k, i]`, or refuses unsupported forms via `u.no`.
+fn Un.val_site(mut u: Un, k: u64, i: u64, d: ValDecl) {
+    if k < i && u.declared.contains("lombok") { u.no("lombok.val"); return }
+    if k < i && u.span_has_comment(k, i) { u.no("lombok.val: comment in qualified name"); return }
+    if k == i && u.tp_shadows_val(k) { return }
+    if d.kind == 0u8 { u.no("lombok.val: unsupported position"); return }
+    if d.has_type_brackets { u.no("lombok.val: array brackets on variable"); return }
+    if d.ty_b != i + 1 { u.no("lombok.val: type arguments"); return }
+    if d.decls == 0u32 { u.no("lombok.val: missing declarator"); return }
+    if d.decls > 1u32 { u.no("lombok.val: compound declaration"); return }
+    if d.var_x > 0u32 { u.no("lombok.val: array brackets on variable"); return }
+    if d.var_n == 0u32 { u.no("lombok.val: no initializer"); return }
+    if d.var_t >= u.toks.len() || !u.name_at(d.var_t) { u.no("lombok.val: invalid declarator"); return }
+    u.val_sites.push(ValSite {
+        type_at: u.toks[k].at,
+        type_end: u.toks[i].end,
+        name_at: u.toks[d.var_t].at,
+        kind: d.kind,
+        has_final: d.has_final,
+    })
+}
+
 /// The null checks of parameters, and everything of Lombok's that no rule above took.
 fn Un.rest(mut u: Un) {
     let nodes: Vec<langserve.JNode> = []
@@ -1627,12 +1855,37 @@ fn Un.rest(mut u: Un) {
     u.cleanups()
     for n in nodes { u.sneaky(n) }
     for n in nodes { u.params(n) }
+    let val_decls: Vec<ValDecl> = []
+    let val_at: Map<u64, u64> = Map.new()
+    if u.src.contains("val") {
+        let (vd, va) = u.collect_val_decls()
+        val_decls = vd
+        val_at = va
+    }
     for i in 0..u.toks.len() {
-        if u.name_at(i) && u.name_at(i + 1) && (u.is(i, "val") || u.is(i, "var")) {
-            let k = i
-            while k >= 2 && u.is(k - 1, ".") && u.name_at(k - 2) { k -= 2 }
-            let f = u.full(u.words(k, i + 1))
-            if f.starts_with("lombok.") { u.no(f) }
+        if u.name_at(i) && (u.is(i, "val") || u.is(i, "var")) {
+            let is_val = u.is(i, "val")
+            let next_name = u.name_at(i + 1)
+            let next_val_mod = is_val && (u.is(i + 1, "[") || u.is(i + 1, "<") || u.is(i + 1, "@"))
+            if next_name || next_val_mod {
+                let k = i
+                while k >= 2 && u.is(k - 1, ".") && u.name_at(k - 2) { k -= 2 }
+                let f = u.full(u.words(k, i + 1))
+                if f == "lombok.val" {
+                    if val_at.lookup(k) is .Some(di) {
+                        let d = val_decls[di]
+                        u.val_site(k, i, d)
+                    } else if !(k == i && u.tp_shadows_val(k)) {
+                        let after_ann = u.skip_type_anns(i + 1, u.toks.len())
+                        let empty_arr = u.is(after_ann, "[") && u.is(after_ann + 1, "]")
+                        if next_name || k < i || empty_arr {
+                            u.no(f)
+                        }
+                    }
+                } else if next_name && f.starts_with("lombok.") {
+                    u.no(f)
+                }
+            }
         }
         if !u.is(i, "@") || u.is(i + 1, "interface") || u.done.contains(i) { continue }
         let a = u.anno(i)
@@ -1837,8 +2090,8 @@ fn Un.has_outer_super(u: Un, s: langserve.JNode) -> bool {
 
 /// Shifts a source byte offset past sorted pass-1 edits using signed `i64` delta arithmetic.
 /// Right-leaning (`after = true`) shifts past insertions at `off` (used for `ann_at`, `insert_at`,
-/// and span starts). Left-leaning (`after = false`) stays before insertions at `off` (used for
-/// exclusive span ends). Returns `.None` if a cut overlaps `off` or the shifted offset leaves `u32`.
+/// `name_at`, and span starts). Left-leaning (`after = false`) stays before insertions at `off`
+/// (used for exclusive span ends). Returns `.None` if a cut overlaps `off` or the shifted offset leaves `u32`.
 fn shift_offset(edits: Vec<LEdit>, order: Vec<(u64, u64)>, off: u32, after: bool) -> Option<u32> {
     let orig = off.to_u64()
     let delta: i64 = 0i64
@@ -1899,36 +2152,36 @@ fn Un.finish(mut u: Un) -> Unlombok {
     }
     text.push(u.src[from..u.src.len()])
     let delegates: Vec<PendingDelegate> = []
-    let shift_failed = false
+    let del_shift_failed = false
     if u.left == "" && u.delegates.len() > 0 {
         for i in 0..u.delegates.len() {
             let d = u.delegates[i].clone()
             let ann_at: u32 = 0u32
             match shift_offset(u.edits, order, d.ann_at, true) {
                 .Some(v) => { ann_at = v }
-                .None => { shift_failed = true; break }
+                .None => { del_shift_failed = true; break }
             }
             let insert_at: u32 = 0u32
             match shift_offset(u.edits, order, d.insert_at, true) {
                 .Some(v) => { insert_at = v }
-                .None => { shift_failed = true; break }
+                .None => { del_shift_failed = true; break }
             }
             let type_spans: Vec<(u32, u32)> = []
             for sp in d.type_spans {
                 match shift_span(u.edits, order, sp) {
                     .Some(ns) => { type_spans.push(ns) }
-                    .None => { shift_failed = true; break }
+                    .None => { del_shift_failed = true; break }
                 }
             }
-            if shift_failed { break }
+            if del_shift_failed { break }
             let exclude_spans: Vec<(u32, u32)> = []
             for sp in d.exclude_spans {
                 match shift_span(u.edits, order, sp) {
                     .Some(ns) => { exclude_spans.push(ns) }
-                    .None => { shift_failed = true; break }
+                    .None => { del_shift_failed = true; break }
                 }
             }
-            if shift_failed { break }
+            if del_shift_failed { break }
             delegates.push(PendingDelegate {
                 host_class: d.host_class.clone(),
                 field_name: d.field_name.clone(),
@@ -1940,9 +2193,38 @@ fn Un.finish(mut u: Un) -> Unlombok {
             })
         }
     }
-    if shift_failed {
+    if del_shift_failed {
         u.vague("edit overlapped @Delegate")
         delegates = []
     }
-    Unlombok { text, spans, closes, left: u.left.clone(), blur: u.blur.clone(), delegates }
+    let val_sites: Vec<ValSite> = []
+    let val_shift_failed = false
+    if u.left == "" && u.val_sites.len() > 0 {
+        for i in 0..u.val_sites.len() {
+            let s_at = u.val_sites[i].type_at
+            let s_end = u.val_sites[i].type_end
+            let s_name = u.val_sites[i].name_at
+            let s_kind = u.val_sites[i].kind
+            let s_final = u.val_sites[i].has_final
+            let type_at: u32 = 0u32
+            let type_end: u32 = 0u32
+            match shift_span(u.edits, order, (s_at, s_end)) {
+                .Some(ns) => { type_at = ns.0; type_end = ns.1 }
+                .None => { val_shift_failed = true; break }
+            }
+            let name_at: u32 = 0u32
+            match shift_offset(u.edits, order, s_name, true) {
+                .Some(v) => { name_at = v }
+                .None => { val_shift_failed = true; break }
+            }
+            if name_at < type_end { val_shift_failed = true; break }
+            val_sites.push(ValSite { type_at, type_end, name_at, kind: s_kind, has_final: s_final })
+        }
+    }
+    if val_shift_failed {
+        u.no("lombok.val: edit overlapped val site")
+        val_sites = []
+        delegates = []
+    }
+    Unlombok { text, spans, closes, left: u.left.clone(), blur: u.blur.clone(), delegates, val_sites }
 }

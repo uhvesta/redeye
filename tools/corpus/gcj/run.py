@@ -16,7 +16,7 @@ _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import check_gp_cp_limit, detect_java_home, gcj_dir, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
+from common import check_gp_cp_limit, detect_java_home, gcj_dir, quote_argfile_arg, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
 
 G = str(gcj_dir())
 REPO = str(repo_dir())
@@ -92,7 +92,7 @@ def gen(m, p, srcs, cp, cp_arg, o):
         return None
     t = o + "/gen"
     os.makedirs(t)
-    pp_arg = write_files_argfile(o + "/pp.arg", ["-processorpath", ":".join(pp)])
+    pp_arg = write_files_argfile(o + "/pp.arg", ["-processorpath", quote_argfile_arg(":".join(pp))])
     r = subprocess.run(
         [J + "/bin/javac", "-nowarn", "-proc:only", "--release", str(max(p["rel"], 8)), cp_arg, pp_arg, "-s", t, "-d", t, "@" + o + "/files"],
         capture_output=True,

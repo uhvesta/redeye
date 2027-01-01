@@ -1,0 +1,112 @@
+namespace redeye
+
+test "lombok_cfg_path_in_dir never walks up to /lombok.config" {
+    assert is_root_only_slashes("")
+    assert is_root_only_slashes("/")
+    assert is_root_only_slashes("///")
+    assert !is_root_only_slashes(".")
+    assert !is_root_only_slashes("src")
+    assert !is_root_only_slashes("/tmp/proj")
+
+    assert lombok_cfg_path_in_dir(parent_dir_of(".")) is .None
+    assert lombok_cfg_path_in_dir(parent_dir_of("A.java")) is .None
+    assert lombok_cfg_path_in_dir(parent_dir_of("src")) is .None
+    assert lombok_cfg_path_in_dir(parent_dir_of("/A.java")) is .None
+    assert lombok_cfg_path_in_dir(parent_dir_of("//A.java")) is .None
+    assert lombok_cfg_path_in_dir("") is .None
+    assert lombok_cfg_path_in_dir("/") is .None
+    assert lombok_cfg_path_in_dir("///") is .None
+
+    assert lombok_cfg_path_in_dir(parent_dir_of("./src")) == .Some("./lombok.config")
+    assert lombok_cfg_path_in_dir(parent_dir_of("src/A.java")) == .Some("src/lombok.config")
+    assert lombok_cfg_path_in_dir(parent_dir_of("/tmp/proj/A.java")) == .Some("/tmp/proj/lombok.config")
+}
+
+test "safe_stage_root accepts only absolute non-NUL TMPDIR and falls back to /tmp" {
+    assert safe_stage_root("/var/tmp") == "/var/tmp"
+    assert safe_stage_root("/custom/stage") == "/custom/stage"
+    assert safe_stage_root("") == "/tmp"
+    assert safe_stage_root("rel/tmp") == "/tmp"
+    assert safe_stage_root(".") == "/tmp"
+    assert safe_stage_root("..") == "/tmp"
+    assert safe_stage_root("/bad\u{0}tmp") == "/tmp"
+}
+
+test "stage_dir_attempt_path and is_sandbox_staging_parent" {
+    assert stage_dir_attempt_path("/tmp/redeye-stage-10-helper", 99u64, 0u64) == "/tmp/redeye-stage-10-helper-99-0"
+    assert stage_dir_attempt_path("/work/sb/.redeye-tmp/redeye-stage-7-1", 123u64, 2u64) == "/work/sb/.redeye-tmp/redeye-stage-7-1-123-2"
+    assert PRIVATE_DIR_MODE == 448u32
+    assert MAX_STAGE_CREATE_ATTEMPTS == 16u64
+
+    assert is_sandbox_staging_parent(".redeye-tmp")
+    assert is_sandbox_staging_parent("/work/sb/.redeye-tmp")
+    assert is_sandbox_staging_parent("sb/.redeye-tmp")
+    assert !is_sandbox_staging_parent("/tmp")
+    assert !is_sandbox_staging_parent("/work/sb/not-.redeye-tmp")
+    assert !is_sandbox_staging_parent("")
+}
+
+test "check_sandbox_output_path enforces containment only when sandboxed" {
+    assert check_sandbox_output_path("", "-h", "../outside") is .Ok(p0) && p0 == "../outside"
+    assert check_sandbox_output_path("", "-s", "/tmp/gen") is .Ok(p1) && p1 == "/tmp/gen"
+
+    assert check_sandbox_output_path("/work/sb", "-h", "inc") is .Ok(p2) && p2 == "/work/sb/inc"
+    assert check_sandbox_output_path("/work/sb", "-h", "a/../inc") is .Ok(p3) && p3 == "/work/sb/inc"
+    assert check_sandbox_output_path("/work/sb", "-h", "../outside") is .Err(_)
+    assert check_sandbox_output_path("/work/sb", "-h", "/etc/hdr") is .Err(_)
+    assert check_sandbox_output_path("/work/sb", "-h", "inc\u{0}evil") is .Err(_)
+    assert check_sandbox_output_path("/work/sb", "-s", "../../gen") is .Err(_)
+    assert check_sandbox_output_path("/work/sb", "-Xstdout", "/tmp/escape.log") is .Err(_)
+}
+
+test "check_worker_output_paths catches escaping -h, -s, and -Xstdout in sandbox" {
+    let ok_opts = default_opts()
+    ok_opts.extra_flags = ["-h", "inc", "-Xstdout", "build.log"]
+    ok_opts.source_out_dir = .Some("gen")
+    ok_opts.steps = [Step { after: 0u64, kind: .Log("build.log") }]
+    assert check_worker_output_paths("/work/sb", ok_opts) is .Ok(_)
+    assert check_worker_output_paths("", ok_opts) is .Ok(_)
+
+    let bad_h = default_opts()
+    bad_h.extra_flags = ["-h", "../hdr"]
+    assert check_worker_output_paths("/work/sb", bad_h) is .Err(_)
+    assert check_worker_output_paths("", bad_h) is .Ok(_)
+
+    let bad_s = default_opts()
+    bad_s.source_out_dir = .Some("/tmp/gen-out")
+    assert check_worker_output_paths("/work/sb", bad_s) is .Err(_)
+    assert check_worker_output_paths("", bad_s) is .Ok(_)
+
+    let bad_log_step = default_opts()
+    bad_log_step.steps = [Step { after: 0u64, kind: .Log("../escape.log") }]
+    assert check_worker_output_paths("/work/sb", bad_log_step) is .Err(_)
+    assert check_worker_output_paths("", bad_log_step) is .Ok(_)
+
+    let bad_log_flag = default_opts()
+    bad_log_flag.extra_flags = ["-Xstdout", "/tmp/escape.log"]
+    assert check_worker_output_paths("/work/sb", bad_log_flag) is .Err(_)
+    assert check_worker_output_paths("", bad_log_flag) is .Ok(_)
+}
+
+test "check_worker_output_paths validates every Log step not just the last" {
+    let bad_first = default_opts()
+    bad_first.steps = [Step { after: 0u64, kind: .Log("../escape.log") }, Step { after: 0u64, kind: .Log("build.log") }]
+    assert check_worker_output_paths("/work/sb", bad_first) is .Err(_)
+    assert check_worker_output_paths("", bad_first) is .Ok(_)
+
+    let bad_middle = default_opts()
+    bad_middle.steps = [Step { after: 0u64, kind: .Log("first.log") }, Step { after: 0u64, kind: .Log("/tmp/escape.log") }, Step { after: 0u64, kind: .Log("last.log") }]
+    assert check_worker_output_paths("/work/sb", bad_middle) is .Err(_)
+
+    let all_ok = default_opts()
+    all_ok.steps = [Step { after: 0u64, kind: .Log("first.log") }, Step { after: 0u64, kind: .Log("sub/second.log") }]
+    assert check_worker_output_paths("/work/sb", all_ok) is .Ok(_)
+}
+
+test "resolve_cache_root never falls back to /tmp/.cache from cli tests" {
+    assert redeye.ap.resolve_cache_root(.None, .None) is .None
+    assert redeye.ap.resolve_cache_root(.Some(""), .Some("")) is .None
+    assert redeye.ap.resolve_cache_root(.Some("rel"), .Some("rel")) is .None
+    assert redeye.ap.resolve_cache_root(.Some("/cache"), .Some("/home/u")) == .Some("/cache")
+    assert redeye.ap.resolve_cache_root(.None, .Some("/home/u")) == .Some("/home/u/.cache")
+}

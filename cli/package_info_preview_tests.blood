@@ -223,6 +223,83 @@ test "utf8_entry and plain_package_info guard the 65535-byte limit" {
     assert out is .Refused(_)
 }
 
+test "utf8_entry and plain_package_info enforce Modified UTF-8 length under JVMS 4.4.7" {
+    let nul_small: Vec<u8> = []
+    assert utf8_entry(mut nul_small, "\u{0}")
+    assert nul_small == [1u8, 0u8, 2u8, 0xC0u8, 0x80u8]
+
+    let emoji_small: Vec<u8> = []
+    assert utf8_entry(mut emoji_small, "\u{1F600}")
+    assert emoji_small == [1u8, 0u8, 6u8, 0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+
+    // NUL expands from 1 UTF-8 byte to 2 Modified UTF-8 bytes:
+    // 65533 ASCII + U+0000 -> 65534 raw bytes, 65535 MUTF-8 bytes (fits).
+    let nul_bs: Vec<u8> = []
+    for _ in 0u64..65533u64 { nul_bs.push(97u8) }
+    nul_bs.push(0u8)
+    let nul_fit = std.text.from_utf8_lossy(nul_bs.view_of())
+    let buf_nul_fit: Vec<u8> = []
+    assert utf8_entry(mut buf_nul_fit, nul_fit)
+    assert buf_nul_fit.len() == 65538u64
+    assert buf_nul_fit[0] == 1u8 && buf_nul_fit[1] == 0xFFu8 && buf_nul_fit[2] == 0xFFu8
+    assert buf_nul_fit[65536] == 0xC0u8 && buf_nul_fit[65537] == 0x80u8
+
+    // 65534 ASCII + U+0000 -> 65535 raw bytes, 65536 MUTF-8 bytes (rejected without mutating out).
+    let nul_over_bs: Vec<u8> = []
+    for _ in 0u64..65534u64 { nul_over_bs.push(97u8) }
+    nul_over_bs.push(0u8)
+    let nul_over = std.text.from_utf8_lossy(nul_over_bs.view_of())
+    let buf_nul_over: Vec<u8> = [0xAAu8]
+    assert !utf8_entry(mut buf_nul_over, nul_over)
+    assert buf_nul_over == [0xAAu8]
+
+    // U+1F600 expands from 4 UTF-8 bytes to 6 Modified UTF-8 bytes:
+    // 65529 ASCII + U+1F600 -> 65533 raw bytes, 65535 MUTF-8 bytes (fits).
+    let em_bs: Vec<u8> = []
+    for _ in 0u64..65529u64 { em_bs.push(97u8) }
+    em_bs.push(0xF0u8); em_bs.push(0x9Fu8); em_bs.push(0x98u8); em_bs.push(0x80u8)
+    let em_fit = std.text.from_utf8_lossy(em_bs.view_of())
+    let buf_em_fit: Vec<u8> = []
+    assert utf8_entry(mut buf_em_fit, em_fit)
+    assert buf_em_fit.len() == 65538u64
+    assert buf_em_fit[0] == 1u8 && buf_em_fit[1] == 0xFFu8 && buf_em_fit[2] == 0xFFu8
+    assert buf_em_fit[65532] == 0xEDu8 && buf_em_fit[65533] == 0xA0u8 && buf_em_fit[65534] == 0xBDu8
+    assert buf_em_fit[65535] == 0xEDu8 && buf_em_fit[65536] == 0xB8u8 && buf_em_fit[65537] == 0x80u8
+
+    // 65530 ASCII + U+1F600 -> 65534 raw bytes, 65536 MUTF-8 bytes (rejected without mutating out).
+    let em_over_bs: Vec<u8> = []
+    for _ in 0u64..65530u64 { em_over_bs.push(97u8) }
+    em_over_bs.push(0xF0u8); em_over_bs.push(0x9Fu8); em_over_bs.push(0x98u8); em_over_bs.push(0x80u8)
+    let em_over = std.text.from_utf8_lossy(em_over_bs.view_of())
+    let buf_em_over: Vec<u8> = [0xAAu8]
+    assert !utf8_entry(mut buf_em_over, em_over)
+    assert buf_em_over == [0xAAu8]
+
+    // "$pkg/package-info" adds 13 ASCII bytes:
+    // 65516 ASCII + U+1F600 -> 65533 raw bytes, 65535 MUTF-8 bytes (fits).
+    let pkg_fit_bs: Vec<u8> = []
+    for _ in 0u64..65516u64 { pkg_fit_bs.push(97u8) }
+    pkg_fit_bs.push(0xF0u8); pkg_fit_bs.push(0x9Fu8); pkg_fit_bs.push(0x98u8); pkg_fit_bs.push(0x80u8)
+    let pkg_fit = std.text.from_utf8_lossy(pkg_fit_bs.view_of())
+    assert plain_package_info(pkg_fit, 61u16, true).len() > 0u64
+
+    // 65517 ASCII + U+1F600 -> 65534 raw bytes, 65536 MUTF-8 bytes (rejected).
+    let pkg_over_bs: Vec<u8> = []
+    for _ in 0u64..65517u64 { pkg_over_bs.push(97u8) }
+    pkg_over_bs.push(0xF0u8); pkg_over_bs.push(0x9Fu8); pkg_over_bs.push(0x98u8); pkg_over_bs.push(0x80u8)
+    let pkg_over = std.text.from_utf8_lossy(pkg_over_bs.view_of())
+    assert plain_package_info(pkg_over, 61u16, true).len() == 0u64
+
+    let opts = default_opts()
+    opts.extra_flags = ["-Xpkginfo:always"]
+    let units: Vec<java_frontend.JavaUnit> = [
+        java_frontend.JavaUnit { path: "em/package-info.java", source: "package $pkg_over;" },
+    ]
+    let made: TypedOutcome = .Classes([], [], "")
+    let out = with_package_info(made, opts, 61u16, units)
+    assert out is .Refused(_)
+}
+
 test "with_package_info skips values of takes_value flags" {
     let units: Vec<java_frontend.JavaUnit> = [
         java_frontend.JavaUnit { path: "pk/package-info.java", source: "package pk;" },

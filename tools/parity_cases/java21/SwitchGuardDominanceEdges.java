@@ -1,5 +1,5 @@
 class SwitchGuardDominanceEdges {
-    static final boolean ALWAYS_FALSE = false;
+    static boolean ALWAYS_FALSE = false;
 
     sealed interface Expr permits Lit, Neg {
     }

@@ -1,0 +1,138 @@
+/// Pure unit tests for FP/FN fixes in `cli/preview.blood`.
+namespace redeye
+
+test "preview_used avoids Console onsole substring and unrelated println false positives" {
+    assert preview_used("class A { String nonsole = \"x\"; void f() { System.out.println(); } }", 24u16) == ""
+    assert preview_used("class A { String jsonsole = \"x\"; void f() { System.out.println(); } }", 23u16) == ""
+    assert preview_used("class A { int myconsole = 1; void f() { System.out.println(); } }", 24u16) == ""
+    assert preview_used("class A { String console = \"x\"; void f() { System.out.println(console); } }", 24u16) == ""
+    assert preview_used("class A { MyConsole c; void f() { System.out.println(); } }", 24u16) == ""
+    assert preview_used("class A { // console\n void f() { System.out.println(); } }", 24u16) == ""
+    assert preview_used("class A { void f() { System.out.println(\"console\"); } }", 24u16) == ""
+    assert preview_used("class A { void f() { System.console().printf(\"hi\"); } }", 24u16) == ""
+
+    assert preview_used("class A { void f() { System.console().println(\"hi\"); } }", 24u16) == "Console.println"
+    assert preview_used("class A { void f() { System.console().print(\"hi\"); } }", 23u16) == "Console.print"
+    assert preview_used("class A { void f() { System.console().readln(); } }", 24u16) == "Console.readln"
+    assert preview_used("import java.io.Console; class A { void f(Console c) { c.readln(\"p\"); } }", 23u16) == "Console.readln"
+    assert preview_used("class A { void f() { var fn = Console::readln; } }", 24u16) == "Console.readln"
+}
+
+test "preview_used requires owner and call/ref context for bare member names" {
+    // JShellConsole.readLine (JDK 24)
+    assert preview_used("class A { void f(BufferedReader r) { r.readLine(); } }", 24u16) == ""
+    assert preview_used("class A { String readLine = \"x\"; }", 24u16) == ""
+    assert preview_used("class A { void f(JShellConsole c) { c.readLine(); } }", 24u16) == "JShellConsole.readLine"
+    assert preview_used("class A { void f(JShellConsole c) { c.readLine(); } }", 23u16) == ""
+
+    // Stream.gather (JDK 22/23)
+    assert preview_used("class A { void gather() {} }", 23u16) == ""
+    assert preview_used("class A { int gather = 1; }", 22u16) == ""
+    assert preview_used("class A { void f(MyBox b) { b.gather(); } }", 23u16) == ""
+    assert preview_used("class A { void f() { gather(); } }", 23u16) == ""
+    assert preview_used("class A { void f(int stream) { foo.gather(); } }", 23u16) == ""
+    assert preview_used("class A { void f(List<String> xs) { xs.stream().gather(g); } }", 23u16) == "Stream.gather"
+    assert preview_used("class A { void f(List<String> xs) { xs.stream().<String>gather(g); } }", 22u16) == "Stream.gather"
+    assert preview_used("class A { void f(List<String> xs) { xs.parallelStream()\n  .gather(g); } }", 23u16) == "Stream.gather"
+    assert preview_used("class A { void f(Stream<String> s) { s.gather(g); } }", 23u16) == "Stream.gather"
+    assert preview_used("class A { void f() { var fn = Stream::gather; } }", 22u16) == "Stream.gather"
+    assert preview_used("class A { void f(List<String> xs) { xs.stream().gather(g); } }", 24u16) == ""
+
+    // Other bare members: isVirtual, isUnnamed, isUnnamedClass, addPlatformThreadsOnlyFilter
+    assert preview_used("class A { boolean isVirtual = false; }", 20u16) == ""
+    assert preview_used("class A { boolean isVirtual() { return false; } }", 20u16) == ""
+    assert preview_used("class A { void f(Thread t) { boolean b = t.isVirtual(); } }", 20u16) == "Thread.isVirtual"
+    assert preview_used("class A { void f() { boolean b = getThread().isVirtual(); } }", 20u16) == "Thread.isVirtual"
+    assert preview_used("class A { void f(RecordedThread t) { boolean b = t.isVirtual(); } }", 20u16) == "RecordedThread.isVirtual"
+    assert preview_used("class A { void f(ThreadReference t) { boolean b = t.isVirtual(); } }", 20u16) == "ThreadReference.isVirtual"
+
+    assert preview_used("class A { boolean isUnnamed = true; }", 21u16) == ""
+    assert preview_used("class A { void f(MyNode n) { n.isUnnamed(); } }", 21u16) == ""
+    assert preview_used("class A { void f(TypeElement e) { e.isUnnamed(); } }", 21u16) == "TypeElement.isUnnamed"
+    assert preview_used("class A { void f(VariableElement e) { e.isUnnamed(); } }", 21u16) == "VariableElement.isUnnamed"
+
+    assert preview_used("class A { boolean isUnnamedClass = true; }", 21u16) == ""
+    assert preview_used("class A { void f() { obj.getClass().isUnnamedClass(); } }", 21u16) == "Class.isUnnamedClass"
+
+    assert preview_used("class A { boolean addPlatformThreadsOnlyFilter = true; }", 20u16) == ""
+    assert preview_used("class A { void f(ThreadStartRequest r) { r.addPlatformThreadsOnlyFilter(true); } }", 20u16) == "ThreadStartRequest.addPlatformThreadsOnlyFilter"
+
+    // Owner word boundaries for FileChannel / MethodHandles / StringConcatFactory / EncryptedPrivateKeyInfo
+    assert preview_used("class A { void f(MyFileChannel fc) { fc.map(); } }", 21u16) == ""
+    assert preview_used("class A { void f(FileChannel fc) { Map m = null; } }", 21u16) == ""
+    assert preview_used("class A { void f(FileChannel fc) { fc.map(); } }", 21u16) == "FileChannel.map"
+    assert preview_used("class A { void f(MyStringConcatFactory s) { int x = s.MAX_INDY_CONCAT_ARG_SLOTS; } }", 22u16) == ""
+    assert preview_used("class A { int x = StringConcatFactory.MAX_INDY_CONCAT_ARG_SLOTS; }", 22u16) == "StringConcatFactory.MAX_INDY_CONCAT_ARG_SLOTS"
+    assert preview_used("class A { enum E { MODULE_IMPORT_SUBKIND } }", 24u16) == ""
+    assert preview_used("import jdk.jshell.Snippet; class A { var k = Snippet.SubKind.MODULE_IMPORT_SUBKIND; }", 24u16) == "Snippet.SubKind.MODULE_IMPORT_SUBKIND"
+    assert preview_used("class A { void f() { var fn = Thread::ofVirtual; } }", 20u16) == "Thread.ofVirtual"
+    assert preview_used("class A { String ofVirtual = \"x\"; }", 20u16) == ""
+    assert preview_used("import com.sun.source.tree.ImportTree; class A { boolean isModule = false; }", 24u16) == ""
+    assert preview_used("import com.sun.source.tree.ImportTree; class A { boolean f(ImportTree t) { return t.isModule(); } }", 24u16) == "ImportTree.isModule"
+    assert preview_used("import my.com.sun.source.tree.ImportTree; class A { boolean f(ImportTree t) { return t.isModule(); } }", 24u16) == ""
+}
+
+test "preview_used ignores comments, strings, text blocks, and char literals but catches unicode comment escapes" {
+    assert preview_used("// ScopedValue<String> s;\nclass A {}", 24u16) == ""
+    assert preview_used("/* java.util.concurrent.* StructuredTaskScope<?> s; */ class A {}", 25u16) == ""
+    assert preview_used("class A { String s = \"ScopedValue\"; }", 24u16) == ""
+    assert preview_used("class A { String s = \"\\\"ScopedValue\\\"\"; }", 24u16) == ""
+    assert preview_used("class A { String s = \"\"\"\nScopedValue<String> s;\n\"\"\"; }", 24u16) == ""
+    assert preview_used("class A { String s = \"\"\"\nConsole.readln()\n\"\"\"; }", 24u16) == ""
+    assert preview_used("class A { String s = \"http://example.com\"; }", 24u16) == ""
+    assert preview_used("class A { String s = \"/*\"; char c = '\\''; }", 24u16) == ""
+    assert preview_used("class A { String s = \"/*\"; char c = '\\\\'; }", 24u16) == ""
+    assert preview_used("// \\\\u000a ScopedValue s;\nclass A {}", 24u16) == ""
+    assert preview_used("// \\u000a ScopedValue s;\nclass A {}", 24u16) == "ScopedValue"
+    assert preview_used("/* \\u002a/ ScopedValue s; */ class A {}", 24u16) == "ScopedValue"
+    assert preview_used("/* *\\u002f ScopedValue s; */ class A {}", 24u16) == "ScopedValue"
+    assert preview_used("/* \\\\u002a/ ScopedValue s; */ class A {}", 24u16) == ""
+    assert preview_used("/*\\u002f ScopedValue s; */ class A {}", 24u16) == ""
+    assert preview_used("class A { String bad = \"oops\\\nScopedValue s; }", 24u16) == "ScopedValue"
+    assert preview_used("class A { String s = \"a\"; } // comment\nclass B { ScopedValue x; }", 24u16) == "ScopedValue"
+}
+
+test "preview_used checks package boundaries, nested classes, and multi-line qualified names" {
+    assert preview_used("import my.java.util.concurrent.*; class A { StructuredTaskScope<?> s; }", 25u16) == ""
+    assert preview_used("import java.util.concurrent2.*; class A { StructuredTaskScope<?> s; }", 25u16) == ""
+    assert preview_used("import java.util\n  .concurrent\n  .StructuredTaskScope;\nclass A {}", 25u16) == "StructuredTaskScope"
+    assert preview_used("import java.util.concurrent/*c*/.*;\nclass A { StructuredTaskScope<?> s; }", 25u16) == "StructuredTaskScope"
+
+    assert preview_used("class A { com.example.ScopedValue s; }", 24u16) == ""
+    assert preview_used("class A { java.lang.ScopedValue s; }", 24u16) == "ScopedValue"
+
+    assert preview_used("class A { MyThread.Builder b; }", 20u16) == ""
+    assert preview_used("class A { com.example.Thread.Builder b; }", 20u16) == ""
+    assert preview_used("class A { Thread.BuilderFactory f; }", 20u16) == ""
+    assert preview_used("class A { Thread.Builder b; }", 20u16) == "Thread.Builder"
+    assert preview_used("import java.lang.Thread.Builder; class A {}", 20u16) == "Thread.Builder"
+    assert preview_used("import java.lang.Thread.*; class A { Builder b; }", 20u16) == "Thread.Builder"
+    assert preview_used("import my.Thread.*; class A {}", 20u16) == ""
+
+    assert preview_used("import com.sun.management.HotSpotDiagnosticMXBean; class A { HotSpotDiagnosticMXBean.ThreadDumpFormat f; }", 20u16) == "HotSpotDiagnosticMXBean.ThreadDumpFormat"
+    assert preview_used("import com.sun.management.HotSpotDiagnosticMXBean; class A { HotSpotDiagnosticMXBean.ThreadDumpFormatHelper f; }", 20u16) == ""
+    assert preview_used("import com.sun.source.tree.InstanceOfTree; class A { InstanceOfTree.TestKind k; }", 20u16) == "InstanceOfTree.TestKind"
+    assert preview_used("import com.sun.source.tree.InstanceOfTree; class A { MyInstanceOfTree.TestKind k; }", 20u16) == ""
+    assert preview_used("import com.sun.source.tree.InstanceOfTree.*; class A { TestKind k; }", 20u16) == "InstanceOfTree.TestKind"
+    assert preview_used("import com.example.InstanceOfTree; class A { InstanceOfTree.TestKind k; }", 20u16) == ""
+
+    assert preview_used("class A { ScopedValue<String> s; }", 16u16) == ""
+    assert preview_used("class A { ScopedValue<String> s; }", 26u16) == ""
+}
+
+test "odd_letter handles comment unicode escapes, dangling string backslashes, and text blocks" {
+    assert odd_letter("// path C:\\users\\me\nclass A {}") == 0u32
+    assert odd_letter("// \\\\u000a int x = 1;\nclass A {}") == 0u32
+    assert odd_letter("// \\u000a int x = 1;\nclass A {}") == 92u32
+    assert odd_letter("/* \\u002a/ § */ class A {}") == 92u32
+    assert odd_letter("/* *\\u002f § */ class A {}") == 92u32
+    assert odd_letter("/* \\u002a\\u002f */ class A {}") == 92u32
+    assert odd_letter("/* \\\\u002a/ */ class A {}") == 0u32
+    assert odd_letter("/* \\u002a */ class A {}") == 0u32
+    assert odd_letter("/*\\u002f */ class A {}") == 0u32
+    assert odd_letter("class A { String bad = \"oops\\\nint § = 1; }") == 0xA7u32
+    assert odd_letter("class A { String t = \"\"\"\nhello § \\\"\"\"\n\"\"\"; }") == 0u32
+    assert odd_letter("class A { String t = \"\"\"\nhello\n\"\"\"; int § = 1; }") == 0xA7u32
+    assert odd_letter("class A { char c = '\\''; int § = 1; }") == 0xA7u32
+    assert odd_letter("class A { char c = '\\\\'; int § = 1; }") == 0xA7u32
+}

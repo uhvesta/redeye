@@ -283,6 +283,7 @@ fn Gen.plain_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         for s in known { if s.0.to_u64() <= i && s.1.to_u64() > past { past = s.1.to_u64() } }
         if past > i { i = past; continue }
         let e = mods_end(cx, i.to_u32())
+        if is_punct(cx.toks[e], 91u32) { if g.why.is_empty() { g.unplaced(cx, n); g.why_at = cx.toks[i].at }; return }
         let xs = q.jattr_annos(cx, mut a, i, e, langserve.AT_LOCAL_VARIABLE) ?? { g.no(cx, n, "annotation not certain"); return }
         let ps = q.jattr_annos(cx, mut a, i, e, langserve.AT_PARAMETER) ?? { g.no(cx, n, "annotation not certain"); return }
         for j in 0..xs.len() { if xs[j].keep != langserve.JK_SOURCE && (xs[j].type_use || !xs[j].decl && !ps[j].decl) { g.no(cx, n, "type annotation in code"); g.why_at = cx.toks[i].at; return } }
@@ -555,8 +556,17 @@ fn Gen.mark_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let p = Place { target: [], found: TypeMarks {} }
     let from = mods_end(cx, ta)
     g.on_modified(mut q, cx, mut a, n, ta, langserve.AT_LOCAL_VARIABLE, t, from, mut p)
-    // `var` has no written type; dual-target suppression awaits langserve (JLS 9.7.4).
-    if cx.toks[from].h == W_VAR && p.found.vis.len() + p.found.inv.len() > 0 { g.no(cx, n, "type annotations on a variable"); return }
+    // `var` has no written type (JLS 9.7.4): `langserve` suppresses `type_use`, so dual-target
+    // annotations stay declaration-only while retained `TYPE_USE`-only annotations are refused.
+    if cx.toks[from].h == W_VAR {
+        if p.found.vis.len() + p.found.inv.len() > 0 { g.no(cx, n, "type annotations on a variable"); return }
+        if is_marked(cx, ta) {
+            let xs = g.annos_of(mut q, cx, mut a, ta, langserve.AT_LOCAL_VARIABLE) ?? { g.no(cx, n, "annotation not certain"); return }
+            for x in xs {
+                if x.keep != langserve.JK_SOURCE && !x.decl && !x.type_use { g.no(cx, n, "type annotations on a variable"); return }
+            }
+        }
+    }
     g.after_name(cx, n, name)
     if has_anno(cx, from, name.to_u64()) { if g.walk(mut q, cx, mut a, n, from, t, [], mut p) != name.to_u64() { g.unplaced(cx, n) } }
     // Ranges of one constructor get into the others.
@@ -749,7 +759,15 @@ fn Gen.lambda_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
             if inner { if has_anno(cx, from, pn.t.to_u64()) { if g.walk(mut q, cx, mut a, n, from, t, [], mut p) != pn.t.to_u64() { g.unplaced(cx, n) } }; continue }
             g.after_name(cx, n, pn.t)
             g.on_modified(mut q, cx, mut a, n, pn.a, langserve.AT_PARAMETER, t, from, mut p)
-            if cx.toks[from].h == W_VAR && p.found.vis.len() + p.found.inv.len() > had { g.no(cx, n, "type annotations on a variable") }
+            if cx.toks[from].h == W_VAR {
+                if p.found.vis.len() + p.found.inv.len() > had { g.no(cx, n, "type annotations on a variable"); continue }
+                if is_marked(cx, pn.a) {
+                    let xs = g.annos_of(mut q, cx, mut a, pn.a, langserve.AT_PARAMETER) ?? { g.no(cx, n, "annotation not certain"); return }
+                    for x in xs {
+                        if x.keep != langserve.JK_SOURCE && !x.decl && !x.type_use { g.no(cx, n, "type annotations on a variable"); return }
+                    }
+                }
+            }
         }
     }
     put_types(mut g.w.methods, mut g.w.cp, "RuntimeVisibleTypeAnnotations", p.found.vis)
@@ -1244,7 +1262,7 @@ fn Gen.row_pool(mut g: Gen, mut q: langserve.Q, from: u16, to: u16, mut rows: Ve
 
 /// Whether the class that bootstrap methods take, which comes last when only they name it, is among `rows`.
 fn Gen.lookup_listed(g: Gen, q: langserve.Q, rows: Vec<langserve.Ref>) -> bool {
-    if g.mentioned.lookup(LOOKUP) is .Some(r) { for x in rows { if same(x, r) { return true } } }
+    if g.mentioned.lookup(LOOKUP) is .Some(r) { return g.rows_seen.contains(ref_key(r)) }
     false
 }
 

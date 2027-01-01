@@ -137,3 +137,112 @@ test "arguments of all bootstrap rows take slots before the first handle, as jav
     assert w.cp.place(handle) == nested_at + 5u16
     assert w.cp.place(other) == nested_at + 7u16
 }
+
+test "clear after table growth leaves no stale entries and matches a fresh pool" {
+    let cp = ConstPool.new()
+    // Class 1: grow `table` past the initial 1024 slots (through multiple rehashes).
+    for i in 0..1600 {
+        let name = "pkg/Big${i}"
+        let s = cp.sym(name)
+        let cls = cp.k_class_of(s)
+        let _ = cp.place(cls)
+        let _ = cp.integer(i.to_i32())
+    }
+    let big_cap = cp.table.len()
+    assert big_cap > 1024
+    let nz1: u64 = 0
+    for i in 0..cp.table.len() {
+        if cp.table[i] != 0u64 {
+            nz1 = nz1 + 1
+        }
+    }
+    assert nz1 == cp.dirty.len()
+
+    // Sparse clear path after a large grown table.
+    cp.clear()
+    assert cp.table.len() == big_cap
+    assert cp.count() == 1u16
+    assert cp.fault is .None
+
+    let fresh = ConstPool.new()
+    assert cp.nodes.len() == fresh.nodes.len()
+    assert cp.dirty.len() == fresh.dirty.len()
+    let nz2: u64 = 0
+    for i in 0..cp.table.len() {
+        let e = cp.table[i]
+        if e != 0u64 {
+            assert (e & 0xFFFF_FFFFu64) < cp.nodes.len()
+            nz2 = nz2 + 1
+        }
+    }
+    assert nz2 == cp.dirty.len()
+
+    // Class 2: reuse grown cleared pool with entries colliding in text/values with Class 1.
+    let s1_cp = cp.sym("pkg/Big0")
+    let s1_fr = fresh.sym("pkg/Big0")
+    assert s1_cp == s1_fr
+    let c1_cp = cp.k_class("pkg/Big42")
+    let c1_fr = fresh.k_class("pkg/Big42")
+    assert c1_cp == c1_fr
+    let m_cp = cp.k_method(c1_cp, cp.sym("run"), cp.sym("()V"))
+    let m_fr = fresh.k_method(c1_fr, fresh.sym("run"), fresh.sym("()V"))
+    assert m_cp == m_fr
+    let h_cp = cp.k_method_handle(REF_INVOKESTATIC, m_cp)
+    let h_fr = fresh.k_method_handle(REF_INVOKESTATIC, m_fr)
+    let b_cp = cp.bootstrap(h_cp, [cp.k_int(0)])
+    let b_fr = fresh.bootstrap(h_fr, [fresh.k_int(0)])
+    assert b_cp == b_fr
+    let id_cp = cp.k_invoke_dynamic(b_cp, cp.sym("go"), cp.sym("()V"))
+    let id_fr = fresh.k_invoke_dynamic(b_fr, fresh.sym("go"), fresh.sym("()V"))
+    assert cp.place(id_cp) == fresh.place(id_fr)
+    assert cp.place(m_cp) == fresh.place(m_fr)
+    assert cp.count() == fresh.count()
+    let out_cp: Vec<u8> = []
+    let out_fr: Vec<u8> = []
+    cp.write_to(mut out_cp)
+    fresh.write_to(mut out_fr)
+    assert out_cp == out_fr
+
+    // Class 3: another sparse clear cycle after small class reuse.
+    cp.clear()
+    let fresh2 = ConstPool.new()
+    for i in 0..20 {
+        let k_cp = cp.integer(i.to_i32())
+        let k_fr = fresh2.integer(i.to_i32())
+        assert k_cp == k_fr
+        let sk_cp = cp.k_string("s${i}")
+        let sk_fr = fresh2.k_string("s${i}")
+        assert cp.place(sk_cp) == fresh2.place(sk_fr)
+    }
+    let out_cp2: Vec<u8> = []
+    let out_fr2: Vec<u8> = []
+    cp.write_to(mut out_cp2)
+    fresh2.write_to(mut out_fr2)
+    assert out_cp2 == out_fr2
+
+    // Class 4: second growth cycle past `big_cap`, then clear and verify no stale entries.
+    for i in 0..4200 {
+        let _ = cp.sym("pkg/Grow${i}")
+        let _ = cp.integer(i.to_i32() + 10000)
+    }
+    assert cp.table.len() > big_cap
+    cp.clear()
+    let fresh3 = ConstPool.new()
+    assert cp.nodes.len() == fresh3.nodes.len()
+    assert cp.dirty.len() == fresh3.dirty.len()
+    let nz3: u64 = 0
+    for i in 0..cp.table.len() {
+        let e = cp.table[i]
+        if e != 0u64 {
+            assert (e & 0xFFFF_FFFFu64) < cp.nodes.len()
+            nz3 = nz3 + 1
+        }
+    }
+    assert nz3 == cp.dirty.len()
+    assert cp.place(cp.k_class("pkg/Grow0")) == fresh3.place(fresh3.k_class("pkg/Grow0"))
+    let out_cp3: Vec<u8> = []
+    let out_fr3: Vec<u8> = []
+    cp.write_to(mut out_cp3)
+    fresh3.write_to(mut out_fr3)
+    assert out_cp3 == out_fr3
+}

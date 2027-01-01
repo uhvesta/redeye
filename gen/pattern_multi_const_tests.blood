@@ -1,0 +1,87 @@
+/// Unit tests for multi-constant and multi-unnamed-pattern `case` labels in pattern switches (`gen/pattern.blood`).
+namespace redeye.gen
+
+test "gen/pattern_switch_multi_int_const_no_instanceof" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case 5, 6 -> "56";
+            case Integer j -> "" + j;
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains("11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I")
+    assert code.contains("16: tableswitch 0:44 1:44 2:49")
+    assert code.contains("44: ldc \"56\"")
+    assert code.contains("checkcast java/lang/Integer")
+    assert code.contains("makeConcatWithConstants:(Ljava/lang/Integer;)Ljava/lang/String;")
+    assert !code.contains("instanceof")
+    assert !code.contains("ifeq")
+    assert !code.contains("iconst_2\n")
+    assert class_bsms(cs, "T").contains("[5, 6, java/lang/Integer]")
+}
+
+test "gen/pattern_switch_multi_string_const_no_instanceof" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case "x", "y" -> "xy";
+            case String s -> s;
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains("11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I")
+    assert code.contains("16: tableswitch 0:44 1:44 2:49")
+    assert code.contains("44: ldc \"xy\"")
+    assert code.contains("checkcast java/lang/String")
+    assert !code.contains("instanceof")
+    assert !code.contains("ifeq")
+    assert !code.contains("iconst_2\n")
+    assert class_bsms(cs, "T").contains("[\"x\", \"y\", java/lang/String]")
+}
+
+test "gen/pattern_switch_multi_unnamed_still_dispatches" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case String _, Integer _ -> "si";
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains("11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I")
+    assert code.contains("16: lookupswitch 0:44 1:44 default:74")
+    assert code.contains("instanceof java/lang/String")
+    assert code.contains("instanceof java/lang/Integer")
+    assert code.contains("ifeq")
+    assert code.contains("ldc \"si\"")
+    assert class_bsms(cs, "T").contains("[java/lang/String, java/lang/Integer]")
+}
+
+test "gen/pattern_switch_mixed_const_and_unnamed_refused" {
+    let r = gen_compile_full([("T.java", r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case 5, String _ -> "x";
+            default -> "?";
+        };
+    }
+}
+"#)], concat_stubs([box_stubs(), objects_stubs()]).view_of(), JAVA_24, Opts {})
+    match r {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("pattern"),
+    }
+}

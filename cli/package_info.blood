@@ -58,14 +58,48 @@ priv fn u2(mut out: Vec<u8>, v: u64) {
 priv fn utf8_entry(mut out: Vec<u8>, s: str) -> bool {
     let bytes = std.bytes.of_str(s)
     if bytes.len() > 65535u64 { return false }
+    let needs_mutf8 = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 {
+            needs_mutf8 = true
+            i += 1u64
+        } else if b >= 0xF0u8 {
+            // Only valid 4-byte UTF-8 scalar values (U+10000..U+10FFFF) can be
+            // safely converted to surrogate pairs by `encode_mutf8` (JVMS §4.4.7).
+            if b > 0xF4u8 || i + 4u64 > bytes.len() { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
+            let code_point = ((b & 7u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if code_point < 0x10000u32 || code_point > 0x10FFFFu32 { return false }
+            needs_mutf8 = true
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+    }
+    if !needs_mutf8 {
+        out.push(1u8)
+        u2(mut out, bytes.len())
+        for b in bytes { out.push(b) }
+        return true
+    }
+    let mutf8 = redeye.classfile.encode_mutf8(bytes.view_of())
+    if mutf8.len() > 65535u64 { return false }
     out.push(1u8)
-    u2(mut out, bytes.len())
-    for b in bytes { out.push(b) }
+    u2(mut out, mutf8.len())
+    for b in mutf8 { out.push(b) }
     true
 }
 
 /// The class for a package without annotations, which `-Xpkginfo:always` asks for.
-/// Returns empty when a CONSTANT_Utf8 entry exceeds 65535 bytes.
+/// Returns empty when a CONSTANT_Utf8 entry exceeds 65535 Modified UTF-8 bytes or is invalid under JVMS §4.4.7.
 fn plain_package_info(pkg: str, major: u16, source_attr: bool) -> Vec<u8> {
     let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8]
     u2(mut out, major.to_u64())

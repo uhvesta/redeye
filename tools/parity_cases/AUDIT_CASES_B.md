@@ -28,7 +28,7 @@ Disjoint second batch of small valid and invalid Java reproducers derived from t
 | `java14/YieldLabelCompound` | 14 | accept | `yield:` label + `break yield;`, compound assignments on `yield`, and `yield` in switch expression |
 | `java16/QualifiedGenericInstanceof` | 16 | accept | `o instanceof Outer<String>.Inner<Integer, Long> x` (checked narrowing) and `o instanceof Outer<?>.Inner<?, ?> x` |
 | `java8_types/AnnotatedTrailingArrayDims` | 8 | accept | `int a @A []`, `int b @A [];`, `int c[] @A []`, multi-decl `int d = 7, e @A []`, enhanced-for `for (int row @A [] : grid)` |
-| `java8_types/QualifiedAnnotatedMref` | 8 | accept | `Outer.@A Inner::new` (static nested) and `Outer.@A Sub::new` (inner class in instance method) |
+| `neg_syntax/QualifiedAnnotatedMref` | — | reject (line 22) | `Outer.@A Inner::new` (static nested) and `Outer.@A Sub::new` (inner class in instance method); javac 8–25 rejects with `<identifier> expected` |
 | `java8_small/ExtendsPermitsPkg` | 8 | accept | Multi-file `class A extends permits.B` with `package permits;` |
 | `neg_syntax/AnnotatedClassLiteral` | — | reject (line 12) | `Outer.@A Inner.class` (annotations are illegal on class literals per JLS §9.7.4 / §15.8.2) |
 | `neg_modern/SealedPermitsSemicolon` | — | reject (line 1) | `sealed class A permits B; class C {}` (missing body / invalid terminator) |

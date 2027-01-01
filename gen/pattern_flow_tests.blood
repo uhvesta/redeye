@@ -308,8 +308,9 @@ test "gen/pflow_twr_multi_resource_boundaries" {
     let rec_found = false
     let rec = PflowCatch { start: 0u32, end: 0u32, handler: 0u32, kind: "" }
     let rt_idx: u64 = 0
+    let rt_idx_set = false
     let rt_found = false
-    let rt = PflowCatch { start: 0u32, end: 0u32, handler: 0u32, kind: "" }
+    let rt_covers = false
     let i: u64 = 0
     while i < cs.len() {
         let c = PflowCatch { start: cs[i].start, end: cs[i].end, handler: cs[i].handler, kind: cs[i].kind.clone() }
@@ -318,9 +319,8 @@ test "gen/pflow_twr_multi_resource_boundaries" {
             rec_found = true
             rec = c
         } else if c.kind == "java/lang/RuntimeException" {
-            rt_idx = i
             rt_found = true
-            rt = c
+            if !rt_idx_set { rt_idx = i; rt_idx_set = true }
         }
         i += 1
     }
@@ -329,7 +329,16 @@ test "gen/pflow_twr_multi_resource_boundaries" {
     assert rec_idx < rt_idx
     let athrow_pc = pflow_athrow_after(m, rec.handler)
     assert athrow_pc != langserve.NONE
-    assert rt.start <= athrow_pc && athrow_pc < rt.end
+    i = 0
+    while i < cs.len() {
+        let c = PflowCatch { start: cs[i].start, end: cs[i].end, handler: cs[i].handler, kind: cs[i].kind.clone() }
+        if c.kind == "java/lang/RuntimeException" {
+            assert rec_idx < i
+            if c.start <= athrow_pc && athrow_pc < c.end { rt_covers = true }
+        }
+        i += 1
+    }
+    assert rt_covers
     let closes_r0 = false
     let r1_after = false
     i = 0
@@ -349,16 +358,31 @@ test "gen/pflow_twr_multi_resource_boundaries" {
     assert r1_after
 }
 
-// Still refused (`gen/pattern.blood:480`): `finally` inside a static initializer block (<clinit>) has g.rec_try == false.
+// Historical test name retained; `ec6bc64` (merged in `8217ace`) unblocked `Gen.inits` with `open_records`/`close_records`.
 test "gen/pflow_refuses_finally_in_clinit" {
     let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static {\n        try {\n        } finally {\n            if (O instanceof P(int x)) { O = null; }\n        }\n    }\n}\n"
-    pflow_expect_err(pflow_compile(src, 65u16, 21u16), "record pattern outside a method body")
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "<clinit>")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    for c in cs { assert c.kind != "any" }
 }
 
-// Still refused (`gen/pattern.blood:480`): TWR initializer inside a static initializer block (<clinit>) has g.rec_try == false.
+// Historical test name retained; `ec6bc64` (merged in `8217ace`) unblocked `Gen.inits` with `open_records`/`close_records`.
 test "gen/pflow_refuses_twr_in_clinit" {
     let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static AutoCloseable make(int n) { return () -> { }; }\n    static {\n        try (AutoCloseable c = make(O instanceof P(int x) ? x : 0)) {\n        } catch (Exception e) {\n        }\n    }\n}\n"
-    pflow_expect_err(pflow_compile(src, 65u16, 21u16), "record pattern outside a method body")
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "<clinit>")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    let athrow_pc = pflow_athrow_after(m, recs[0].handler)
+    assert athrow_pc != langserve.NONE
+    for c in cs {
+        if c.kind == "java/lang/Throwable" && !pflow_has_match_ex_handler(m, c.handler) {
+            assert c.start > athrow_pc
+            assert c.start >= recs[0].end
+        }
+    }
 }
 
 // Still refused (`gen/flow.blood:17`): Gen.run_last with e.last != NONE, a J_RECPAT inside e.last, and non-zero operand stack depth.

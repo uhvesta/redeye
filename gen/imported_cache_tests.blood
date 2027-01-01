@@ -152,9 +152,11 @@ test "gen/imported_cache_exact_shadows_wildcard" {
 }
 
 test "gen/imported_cache_wildcard_subtype_and_order" {
+    // Non-ambiguous end-to-end coverage: an unrelated wildcard plus a single wildcard subtype
+    // import resolves inherited `p.Base.f()` through `p.Sub1`.
     let cs = gen_compile_stubs(std.text.join([
+        "import static p.Other.*;",
         "import static p.Sub1.*;",
-        "import static p.Sub2.*;",
         "class T {",
         "    static int run() { return f(); }",
         "}",
@@ -162,11 +164,103 @@ test "gen/imported_cache_wildcard_subtype_and_order" {
     ], "\n"), [
         ("p/Base.java", "package p; public class Base { public static int f() { return 1; } }\n"),
         ("p/Sub1.java", "package p; public class Sub1 extends Base {}\n"),
-        ("p/Sub2.java", "package p; public class Sub2 extends Base {}\n"),
+        ("p/Other.java", "package p; public class Other { public static int g() { return 2; } }\n"),
     ])
     let code = method_code_desc(cs, "T", "run", "()I")
     assert code.contains("invokestatic p/Sub1.f:()I")
-    assert !code.contains("p/Sub2.f")
+    assert !code.contains("p/Base.f")
+    assert !code.contains("p/Other.")
+
+    // Two matching wildcard imports (`import static p.Sub1.*; import static p.Sub2.*;`) calling
+    // inherited `p.Base.f()` are intentionally refused by langserve's `Q.ja_imported`
+    // (`bad_star = true`), so `redeye` falls back to `javac` instead of guessing whether
+    // `invokestatic` should name `p/Sub1` or `p/Sub2`. Verify both that refusal and `Gen.imported`'s
+    // direct parity with `orig_imported_ref` (subtype matching, source order, and cache hit).
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in core_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let extra = [
+            ("p/Base.java", "package p; public class Base { public static int f() { return 1; } }\n"),
+            ("p/Sub1.java", "package p; public class Sub1 extends Base {}\n"),
+            ("p/Sub2.java", "package p; public class Sub2 extends Base {}\n"),
+        ]
+        for s in extra {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let src_s = std.text.join([
+            "import static p.Sub1.*;",
+            "import static p.Sub2.*;",
+            "class T {",
+            "    static int run() { return f(); }",
+            "}",
+            "",
+        ], "\n")
+        let src_b = std.bytes.of_str(src_s)
+        let parsed = langserve.parse(.Java, src_b.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/T.java", move parsed, false, .Some(move src_b), 0, 0)
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let src = std.bytes.of_str(src_s)
+        let d = langserve.Doc.open(fid, .Java, src.clone())
+        let a_ref = langserve.JAttr.open(fid, src.clone())
+        let g_ref = Gen.new()
+        assert !g_ref.file(mut q, d.cx(), mut a_ref, JAVA_24, "T.java")
+        assert g_ref.why == "method not certain"
+
+        let a = langserve.JAttr.open(fid, src.clone())
+        let f_h = langserve.hash_str("f")
+        let call_id = find_first_call_node(a, f_h, d.cx())
+        assert call_id != langserve.NONE
+        let cn = a.c.tree.node(call_id)
+        let t_r = q.java_class("T", fid)
+        let base_r = q.java_class("p.Base", fid)
+        let sub1_r = q.java_class("p.Sub1", fid)
+        let sub2_r = q.java_class("p.Sub2", fid)
+        assert t_r.sym != langserve.NONE
+        assert base_r.sym != langserve.NONE
+        assert sub1_r.sym != langserve.NONE
+        assert sub2_r.sym != langserve.NONE
+        let f_r = find_static_member(q, base_r, f_h)
+        assert f_r.sym != langserve.NONE
+        let base_site = langserve.Ty { k: langserve.TY_INST, r: base_r }
+        let want = orig_imported_ref(mut q, d.cx(), t_r, cn, base_site.clone(), f_r)
+        let g = Gen.new()
+        g.c.r = t_r
+        let got1 = g.imported(mut q, d.cx(), cn, base_site.clone(), f_r)
+        assert want.k == langserve.TY_INST
+        assert got1.k == langserve.TY_INST
+        assert want.r == sub1_r
+        assert got1.r == want.r
+        assert got1.r != sub2_r
+        assert g.static_imports_known
+        assert g.static_imports_file == fid
+        assert g.static_imports.len() == 2
+        assert g.static_imports[0].path == "p.Sub1"
+        assert g.static_imports[0].resolved
+        assert g.static_imports[0].r == sub1_r
+        assert g.static_imports[1].path == "p.Sub2"
+        assert !g.static_imports[1].resolved
+        assert g.static_import_stars.len() == 2
+        assert g.static_import_stars[0] == 0u32
+        assert g.static_import_stars[1] == 1u32
+        // Second lookup hits the cached `p.Sub1` entry without resolving `p.Sub2`.
+        let got2 = g.imported(mut q, d.cx(), cn, base_site, f_r)
+        assert got2.k == langserve.TY_INST
+        assert got2.r == sub1_r
+        assert !g.static_imports[1].resolved
+    }
 }
 
 test "gen/imported_cache_multiple_exact_same_name" {

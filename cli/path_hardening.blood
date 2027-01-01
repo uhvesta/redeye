@@ -1,0 +1,226 @@
+namespace redeye
+
+/// Restrictive POSIX directory mode (`0o700`) for private per-request staging dirs.
+pub const PRIVATE_DIR_MODE: u32 = 448u32
+
+/// Maximum exclusive creation attempts when allocating a private staging directory.
+pub const MAX_STAGE_CREATE_ATTEMPTS: u64 = 16u64
+
+/// Returns `true` when `s` is empty or consists solely of `/` bytes.
+pub fn is_root_only_slashes(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] != 47u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the `lombok.config` path inside `dir`, or `.None` when `dir` is empty or
+/// consists solely of `/` bytes so relative paths and `"."` never walk up to `/lombok.config`.
+pub fn lombok_cfg_path_in_dir(dir: str) -> Option<str> {
+    if is_root_only_slashes(dir) {
+        return .None
+    }
+    .Some("$dir/lombok.config")
+}
+
+/// Returns `true` if `s` contains any NUL byte (`\u{0}`).
+fn hardening_has_nul(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes a candidate `TMPDIR` for unsandboxed staging fallback, accepting only
+/// non-empty absolute paths without NUL bytes and otherwise returning `"/tmp"`.
+pub fn safe_stage_root(raw_tmp: str) -> str {
+    if raw_tmp != "" && raw_tmp.starts_with("/") && !hardening_has_nul(raw_tmp) {
+        raw_tmp.clone()
+    } else {
+        "/tmp"
+    }
+}
+
+/// Builds a unique candidate path for an exclusive staging directory creation attempt.
+pub fn stage_dir_attempt_path(base_stage: str, nonce: u64, attempt: u64) -> str {
+    "${base_stage}-${nonce}-${attempt}"
+}
+
+/// Returns `true` when `dir` is a `.redeye-tmp` sandbox staging parent directory.
+pub fn is_sandbox_staging_parent(dir: str) -> bool {
+    dir == redeye.worker.SANDBOX_STAGING_SUBDIR
+        || dir.ends_with("/${redeye.worker.SANDBOX_STAGING_SUBDIR}")
+}
+
+/// Validates an output path for `flag` against `sandbox_dir` when running sandboxed.
+/// When `sandbox_dir` is empty (standalone CLI), returns `at_dir(sandbox_dir, raw_path)`.
+pub fn check_sandbox_output_path(sandbox_dir: str, flag: str, raw_path: str) -> Result<str, str> {
+    if sandbox_dir == "" {
+        return .Ok(at_dir(sandbox_dir, raw_path))
+    }
+    match redeye.worker.resolve_contained_sandbox_path(sandbox_dir, raw_path) {
+        .Some(resolved) => .Ok(resolved)
+        .None => .Err("$flag path escapes sandbox: $raw_path")
+    }
+}
+
+/// Validates optional `-h`, `-s`, and `-Xstdout` output paths against `sandbox_dir`.
+/// Returns `.Ok(())` when `sandbox_dir` is empty or all configured paths remain contained.
+pub fn check_worker_output_paths(sandbox_dir: str, opts: CompileOpts) -> Result<(), str> {
+    if sandbox_dir == "" {
+        return .Ok(())
+    }
+    if extra_value(opts, ["-h"]) is .Some(hdir) {
+        if hdir != "" {
+            let _ = check_sandbox_output_path(sandbox_dir, "-h", hdir)?
+        }
+    }
+    if opts.source_out_dir is .Some(sdir) {
+        let _ = check_sandbox_output_path(sandbox_dir, "-s", sdir)?
+    }
+    for s in opts.steps {
+        if s.kind is .Log(log_path) {
+            if log_path != "" {
+                let _ = check_sandbox_output_path(sandbox_dir, "-Xstdout", log_path)?
+            }
+        }
+    }
+    if extra_value(opts, ["-Xstdout"]) is .Some(xlog) {
+        if xlog != "" {
+            let _ = check_sandbox_output_path(sandbox_dir, "-Xstdout", xlog)?
+        }
+    }
+    .Ok(())
+}
+
+/// Returns `.Err(...)` when `path` already exists as a symlink.
+pub fn refuse_symlink_target(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) {
+        if st.kind is .Symlink {
+            return .Err("refusing to follow symlink target: $path")
+        }
+    }
+    .Ok(())
+}
+
+/// Exclusively creates a private (`0o700`) staging directory derived from `base_stage`.
+/// When the parent directory is `.redeye-tmp`, verifies via `lstat` that it is a real
+/// directory (not a symlink) or creates it with mode `0o700`. Never removes any pre-existing
+/// path before creation.
+pub fn create_private_stage_dir(base_stage: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if base_stage == "" || hardening_has_nul(base_stage) {
+        return .Err("invalid staging directory path")
+    }
+    let parent = parent_dir_of(base_stage)
+    if parent != "" && is_sandbox_staging_parent(parent) {
+        match (try std.sys.Fs.lstat(parent)).ok() {
+            .Some(st) => {
+                if !(st.kind is .Dir) {
+                    return .Err("refusing to use non-directory staging parent: $parent")
+                }
+            }
+            .None => {
+                if (try std.sys.Fs.create_dir_mode(parent, PRIVATE_DIR_MODE)).ok() is .None {
+                    match (try std.sys.Fs.lstat(parent)).ok() {
+                        .Some(st2) => {
+                            if !(st2.kind is .Dir) {
+                                return .Err("refusing to use non-directory staging parent: $parent")
+                            }
+                        }
+                        .None => {
+                            return .Err("could not create staging parent: $parent")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nonce = std.sys.Clock.now()
+    let attempt: u64 = 0u64
+    while attempt < MAX_STAGE_CREATE_ATTEMPTS {
+        let cand = stage_dir_attempt_path(base_stage, nonce, attempt)
+        if (try std.sys.Fs.create_dir_mode(cand, PRIVATE_DIR_MODE)).ok() is .Some(_) {
+            return .Ok(cand)
+        }
+        attempt += 1u64
+    }
+    .Err("could not create private staging directory")
+}
+
+/// Ensures each intermediate directory segment of relative path `rel_path` under `root`
+/// is a real directory (not a symlink), creating missing segments one at a time.
+pub fn ensure_safe_child_dirs(root: str, rel_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let segs: Vec<str> = []
+    for seg in rel_path.split("/") {
+        segs.push(seg.clone())
+    }
+    if segs.len() == 0u64 {
+        return .Err("unsafe path segment in output path: $rel_path")
+    }
+    if segs.len() == 1u64 {
+        let only = segs[0].clone()
+        if only == "" || only == "." || only == ".." {
+            return .Err("unsafe path segment in output path: $rel_path")
+        }
+        return .Ok(())
+    }
+    let cur = root.clone()
+    let last_dir = segs.len() - 1u64
+    let i: u64 = 0u64
+    while i < last_dir {
+        let seg = segs[i].clone()
+        if seg == "" || seg == "." || seg == ".." {
+            return .Err("unsafe path segment in output path: $rel_path")
+        }
+        cur = join_path(cur, seg)
+        match (try std.sys.Fs.lstat(cur)).ok() {
+            .Some(st) => {
+                if !(st.kind is .Dir) {
+                    return .Err("refusing to traverse non-directory: $cur")
+                }
+            }
+            .None => {
+                if (try std.sys.Fs.create_dir(cur)).ok() is .None {
+                    return .Err("could not create directory: $cur")
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Writes `data` to `target` (located at `rel_path` under `root`) using `OpenHow.CreateNew`
+/// after verifying containment and checking every intermediate directory with `lstat`.
+pub fn write_file_create_new_no_symlink(
+    root: str,
+    rel_path: str,
+    target: str,
+    data: Vec<u8>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !redeye.worker.is_within_sandbox(root, target) {
+        return .Err("output path escapes target root: $target")
+    }
+    ensure_safe_child_dirs(root, rel_path)?
+    try {
+        let fd = std.sys.Fs.open(target, std.sys.OpenHow.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not create file safely: $target"),
+    }
+    .Ok(())
+}

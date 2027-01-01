@@ -8,15 +8,17 @@ class SigPolyVoidLambda {
         void run() throws Throwable;
     }
 
-    static void ping() {
+    static Object ping() {
         System.out.println("ping");
+        return null;
     }
 
     public static void main(String[] args) throws Throwable {
         MethodHandle mh = MethodHandles.lookup().findStatic(
             SigPolyVoidLambda.class,
             "ping",
-            MethodType.methodType(void.class)
+            // Void expression lambdas emit ()Ljava/lang/Object; + pop for invokeExact().
+            MethodType.methodType(Object.class)
         );
         ThrowingRunnable r = () -> mh.invokeExact();
         r.run();
