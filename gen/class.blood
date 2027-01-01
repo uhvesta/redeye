@@ -724,6 +724,16 @@ fn Gen.open_to_all(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
     q.w.x.sym(r).flags & langserve.S_PUBLIC != 0u16 || g.spot_of(r) == 0u8 && !is_local(q, r) && h.sym != langserve.NONE && is_iface(q, h)
 }
 
+/// Whether `outer` encloses `inner` in the type nesting hierarchy.
+fn encloses(q: langserve.Q, outer: langserve.Ref, inner: langserve.Ref) -> bool {
+    let cur = holder(q, inner)
+    while cur.sym != langserve.NONE {
+        if same(cur, outer) { return true }
+        cur = holder(q, cur)
+    }
+    false
+}
+
 /// Methods with an overridden method's erasure that call the one written here, and public methods of a class that others
 /// cannot name, which a public class passes on.
 fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
@@ -750,16 +760,22 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         }
     }
     let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
-    // Walk every superclass: a public superclass's forwarding bridge is synthetic, so it
-    // does not hide a public method declared in a non-public superclass above it (JLS 6.6.1 / 8.4.8).
+    // Walk superclasses until the first public superclass that does not enclose this class:
+    // an enclosing public superclass's forwarding bridge does not hide non-public superclass
+    // methods from a nested subclass, whereas a non-enclosing public superclass stops the walk.
     let hidden: Set<u64> = Set.new()
     if g.open_to_all(q, g.c.r) && g.c.kind != langserve.K_INTERFACE {
         let c = g.c.r
         loop {
             let (bs, _) = q.java_bases(q.java_self(c))
             if bs.len() == 0 || is_iface(q, bs[0].r) { break }
-            c = bs[0].r
-            if !g.open_to_all(q, c) { hidden.insert(ref_key(c)) }
+            let sup = bs[0].r
+            if g.open_to_all(q, sup) {
+                if !encloses(q, sup, g.c.r) { break }
+            } else {
+                hidden.insert(ref_key(sup))
+            }
+            c = sup
         }
     }
     // Index callable non-ctor symbols once per distinct file in descending sym order (exact order preserved).
