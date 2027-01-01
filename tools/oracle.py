@@ -70,6 +70,10 @@ def detect_jdk_tool(explicit_javac: Optional[str], tool_name: str) -> Path:
     for pattern in (
         str(home / ".local-jdks" / "jdk24" / "*" / "Contents" / "Home" / "bin" / tool_name),
         str(home / ".local-jdks" / "jdk24" / "*" / "bin" / tool_name),
+        str(home / ".local-jdks" / "jdk-24*" / "*" / "Contents" / "Home" / "bin" / tool_name),
+        str(home / ".local-jdks" / "jdk-24*" / "*" / "bin" / tool_name),
+        str(home / ".local-jdks" / "jdk-24*" / "Contents" / "Home" / "bin" / tool_name),
+        str(home / ".local-jdks" / "jdk-24*" / "bin" / tool_name),
     ):
         matches = sorted(glob.glob(pattern))
         if matches:
