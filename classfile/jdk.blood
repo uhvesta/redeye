@@ -76,6 +76,9 @@ priv fn ct_sym_matches_release(entry_name: str, code: u8) -> bool {
     }
     let raw = std.bytes.of_str(entry_name)
     for b in raw {
+        if b == '-' {
+            return false
+        }
         if b == '/' {
             return false
         }
@@ -142,29 +145,24 @@ priv fn ct_sym_internal_name(entry_name: str) -> Option<str> {
 }
 
 /// Selects matching `.sig` entries from a `ct.sym` Central Directory for `release`.
-/// If no `.sig` entry matches the release code char, falls back to all `.sig` entries. Pure.
+/// Returns an empty list if no `.sig` entry matches the release code char. Pure.
 priv fn select_ct_sym_entries(entries: Vec<JarEntryMeta>, release: u32) -> Vec<JarEntryMeta> {
     let code = ct_sym_release_code(release)
     let matched: Vec<JarEntryMeta> = []
-    let all_sigs: Vec<JarEntryMeta> = []
+    if code == 0u8 {
+        return matched
+    }
     for entry in entries {
-        if entry.name.ends_with(".sig") {
-            if ct_sym_matches_release(entry.name, code) {
-                matched.push(entry.clone())
-            }
-            all_sigs.push(entry.clone())
+        if entry.name.ends_with(".sig") && ct_sym_matches_release(entry.name, code) {
+            matched.push(entry.clone())
         }
     }
-    if matched.len() > 0 {
-        matched
-    } else {
-        all_sigs
-    }
+    matched
 }
 
 /// Eagerly parses matching `.sig` entries from a `ct.sym` ZIP archive into `idx`.
-/// Matches `release` code char (`8`='8', `11`='B', `17`='H', `21`='L', `24`='O', `25`='P'),
-/// or if none match, indexes any `.sig` entry. Returns the number of classes indexed. Pure.
+/// Matches `release` code char (`8`='8', `11`='B', `17`='H', `21`='L', `24`='O', `25`='P');
+/// returns 0 if none match instead of mixing historical releases. Returns the number of classes indexed. Pure.
 pub fn index_ct_sym_bytes(mut idx: ClasspathIndex, ct_sym_bytes: [u8], release: u32 = 21u32) -> u32 {
     let entries = list_jar_entries(ct_sym_bytes)
     let selected = select_ct_sym_entries(entries, release)
@@ -226,13 +224,14 @@ priv fn parse_jar_cd_map(cd: [u8]) -> Map<str, JarEntryMeta> {
 }
 
 /// Returns true if a `.jmod` internal class name (without `"classes/"` and `".class"`)
-/// is a public JDK API package (`java/`, `javax/`, `org/`) and not an anonymous inner class
+/// is a public JDK API package (`java/`, `javax/`, `org/`, `com/sun/source/`) and not an anonymous inner class
 /// (`$0`..`$9`). Pure.
 priv fn is_jdk_public_api_name(raw: [u8]) -> bool {
     let n = raw.len()
     let is_pub_pkg = (n > 5 && std.bytes.eq(raw[0..5], b"java/"))
         || (n > 6 && std.bytes.eq(raw[0..6], b"javax/"))
         || (n > 4 && std.bytes.eq(raw[0..4], b"org/"))
+        || (n > 15 && std.bytes.eq(raw[0..15], b"com/sun/source/"))
     if !is_pub_pkg {
         return false
     }
@@ -286,11 +285,14 @@ priv fn parse_jmod_cd_map(cd: [u8], jdk_public_only: bool = false) -> Map<str, J
     map
 }
 
-/// Single-pass ZIP Central Directory parser for `ct.sym` archives matching `release`. Pure.
+/// Single-pass ZIP Central Directory parser for `ct.sym` archives matching `release`.
+/// Returns an empty map if no `.sig` entry matches the release code char. Pure.
 priv fn parse_ct_sym_cd_map(cd: [u8], release: u32) -> Map<str, JarEntryMeta> {
     let code = ct_sym_release_code(release)
     let matched: Map<str, JarEntryMeta> = Map.new()
-    let all_sigs: Map<str, JarEntryMeta> = Map.new()
+    if code == 0u8 {
+        return matched
+    }
     let pos: u64 = 0
     while pos + 46 <= cd.len() && zip_u4_le(cd, pos) == ZIP_CENTRAL_DIR_SIG {
         let method = zip_u2_le(cd, pos + 10)
@@ -309,29 +311,23 @@ priv fn parse_ct_sym_cd_map(cd: [u8], release: u32) -> Map<str, JarEntryMeta> {
             let name_bytes = cd[pos + 46..pos + 46 + name_len]
             if std.bytes.eq(name_bytes[name_len - 4..name_len], b".sig") {
                 let entry_name = std.text.from_utf8_lossy(name_bytes)
-                if ct_sym_internal_name(entry_name) is .Some(internal) {
-                    let meta = JarEntryMeta {
-                        name: "",
-                        compression_method: method,
-                        crc32: crc,
-                        compressed_size: comp_size,
-                        uncompressed_size: uncomp_size,
-                        local_header_offset: local_off,
+                if ct_sym_matches_release(entry_name, code) {
+                    if ct_sym_internal_name(entry_name) is .Some(internal) {
+                        matched.insert(internal, JarEntryMeta {
+                            name: "",
+                            compression_method: method,
+                            crc32: crc,
+                            compressed_size: comp_size,
+                            uncompressed_size: uncomp_size,
+                            local_header_offset: local_off,
+                        })
                     }
-                    if ct_sym_matches_release(entry_name, code) {
-                        matched.insert(internal.clone(), meta.clone())
-                    }
-                    all_sigs.insert(internal, meta)
                 }
             }
         }
         pos = next_pos
     }
-    if matched.len() > 0 {
-        matched
-    } else {
-        all_sigs
-    }
+    matched
 }
 
 /// Extracts the Central Directory slice from an in-memory ZIP buffer. Pure.
@@ -408,7 +404,7 @@ pub fn LazyJarIndex.open_jmod_file(path: str) -> Option<LazyJarIndex> needs { st
 }
 
 /// Opens a JDK `.jmod` file on disk using tail-only `read_exact_at` Central Directory
-/// indexing, filtering to public JDK API packages (`java/`, `javax/`, `org/`) and skipping
+/// indexing, filtering to public JDK API packages (`java/`, `javax/`, `org/`, `com/sun/source/`) and skipping
 /// internal/anonymous classes for fast startup.
 priv fn open_jdk_jmod_file(path: str) -> Option<LazyJarIndex> needs { std.sys.Fs } {
     let .Some((real, zip_offset, cd)) = read_zip_cd_from_file(path, true) else { return .None }

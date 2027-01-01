@@ -173,25 +173,25 @@ fn write_annotation(mut out: Vec<u8>, ann: Annotation) {
     }
 }
 
-fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
+fn encode_attr(mut cp: ConstPool, attr: Attr) -> Result<(u16, Vec<u8>), AsmError> {
     let payload: Vec<u8> = []
     match attr {
         .SourceFile(name) => {
             let attr_name = cp.utf8("SourceFile")
             let file_idx = cp.utf8(name)
             put_u2(mut payload, file_idx)
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .Signature(sig) => {
             let attr_name = cp.utf8("Signature")
             let sig_idx = cp.utf8(sig)
             put_u2(mut payload, sig_idx)
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .ConstantValue(val_cp) => {
             let attr_name = cp.utf8("ConstantValue")
             put_u2(mut payload, val_cp)
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .Exceptions(excs) => {
             let attr_name = cp.utf8("Exceptions")
@@ -199,7 +199,7 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             for e in excs {
                 put_u2(mut payload, e)
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .InnerClasses(entries) => {
             let attr_name = cp.utf8("InnerClasses")
@@ -210,13 +210,13 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
                 put_u2(mut payload, ic.inner_name_cp)
                 put_u2(mut payload, ic.access_flags)
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .EnclosingMethod(cls_cp, meth_cp) => {
             let attr_name = cp.utf8("EnclosingMethod")
             put_u2(mut payload, cls_cp)
             put_u2(mut payload, meth_cp)
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .BootstrapMethods(bsms) => {
             let attr_name = cp.utf8("BootstrapMethods")
@@ -228,7 +228,7 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
                     put_u2(mut payload, a)
                 }
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .RuntimeVisibleAnnotations(anns) => {
             let attr_name = cp.utf8("RuntimeVisibleAnnotations")
@@ -236,7 +236,7 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             for a in anns {
                 write_annotation(mut payload, a)
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .Record(comps) => {
             let attr_name = cp.utf8("Record")
@@ -244,15 +244,20 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             for c in comps {
                 put_u2(mut payload, c.name_cp)
                 put_u2(mut payload, c.desc_cp)
-                let encoded = encode_attrs(mut cp, c.attributes)
-                write_encoded_attrs(mut payload, encoded)
+                let encoded = match encode_attrs(mut cp, c.attributes) {
+                    .Ok(e) => e,
+                    .Err(err) => return .Err(err),
+                }
+                if write_encoded_attrs(mut payload, encoded) is .Err(err) {
+                    return .Err(err)
+                }
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .NestHost(host_cp) => {
             let attr_name = cp.utf8("NestHost")
             put_u2(mut payload, host_cp)
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .NestMembers(members) => {
             let attr_name = cp.utf8("NestMembers")
@@ -260,7 +265,7 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             for m in members {
                 put_u2(mut payload, m)
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .PermittedSubclasses(subs) => {
             let attr_name = cp.utf8("PermittedSubclasses")
@@ -268,7 +273,7 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
             for s in subs {
                 put_u2(mut payload, s)
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .Module(m) => {
             let attr_name = cp.utf8("Module")
@@ -311,34 +316,48 @@ fn encode_attr(mut cp: ConstPool, attr: Attr) -> (u16, Vec<u8>) {
                     put_u2(mut payload, wi)
                 }
             }
-            (attr_name, payload)
+            .Ok((attr_name, payload))
         }
         .Raw(name, data) => {
             let attr_name = cp.utf8(name)
-            (attr_name, data.clone())
+            .Ok((attr_name, data.clone()))
         }
     }
 }
 
-fn encode_attrs(mut cp: ConstPool, attrs: Vec<Attr>) -> Vec<(u16, Vec<u8>)> {
+fn encode_attrs(mut cp: ConstPool, attrs: Vec<Attr>) -> Result<Vec<(u16, Vec<u8>)>, AsmError> {
+    if attrs.len() > 0xFFFF {
+        return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+    }
     let out: Vec<(u16, Vec<u8>)> = []
     for a in attrs {
-        out.push(encode_attr(mut cp, a))
+        let encoded = match encode_attr(mut cp, a) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        out.push(encoded)
     }
-    out
+    .Ok(out)
 }
 
-fn write_encoded_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) {
+fn write_encoded_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) -> Result<(), AsmError> {
+    if attrs.len() > 0xFFFF {
+        return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+    }
     put_u2(mut out, attrs.len().to_u16())
     put_attrs(mut out, attrs)
 }
 
-fn put_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) {
+fn put_attrs(mut out: Vec<u8>, attrs: Vec<(u16, Vec<u8>)>) -> Result<(), AsmError> {
     for a in attrs {
+        if a.1.len() > 0xFFFF_FFFFu64 {
+            return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+        }
         put_u2(mut out, a.0)
         put_u4(mut out, a.1.len().to_u32())
         put_bytes(mut out, a.1)
     }
+    .Ok(())
 }
 
 struct EncodedField {
@@ -357,7 +376,15 @@ struct EncodedMethod {
     code: Vec<u8>,
 }
 
-fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
+fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Result<Vec<u8>, AsmError> {
+    if model.cp.fault is .Some(f) {
+        return .Err(AsmError { fault: f, pc: 0u32 })
+    }
+    if model.interfaces.len() > 0xFFFF || model.fields.len() > 0xFFFF
+        || model.methods.len() > 0xFFFF || model.attributes.len() > 0xFFFF {
+        return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+    }
+
     // 1. Intern all class/interface/field/method/attribute constant pool entries first
     //    so the constant pool is complete before writing the header.
     let this_cp = model.cp.class_info(model.this_class)
@@ -375,7 +402,10 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
     for f in model.fields {
         let name_cp = model.cp.utf8(f.name)
         let desc_cp = model.cp.utf8(f.descriptor)
-        let attrs = encode_attrs(mut model.cp, f.attributes)
+        let attrs = match encode_attrs(mut model.cp, f.attributes) {
+            .Ok(a) => a,
+            .Err(err) => return .Err(err),
+        }
         enc_fields.push(EncodedField {
             access_flags: f.access_flags,
             name_cp: name_cp,
@@ -385,14 +415,21 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
     }
 
     let enc_methods: Vec<EncodedMethod> = []
+    let code_too_large = false
     for m in model.methods {
         let name_cp = model.cp.utf8(m.name)
         let desc_cp = model.cp.utf8(m.descriptor)
-        let attrs = encode_attrs(mut model.cp, m.attributes)
         let code_attr = Blob.new()
         if !strip_code && m.code is .Some(code) {
             code_attr.append(code)
             code_attr.resolve(mut model.cp)
+            if code_attr.too_large {
+                code_too_large = true
+            }
+        }
+        let attrs = match encode_attrs(mut model.cp, m.attributes) {
+            .Ok(a) => a,
+            .Err(err) => return .Err(err),
         }
         enc_methods.push(EncodedMethod {
             access_flags: m.access_flags,
@@ -403,7 +440,18 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
         })
     }
 
-    let enc_class_attrs = encode_attrs(mut model.cp, model.attributes)
+    let enc_class_attrs = match encode_attrs(mut model.cp, model.attributes) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(err),
+    }
+
+    if model.cp.fault is .Some(f) {
+        return .Err(AsmError { fault: f, pc: 0u32 })
+    }
+    if code_too_large || iface_cps.len() > 0xFFFF || enc_fields.len() > 0xFFFF
+        || enc_methods.len() > 0xFFFF || enc_class_attrs.len() > 0xFFFF {
+        return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+    }
 
     // 2. Serialize complete ClassFile binary.
     let out: Vec<u8> = []
@@ -423,7 +471,9 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
         put_u2(mut out, ef.access_flags)
         put_u2(mut out, ef.name_cp)
         put_u2(mut out, ef.desc_cp)
-        write_encoded_attrs(mut out, ef.attrs)
+        if write_encoded_attrs(mut out, ef.attrs) is .Err(err) {
+            return .Err(err)
+        }
     }
     put_u2(mut out, enc_methods.len().to_u16())
     for em in enc_methods {
@@ -431,23 +481,52 @@ fn emit_class_internal(mut model: ClassModel, strip_code: bool) -> Vec<u8> {
         put_u2(mut out, em.name_cp)
         put_u2(mut out, em.desc_cp)
         let n_code: u64 = if em.code.is_empty() { 0 } else { 1 }
+        if em.attrs.len() + n_code > 0xFFFF {
+            return .Err(AsmError { fault: .TableTooLarge, pc: 0u32 })
+        }
         put_u2(mut out, (em.attrs.len() + n_code).to_u16())
         put_bytes(mut out, em.code)
-        put_attrs(mut out, em.attrs)
+        if put_attrs(mut out, em.attrs) is .Err(err) {
+            return .Err(err)
+        }
     }
-    write_encoded_attrs(mut out, enc_class_attrs)
-    out
+    if write_encoded_attrs(mut out, enc_class_attrs) is .Err(err) {
+        return .Err(err)
+    }
+    .Ok(out)
+}
+
+/// Emits a full JVM `.class` binary including method `Code` attributes, or an
+/// `AsmError` if the constant pool faulted or a classfile table/attribute limit overflowed.
+pub fn try_emit_class(mut model: ClassModel) -> Result<Vec<u8>, AsmError> {
+    emit_class_internal(mut model, false)
+}
+
+/// Emits a native Turbine `.ijar` header-only `.class` binary, or an
+/// `AsmError` if the constant pool faulted or a classfile table/attribute limit overflowed.
+pub fn try_emit_header_class(mut model: ClassModel) -> Result<Vec<u8>, AsmError> {
+    emit_class_internal(mut model, true)
 }
 
 /// Emits a full JVM `.class` binary including method `Code` attributes.
+/// Traps if emission fails; use `try_emit_class` to handle errors.
 pub fn emit_class(mut model: ClassModel) -> Vec<u8> {
-    emit_class_internal(mut model, false)
+    let .Ok(out) = try_emit_class(mut model) else {
+        assert false
+        return []
+    }
+    out
 }
 
 /// Emits a native Turbine `.ijar` header-only `.class` binary:
 /// strips method `Code` attributes while preserving all ABI signatures,
 /// `ConstantValue`, `Exceptions`, `RuntimeVisibleAnnotations`, `InnerClasses`,
 /// `Record`, `PermittedSubclasses`, `NestHost`/`NestMembers`, and `Module`.
+/// Traps if emission fails; use `try_emit_header_class` to handle errors.
 pub fn emit_header_class(mut model: ClassModel) -> Vec<u8> {
-    emit_class_internal(mut model, true)
+    let .Ok(out) = try_emit_header_class(mut model) else {
+        assert false
+        return []
+    }
+    out
 }
