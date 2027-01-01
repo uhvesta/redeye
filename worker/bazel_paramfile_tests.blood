@@ -1,0 +1,343 @@
+namespace redeye.worker
+
+fn make_utf8_cafe_path() -> str {
+    // "src/café/App.java" encoded as UTF-8 bytes (0xC3 0xA9 = U+00E9)
+    let bs: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str("src/caf") {
+        bs.push(b)
+    }
+    bs.push(0xC3u8)
+    bs.push(0xA9u8)
+    for b in std.bytes.of_str("/App.java") {
+        bs.push(b)
+    }
+    std.text.from_utf8_lossy(bs)
+}
+
+fn expect_ok(res: Result<Vec<str>, str>) -> Vec<str> {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert(false)
+            Vec.new()
+        },
+    }
+}
+
+fn expect_err(res: Result<Vec<str>, str>) -> str {
+    match res {
+        .Ok(_) => {
+            assert(false)
+            ""
+        },
+        .Err(msg) => msg,
+    }
+}
+
+priv fn wb05_resolver(path: str) -> Option<str> {
+    if path == "outer.params" {
+        return .Some("--release\r\n21\r\n@inner.params\r\n@@literal.flag\r\n@@@triple.params\r\n@\r\n@@\r\n")
+    }
+    if path == "inner.params" {
+        return .Some("src/O'Brien/My App.java\n#not-a-comment\n\"quoted\"\nback\\slash\nOut$$Inner.java\n")
+    }
+    .None
+}
+
+priv fn cycle_resolver(path: str) -> Option<str> {
+    if path == "self.args" {
+        return .Some("--flag\n@self.args\n")
+    }
+    if path == "norm_self.args" {
+        return .Some("@./norm_self.args\n")
+    }
+    if path == "entry.args" {
+        return .Some("@a.args\n")
+    }
+    if path == "a.args" {
+        return .Some("@b.args\n")
+    }
+    if path == "b.args" {
+        return .Some("@a.args\n")
+    }
+    .None
+}
+
+priv fn dag_resolver(path: str) -> Option<str> {
+    if path == "top.args" {
+        return .Some("@left.args\n@right.args\n")
+    }
+    if path == "left.args" {
+        return .Some("L\n@shared.args\n")
+    }
+    if path == "right.args" {
+        return .Some("R\n@shared.args\n")
+    }
+    if path == "shared.args" {
+        return .Some("S\n")
+    }
+    .None
+}
+
+priv fn depth_chain_resolver(path: str) -> Option<str> {
+    if path == "d0.args" { return .Some("@d1.args\n") }
+    if path == "d1.args" { return .Some("@d2.args\n") }
+    if path == "d2.args" { return .Some("@d3.args\n") }
+    if path == "d3.args" { return .Some("@d4.args\n") }
+    if path == "d4.args" { return .Some("@d5.args\n") }
+    if path == "d5.args" { return .Some("@d6.args\n") }
+    if path == "d6.args" { return .Some("@d7.args\n") }
+    if path == "d7.args" { return .Some("@d8.args\n") }
+    if path == "d8.args" { return .Some("@d9.args\n") }
+    if path == "d9.args" { return .Some("@d10.args\n") }
+    if path == "d10.args" { return .Some("@d11.args\n") }
+    if path == "d11.args" { return .Some("@d12.args\n") }
+    if path == "d12.args" { return .Some("@d13.args\n") }
+    if path == "d13.args" { return .Some("@d14.args\n") }
+    if path == "d14.args" { return .Some("@d15.args\n") }
+    if path == "d15.args" { return .Some("leaf-16\n") }
+    if path == "d16.args" { return .Some("too-deep\n") }
+    .None
+}
+
+priv fn depth_overflow_resolver(path: str) -> Option<str> {
+    if path == "d15.args" { return .Some("@d16.args\n") }
+    depth_chain_resolver(path)
+}
+
+test "bazel multiline paramfile preserves spaces, quotes, hashes, backslashes, and CRLF" {
+    let utf8_path = make_utf8_cafe_path()
+    let content = "--release\r\n21\r\n-cp\r\nlib/a b.jar:lib/O'Brien.jar\r\nsrc/O'Brien/App.java\r\n\"quoted arg\"\r\n'single quoted'\r\n#not-a-comment\r\nback\\slash\\path\r\nsrc/Out$$Inner.java\r\n${utf8_path}\r\n@@literal\r\n"
+
+    let raw = split_bazel_multiline_paramfile(content)
+    assert(raw.len() == 12)
+    assert(raw[0] == "--release")
+    assert(raw[1] == "21")
+    assert(raw[2] == "-cp")
+    assert(raw[3] == "lib/a b.jar:lib/O'Brien.jar")
+    assert(raw[4] == "src/O'Brien/App.java")
+    assert(raw[5] == "\"quoted arg\"")
+    assert(raw[6] == "'single quoted'")
+    assert(raw[7] == "#not-a-comment")
+    assert(raw[8] == "back\\slash\\path")
+    assert(raw[9] == "src/Out$$Inner.java")
+    assert(raw[10] == utf8_path)
+    assert(raw[11] == "@@literal")
+
+    // Single-level parse helper unescapes leading @@ -> @
+    let parsed = parse_bazel_multiline_paramfile(content)
+    assert(parsed.len() == 12)
+    assert(parsed[11] == "@literal")
+}
+
+test "bazel multiline paramfile empty lines, EOF without newline, and CR edge cases" {
+    assert(split_bazel_multiline_paramfile("").len() == 0)
+
+    let single_lf = split_bazel_multiline_paramfile("\n")
+    assert(single_lf.len() == 1)
+    assert(single_lf[0] == "")
+
+    let single_crlf = split_bazel_multiline_paramfile("\r\n")
+    assert(single_crlf.len() == 1)
+    assert(single_crlf[0] == "")
+
+    let interior = split_bazel_multiline_paramfile("a\n\nb\n")
+    assert(interior.len() == 3)
+    assert(interior[0] == "a")
+    assert(interior[1] == "")
+    assert(interior[2] == "b")
+
+    let no_eof_nl = split_bazel_multiline_paramfile("first\nsecond")
+    assert(no_eof_nl.len() == 2)
+    assert(no_eof_nl[0] == "first")
+    assert(no_eof_nl[1] == "second")
+
+    let trailing_cr = split_bazel_multiline_paramfile("a\r\nb\r")
+    assert(trailing_cr.len() == 2)
+    assert(trailing_cr[0] == "a")
+    assert(trailing_cr[1] == "b")
+
+    // Only one CR immediately before LF is stripped
+    let double_cr = split_bazel_multiline_paramfile("a\r\r\nb\n")
+    assert(double_cr.len() == 2)
+    assert(double_cr[0] == "a\r")
+    assert(double_cr[1] == "b")
+
+    let tabs = split_bazel_multiline_paramfile("a\tb\n")
+    assert(tabs.len() == 1)
+    assert(tabs[0] == "a\tb")
+}
+
+test "bazel leading @@ unescaping and arg classification" {
+    assert(unescape_bazel_leading_at("@@foo") == "@foo")
+    assert(unescape_bazel_leading_at("@@") == "@")
+    assert(unescape_bazel_leading_at("@@@foo") == "@@foo")
+    assert(unescape_bazel_leading_at("@foo") == "@foo")
+    assert(unescape_bazel_leading_at("@") == "@")
+    assert(unescape_bazel_leading_at("foo@@bar") == "foo@@bar")
+    assert(unescape_bazel_leading_at("") == "")
+
+    assert(classify_bazel_arg("@a.params") is .Paramfile("a.params"))
+    assert(classify_bazel_arg("@@a.params") is .Literal("@a.params"))
+    assert(classify_bazel_arg("@@@a.params") is .Literal("@@a.params"))
+    assert(classify_bazel_arg("@@") is .Literal("@"))
+    assert(classify_bazel_arg("@") is .Literal("@"))
+    assert(classify_bazel_arg("--output=out.jar") is .Literal("--output=out.jar"))
+    assert(classify_bazel_arg("src/O'Brien/A.java") is .Literal("src/O'Brien/A.java"))
+}
+
+test "bazel recursive paramfile expansion handles @@ literals and preserves raw lines" {
+    let args: Vec<str> = Vec.new()
+    args.push("@outer.params")
+    args.push("@@top")
+
+    let expanded = expect_ok(expand_bazel_paramfiles(args, wb05_resolver))
+    assert(expanded.len() == 12)
+    assert(expanded[0] == "--release")
+    assert(expanded[1] == "21")
+    assert(expanded[2] == "src/O'Brien/My App.java")
+    assert(expanded[3] == "#not-a-comment")
+    assert(expanded[4] == "\"quoted\"")
+    assert(expanded[5] == "back\\slash")
+    assert(expanded[6] == "Out$$Inner.java")
+    assert(expanded[7] == "@literal.flag")
+    assert(expanded[8] == "@@triple.params")
+    assert(expanded[9] == "@")
+    assert(expanded[10] == "@")
+    assert(expanded[11] == "@top")
+}
+
+test "normalize_paramfile_path handles POSIX segments and keeps backslashes literal" {
+    assert(normalize_paramfile_path("") == "")
+    assert(normalize_paramfile_path("/") == "/")
+    assert(normalize_paramfile_path("///") == "/")
+    assert(normalize_paramfile_path(".") == ".")
+    assert(normalize_paramfile_path("./") == ".")
+    assert(normalize_paramfile_path("./a.args") == "a.args")
+    assert(normalize_paramfile_path("dir/./sub/../a.args") == "dir/a.args")
+    assert(normalize_paramfile_path("dir//sub///a.args") == "dir/sub/a.args")
+    assert(normalize_paramfile_path("a/..") == ".")
+    assert(normalize_paramfile_path("/a/..") == "/")
+    assert(normalize_paramfile_path("/../a.args") == "/a.args")
+    assert(normalize_paramfile_path("../a.args") == "../a.args")
+    assert(normalize_paramfile_path("../../a.args") == "../../a.args")
+    assert(normalize_paramfile_path("../a/../b.args") == "../b.args")
+    assert(normalize_paramfile_path("/a/b/") == "/a/b")
+    assert(normalize_paramfile_path("src\\O'Brien\\a.args") == "src\\O'Brien\\a.args")
+}
+
+test "wb22 explicit active-path cycle detection stops immediately" {
+    // Direct self-cycle: stops after 1 read (not 17)
+    let self_args: Vec<str> = Vec.new()
+    self_args.push("@self.args")
+    let self_trace = ParamfileTrace.new()
+    let self_err = expect_err(expand_bazel_paramfiles_traced(
+        self_args,
+        cycle_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut self_trace,
+    ))
+    assert(self_err == "argfile cycle detected: self.args -> self.args")
+    assert(self_trace.reads.len() == 1)
+    assert(self_trace.reads[0] == "self.args")
+
+    // Normalized self-cycle (@norm_self.args -> @./norm_self.args): stops after 1 read
+    let norm_args: Vec<str> = Vec.new()
+    norm_args.push("@norm_self.args")
+    let norm_trace = ParamfileTrace.new()
+    let norm_err = expect_err(expand_bazel_paramfiles_traced(
+        norm_args,
+        cycle_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut norm_trace,
+    ))
+    assert(norm_err == "argfile cycle detected: norm_self.args -> norm_self.args")
+    assert(norm_trace.reads.len() == 1)
+
+    // Indirect cycle (entry -> a -> b -> a): reports only the cycle portion
+    let ind_args: Vec<str> = Vec.new()
+    ind_args.push("@entry.args")
+    let ind_trace = ParamfileTrace.new()
+    let ind_err = expect_err(expand_bazel_paramfiles_traced(
+        ind_args,
+        cycle_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut ind_trace,
+    ))
+    assert(ind_err == "argfile cycle detected: a.args -> b.args -> a.args")
+    assert(ind_trace.reads.len() == 3)
+    assert(ind_trace.reads[0] == "entry.args")
+    assert(ind_trace.reads[1] == "a.args")
+    assert(ind_trace.reads[2] == "b.args")
+
+    // Cycle check takes precedence over max_depth == 1
+    let tight_trace = ParamfileTrace.new()
+    let tight_err = expect_err(expand_bazel_paramfiles_traced(
+        self_args,
+        cycle_resolver,
+        1,
+        mut tight_trace,
+    ))
+    assert(tight_err == "argfile cycle detected: self.args -> self.args")
+    assert(tight_trace.reads.len() == 1)
+}
+
+test "wb22 sibling and diamond DAG paramfile reuse succeeds without false cycle" {
+    let sib_args: Vec<str> = Vec.new()
+    sib_args.push("@shared.args")
+    sib_args.push("@shared.args")
+    let sib_trace = ParamfileTrace.new()
+    let sib = expect_ok(expand_bazel_paramfiles_traced(
+        sib_args,
+        dag_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut sib_trace,
+    ))
+    assert(sib.len() == 2)
+    assert(sib[0] == "S")
+    assert(sib[1] == "S")
+    assert(sib_trace.reads.len() == 2)
+
+    let dag_args: Vec<str> = Vec.new()
+    dag_args.push("@top.args")
+    let dag_trace = ParamfileTrace.new()
+    let dag = expect_ok(expand_bazel_paramfiles_traced(
+        dag_args,
+        dag_resolver,
+        DEFAULT_MAX_PARAMFILE_DEPTH,
+        mut dag_trace,
+    ))
+    assert(dag.len() == 4)
+    assert(dag[0] == "L")
+    assert(dag[1] == "S")
+    assert(dag[2] == "R")
+    assert(dag[3] == "S")
+    assert(dag_trace.reads.len() == 5)
+}
+
+test "wb22 max depth cap and missing file error handling" {
+    let start: Vec<str> = Vec.new()
+    start.push("@d0.args")
+
+    // Exactly 16 nested paramfiles (d0..d15) succeeds
+    let ok = expect_ok(expand_bazel_paramfiles(start, depth_chain_resolver))
+    assert(ok.len() == 1)
+    assert(ok[0] == "leaf-16")
+
+    // 17th nested paramfile (d16) fails with depth error
+    let over_err = expect_err(expand_bazel_paramfiles(start, depth_overflow_resolver))
+    assert(over_err == "argfile expansion exceeded maximum nesting depth (16)")
+
+    // Missing paramfile fails cleanly
+    let miss_args: Vec<str> = Vec.new()
+    miss_args.push("@missing.args")
+    let miss_err = expect_err(expand_bazel_paramfiles(miss_args, wb05_resolver))
+    assert(miss_err == "could not read argfile: missing.args")
+
+    // Direct ParamfileGuard boundary check with max_depth == 0
+    let zero_guard = ParamfileGuard.with_max_depth(0)
+    assert(zero_guard.depth() == 0)
+    let zero_res = zero_guard.enter("a.args")
+    assert(zero_res is .Err("argfile expansion exceeded maximum nesting depth (0)"))
+    assert(zero_guard.depth() == 0)
+}

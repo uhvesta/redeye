@@ -1,0 +1,312 @@
+namespace redeye.worker
+
+// ---------------------------------------------------------------------------
+// Bazel multiline paramfile parsing (WB-05) & active-path cycle guard (WB-22)
+//
+// Follows public Bazel Args.set_param_file_format("multiline") semantics:
+// each argument is written verbatim followed by a newline terminator, with no
+// shell quote, '#', or backslash escaping interpretation. Empty strings are
+// valid arguments represented as empty lines; a final trailing newline
+// terminates the last argument rather than producing an extra empty item.
+// ---------------------------------------------------------------------------
+
+/// Default maximum nesting depth for recursive `@paramfile` expansion.
+pub const DEFAULT_MAX_PARAMFILE_DEPTH: u32 = 16
+
+/// Classification of a single argument for Bazel paramfile expansion.
+pub enum BazelArgKind {
+    /// A literal argument (`@@...` already unescaped to `@...`, or no leading `@`).
+    Literal(str)
+    /// A nested paramfile reference with its leading `@` stripped.
+    Paramfile(str)
+}
+
+/// Records the order of paramfile reads performed during expansion (for cycle tests and diagnostics).
+pub struct ParamfileTrace {
+    pub reads: Vec<str>
+}
+
+pub fn ParamfileTrace.new() -> ParamfileTrace {
+    ParamfileTrace { reads: Vec.new() }
+}
+
+/// Tracks the active stack of normalized paramfile paths and nesting depth cap.
+pub struct ParamfileGuard {
+    pub active: Vec<str>
+    pub max_depth: u32
+}
+
+pub fn ParamfileGuard.new() -> ParamfileGuard {
+    ParamfileGuard.with_max_depth(DEFAULT_MAX_PARAMFILE_DEPTH)
+}
+
+pub fn ParamfileGuard.with_max_depth(max_depth: u32) -> ParamfileGuard {
+    ParamfileGuard {
+        active: Vec.new(),
+        max_depth: max_depth,
+    }
+}
+
+pub fn ParamfileGuard.depth(g: ParamfileGuard) -> u32 {
+    g.active.len().to_u32()
+}
+
+fn slice_bytes_as_str(bs: Vec<u8>, start: u64, end: u64) -> str {
+    let cur: Vec<u8> = Vec.new()
+    let i = start
+    while i < end {
+        cur.push(bs[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(cur)
+}
+
+/// Unescapes a single leading `@@` prefix to `@`, leaving all other strings unchanged.
+/// Examples: `"@@foo"` -> `"@foo"`, `"@@"` -> `"@"`, `"@@@foo"` -> `"@@foo"`, `"@foo"` -> `"@foo"`.
+pub fn unescape_bazel_leading_at(arg: str) -> str {
+    if arg.starts_with("@@") {
+        return arg[1..arg.len()].clone()
+    }
+    arg.clone()
+}
+
+/// Classifies an argument as either a literal (with leading `@@` unescaped) or a `@paramfile` path.
+/// A bare `"@"` (length 1) is treated as a literal argument.
+pub fn classify_bazel_arg(arg: str) -> BazelArgKind {
+    if arg.starts_with("@@") {
+        return .Literal(arg[1..arg.len()].clone())
+    }
+    if arg.starts_with("@") && arg.len() > 1 {
+        return .Paramfile(arg[1..arg.len()].clone())
+    }
+    .Literal(arg.clone())
+}
+
+/// Splits a Bazel `multiline` paramfile into verbatim lines WITHOUT unescaping `@@`.
+///
+/// - Splits on LF (`\n`).
+/// - Strips a single trailing CR (`\r`) immediately preceding LF or EOF.
+/// - Returns `[]` for empty input `""`.
+/// - Treats a final trailing newline as the terminator of the last argument.
+/// - Preserves spaces, tabs, `'`, `"`, `#`, `\`, UTF-8 bytes, and interior empty lines verbatim.
+///
+/// Callers that recursively expand `@paramfile` references should pass these raw lines to
+/// `classify_bazel_arg` so `@@literal` is not misread as a nested file reference.
+pub fn split_bazel_multiline_paramfile(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bs = std.bytes.of_str(content)
+    if bs.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 10u8 {
+            let end = i
+            if end > start && bs[end - 1] == 13u8 {
+                end -= 1
+            }
+            out.push(slice_bytes_as_str(bs, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < bs.len() {
+        let end = bs.len()
+        if end > start && bs[end - 1] == 13u8 {
+            end -= 1
+        }
+        out.push(slice_bytes_as_str(bs, start, end))
+    }
+    out
+}
+
+/// Parses a single-level Bazel `multiline` paramfile into literal arguments,
+/// unescaping leading `@@` to `@`.
+pub fn parse_bazel_multiline_paramfile(content: str) -> Vec<str> {
+    let raw = split_bazel_multiline_paramfile(content)
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let line = raw[i].clone()
+        out.push(unescape_bazel_leading_at(line))
+        i += 1
+    }
+    out
+}
+
+/// Lexically normalizes POSIX `/` path separators for active-path cycle detection.
+/// Collapses repeated `/`, drops `.` segments, resolves `..` where possible, and strips
+/// trailing `/`. Backslashes are preserved as literal filename characters.
+pub fn normalize_paramfile_path(path: str) -> str {
+    if path.len() == 0 {
+        return ""
+    }
+    let bs = std.bytes.of_str(path)
+    let is_abs = bs[0] == 47u8
+    let segs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < bs.len() {
+        while i < bs.len() && bs[i] == 47u8 {
+            i += 1
+        }
+        if i >= bs.len() {
+            break
+        }
+        let seg_start = i
+        while i < bs.len() && bs[i] != 47u8 {
+            i += 1
+        }
+        let seg = slice_bytes_as_str(bs, seg_start, i)
+        if seg == "." {
+            // Drop redundant current-directory segment
+        } else if seg == ".." {
+            if segs.len() > 0 && segs[segs.len() - 1] != ".." {
+                let _ = segs.pop()
+            } else if !is_abs {
+                segs.push("..")
+            }
+        } else {
+            segs.push(seg)
+        }
+    }
+    if segs.len() == 0 {
+        return if is_abs { "/" } else { "." }
+    }
+    let first = segs[0].clone()
+    let out = if is_abs { "/${first}" } else { first }
+    let j: u64 = 1
+    while j < segs.len() {
+        let part = segs[j].clone()
+        out = "${out}/${part}"
+        j += 1
+    }
+    out
+}
+
+/// Returns true if `key` is currently on the active expansion stack.
+pub fn paramfile_active_contains(active: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < active.len() {
+        if active[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Formats an explicit cycle diagnostic starting from the first occurrence of `repeated`.
+pub fn format_paramfile_cycle(active: Vec<str>, repeated: str) -> str {
+    let start_idx: u64 = 0
+    let i: u64 = 0
+    while i < active.len() {
+        if active[i] == repeated {
+            start_idx = i
+            break
+        }
+        i += 1
+    }
+    let chain = repeated.clone()
+    if active.len() > 0 {
+        chain = active[start_idx].clone()
+        let j = start_idx + 1
+        while j < active.len() {
+            let next = active[j].clone()
+            chain = "${chain} -> ${next}"
+            j += 1
+        }
+        chain = "${chain} -> ${repeated}"
+    }
+    "argfile cycle detected: ${chain}"
+}
+
+/// Records entry into `key`, checking for an active-path cycle before enforcing `max_depth`.
+pub fn ParamfileGuard.enter(mut g: ParamfileGuard, key: str) -> Result<(), str> {
+    if paramfile_active_contains(g.active, key) {
+        let msg = format_paramfile_cycle(g.active, key)
+        return .Err(msg)
+    }
+    if g.active.len() >= g.max_depth.to_u64() {
+        let limit = g.max_depth
+        return .Err("argfile expansion exceeded maximum nesting depth (${limit})")
+    }
+    g.active.push(key.clone())
+    .Ok(())
+}
+
+/// Pops the most recently entered paramfile key from the active expansion stack.
+pub fn ParamfileGuard.leave(mut g: ParamfileGuard) {
+    let _ = g.active.pop()
+}
+
+/// Recursively expands Bazel `multiline` `@paramfile` entries using `resolver`,
+/// with leading `@@` unescaping, explicit active-path cycle detection, and nesting cap.
+pub fn expand_bazel_paramfiles(args: Vec<str>, resolver: fn(str) -> Option<str>) -> Result<Vec<str>, str> {
+    expand_bazel_paramfiles_with_depth(args, resolver, DEFAULT_MAX_PARAMFILE_DEPTH)
+}
+
+/// Same as `expand_bazel_paramfiles`, with a caller-specified maximum nesting depth.
+pub fn expand_bazel_paramfiles_with_depth(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+    max_depth: u32,
+) -> Result<Vec<str>, str> {
+    let trace = ParamfileTrace.new()
+    expand_bazel_paramfiles_traced(args, resolver, max_depth, mut trace)
+}
+
+/// Same as `expand_bazel_paramfiles_with_depth`, recording every `resolver` call in `trace.reads`.
+pub fn expand_bazel_paramfiles_traced(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+    max_depth: u32,
+    mut trace: ParamfileTrace,
+) -> Result<Vec<str>, str> {
+    let guard = ParamfileGuard.with_max_depth(max_depth)
+    expand_bazel_paramfiles_inner(args, resolver, mut guard, mut trace)
+}
+
+priv fn expand_bazel_paramfiles_inner(
+    args: Vec<str>,
+    resolver: fn(str) -> Option<str>,
+    mut guard: ParamfileGuard,
+    mut trace: ParamfileTrace,
+) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        match classify_bazel_arg(a) {
+            .Literal(lit) => {
+                out.push(lit)
+            },
+            .Paramfile(raw_path) => {
+                let key = normalize_paramfile_path(raw_path)
+                guard.enter(key)?
+                trace.reads.push(raw_path.clone())
+                let content = match resolver(raw_path) {
+                    .Some(c) => c,
+                    .None => {
+                        guard.leave()
+                        return .Err("could not read argfile: $raw_path")
+                    },
+                }
+                let lines = split_bazel_multiline_paramfile(content)
+                let expanded = match expand_bazel_paramfiles_inner(lines, resolver, mut guard, mut trace) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        guard.leave()
+                        return .Err(e)
+                    },
+                }
+                guard.leave()
+                for tok in expanded {
+                    out.push(tok.clone())
+                }
+            },
+        }
+        i += 1
+    }
+    .Ok(out)
+}
