@@ -1,0 +1,248 @@
+/// Opt-in per-round missing-class recheck tracing (`REDEYE_TRACE_RECHECK=1`).
+///
+/// Aggregates per-round missing `langserve.Want.Class(k)` requests, counts
+/// `check` vs `generate` retry origins, and formats a deterministic top-N
+/// summary. Zero allocation and immediate early return when disabled.
+///
+/// Pair with `langserve` `5b04ea94`'s `Workspace.java_class_name(l, s, k)` when
+/// wiring into `Target.compile` (kept decoupled from that method here so this
+/// helper compiles and unit-tests cleanly against the current `langserve` pin):
+///
+/// ```blood
+/// let names: Map<u64, str> = Map.new()
+/// for k in trace.keys() {
+///     names.insert(k, t.ws.java_class_name(jdk.layer, keep.shelf, k))
+/// }
+/// emit_recheck_round(label, trace, names)
+/// ```
+namespace redeye
+
+/// Parses the raw value of `REDEYE_TRACE_RECHECK`, matching `REDEYE_TRACE` in `main.blood`.
+pub fn recheck_trace_parse(raw: Option<str>) -> bool {
+    if raw is .Some(v) {
+        return std.text.trim(v) == "1"
+    }
+    false
+}
+
+/// Returns true when `REDEYE_TRACE_RECHECK=1` is set in the environment.
+pub fn recheck_trace_enabled() -> bool needs { std.sys.Env } {
+    recheck_trace_parse(std.sys.Env.var("REDEYE_TRACE_RECHECK"))
+}
+
+/// Phase in `typed_file` where a file's missing-class retry originated.
+@derive(Copy)
+pub enum RecheckOrigin {
+    /// Emitted during type-checking (`q.check(d)`).
+    Check
+    /// Emitted during bytecode generation (`generate(...)`).
+    Generate
+}
+
+/// Per-class aggregate for a single recheck round.
+pub struct RecheckClassStat {
+    pub key: u64
+    pub total: u64
+    pub check_hits: u64
+    pub gen_hits: u64
+    pub sample_file: str
+}
+
+priv struct RecheckRow {
+    key: u64
+    name: str
+    total: u64
+    check_hits: u64
+    gen_hits: u64
+    sample_file: str
+}
+
+/// Per-round aggregator for missing-class wants and retry origins.
+///
+/// Counts distinct files per round requesting each `class_key` (duplicate keys
+/// within a single file are counted once). Keeps the first requesting file as
+/// `sample_file` for each class.
+pub struct RecheckRound {
+    pub enabled: bool
+    pub round: u32
+    pub jobs: u64
+    pub retried: u64
+    pub check_retries: u64
+    pub gen_retries: u64
+    pub loaded: u64
+    idx_of: Map<u64, u64>
+    pub stats: Vec<RecheckClassStat>
+}
+
+/// Creates a per-round trace collector. When `enabled` is false, all mutators
+/// return immediately without allocating or recording entries.
+pub fn RecheckRound.new(enabled: bool, round: u32, jobs: u64) -> RecheckRound {
+    RecheckRound {
+        enabled,
+        round,
+        jobs,
+        retried: 0u64,
+        check_retries: 0u64,
+        gen_retries: 0u64,
+        loaded: 0u64,
+        idx_of: Map.new(),
+        stats: [],
+    }
+}
+
+priv fn RecheckRound.record_class_hit(mut r: RecheckRound, key: u64, origin: RecheckOrigin, sample_file: str) {
+    if r.idx_of.lookup(key) is .Some(idx) {
+        r.stats[idx].total += 1u64
+        if origin is .Check {
+            r.stats[idx].check_hits += 1u64
+        } else {
+            r.stats[idx].gen_hits += 1u64
+        }
+        return
+    }
+    let idx = r.stats.len()
+    let check_hits = if origin is .Check { 1u64 } else { 0u64 }
+    let gen_hits = if origin is .Generate { 1u64 } else { 0u64 }
+    r.idx_of.insert(key, idx)
+    r.stats.push(RecheckClassStat {
+        key,
+        total: 1u64,
+        check_hits,
+        gen_hits,
+        sample_file: sample_file.clone(),
+    })
+}
+
+/// Records one retried file's raw `class_key` list, deduplicated per file.
+pub fn RecheckRound.record_keys(mut r: RecheckRound, keys: [u64], origin: RecheckOrigin, sample_file: str) {
+    if !r.enabled || keys.len == 0u64 {
+        return
+    }
+    r.retried += 1u64
+    if origin is .Check {
+        r.check_retries += 1u64
+    } else {
+        r.gen_retries += 1u64
+    }
+    let seen: Set<u64> = Set.new()
+    for k in keys {
+        if !seen.insert(k) {
+            continue
+        }
+        r.record_class_hit(k, origin, sample_file)
+    }
+}
+
+/// Records one retried file's `langserve.Want` slice, tracking `.Class(k)` entries.
+pub fn RecheckRound.record_wants(mut r: RecheckRound, asks: [langserve.Want], origin: RecheckOrigin, sample_file: str) {
+    if !r.enabled || asks.len == 0u64 {
+        return
+    }
+    r.retried += 1u64
+    if origin is .Check {
+        r.check_retries += 1u64
+    } else {
+        r.gen_retries += 1u64
+    }
+    let seen: Set<u64> = Set.new()
+    for w in asks {
+        if w is .Class(k) {
+            if !seen.insert(k) {
+                continue
+            }
+            r.record_class_hit(k, origin, sample_file)
+        }
+    }
+}
+
+/// Records how many classes `Workspace.load_kept` loaded after this round.
+pub fn RecheckRound.set_loaded(mut r: RecheckRound, loaded: u64) {
+    if !r.enabled {
+        return
+    }
+    r.loaded = loaded
+}
+
+/// Returns the number of distinct missing `class_key` values recorded in this round.
+pub fn RecheckRound.unique_wants(r: RecheckRound) -> u64 {
+    r.stats.len()
+}
+
+/// Returns all distinct `class_key` values in this round for name resolution
+/// via `langserve.Workspace.java_class_name(l, s, k)`.
+pub fn RecheckRound.keys(r: RecheckRound) -> Vec<u64> {
+    if !r.enabled || r.stats.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u64> = Vec.with_capacity(r.stats.len())
+    for s in r.stats {
+        out.push(s.key)
+    }
+    out
+}
+
+priv fn resolve_recheck_name(names: Map<u64, str>, key: u64) -> str {
+    match names.lookup(key) {
+        .Some(n) => if n == "" { "<missing>" } else { n.clone() },
+        .None => "<unresolved>",
+    }
+}
+
+/// Formats a deterministic per-round summary sorted by descending file count,
+/// then ascending display name, then ascending `class_key`.
+///
+/// `max_wants` caps the number of listed classes (`0` lists all entries).
+/// Returns an empty string when disabled or when no retries were recorded.
+pub fn RecheckRound.format(r: RecheckRound, label: str, names: Map<u64, str>, max_wants: u64 = 32u64) -> str {
+    if !r.enabled || (r.retried == 0u64 && r.stats.len() == 0u64) {
+        return ""
+    }
+    let rows: Vec<RecheckRow> = Vec.with_capacity(r.stats.len())
+    for s in r.stats {
+        rows.push(RecheckRow {
+            key: s.key,
+            name: resolve_recheck_name(names, s.key),
+            total: s.total,
+            check_hits: s.check_hits,
+            gen_hits: s.gen_hits,
+            sample_file: s.sample_file.clone(),
+        })
+    }
+    rows.sort_by { a, b =>
+        if a.total != b.total {
+            b.total.cmp(a.total)
+        } else if a.name != b.name {
+            a.name.cmp(b.name)
+        } else {
+            a.key.cmp(b.key)
+        }
+    }
+
+    let out = if label == "" {
+        "[redeye:recheck] round=${r.round} jobs=${r.jobs} retried=${r.retried} check=${r.check_retries} gen=${r.gen_retries} unique_wants=${r.stats.len()} loaded=${r.loaded}"
+    } else {
+        "[redeye:recheck] target=$label round=${r.round} jobs=${r.jobs} retried=${r.retried} check=${r.check_retries} gen=${r.gen_retries} unique_wants=${r.stats.len()} loaded=${r.loaded}"
+    }
+
+    let limit = if max_wants == 0u64 || max_wants > rows.len() { rows.len() } else { max_wants }
+    for i in 0..limit {
+        let row = rows[i]
+        if row.sample_file == "" {
+            out.push("\n  ${row.name} count=${row.total} (check=${row.check_hits} gen=${row.gen_hits})")
+        } else {
+            out.push("\n  ${row.name} count=${row.total} (check=${row.check_hits} gen=${row.gen_hits}) sample=${row.sample_file}")
+        }
+    }
+    if rows.len() > limit {
+        out.push("\n  ... (+${rows.len() - limit} more)")
+    }
+    out
+}
+
+/// Emits the formatted per-round recheck summary to stderr when non-empty.
+pub fn emit_recheck_round(label: str, round: RecheckRound, names: Map<u64, str>, max_wants: u64 = 32u64) needs { std.sys.Stdio } {
+    let text = round.format(label, names, max_wants)
+    if text != "" {
+        std.sys.Stdio.eprintln(text)
+    }
+}
