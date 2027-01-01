@@ -1,0 +1,404 @@
+/// Native javac-compatible diagnostic formatting, ordering, limit enforcement,
+/// stream selection, and exit code parity.
+namespace redeye
+
+/// Default javac `-Xmaxerrs` limit (verified against JDK 24.0.2).
+pub const DEFAULT_MAX_ERRS: u64 = 100u64
+
+/// Default javac `-Xmaxwarns` limit (verified against JDK 24.0.2).
+pub const DEFAULT_MAX_WARNS: u64 = 100u64
+
+pub enum DiagSeverity {
+    Error
+    Warning
+}
+
+/// Diagnostic emission cap: `.Unlimited` when `-Xmaxerrs`/`-Xmaxwarns` is `<= 0`.
+pub enum MaxDiagLimit {
+    Unlimited
+    Limit(u64)
+}
+
+/// A single diagnostic produced by the native checker (or synthesized for `-Werror`).
+pub struct NativeDiag {
+    pub file: str
+    /// 0-based source position from the CLI file list, preserving javac's input-order reporting.
+    pub file_order: u64
+    /// 1-based line number (`0` for global diagnostics without a file/line).
+    pub line: u32
+    /// 1-based UTF-8 character column (`0` omits the caret line).
+    pub col: u32
+    pub severity: DiagSeverity
+    /// Optional `-Xlint` category tag (e.g. `"rawtypes"`), empty if none.
+    pub lint_key: str
+    /// Internal checker diagnostic code (e.g. `"type-mismatch"`).
+    pub code: str
+    pub message: str
+    /// Source line text without trailing CR/LF.
+    pub source_line: str
+    /// True only when this diagnostic is guaranteed safe to emit without falling back to javac.
+    pub sure: bool
+}
+
+/// Diagnostic formatting and routing options extracted from `CompileOpts`.
+pub struct DiagOpts {
+    pub max_errs: MaxDiagLimit
+    pub max_warns: MaxDiagLimit
+    pub nowarn: bool
+    pub werror: bool
+    /// Redirect target set by `-Xstdout <path>`. When `.None`, diagnostics go to stderr.
+    pub stdout_path: Option<str>
+}
+
+/// Fully rendered diagnostic bundle with stream selection and exit code.
+pub struct RenderedDiags {
+    pub text: str
+    pub exit_code: u8
+    /// `true` when diagnostics go to stderr; `false` when redirected to `stdout_path`.
+    pub use_stderr: bool
+    pub stdout_path: Option<str>
+    pub shown_errors: u64
+    pub total_errors: u64
+    pub shown_warnings: u64
+    pub total_warnings: u64
+}
+
+priv struct IndexedDiag {
+    diag: NativeDiag
+    idx: u64
+}
+
+pub fn default_diag_opts() -> DiagOpts {
+    DiagOpts {
+        max_errs: .Limit(DEFAULT_MAX_ERRS),
+        max_warns: .Limit(DEFAULT_MAX_WARNS),
+        nowarn: false,
+        werror: false,
+        stdout_path: .None,
+    }
+}
+
+/// Parses a `-Xmaxerrs` or `-Xmaxwarns` argument using javac 24 semantics:
+/// - positive integer `N` -> `.Some(.Limit(N))`
+/// - `0` or negative integer -> `.Some(.Unlimited)`
+/// - non-numeric / empty -> `.None` (ignored; caller keeps previous/default limit)
+pub fn parse_max_diags(raw: str) -> Option<MaxDiagLimit> {
+    let bs = std.bytes.of_str(raw)
+    if bs.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if bs[0] == 45u8 { // '-'
+        neg = true
+        i = 1u64
+    } else if bs[0] == 43u8 { // '+'
+        i = 1u64
+    }
+    if i >= bs.len() { return .None }
+    let val: u64 = 0u64
+    let overflow = false
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit = (b - 48u8).to_u64()
+        if !neg && !overflow {
+            if val > 1844674407370955161u64 || (val == 1844674407370955161u64 && digit > 5u64) {
+                overflow = true
+            } else {
+                val = val * 10u64 + digit
+            }
+        }
+        i += 1u64
+    }
+    if neg || overflow || val == 0u64 {
+        return .Some(.Unlimited)
+    }
+    .Some(.Limit(val))
+}
+
+/// Extracts `-Xmaxerrs`, `-Xmaxwarns`, `-Xstdout`, `-nowarn`, and `-Werror` from `CompileOpts`.
+/// Last occurrence of each flag wins (verified against JDK 24.0.2).
+pub fn diag_opts_from_compile_opts(opts: CompileOpts) -> DiagOpts {
+    let out = default_diag_opts()
+    out.nowarn = opts.nowarn
+    out.werror = opts.werror
+    let i: u64 = 0u64
+    while i < opts.extra_flags.len() {
+        let a = opts.extra_flags[i]
+        if a == "-Xmaxerrs" && i + 1u64 < opts.extra_flags.len() {
+            if parse_max_diags(opts.extra_flags[i + 1u64]) is .Some(lim) {
+                out.max_errs = lim
+            }
+            i += 2u64
+        } else if a == "-Xmaxwarns" && i + 1u64 < opts.extra_flags.len() {
+            if parse_max_diags(opts.extra_flags[i + 1u64]) is .Some(lim) {
+                out.max_warns = lim
+            }
+            i += 2u64
+        } else if a == "-Xstdout" && i + 1u64 < opts.extra_flags.len() {
+            out.stdout_path = .Some(opts.extra_flags[i + 1u64].clone())
+            i += 2u64
+        } else if takes_value(a) && i + 1u64 < opts.extra_flags.len() {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Conservative allowlist of langserve Java error codes that are safe to report
+/// natively without spawning javac. Syntax recovery, unresolved names/imports,
+/// access checks, ambiguity, and exhaustiveness stay refused to javac.
+pub fn is_sure_diag_code(code: str) -> bool {
+    code == "type-mismatch"
+        || code == "bad-operands"
+        || code == "wrong-arguments"
+        || code == "missing-return"
+        || code == "final-assignment"
+        || code == "already-defined"
+        || code == "static-context"
+        || code == "abstract-instance"
+        || code == "duplicate-label"
+        || code == "dominated-label"
+        || code == "bad-switch"
+        || code == "bad-jump"
+        || code == "bad-yield"
+        || code == "bad-try"
+        || code == "bad-catch"
+        || code == "bad-var"
+        || code == "not-a-statement"
+        || code == "not-a-variable"
+        || code == "not-an-array"
+        || code == "generic-array"
+        || code == "bad-new"
+        || code == "bad-lambda-params"
+        || code == "diamond-type-args"
+        || code == "wildcard-new"
+        || code == "sealed-anon"
+        || code == "static-interface-call"
+        || code == "bad-class-ann"
+        || code == "bad-class-literal"
+        || code == "resource-not-final"
+        || code == "duplicate-import"
+        || code == "number-too-large"
+        || code == "float-too-large"
+        || code == "float-too-small"
+        || code == "illegal-octal"
+        || code == "illegal-underscore"
+        || code == "illegal-escape"
+        || code == "illegal-text-block"
+        || code == "bad-name"
+        || code == "bad-record-pattern"
+        || code == "bad-guard"
+        || code == "enum-static-field"
+        || code == "qualified-new-static"
+        || code == "no-enclosing-instance"
+        || code == "unsafe-instanceof"
+        || code == "primitive-type-arg"
+}
+
+/// Returns `true` iff `diags` is non-empty and every diagnostic is safe to emit natively.
+pub fn all_diags_sure(diags: Vec<NativeDiag>) -> bool {
+    if diags.len() == 0u64 { return false }
+    for d in diags {
+        if !d.sure { return false }
+        if d.severity is .Error && !is_sure_diag_code(d.code) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strips trailing `\r` and `\n` bytes from a source line (matches javac CRLF display).
+pub fn strip_line_ending(line: str) -> str {
+    let bs = std.bytes.of_str(line)
+    let end = bs.len()
+    while end > 0u64 && (bs[end - 1u64] == 10u8 || bs[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    if end == bs.len() {
+        return line.clone()
+    }
+    std.text.from_utf8_lossy(bs.view_of()[0..end])
+}
+
+/// Computes javac 24 caret indentation for a 1-based UTF-8 character column.
+/// Tabs in `source_line` are preserved verbatim as `\t`; every other UTF-8 character
+/// contributes one ASCII space `' '`.
+pub fn caret_indent(source_line: str, col: u32) -> str {
+    if col <= 1u32 { return "" }
+    let target = col - 1u32
+    let bs = std.bytes.of_str(source_line)
+    let out: Vec<u8> = []
+    let chars_seen: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bs.len() && chars_seen < target {
+        let b = bs[i]
+        if (b & 0xc0u8) != 0x80u8 {
+            if b == 9u8 {
+                out.push(9u8)
+            } else {
+                out.push(32u8)
+            }
+            chars_seen += 1u32
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats a single diagnostic in javac 24 style:
+/// `file:line: error: msg\n<source line>\n<caret indent>^\n`
+pub fn format_diagnostic(d: NativeDiag) -> str {
+    let sev = match d.severity {
+        .Error => "error"
+        .Warning => "warning"
+    }
+    let body = if d.severity is .Warning && d.lint_key != "" {
+        "[${d.lint_key}] ${d.message}"
+    } else {
+        d.message.clone()
+    }
+    let out = if d.file != "" && d.line > 0u32 {
+        "${d.file}:${d.line}: $sev: $body\n"
+    } else if d.file != "" {
+        "${d.file}: $sev: $body\n"
+    } else {
+        "$sev: $body\n"
+    }
+    if d.file != "" && d.line > 0u32 {
+        let clean = strip_line_ending(d.source_line)
+        if clean != "" || d.col > 0u32 {
+            out.push("$clean\n")
+            if d.col > 0u32 {
+                out.push("${caret_indent(clean, d.col)}^\n")
+            }
+        }
+    }
+    out
+}
+
+/// Deterministically sorts diagnostics by `(file_order, line, col, original_index)`,
+/// matching javac 24's input-file order with errors and warnings interleaved by position.
+pub fn sort_diagnostics(diags: Vec<NativeDiag>) -> Vec<NativeDiag> {
+    let indexed: Vec<IndexedDiag> = Vec.with_capacity(diags.len())
+    let i: u64 = 0u64
+    for d in move diags {
+        indexed.push(IndexedDiag { diag: d, idx: i })
+        i += 1u64
+    }
+    indexed.sort_by { a, b =>
+        if a.diag.file_order != b.diag.file_order {
+            a.diag.file_order.cmp(b.diag.file_order)
+        } else if a.diag.line != b.diag.line {
+            a.diag.line.cmp(b.diag.line)
+        } else if a.diag.col != b.diag.col {
+            a.diag.col.cmp(b.diag.col)
+        } else {
+            a.idx.cmp(b.idx)
+        }
+    }
+    let out: Vec<NativeDiag> = Vec.with_capacity(indexed.len())
+    for item in move indexed {
+        let IndexedDiag { diag, idx: _ } = move item
+        out.push(diag)
+    }
+    out
+}
+
+priv fn allow_more(limit: MaxDiagLimit, shown: u64) -> bool {
+    match limit {
+        .Unlimited => true
+        .Limit(n) => shown < n
+    }
+}
+
+/// Formats, orders, caps, and summarizes diagnostics with exact JDK 24.0.2 wording,
+/// stream selection (stderr by default, file when `-Xstdout` is set), and exit code.
+pub fn render_diagnostics(diags: Vec<NativeDiag>, opts: DiagOpts) -> RenderedDiags {
+    let sorted = sort_diagnostics(diags)
+    let out = ""
+    let shown_errors: u64 = 0u64
+    let total_errors: u64 = 0u64
+    let shown_warnings: u64 = 0u64
+    let total_warnings: u64 = 0u64
+    for d in sorted {
+        match d.severity {
+            .Error => {
+                total_errors += 1u64
+                if allow_more(opts.max_errs, shown_errors) {
+                    out.push(format_diagnostic(d))
+                    shown_errors += 1u64
+                }
+            }
+            .Warning => {
+                if opts.nowarn { continue }
+                total_warnings += 1u64
+                if allow_more(opts.max_warns, shown_warnings) {
+                    out.push(format_diagnostic(d))
+                    shown_warnings += 1u64
+                }
+            }
+        }
+    }
+    if opts.werror && total_warnings > 0u64 && total_errors == 0u64 {
+        out.push("error: warnings found and -Werror specified\n")
+        shown_errors = 1u64
+        total_errors = 1u64
+    }
+    if shown_errors > 0u64 {
+        out.push(if shown_errors == 1u64 { "1 error\n" } else { "$shown_errors errors\n" })
+    }
+    if shown_warnings > 0u64 {
+        out.push(if shown_warnings == 1u64 { "1 warning\n" } else { "$shown_warnings warnings\n" })
+    }
+    if total_errors > shown_errors {
+        out.push("only showing the first $shown_errors errors, of $total_errors total; use -Xmaxerrs if you would like to see more\n")
+    }
+    if total_warnings > shown_warnings {
+        out.push("only showing the first $shown_warnings warnings, of $total_warnings total; use -Xmaxwarns if you would like to see more\n")
+    }
+    let exit_code: u8 = if total_errors > 0u64 { 1u8 } else { 0u8 }
+    let use_stderr = opts.stdout_path is .None
+    RenderedDiags {
+        text: out,
+        exit_code,
+        use_stderr,
+        stdout_path: opts.stdout_path.clone(),
+        shown_errors,
+        total_errors,
+        shown_warnings,
+        total_warnings,
+    }
+}
+
+/// Returns `(use_stderr, exit_code)` matching JDK 24.0.2 CLI stream/exit behavior:
+/// - `-version` / `--version`: stdout, 0
+/// - `-help` / `--help`: stdout, 0
+/// - no arguments: stdout, 2
+/// - invalid flag / missing file / no sources: stderr, 2
+pub fn diag_stream_for_cli(show_version: bool, show_help: bool, no_args: bool) -> (bool, u8) {
+    if show_version || show_help { return (false, 0u8) }
+    if no_args { return (false, 2u8) }
+    (true, 2u8)
+}
+
+/// Renders and writes diagnostics to stderr (or the `-Xstdout` file), returning the exit code.
+pub fn emit_diagnostics(diags: Vec<NativeDiag>, opts: DiagOpts) -> u8 needs { std.sys.Host } {
+    let r = render_diagnostics(diags, opts)
+    if r.stdout_path is .Some(path) {
+        if write_file_ensuring_parent(path, std.bytes.of_str(r.text)) is .Err(msg) {
+            std.sys.Stdio.eprintln("redeye: $msg")
+            return 2u8
+        }
+        return r.exit_code
+    }
+    if r.text.len() > 0u64 {
+        if r.use_stderr {
+            let _ = try std.sys.Stdio.write_err_bytes(r.text)
+        } else {
+            let _ = try std.sys.Stdio.write_out(r.text)
+        }
+    }
+    r.exit_code
+}
