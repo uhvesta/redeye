@@ -9,7 +9,7 @@ Subcommands:
 
 Environment variables:
   REDEYE_WORK  Work directory for repos, classpath, and outputs (default: ~/redeye-work)
-  JAVA_HOME    JDK to use (default: auto-detect JDK 24, then any installed JDK)
+  JAVA_HOME    JDK to use (default: auto-detect JDK 24 if sufficient, else highest JDK >= --release)
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ SKIP = re.compile(
 ERR = re.compile(r"^(/[^:]+\.java):(\d+): error: (.*)$", re.M)
 
 
-def detect_java_home() -> pathlib.Path:
+def detect_java_home(min_release: int = 0) -> pathlib.Path:
     env = os.environ.get("JAVA_HOME")
     if env and (pathlib.Path(env) / "bin" / "javac").exists():
         return pathlib.Path(env)
@@ -60,10 +60,14 @@ def detect_java_home() -> pathlib.Path:
                 if not parts:
                     continue
                 ver = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
-                if ver == 24:
+                if ver == 24 and min_release <= 24:
                     return p
                 found.append((ver, p))
     if found:
+        eligible = [(ver, p) for ver, p in found if ver >= min_release]
+        if eligible:
+            eligible.sort(key=lambda x: x[0], reverse=True)
+            return eligible[0][1]
         found.sort(key=lambda x: x[0], reverse=True)
         return found[0][1]
     javac = shutil.which("javac")
@@ -170,6 +174,7 @@ def write_cp_argfile(path: pathlib.Path, cp: str, empty_dir: pathlib.Path | None
 def make_ref(
     name: str, repo_path: pathlib.Path, out_dir: pathlib.Path, empty_dir: pathlib.Path,
     java_home: pathlib.Path, cp: str, rel: int, force: bool = False,
+    javac_xmx: str = "2g",
 ) -> dict:
     o = out_dir / name
     ref_json = o / "ref.json"
@@ -192,7 +197,7 @@ def make_ref(
         try:
             r = subprocess.run(
                 [
-                    javac, "-J-Xmx2g", "-nowarn", "-proc:none", "-implicit:none",
+                    javac, f"-J-Xmx{javac_xmx}", "-nowarn", "-proc:none", "-implicit:none",
                     "-encoding", "UTF-8", "-Xmaxerrs", "100000",
                     "--release", str(rel), "@" + str(cp_arg),
                     "-sourcepath", str(empty_dir),
@@ -313,6 +318,7 @@ def main() -> None:
     ap.add_argument("-j", type=int, default=4)
     ap.add_argument("--only", default="")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--javac-xmx", default="2g", help="JVM max heap size passed to javac as -J-Xmx<size> (default: 2g)")
     ap.add_argument("--json-out", default="")
     a = ap.parse_args()
 
@@ -358,7 +364,8 @@ def main() -> None:
         if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
             sys.exit(f"corpus.py: executable not found or not executable: {exe}")
 
-    java_home = detect_java_home()
+    min_release = max((rel for _, _, _, rel, _ in rows), default=0)
+    java_home = detect_java_home(min_release=min_release)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not cp_file.exists() or (a.force and a.cmd == "ref"):
         cp = build_jars_cp()
@@ -373,7 +380,7 @@ def main() -> None:
         ok_repos = tot_files = tot_classes = 0
         with cf.ThreadPoolExecutor(a.j) as ex:
             futs = [
-                ex.submit(make_ref, name, repos_dir / name, out_dir, empty_dir, java_home, cp, rel, a.force)
+                ex.submit(make_ref, name, repos_dir / name, out_dir, empty_dir, java_home, cp, rel, a.force, a.javac_xmx)
                 for name, _, _, rel, _ in rows
                 if (repos_dir / name).is_dir()
             ]
