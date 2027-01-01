@@ -38,6 +38,8 @@ pub struct Unlombok {
     pub left: str
     /// Why `text` may lack members, or have others than Lombok makes; empty when it has all but private ones.
     pub blur: str
+    /// `@Delegate` fields queued in pass 1 with byte offsets shifted into `text`; empty when untouched or `left != ""`.
+    pub delegates: Vec<PendingDelegate>
 }
 
 struct LEdit { at: u64, cut: u64, text: str, line: u32, close: bool = false }
@@ -72,6 +74,8 @@ struct LClass {
     head: u64
     /// It has no instance of a class around it.
     alone: bool
+    /// True for local classes (inside method/initializer bodies), anonymous classes, and classes nested inside them.
+    local: bool = false
     /// What `@Accessors` says here.
     way: LWay
 }
@@ -116,6 +120,10 @@ struct Un {
     /// The classes that are dealt with.
     seen: Set<u32>
     cfg: LombokCfg
+    /// Slash-separated JVM package name (empty for the unnamed package).
+    pkg: str
+    /// `@Delegate` fields queued in pass 1 (source offsets, shifted in `Un.finish`).
+    delegates: Vec<PendingDelegate>
     left: str
     blur: str
 }
@@ -123,19 +131,20 @@ struct Un {
 /// What Lombok makes of `source`. A file without its name is as it was.
 /// `quiet` is `-nowarn`: without it Lombok has something to say about some classes, and javac has to say it.
 pub fn unlombok(source: str, quiet: bool = false, cfg: LombokCfg = LombokCfg {}) -> Unlombok {
-    if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "" } }
+    if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "", delegates: [] } }
     let src = std.bytes.of_str(source)
     let toks: Vec<langserve.Tok> = []
     langserve.lex(.Java, src, mut toks)
     let tree = langserve.java_tree(toks.view_of())
     let starts: Vec<u32> = [0u32]
     for i in 0..src.len() { if src[i] == 10u8 || src[i] == 13u8 && !(i + 1 < src.len() && src[i + 1] == 10u8) { starts.push((i + 1).to_u32()) } }
-    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new(), cfg: clone_lombok_cfg(cfg) }
+    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new(), cfg: clone_lombok_cfg(cfg), pkg: "", delegates: [] }
     if u.tree.bad.len() > 0 || u.tree.bad_semi.len() > 0 || u.tree.bad_syn.len() > 0 { u.no("the source cannot be read"); return u.finish() }
+    u.pkg = u.package_name()
     u.imports()
     for n in u.tree.nodes { if n.k == langserve.J_CLASS { let s = u.word(n.t.to_u64()); u.declared.insert(s) } }
     let root = u.tree.node(u.tree.root)
-    for i in 0..root.n.to_u64() { let k = u.tree.kid(root, i); u.class(k, "", "", true, LWay { fluent: -1, chain: -1, make_final: -1 }) }
+    for i in 0..root.n.to_u64() { let k = u.tree.kid(root, i); u.class(k, "", "", true, LWay { fluent: -1, chain: -1, make_final: -1 }, false) }
     u.loose()
     u.rest()
     u.finish()
@@ -185,6 +194,36 @@ fn Un.past(u: Un, i: u64) -> u64 {
         k += 1
     }
     k
+}
+
+/// Slash-separated JVM package name from the leading `package` declaration, or `""` for the unnamed package.
+/// `langserve.lex(.Java, ...)` skips BOM, comments, and whitespace; leading package annotations
+/// (including `package-info.java` annotations with `(...)`, `{...}`, or `[...]` arguments) are skipped here.
+fn Un.package_name(u: Un) -> str {
+    let i: u64 = 0
+    while i < u.toks.len() {
+        if u.is(i, "@") {
+            if u.is(i + 1, "interface") { return "" }
+            i += 1
+            if !u.name_at(i) { return "" }
+            while u.is(i + 1, ".") && u.name_at(i + 2) { i += 2 }
+            i += 1
+            if u.is(i, "(") { i = u.past(i) }
+            continue
+        }
+        break
+    }
+    if !u.is(i, "package") { return "" }
+    let k = i + 1
+    if !u.name_at(k) { return "" }
+    let out = u.word(k)
+    while u.is(k + 1, ".") && u.name_at(k + 2) {
+        out.push("/")
+        out.push(u.word(k + 2))
+        k += 2
+    }
+    if !u.is(k + 1, ";") { return "" }
+    out
 }
 
 fn Un.imports(mut u: Un) {
@@ -305,7 +344,7 @@ fn find(annos: Vec<LAnno>, name: str) -> Option<u64> {
 }
 
 /// Reads a class with what it has, writes what Lombok adds, and goes on with the classes in it.
-fn Un.class(mut u: Un, id: u32, path: str, wild: str, outer: bool, around: LWay) {
+fn Un.class(mut u: Un, id: u32, path: str, wild: str, outer: bool, around: LWay, local: bool = false) {
     let n = u.tree.node(id)
     if n.k != langserve.J_CLASS { return }
     let annos: Vec<LAnno> = []
@@ -342,7 +381,7 @@ fn Un.class(mut u: Un, id: u32, path: str, wild: str, outer: bool, around: LWay)
     let c = LClass {
         name: name.clone(), path: if path == "" { name.clone() } else { "$path.$name" }, wild: if path == "" { "$name$args" } else { "${if mods & LM_STATIC != 0u16 || kind != "class" || outer { path } else { wild }}.$name$args" },
         kind, tps, tas: if tas == "" { "" } else { "<$tas>" }, mods, line: u.line_of(u.toks[n.t.to_u64() - 1].at), annos, fields: [], methods: [], ctors: 0, above,
-        open: u.toks[open].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: k, alone, way,
+        open: u.toks[open].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: k, alone, local, way,
     }
     let last = open + 1
     for m in ks {
@@ -368,7 +407,7 @@ fn Un.class(mut u: Un, id: u32, path: str, wild: str, outer: bool, around: LWay)
     u.members(c)
     u.locks(c, ks)
     u.seen.insert(id)
-    for m in ks { u.class(m, c.path, c.wild, c.kind == "interface" || c.kind == "@interface", c.way) }
+    for m in ks { u.class(m, c.path, c.wild, c.kind == "interface" || c.kind == "@interface", c.way, c.local) }
 }
 
 fn Un.fields(mut u: Un, x: langserve.JNode, mut c: LClass) {
@@ -733,13 +772,13 @@ fn Un.loose(mut u: Un) {
             let annos: Vec<LAnno> = []
             let _ = u.head(n.a.to_u64(), mut annos)
             for a in annos { if a.name.starts_with("lombok.") && a.name != "lombok.Getter" && a.name != "lombok.Setter" && !a.name.ends_with("ArgsConstructor") { u.no("${a.name} on a class in a method") } }
-            u.class(id, "", "", false, none)
+            u.class(id, "", "", false, none, true)
             continue
         }
         u.seen.insert(id)
         let c = LClass {
             name: "", path: "", wild: "", kind: "class", tps: "", tas: "", mods: 0u16, line: 0u32, annos: [], fields: [], methods: [], ctors: 0, above: true,
-            open: u.toks[n.a.to_u64()].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: n.a.to_u64(), alone: false, way: none,
+            open: u.toks[n.a.to_u64()].end.to_u64(), end: u.toks[n.b.to_u64() - 1].at.to_u64(), head: n.a.to_u64(), alone: false, local: true, way: none,
         }
         for m in ks {
             let x = u.tree.node(m)
@@ -752,7 +791,7 @@ fn Un.loose(mut u: Un) {
         } }
         u.members(c)
         u.locks(c, ks)
-        for m in ks { if u.tree.node(m).k == langserve.J_CLASS { u.class(m, "", "", false, LWay { fluent: -1, chain: -1, make_final: -1 }) } }
+        for m in ks { if u.tree.node(m).k == langserve.J_CLASS { u.class(m, "", "", false, LWay { fluent: -1, chain: -1, make_final: -1 }, true) } }
     }
 }
 
@@ -807,10 +846,106 @@ fn Un.members_of(mut u: Un, c: LClass) {
                 "lombok.Setter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line, extra) } } }
                 "lombok.Builder.Default" => if find(c.annos, "lombok.Builder") is .None { u.vague("@Builder.Default without @Builder") } else { let _ = u.done.insert(a.a) }
                 "lombok.NonNull" | "lombok.ToString.Exclude" | "lombok.EqualsAndHashCode.Exclude" => { let _ = u.done.insert(a.a) }
+                "lombok.experimental.Delegate" => u.delegate_field(c, f, a)
                 _ => {}
             }
         }
     }
+}
+
+fn is_delegate_bad_type_word(w: str) -> bool {
+    is_primitive(w) || w == "void" || w == "this" || w == "super" || w == "null" || w == "true" || w == "false" || w == "class" || w == "var"
+}
+
+/// Parses one `Foo.class` or `pkg.Outer.Inner.class` literal starting at token `i`.
+/// Returns `(type_start_byte, type_end_byte, next_tok_idx)` omitting `.class`, or `.None`
+/// for arrays, primitives, wildcards, or any non-class literal.
+fn Un.delegate_class_lit(u: Un, i: u64) -> Option<(u32, u32, u64)> {
+    if !u.name_at(i) { return .None }
+    if is_delegate_bad_type_word(u.word(i)) { return .None }
+    let k = i
+    while u.is(k + 1, ".") && !u.is(k + 2, "class") {
+        if !u.name_at(k + 2) { return .None }
+        if is_delegate_bad_type_word(u.word(k + 2)) { return .None }
+        k += 2
+    }
+    if !u.is(k + 1, ".") || !u.is(k + 2, "class") { return .None }
+    .Some((u.toks[i].at, u.toks[k].end, k + 3))
+}
+
+/// Parses the `types` or `excludes` argument of `@Delegate` (single `X.class` or `{ X.class, ... }`).
+/// Rejects malformed lists, arrays, primitives, wildcards, and non-`*.class` entries via `u.vague`.
+fn Un.delegate_class_spans(mut u: Un, key: str, from: u64, to: u64) -> Option<Vec<(u32, u32)>> {
+    let out: Vec<(u32, u32)> = []
+    if from >= to { u.vague("argument $key of @Delegate"); return .None }
+    if u.is(from, "{") {
+        let close = u.past(from)
+        if close != to { u.vague("argument $key of @Delegate"); return .None }
+        let p = from + 1
+        let stop = close - 1
+        while p < stop {
+            match u.delegate_class_lit(p) {
+                .Some((sp_at, sp_end, next)) => {
+                    out.push((sp_at, sp_end))
+                    p = next
+                    if p < stop {
+                        if !u.is(p, ",") { u.vague("argument $key of @Delegate"); return .None }
+                        p += 1
+                    }
+                }
+                .None => { u.vague("argument $key of @Delegate"); return .None }
+            }
+        }
+        return .Some(out)
+    }
+    match u.delegate_class_lit(from) {
+        .Some((sp_at, sp_end, next)) => {
+            if next != to { u.vague("argument $key of @Delegate"); return .None }
+            out.push((sp_at, sp_end))
+            .Some(out)
+        }
+        .None => { u.vague("argument $key of @Delegate"); return .None }
+    }
+}
+
+/// Queues a field-level `@Delegate` for phase-2 resolution, or refuses unsupported forms via `u.vague`.
+fn Un.delegate_field(mut u: Un, c: LClass, f: LField, a: LAnno) {
+    let _ = u.done.insert(a.a)
+    if c.local || c.name == "" { u.vague("@Delegate in a local or anonymous class"); return }
+    if c.kind != "class" && c.kind != "enum" { u.vague("@Delegate on ${c.kind}"); return }
+    if !only(a, ["types", "excludes"]) { u.vague("argument of @Delegate"); return }
+    let type_spans: Vec<(u32, u32)> = []
+    let exclude_spans: Vec<(u32, u32)> = []
+    let seen_types = false
+    let seen_excludes = false
+    for x in a.args {
+        if x.0 == "types" {
+            if seen_types { u.vague("duplicate types of @Delegate"); return }
+            seen_types = true
+            match u.delegate_class_spans("types", x.1, x.2) {
+                .Some(v) => { type_spans = v }
+                .None => { return }
+            }
+        } else if x.0 == "excludes" {
+            if seen_excludes { u.vague("duplicate excludes of @Delegate"); return }
+            seen_excludes = true
+            match u.delegate_class_spans("excludes", x.1, x.2) {
+                .Some(v) => { exclude_spans = v }
+                .None => { return }
+            }
+        }
+    }
+    let bin = c.path.replace(".", "$$")
+    let host_class = if u.pkg == "" { bin } else { "${u.pkg}/$bin" }
+    u.delegates.push(PendingDelegate {
+        host_class,
+        field_name: f.name.clone(),
+        type_spans,
+        exclude_spans,
+        ann_at: u.toks[a.a].at,
+        ann_line: a.line,
+        insert_at: c.end.to_u32(),
+    })
 }
 
 /// The fields for which the class as a whole asks for accessors.
@@ -1700,8 +1835,55 @@ fn Un.has_outer_super(u: Un, s: langserve.JNode) -> bool {
     false
 }
 
+/// Shifts a source byte offset past sorted pass-1 edits using signed `i64` delta arithmetic.
+/// Right-leaning (`after = true`) shifts past insertions at `off` (used for `ann_at`, `insert_at`,
+/// and span starts). Left-leaning (`after = false`) stays before insertions at `off` (used for
+/// exclusive span ends). Returns `.None` if a cut overlaps `off` or the shifted offset leaves `u32`.
+fn shift_offset(edits: Vec<LEdit>, order: Vec<(u64, u64)>, off: u32, after: bool) -> Option<u32> {
+    let orig = off.to_u64()
+    let delta: i64 = 0i64
+    for o in order {
+        let e = edits[o.1]
+        let ea = e.at
+        let ee = e.at + e.cut
+        let d = e.text.len().to_i64() - e.cut.to_i64()
+        if e.cut == 0u64 {
+            if ea < orig || (ea == orig && after) { delta += d }
+        } else {
+            if ee <= orig { delta += d }
+            else if ea > orig || (ea == orig && !after) { }
+            else { return .None }
+        }
+    }
+    let out = orig.to_i64() + delta
+    if out < 0i64 || out > 0xFFFF_FFFFi64 { return .None }
+    .Some(out.to_u64().to_u32())
+}
+
+/// Shifts a half-open source byte span `[span.0, span.1)` past sorted pass-1 edits.
+/// Returns `.None` if the span is empty/inverted, any edit cuts into it, or any edit inserts strictly inside it.
+fn shift_span(edits: Vec<LEdit>, order: Vec<(u64, u64)>, span: (u32, u32)) -> Option<(u32, u32)> {
+    let start = span.0.to_u64()
+    let end = span.1.to_u64()
+    if start >= end { return .None }
+    for o in order {
+        let e = edits[o.1]
+        let ea = e.at
+        let ee = e.at + e.cut
+        if e.cut == 0u64 {
+            if ea > start && ea < end { return .None }
+        } else {
+            if ea < end && ee > start { return .None }
+        }
+    }
+    let s = shift_offset(edits, order, span.0, true) ?? return .None
+    let e = shift_offset(edits, order, span.1, false) ?? return .None
+    if s >= e { return .None }
+    .Some((s, e))
+}
+
 /// Puts the edits into the text.
-fn Un.finish(u: Un) -> Unlombok {
+fn Un.finish(mut u: Un) -> Unlombok {
     let order: Vec<(u64, u64)> = []
     for i in 0..u.edits.len() { order.push((u.edits[i].at, i)) }
     order.sort()
@@ -1716,5 +1898,51 @@ fn Un.finish(u: Un) -> Unlombok {
         text.push(e.text)
     }
     text.push(u.src[from..u.src.len()])
-    Unlombok { text, spans, closes, left: u.left.clone(), blur: u.blur.clone() }
+    let delegates: Vec<PendingDelegate> = []
+    let shift_failed = false
+    if u.left == "" && u.delegates.len() > 0 {
+        for i in 0..u.delegates.len() {
+            let d = u.delegates[i].clone()
+            let ann_at: u32 = 0u32
+            match shift_offset(u.edits, order, d.ann_at, true) {
+                .Some(v) => { ann_at = v }
+                .None => { shift_failed = true; break }
+            }
+            let insert_at: u32 = 0u32
+            match shift_offset(u.edits, order, d.insert_at, true) {
+                .Some(v) => { insert_at = v }
+                .None => { shift_failed = true; break }
+            }
+            let type_spans: Vec<(u32, u32)> = []
+            for sp in d.type_spans {
+                match shift_span(u.edits, order, sp) {
+                    .Some(ns) => { type_spans.push(ns) }
+                    .None => { shift_failed = true; break }
+                }
+            }
+            if shift_failed { break }
+            let exclude_spans: Vec<(u32, u32)> = []
+            for sp in d.exclude_spans {
+                match shift_span(u.edits, order, sp) {
+                    .Some(ns) => { exclude_spans.push(ns) }
+                    .None => { shift_failed = true; break }
+                }
+            }
+            if shift_failed { break }
+            delegates.push(PendingDelegate {
+                host_class: d.host_class.clone(),
+                field_name: d.field_name.clone(),
+                type_spans,
+                exclude_spans,
+                ann_at,
+                ann_line: d.ann_line,
+                insert_at,
+            })
+        }
+    }
+    if shift_failed {
+        u.vague("edit overlapped @Delegate")
+        delegates = []
+    }
+    Unlombok { text, spans, closes, left: u.left.clone(), blur: u.blur.clone(), delegates }
 }
