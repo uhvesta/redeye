@@ -557,15 +557,17 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     }
     if g.known_field(mut q, cx, mut a, id) is .Bool(v) { return Cond { op: if v { redeye.classfile.OP_GOTO } else { redeye.classfile.DONT_GOTO }, t: 0u32, f: 0u32 } }
     let t = if n.k == langserve.J_BIN { g.value(mut q, cx, mut a, id) } else if n.k == langserve.J_UN { g.no(cx, n, "condition"); langserve.JT_BOOL } else { g.value(mut q, cx, mut a, id) }
-    if t != langserve.JT_BOOL { if unboxed(mut q, t) == langserve.JT_BOOL { g.outside(cx, n); g.unwrap(mut q, langserve.JT_BOOL) } else { g.no(cx, n, "condition type") } }
+    if t != langserve.JT_BOOL { if unboxed(mut q, t) == langserve.JT_BOOL { g.outside(mut q, cx, mut a, id, n); g.unwrap(mut q, langserve.JT_BOOL) } else { g.no(cx, n, "condition type") } }
     none
 }
 
-/// Starts the line of the outermost parentheses around condition `n`, if it has any.
-fn Gen.outside(mut g: Gen, cx: langserve.Cx, n: langserve.JNode) {
+/// Starts the line of the outermost parentheses around condition `n`, if it has any;
+/// otherwise delegates to `head_spot` so a generic cast-and-unbox stays on the call line.
+fn Gen.outside(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, n: langserve.JNode) needs { langserve.Stop } {
     let (at, end) = (n.a.to_u64(), n.b.to_u64())
     while at > 0 && end < cx.toks.len() && cx.toks[at - 1].h == 40u32 && cx.toks[end].h == 41u32 { at -= 1; end += 1 }
-    g.line(cx, at.to_u32())
+    let tok = if at.to_u32() != n.a { at.to_u32() } else { g.head_spot(mut q, cx, mut a, id, langserve.JT_BOOL) }
+    g.line(cx, tok)
 }
 
 /// The condition of an `if` or `? :`.
@@ -896,6 +898,25 @@ fn Gen.free_shape(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool need
     d.starts_with("([Ljava/lang/Object;)") && (own == "java/lang/invoke/VarHandle" || name == "invoke" || name == "invokeExact")
 }
 
+/// Appends the `g.drops` key segment for a signature-polymorphic argument:
+/// erased descriptor for primitives, classes, and parameterized types,
+/// while keeping type variables (recursing into arrays) distinct.
+fn poly_arg_key(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { langserve.Stop } {
+    if t.k == langserve.TY_VAR {
+        if t.name.is_empty() { return false }
+        o.push("T${t.name};")
+        return true
+    }
+    if t.k == langserve.TY_BUILTIN && t.name == "array" && t.args.len() == 1 {
+        o.push("[")
+        return poly_arg_key(mut q, t.args[0], mut o)
+    }
+    let e = erased(mut q, t)
+    if e == langserve.JT_UNK { return false }
+    o.push(if e == langserve.JT_NULL { "Ljava/lang/Void;" } else { desc(mut q, e) })
+    true
+}
+
 fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, n: langserve.JNode, ks: Vec<u32>, c: langserve.JCallee, want: u32) -> u32 needs { langserve.Stop } {
     g.loose = false
     let drop = g.dropped == id
@@ -909,7 +930,8 @@ fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let ad = if t == langserve.JT_NULL { "Ljava/lang/Void;" } else { desc(mut q, t) }
         d.push(ad)
         let at = q.jattr_ty(cx, mut a, ks[i])
-        if t == langserve.JT_NULL || !sig_of(mut q, at, mut sig) { sig.push(ad) }
+        let part = ""
+        if t != langserve.JT_NULL && poly_arg_key(mut q, at, mut part) { sig.push(part) } else { sig.push(ad) }
     }
     // A declared type other than `Object` stays.
     let raw = erased(mut q, c.ret)
@@ -920,7 +942,8 @@ fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let nk = g.w.cp.sym(q.w.x.name(c.r))
     let full = "$d)${desc(mut q, raw)}"
     let dk = g.w.cp.sym(full)
-    // javac keys signature-polymorphic symbols by unerased argument types and keeps a fresh entry for each dropped boolean result.
+    // javac keys signature-polymorphic symbols by erased descriptor except type variables (incl. arrays),
+    // and keeps a fresh entry for each dropped boolean result.
     let key = "${q.w.x.name(c.r)}$sig)${desc(mut q, raw)}"
     if drop && raw == langserve.JT_BOOL && erased(mut q, c.ret) == raw {
         if a.c.tree.node(g.up[id.to_u64()]).k == langserve.J_LAMBDA { g.no(cx, n, "dropped result in a lambda"); return raw }
