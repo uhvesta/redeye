@@ -447,18 +447,41 @@ fn Gen.mark_catch(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     }
 }
 
+/// Builds the lazy per-file token and variable-name indexes used by `Gen.once`.
+fn Gen.ensure_once_index(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr) {
+    if g.once_ready { return }
+    g.once_ready = true
+    g.once_node_by_t.clear()
+    g.once_vars.clear()
+    for i in 0..a.c.tree.nodes.len() {
+        let v = a.c.tree.nodes[i]
+        if v.t == langserve.NONE { continue }
+        g.once_node_by_t.insert(v.t, i.to_u32())
+        if v.k == langserve.J_VAR || v.k == langserve.J_PARAM || v.k == langserve.J_PAT || v.k == langserve.J_CATCH {
+            g.once_vars.push((cx.toks[v.t.to_u64()].h, v.t))
+        }
+    }
+    g.once_vars.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+}
+
 /// Whether the method around the variable at token `name`, or the initialisers of its class, have no other variable of that name.
-fn Gen.once(g: Gen, cx: langserve.Cx, a: langserve.JAttr, name: u32) -> bool {
-    let at = langserve.NONE
-    for i in 0..a.c.tree.nodes.len() { if a.c.tree.nodes[i].t == name { at = i.to_u32() } }
-    if at == langserve.NONE { return false }
+fn Gen.once(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, name: u32) -> bool {
+    if name == langserve.NONE { return false }
+    g.ensure_once_index(cx, a)
+    let at = g.once_node_by_t.lookup(name) ?? return false
     while g.up[at.to_u64()] != langserve.NONE && a.c.tree.node(at).k != langserve.J_METHOD && a.c.tree.node(at).k != langserve.J_CLASS && a.c.tree.node(at).k != langserve.J_BODY { at = g.up[at.to_u64()] }
     let n = a.c.tree.node(at)
-    let found: u64 = 0
-    for v in a.c.tree.nodes {
-        if (v.k == langserve.J_VAR || v.k == langserve.J_PARAM || v.k == langserve.J_PAT || v.k == langserve.J_CATCH) && v.t != langserve.NONE && v.t >= n.a && v.t < n.b && cx.toks[v.t.to_u64()].h == cx.toks[name.to_u64()].h { found += 1 }
+    let h = cx.toks[name.to_u64()].h
+    let lo: u64 = 0
+    let hi = g.once_vars.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = g.once_vars[mid]
+        if e.0 < h || e.0 == h && e.1 < n.a { lo = mid + 1 } else { hi = mid }
     }
-    found == 1
+    let has_first = lo < g.once_vars.len() && g.once_vars[lo].0 == h && g.once_vars[lo].1 < n.b
+    let has_second = lo + 1 < g.once_vars.len() && g.once_vars[lo + 1].0 == h && g.once_vars[lo + 1].1 < n.b
+    has_first && !has_second
 }
 
 /// Whether javac writes `x` before `y`.
