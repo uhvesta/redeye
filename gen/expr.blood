@@ -932,16 +932,19 @@ fn Gen.free_shape(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool need
 
 /// Appends the `g.drops` key segment for a signature-polymorphic argument:
 /// erased descriptor for primitives, classes, and parameterized types,
-/// while keeping type variables (recursing into arrays) distinct.
+/// while keeping distinct type variables (by declaring ref, index, and name,
+/// recursing into arrays) separate. Leaves `o` unchanged when returning `false`.
 fn poly_arg_key(mut q: langserve.Q, t: langserve.Ty, mut o: str) -> bool needs { langserve.Stop } {
     if t.k == langserve.TY_VAR {
         if t.name.is_empty() { return false }
-        o.push("T${t.name};")
+        o.push("T${t.r.file}:${t.r.sym}:${t.ptr}:${t.name};")
         return true
     }
     if t.k == langserve.TY_BUILTIN && t.name == "array" && t.args.len() == 1 {
-        o.push("[")
-        return poly_arg_key(mut q, t.args[0], mut o)
+        let part = "["
+        if !poly_arg_key(mut q, t.args[0], mut part) { return false }
+        o.push(part)
+        return true
     }
     let e = erased(mut q, t)
     if e == langserve.JT_UNK { return false }
@@ -975,15 +978,22 @@ fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let full = "$d)${desc(mut q, raw)}"
     let dk = g.w.cp.sym(full)
     // javac keys signature-polymorphic symbols by erased descriptor except type variables (incl. arrays),
-    // and keeps a fresh entry for each dropped boolean result.
-    let key = "${q.w.x.name(c.r)}$sig)${desc(mut q, raw)}"
-    if drop && raw == langserve.JT_BOOL && erased(mut q, c.ret) == raw {
-        if a.c.tree.node(g.up[id.to_u64()]).k == langserve.J_LAMBDA { g.no(cx, n, "dropped result in a lambda"); return raw }
+    // and keeps a fresh entry for each dropped boolean result separate from returned calls.
+    let is_drop_bool = drop && raw == langserve.JT_BOOL && erased(mut q, c.ret) == raw
+    let mode = if is_drop_bool { "drop" } else { "ret" }
+    let key = "$o:${q.w.x.name(c.r)}$sig)${desc(mut q, raw)}:$mode"
+    let use: u32 = id
+    if is_drop_bool {
+        let up = g.up[id.to_u64()]
+        while up != langserve.NONE && a.c.tree.node(up).k == langserve.J_PAREN { up = g.up[up.to_u64()] }
+        if up != langserve.NONE && a.c.tree.node(up).k == langserve.J_LAMBDA { g.no(cx, n, "dropped result in a lambda"); return raw }
         g.drops.insert(key.clone(), id)
-    } else if g.drops.lookup(key) is .None {
+    } else if g.drops.lookup(key) is .Some(prev) {
+        use = prev
+    } else {
         g.drops.insert(key.clone(), id)
     }
-    let k = if g.drops.lookup(key) is .Some(use) { g.w.cp.k_method_of(o, nk, dk, use) } else { g.w.cp.k_method(o, nk, dk) }
+    let k = g.w.cp.k_method_of(o, nk, dk, use)
     g.line(cx, n.x)
     g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, k)
     raw
