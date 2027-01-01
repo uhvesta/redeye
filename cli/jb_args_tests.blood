@@ -1,0 +1,168 @@
+/// Unit tests for Bazel JavaBuilder argument parsing and option validation (`cli/jb_args.blood`).
+namespace redeye
+
+priv fn jb_test_parsed(args: Vec<str>) -> JbArgs {
+    jb_parse(args) ?? JbArgs { unknown: "incomplete" }
+}
+
+priv fn jb_test_why(args: Vec<str>, ep: ErrorProne) -> str {
+    match jb_options(jb_test_parsed(args), ep) {
+        .Ok(_) => ""
+        .Err(w) => w
+    }
+}
+
+priv fn jb_test_opts(args: Vec<str>) -> Result<CompileOpts, str> {
+    jb_options(jb_test_parsed(args), .Skip)
+}
+
+test "jb_parse: --sources and --classpath lists and incomplete flags" {
+    let a = jb_test_parsed([
+        "--output", "out.jar",
+        "--system", "jdk",
+        "--sources", "a/A.java", "a/B.java",
+        "--classpath", "x.jar", "y.jar",
+        "--javacopts", "--release", "21", "--",
+    ])
+    assert a.unknown == ""
+    assert a.output == "out.jar"
+    assert a.system == "jdk"
+    assert a.sources.len() == 2u64
+    assert a.sources[0] == "a/A.java" && a.sources[1] == "a/B.java"
+    assert a.classpath.len() == 2u64
+    assert a.classpath[0] == "x.jar" && a.classpath[1] == "y.jar"
+    assert a.javacopts.len() == 2u64
+
+    assert jb_parse(["--output"]) is .None
+    assert jb_parse(["--javacopts", "-g"]) is .None
+    assert jb_test_parsed(["--output", "o.jar", "--bogus", "x"]).unknown == "--bogus"
+}
+
+test "jb_options: -Xmaxwarns and -Xmaxerrs bounds and validation" {
+    let base: Vec<str> = ["--output", "o.jar", "--system", "jdk", "--sources", "A.java", "--javacopts", "--release", "21"]
+
+    let missing_warns = base.clone()
+    missing_warns.push("-Xmaxwarns")
+    missing_warns.push("--")
+    assert jb_test_why(missing_warns, .Skip) == "option -Xmaxwarns"
+
+    let bad_warns = base.clone()
+    bad_warns.push("-Xmaxwarns")
+    bad_warns.push("-1")
+    bad_warns.push("--")
+    assert jb_test_why(bad_warns, .Skip) == "option -Xmaxwarns -1"
+
+    let non_num_warns = base.clone()
+    non_num_warns.push("-Xmaxwarns")
+    non_num_warns.push("abc")
+    non_num_warns.push("--")
+    assert jb_test_why(non_num_warns, .Skip) == "option -Xmaxwarns abc"
+
+    let overflow_errs = base.clone()
+    overflow_errs.push("-Xmaxerrs")
+    overflow_errs.push("2147483648")
+    overflow_errs.push("--")
+    assert jb_test_why(overflow_errs, .Skip) == "option -Xmaxerrs 2147483648"
+
+    let missing_errs = base.clone()
+    missing_errs.push("-Xmaxerrs")
+    missing_errs.push("--")
+    assert jb_test_why(missing_errs, .Skip) == "option -Xmaxerrs"
+
+    let valid = base.clone()
+    valid.push("-Xmaxwarns")
+    valid.push("100")
+    valid.push("-Xmaxerrs")
+    valid.push("0")
+    valid.push("--")
+    assert jb_test_why(valid, .Skip) == ""
+}
+
+test "jb_options: release, source/target, and encoding parsing" {
+    match jb_test_opts([
+        "--output", "o.jar",
+        "--system", "jdk",
+        "--sources", "A.java",
+        "--javacopts", "--release", "21", "-encoding", "utf-8", "--",
+    ]) {
+        .Ok(o) => {
+            assert o.release is .Some(v) && v == 21u16
+            assert o.source_ver is .None && o.target_ver is .None
+            assert o.proc_mode is .None
+            assert o.output_jar is .Some(j) && j == "o.jar"
+        }
+        .Err(_) => assert false
+    }
+
+    assert jb_test_why([
+        "--output", "o.jar", "--system", "jdk", "--sources", "A.java",
+        "--javacopts", "--release", "21", "-source", "21", "--",
+    ], .Skip) == "--release with -source or -target"
+
+    assert jb_test_why([
+        "--output", "o.jar", "--system", "jdk", "--sources", "A.java",
+        "--javacopts", "--release", "--",
+    ], .Skip) == "option --release"
+
+    assert jb_test_why([
+        "--output", "o.jar", "--system", "jdk", "--sources", "A.java",
+        "--javacopts", "--release", "abc", "--",
+    ], .Skip) == "option --release abc"
+
+    assert jb_test_why([
+        "--output", "o.jar", "--system", "jdk", "--sources", "A.java",
+        "--javacopts", "--release", "21", "-encoding", "ISO-8859-1", "--",
+    ], .Skip) == "option -encoding"
+
+    match jb_test_opts([
+        "--output", "o.jar", "--system", "jdk", "--sources", "A.java",
+        "--javacopts", "-source", "1.8", "-target", "8", "-encoding", "UTF-8", "--",
+    ]) {
+        .Ok(o) => {
+            assert o.release is .None
+            assert o.source_ver is .Some(s) && s == 8u16
+            assert o.target_ver is .Some(t) && t == 8u16
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "jb_parse: -- terminator after --direct_dependencies and --deps_artifacts" {
+    let a = jb_test_parsed([
+        "--output", "out.jar",
+        "--system", "jdk",
+        "--direct_dependencies", "d1.jar", "d2.jar", "--",
+        "--sources", "a/A.java",
+        "--deps_artifacts", "d1.jdeps", "--",
+        "--classpath", "x.jar",
+        "--javacopts", "--release", "21", "--",
+    ])
+    assert a.unknown == ""
+    assert a.direct.len() == 2u64
+    assert a.direct[0] == "d1.jar" && a.direct[1] == "d2.jar"
+    assert a.sources.len() == 1u64 && a.sources[0] == "a/A.java"
+    assert a.deps_artifacts.len() == 1u64 && a.deps_artifacts[0] == "d1.jdeps"
+    assert a.classpath.len() == 1u64 && a.classpath[0] == "x.jar"
+    assert a.javacopts.len() == 2u64
+    match jb_options(a, .Skip) {
+        .Ok(_) => { }
+        .Err(_) => assert false
+    }
+
+    let no_term = jb_test_parsed([
+        "--direct_dependencies", "d1.jar",
+        "--javacopts", "--release", "21", "--",
+    ])
+    assert no_term.unknown == ""
+    assert no_term.direct.len() == 1u64 && no_term.direct[0] == "d1.jar"
+    assert no_term.javacopts.len() == 2u64
+    assert no_term.javacopts[0] == "--release" && no_term.javacopts[1] == "21"
+
+    let at_end = jb_test_parsed(["--direct_dependencies", "d1.jar"])
+    assert at_end.unknown == ""
+    assert at_end.direct.len() == 1u64 && at_end.direct[0] == "d1.jar"
+
+    let pos_after = jb_test_parsed(["--direct_dependencies", "d1.jar", "--", "stray.java"])
+    assert pos_after.direct.len() == 1u64 && pos_after.direct[0] == "d1.jar"
+    assert pos_after.unknown == "stray.java"
+}

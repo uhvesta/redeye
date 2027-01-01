@@ -1,0 +1,193 @@
+/// The arguments that Bazel gives JavaBuilder (`--output`, `--sources`, `--javacopts ... --` and so on).
+namespace redeye
+
+pub struct JbArgs {
+    pub output: str = ""
+    pub native_header: str = ""
+    pub generated_sources: str = ""
+    pub manifest_proto: str = ""
+    pub jdeps: str = ""
+    pub compress: bool = false
+    pub bootclasspath: Vec<str> = []
+    pub system: str = ""
+    pub processor_path: Vec<str> = []
+    pub processors: Vec<str> = []
+    pub sources: Vec<str> = []
+    pub source_jars: Vec<str> = []
+    pub source_path: Vec<str> = []
+    pub javacopts: Vec<str> = []
+    pub label: str = ""
+    pub rule_kind: str = ""
+    pub strict_deps: str = ""
+    pub direct: Vec<str> = []
+    pub classpath: Vec<str> = []
+    /// The `.jdeps` files of the direct dependencies.
+    pub deps_artifacts: Vec<str> = []
+    pub reduce: str = "NONE"
+    /// The first argument that is not known here.
+    pub unknown: str = ""
+}
+
+/// The arguments with those of parameter files in their place: `@file` is one, `@@x` is the argument `@x`.
+pub fn jb_expand(args: Vec<str>, dir: str, depth: u32 = 0u32) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for a in args {
+        if a.starts_with("@@") { out.push(a[1..a.len()].clone()); continue }
+        if !a.starts_with("@") { out.push(a.clone()); continue }
+        if depth > 16u32 { return .None }
+        let text = std.sys.Fs.read_text(at_dir(dir, a[1..a.len()].clone())) ?? return .None
+        let lines: Vec<str> = []
+        for l in text.split("\n") {
+            let end = if l.ends_with("\r") { l.len() - 1 } else { l.len() }
+            if end > 0 { lines.push(l[0..end].clone()) }
+        }
+        for x in jb_expand(lines, dir, depth + 1u32) ?? return .None { out.push(x.clone()) }
+    }
+    .Some(out)
+}
+
+/// Reads the arguments; none when they are not whole.
+pub fn jb_parse(args: Vec<str>) -> Option<JbArgs> {
+    let o = JbArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--compress_jar" { o.compress = true; continue }
+        if a == "--javacopts" {
+            while i < args.len() && args[i] != "--" { o.javacopts.push(args[i].clone()); i += 1 }
+            if i == args.len() { return .None }
+            i += 1
+            continue
+        }
+        // Lists end before the next option; those of jars that belong to labels before the next `--`.
+        let stop = if a == "--direct_dependencies" || a == "--deps_artifacts" { "--" } else { "-" }
+        let many: Vec<str> = []
+        let is_list = a == "--sources" || a == "--source_jars" || a == "--classpath" || a == "--sourcepath" || a == "--bootclasspath" || a == "--processorpath" || a == "--processors" || stop == "--"
+        if is_list {
+            while i < args.len() && !args[i].starts_with(stop) { many.push(args[i].clone()); i += 1 }
+            // Consume an explicit `--` terminator so the next iteration does not record it as unknown.
+            if stop == "--" && i < args.len() && args[i] == "--" { i += 1 }
+            if a == "--sources" { jb_add(mut o.sources, many) }
+            else if a == "--source_jars" { jb_add(mut o.source_jars, many) }
+            else if a == "--classpath" { jb_add(mut o.classpath, many) }
+            else if a == "--sourcepath" { jb_add(mut o.source_path, many) }
+            else if a == "--bootclasspath" { jb_add(mut o.bootclasspath, many) }
+            else if a == "--processorpath" { jb_add(mut o.processor_path, many) }
+            else if a == "--processors" { jb_add(mut o.processors, many) }
+            else if a == "--direct_dependencies" { jb_add(mut o.direct, many) }
+            else if a == "--deps_artifacts" { jb_add(mut o.deps_artifacts, many) }
+            continue
+        }
+        let one = a == "--output" || a == "--native_header_output" || a == "--generated_sources_output" || a == "--output_manifest_proto" || a == "--output_deps_proto" || a == "--system" || a == "--target_label" || a == "--injecting_rule_kind" || a == "--strict_java_deps" || a == "--reduce_classpath_mode" || a == "--experimental_fix_deps_tool" || a == "--full_classpath_length" || a == "--reduced_classpath_length"
+        if !one { if o.unknown == "" { o.unknown = a }; continue }
+        if i == args.len() { return .None }
+        let v = args[i].clone()
+        i += 1
+        if a == "--output" { o.output = v }
+        else if a == "--native_header_output" { o.native_header = v }
+        else if a == "--generated_sources_output" { o.generated_sources = v }
+        else if a == "--output_manifest_proto" { o.manifest_proto = v }
+        else if a == "--output_deps_proto" { o.jdeps = v }
+        else if a == "--system" { o.system = v }
+        else if a == "--target_label" { o.label = v }
+        else if a == "--injecting_rule_kind" { o.rule_kind = v }
+        else if a == "--strict_java_deps" { o.strict_deps = v }
+        else if a == "--reduce_classpath_mode" { o.reduce = v }
+    }
+    .Some(o)
+}
+
+fn jb_add(mut to: Vec<str>, from: Vec<str>) { for x in from { to.push(x.clone()) } }
+
+/// ASCII-uppercases `s` without relying on a `str.upper()` method.
+priv fn jb_ascii_upper(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        out.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What the toolchain says of Error Prone.
+@derive(Copy)
+pub enum ErrorProne {
+    /// Targets that it would check go to JavaBuilder.
+    Strict
+    /// It does not check what is compiled here.
+    Skip
+    /// The JavaBuilder of the toolchain has none.
+    Absent
+}
+
+/// The options for the native compiler, or why JavaBuilder has to have the target. Only what is known to make no difference is dropped.
+pub fn jb_options(a: JbArgs, ep: ErrorProne) -> Result<CompileOpts, str> {
+    if a.unknown != "" { return .Err("argument ${a.unknown}") }
+    if a.output == "" { return .Err("no output") }
+    if a.sources.len() == 0 { return .Err("no sources") }
+    if a.source_jars.len() > 0 { return .Err("--source_jars") }
+    if a.source_path.len() > 0 { return .Err("--sourcepath") }
+    if a.processors.len() > 0 { return .Err("annotation processor ${a.processors[0]}") }
+    if a.processor_path.len() > 0 { return .Err("--processorpath") }
+    if a.system == "" { return .Err("no --system") }
+    let strict = a.strict_deps
+    if strict != "" && strict != "OFF" && strict != "ERROR" && strict != "WARN" && strict != "DEFAULT" { return .Err("--strict_java_deps $strict") }
+    let o = default_opts()
+    o.proc_mode = .None
+    o.sources = a.sources.clone()
+    o.classpath = a.classpath.clone()
+    o.output_jar = .Some(a.output.clone())
+    let checks = true
+    // Given twice with different values, an option is left to the one who knows which counts.
+    let (source, target, release): (u16, u16, u16) = (0u16, 0u16, 0u16)
+    let debug = ""
+    let i: u64 = 0
+    let js = a.javacopts
+    while i < js.len() {
+        let x = js[i].clone()
+        i += 1
+        if x == "-source" || x == "--source" || x == "-target" || x == "--target" || x == "--release" {
+            if i >= js.len() { return .Err("option $x") }
+            let v = parse_java_version(js[i]) ?? return .Err("option $x ${js[i]}")
+            i += 1
+            let had = if x == "--release" { release } else if x.ends_with("source") { source } else { target }
+            if had != 0u16 && had != v { return .Err("$x given twice") }
+            if x == "--release" { release = v } else if x.ends_with("source") { source = v } else { target = v }
+        } else if x == "-g" || x.starts_with("-g:") {
+            if debug != "" && debug != x { return .Err("-g given twice") }
+            debug = x.clone()
+            o.debug_info = if x == "-g" { .All } else if x == "-g:none" { .None } else { .Custom(x[3..x.len()].clone()) }
+        } else if x == "-parameters" { o.parameters = true }
+        else if x == "-nowarn" || x == "-proc:none" || x == "-implicit:none" || x == "-Xlint:none" { }
+        else if x.starts_with("-Xlint:-") { if x.contains(",") { return .Err("option $x") } }
+        else if x == "-Xmaxwarns" || x == "-Xmaxerrs" {
+            if i >= js.len() { return .Err("option $x") }
+            if !is_valid_diag_limit(js[i]) { return .Err("option $x ${js[i]}") }
+            i += 1
+        }
+        else if x == "-encoding" {
+            if i >= js.len() || jb_ascii_upper(js[i]) != "UTF-8" { return .Err("option -encoding") }
+            i += 1
+        }
+        // With no error there is nothing to stop.
+        else if x.starts_with("--should-stop=ifError=") { }
+        else if x == "-XDskipDuplicateBridges=true" { }
+        else if x == "-XDcompilePolicy=simple" { o.extra_flags.push(x.clone()) }
+        else if x == "-XepDisableAllChecks" { checks = false }
+        else if x.starts_with("-Xep") { }
+        else { return .Err("option $x") }
+    }
+    if checks && ep is .Strict { return .Err("Error Prone checks this target") }
+    if release != 0u16 && (source != 0u16 || target != 0u16) { return .Err("--release with -source or -target") }
+    if release != 0u16 { o.release = .Some(release) }
+    else {
+        if source == 0u16 || source != target { return .Err("-source and -target that differ") }
+        o.source_ver = .Some(source)
+        o.target_ver = .Some(target)
+    }
+    .Ok(o)
+}
