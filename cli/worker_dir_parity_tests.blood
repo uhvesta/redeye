@@ -1,0 +1,42 @@
+/// Pure unit tests for worker parity checks on `-d <file>` refusal and `-m`/`--module` empty-source handling.
+namespace redeye
+
+priv fn wdp_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+test "typed_out_dir_fatal refuses regular files and allows dirs or missing paths" {
+    assert typed_out_dir_fatal(.Some("out.txt"), "", .File) is .Some("error: not a directory: out.txt\n")
+    assert typed_out_dir_fatal(.Some("build/out.txt"), "/sandbox", .File) is .Some("error: not a directory: build/out.txt\n")
+    assert typed_out_dir_fatal(.Some("/abs/out.txt"), "/sandbox", .File) is .Some("error: not a directory: /abs/out.txt\n")
+    assert typed_out_dir_fatal(.Some("out"), "/sandbox", .Dir) is .None
+    assert typed_out_dir_fatal(.Some("out"), "/sandbox", .Missing) is .None
+    assert typed_out_dir_fatal(.None, "/sandbox", .File) is .None
+    assert typed_out_dir_fatal(.Some(""), "/sandbox", .File) is .None
+    assert typed_out_dir_fatal(.Some(""), "", .File) is .None
+}
+
+test "typed_out_dir_fatal matches parsed -d option" {
+    let opts = wdp_parse(["-d", "not_a_dir", "Main.java"])
+    assert typed_out_dir_fatal(opts.output_dir, "/tmp/work", .File) is .Some("error: not a directory: not_a_dir\n")
+    assert typed_out_dir_fatal(opts.output_dir, "/tmp/work", .Dir) is .None
+    let jar_only = wdp_parse(["--output", "app.jar", "Main.java"])
+    assert typed_out_dir_fatal(jar_only.output_dir, "/tmp/work", .File) is .None
+}
+
+test "worker_has_no_sources allows -m and --module without explicit source files" {
+    assert !worker_has_no_sources(wdp_parse(["-d", "out", "--module-source-path", "src", "-m", "a.m"]))
+    assert !worker_has_no_sources(wdp_parse(["-d", "out", "--module-source-path", "src", "--module", "a.m"]))
+    assert !worker_has_no_sources(wdp_parse(["-d", "out", "--module-source-path", "src", "--module=a.m"]))
+    assert !worker_has_no_sources(wdp_parse(["-d", "out", "A.java"]))
+    assert !worker_has_no_sources(wdp_parse(["-processor", "p.Proc", "p.Target"]))
+    assert worker_has_no_sources(wdp_parse(["-d", "out"]))
+    assert worker_has_no_sources(wdp_parse(["-d", "out", "--module-source-path", "src"]))
+    assert worker_has_no_sources(wdp_parse([]))
+}
