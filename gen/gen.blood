@@ -709,7 +709,25 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_METHOD && c.f & langserve.JF_CTOR != 0u8 { if c.n == 0u32 || starts_with(cx, a, a.c.tree.node(a.c.tree.kid(c, c.n.to_u64() - 1))) != 2u8 { makers += 1 } } }
     for k in ks {
         let c = a.c.tree.node(k)
-        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static { g.phase = if !is_static && makers > 1 { IN_SHARED } else { IN_BLOCKS }; for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }; g.phase = 0u32; if !is_static { g.ran = true }; if is_static { last = c.b - 1u32; g.line(cx, last) } }
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static {
+            g.phase = if !is_static && makers > 1 { IN_SHARED } else { IN_BLOCKS }
+            let rec = g.has_pats && has_kind(a, k, langserve.J_RECPAT, langserve.J_RECPAT, false)
+            let calls: Vec<u32> = if rec { g.rec_calls.clone() } else { [] }
+            let inside = g.rec_try
+            let first = if rec { g.m.next_local() } else { 0u32 }
+            let state = if rec { g.open_records() } else { 0u32 }
+            for b in kids(a, c) { g.stmt(mut q, cx, mut a, b) }
+            if rec {
+                g.close_records(mut q, cx, mut a, k, state)
+                g.m.end_scopes(first)
+                g.rec_calls = calls
+                g.rec_try = inside
+            }
+            g.phase = 0u32
+            if !g.why.is_empty() { return }
+            if !is_static { g.ran = true }
+            if is_static { last = c.b - 1u32; g.line(cx, last) }
+        }
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
@@ -727,13 +745,32 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             g.line(cx, if is_static { v.a } else { c.a })
             if is_static { last = v.a }
             if !is_static { g.trail = line_at(g.lines, cx.toks[c.a.to_u64()].at); g.ran = true }
+            let init_id = a.c.tree.kid(v, 0)
+            let rec = g.has_pats && has_kind(a, init_id, langserve.J_RECPAT, langserve.J_RECPAT, false)
+            let calls: Vec<u32> = if rec { g.rec_calls.clone() } else { [] }
+            let inside = g.rec_try
+            let first = if rec { g.m.next_local() } else { 0u32 }
+            let state = if rec { g.open_records() } else { 0u32 }
             if !is_static { g.m.load(0u32) }
             g.phase = v.t * 2u32
-            g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
+            g.expr(mut q, cx, mut a, init_id, t)
             g.phase = 0u32
             let f = g.member(mut q, r, g.cls)
-            if !g.why.is_empty() { return }
+            if !g.why.is_empty() {
+                if rec {
+                    g.m.end_scopes(first)
+                    g.rec_calls = calls
+                    g.rec_try = inside
+                }
+                return
+            }
             g.m.field(mut g.w.cp, if is_static { redeye.classfile.OP_PUTSTATIC } else { redeye.classfile.OP_PUTFIELD }, f)
+            if rec {
+                g.close_records(mut q, cx, mut a, init_id, state)
+                g.m.end_scopes(first)
+                g.rec_calls = calls
+                g.rec_try = inside
+            }
         }
     }
     g.in_init = false
@@ -936,6 +973,8 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.m.begin(mut g.w.cp, shape)
         g.slots.clear()
         g.exits.clear()
+        g.rec_calls.clear()
+        g.rec_try = false
         g.label = 0u32
         let at: u32 = if flags & 0x0008u16 != 0u16 { 0u32 } else { 1u32 }
         if at > 0u32 { g.show_this() }
@@ -1049,6 +1088,8 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
         g.slots.clear()
         g.exits.clear()
+        g.rec_calls.clear()
+        g.rec_try = false
         if g.c.kind == langserve.K_INTERFACE { g.off_probe(mut q, cx, cls) }
         else if g.has_asserts && asserts(mut q, cx, mut a, ks) { g.line(cx, cls.a); g.assert_init(mut q, top_of(q, g.c.r)) }
         if g.c.kind == langserve.K_ENUM { g.enum_init(mut q, cx, mut a, cls, ks) }

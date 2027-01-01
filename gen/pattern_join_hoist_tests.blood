@@ -1,0 +1,262 @@
+/// Pure cached unit tests for Section 3 Option A (`gen/join.blood` hoisted joined-switch slot reuse).
+///
+/// NOTE: Pure-authoring file; Blood code and tests are uncompiled/unrun.
+namespace redeye.gen
+
+priv const PJH_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String {
+    public int length() { return 0; }
+}
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const PJH_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const PJH_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn pjh_anno_stubs() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("/jdk/src/java/lang/annotation/Annotation.java", r#"package java.lang.annotation;
+public interface Annotation {
+    Class<? extends Annotation> annotationType();
+}
+"#),
+        ("/jdk/src/java/lang/annotation/RetentionPolicy.java", r#"package java.lang.annotation;
+public enum RetentionPolicy {
+    SOURCE, CLASS, RUNTIME
+}
+"#),
+        ("/jdk/src/java/lang/annotation/ElementType.java", r#"package java.lang.annotation;
+public enum ElementType {
+    TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE,
+    ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE, MODULE, RECORD_COMPONENT
+}
+"#),
+        ("/jdk/src/java/lang/annotation/Retention.java", r#"package java.lang.annotation;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Retention {
+    RetentionPolicy value();
+}
+"#),
+        ("/jdk/src/java/lang/annotation/Target.java", r#"package java.lang.annotation;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Target {
+    ElementType[] value();
+}
+"#),
+    ]
+    out
+}
+
+priv fn pjh_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn pjh_world(text: str, major: u16) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 67u16 { 23 } else if major >= 65u16 { 21 } else { 17 }
+    pjh_put(mut w, "/jdk/src/java/lang/Lang.java", PJH_LANG)
+    pjh_put(mut w, "/jdk/src/java/io/Serializable.java", PJH_IO)
+    pjh_put(mut w, "/jdk/src/java/util/Objects.java", PJH_UTIL)
+    for s in pjh_anno_stubs() {
+        pjh_put(mut w, s.0, s.1)
+    }
+    pjh_put(mut w, "/w/T.java", text)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn pjh_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let (w, fid) = pjh_world(text, major)
+    if fid == langserve.NONE { return .Err("no file") }
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn pjh_expect_ok(r: Result<Vec<ClassOut>, str>, name: str) -> Vec<u8> {
+    match r {
+        .Ok(outs) => {
+            for o in outs { if o.name == name { return o.bytes.clone() } }
+            assert false
+            []
+        }
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn pjh_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn pjh_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn pjh_find_cases(a: langserve.JAttr) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == langserve.J_CASE { out.push(i.to_u32()) }
+    }
+    out
+}
+
+// Caller 1 (`gen/expr.blood:238` `Gen.hoist`): joined record-pattern switch inside ternary expression.
+test "gen/pjh_hoisted_in_cond_ternary_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(boolean flag, Object o) {\n        return flag ? switch (o) {\n            case Pair(String a, Integer x) -> a.length();\n            case Pair(String b, String y) -> b.length() + y.length();\n            default -> 0;\n        } : 0;\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Caller 1/2 (`gen/expr.blood:238` / `gen/pattern.blood:234`): joined record-pattern switch on RHS of `&&` (`X_TEST`).
+test "gen/pjh_hoisted_in_and_rhs_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(boolean flag, Object o) {\n        if (flag && switch (o) {\n            case Pair(String a, Integer x) -> a.length() > 0;\n            case Pair(String b, String y) -> b.length() > 0;\n            default -> false;\n        }) {\n            return 1;\n        }\n        return 0;\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Caller 2 (`gen/pattern.blood:234` `Gen.hoisted_stmt`): joined record-pattern switch in unblocked `if` branch.
+test "gen/pjh_hoisted_in_unblocked_if_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object x, Object o) {\n        int r = 0;\n        if (x instanceof String s) r = switch (o) {\n            case Pair(String a, Integer i) -> s.length() + a.length();\n            case Pair(String b, String j) -> s.length() + b.length() + j.length();\n            default -> 0;\n        };\n        return r;\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Caller 3 (`gen/switch.blood:356`): joined record-pattern switch as unblocked arm of an outer open switch.
+test "gen/pjh_hoisted_in_outer_open_switch_arm_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object outer, Object inner) {\n        return switch (outer) {\n            case String s -> switch (inner) {\n                case Pair(String a, Integer x) -> s.length() + a.length();\n                case Pair(String b, String y) -> s.length() + b.length() + y.length();\n                default -> 0;\n            };\n            default -> 0;\n        };\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Caller 4 (`gen/join.blood:272`): joined record-pattern switch as unblocked arm of an outer joined switch.
+test "gen/pjh_hoisted_in_outer_joined_switch_arm_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object o1, Object o2) {\n        return switch (o1) {\n            case Pair(String s1, Integer i1) -> switch (o2) {\n                case Pair(String a, Integer x) -> s1.length() + a.length();\n                case Pair(String b, String y) -> s1.length() + b.length() + y.length();\n                default -> 0;\n            };\n            case Pair(String s2, String i2) -> s2.length() + i2.length();\n            default -> 0;\n        };\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Caller 5 (`gen/join.blood:309`): joined record-pattern switch inside `when` guard of an outer joined switch.
+test "gen/pjh_hoisted_in_outer_joined_switch_guard_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object o1, Object o2) {\n        return switch (o1) {\n            case Pair(String s1, Integer i1) when switch (o2) {\n                case Pair(String a, Integer x) -> a.length() > 0;\n                case Pair(String b, String y) -> b.length() > 0;\n                default -> false;\n            } -> s1.length();\n            case Pair(String s2, String i2) -> s2.length() + i2.length();\n            default -> 0;\n        };\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Recursive `share_joined` across nested record patterns under `g.hoisted == true`.
+test "gen/pjh_hoisted_nested_three_level_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    record Box(Object v) { }\n    static int f(boolean flag, Object o) {\n        return flag ? switch (o) {\n            case Pair(Box(String s1), Integer a) -> s1.length();\n            case Pair(Box(String s2), String b) -> s2.length() + b.length();\n            default -> 0;\n        } : 0;\n    }\n}\n"
+    let bytes = pjh_expect_ok(pjh_compile(src, 65u16, 21u16), "T")
+    assert pjh_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert pjh_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Kept refused: shared-away `J_PAT` (`p != first`) carrying a type annotation under `g.hoisted == true`.
+test "gen/pjh_hoisted_type_anno_shared_away_refused" {
+    let src = "import java.lang.annotation.*;\nclass T {\n    @Target(ElementType.TYPE_USE)\n    @Retention(RetentionPolicy.RUNTIME)\n    @interface TA { }\n    record Pair(Object a, Object b) { }\n    static int f(boolean flag, Object o) {\n        return flag ? switch (o) {\n            case Pair(String a, Integer x) -> a.length();\n            case Pair(@TA String b, String y) -> b.length();\n            default -> 0;\n        } : 0;\n    }\n}\n"
+    pjh_expect_err(pjh_compile(src, 65u16, 21u16), "patterns of the same record")
+}
+
+// Kept refused: hoisted joined arms with different variable names captured by a lambda (`gen/join.blood:178`).
+test "gen/pjh_hoisted_capturing_lambda_refused" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(boolean flag, Object o) {\n        return flag ? switch (o) {\n            case Pair(String first, Integer x) -> {\n                Runnable r = () -> first.length();\n                r.run();\n                yield 1;\n            }\n            case Pair(String second, String y) -> {\n                Runnable r = () -> second.length();\n                r.run();\n                yield 2;\n            }\n            default -> 0;\n        } : 0;\n    }\n}\n"
+    pjh_expect_err(pjh_compile(src, 65u16, 21u16), "joined pattern variables of different names")
+}
+
+// Direct unit checks of missing hoisted slot guards in `join_cases`, `share_joined`, `ask_part`, and `share`.
+test "gen/pjh_missing_slot_guards_unit" { provide { langserve.Never } {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object o) {\n        return switch (o) {\n            case Pair(String a, Integer x) -> a.length();\n            case Pair(String b, String y) -> b.length() + y.length();\n            default -> 0;\n        };\n    }\n}\n"
+    let (w, fid) = pjh_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let cx = d.cx()
+    let cases = pjh_find_cases(a)
+    assert cases.len() == 3
+    let cs: Vec<u32> = [cases[0], cases[1]]
+
+    // 1. `join_cases` refuses when `g.hoisted` is true and outer record slot is missing.
+    let g1 = Gen.new()
+    g1.hoisted = true
+    let o = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: 0u32, last_all: 0 }
+    g1.join_cases(mut q, cx, mut a, cs.clone(), 1i32, 0u32, mut o, X_YIELD, 0)
+    assert g1.why == "patterns of the same record"
+
+    // 2. `share_joined` refuses when outer record slots exist but `first` component `J_PAT` slot is missing.
+    let g2 = Gen.new()
+    g2.hoisted = true
+    g2.rec_slots.insert(label_of(a, cases[0]), 1u32)
+    g2.rec_slots.insert(label_of(a, cases[1]), 2u32)
+    g2.share_joined(mut q, cx, mut a, cs.clone(), 0)
+    assert g2.why == "patterns of the same record"
+
+    // 3. `ask_part` refuses instead of falling back to slot 0 when `rec_slots` entry is missing.
+    let g3 = Gen.new()
+    g3.ask_part(mut q, cx, mut a, cs.clone(), 0, 0u32, Step { from: 0u32, again: 0u32, next: 1i32, set: 0u32, back: 0u32 }, X_YIELD, 0)
+    assert g3.why == "record pattern slot not certain"
+
+    // 4. `share` refuses cleanly when `of` has no slot instead of indexing `cx.locals[NONE]`.
+    let g4 = Gen.new()
+    let p0 = tested(a, tests_in(a, cases[0])[0])
+    let p1 = tested(a, tests_in(a, cases[1])[0])
+    g4.share(cx, a, cases[1], p1, p0)
+    assert g4.why == "patterns of the same record"
+} }
