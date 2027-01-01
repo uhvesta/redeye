@@ -2848,81 +2848,280 @@ fn type_kind_tag(k: TypeKind) -> u64 {
     }
 }
 
+const MAX_ABI_HASH_DEPTH: u32 = 32u32
+
+fn fnv1a_expr_vec(h: u64, items: Vec<Expr>, depth: u32) -> u64 {
+    let acc = fnv1a_u64(h, items.len())
+    for i in 0..items.len() {
+        acc = fnv1a_expr(acc, items[i], depth)
+    }
+    acc
+}
+
+fn fnv1a_switch_pattern(h: u64, pat: SwitchPattern, depth: u32) -> u64 {
+    if depth == 0u32 {
+        return fnv1a_u64(h, 999)
+    }
+    match pat {
+        SwitchPattern.NonePattern => fnv1a_u64(h, 0),
+        SwitchPattern.NullPattern => fnv1a_u64(h, 1),
+        SwitchPattern.DefaultPattern => fnv1a_u64(h, 2),
+        SwitchPattern.TypePattern(ty, name) => {
+            let acc = fnv1a_u64(h, 3)
+            acc = fnv1a_str_update(acc, ty)
+            fnv1a_str_update(acc, name)
+        },
+        SwitchPattern.RecordPattern(ty, subs) => {
+            let acc = fnv1a_u64(h, 4)
+            acc = fnv1a_str_update(acc, ty)
+            acc = fnv1a_u64(acc, subs.len())
+            for i in 0..subs.len() {
+                acc = fnv1a_switch_pattern(acc, subs[i], depth - 1u32)
+            }
+            acc
+        },
+    }
+}
+
+fn fnv1a_expr(h: u64, e: Expr, depth: u32) -> u64 {
+    if depth == 0u32 {
+        return fnv1a_u64(h, 999)
+    }
+    let next = depth - 1u32
+    match e {
+        Expr.NoneExpr => fnv1a_u64(h, 0),
+        Expr.IntLit(s) => fnv1a_str_update(fnv1a_u64(h, 1), s),
+        Expr.FloatLit(s) => fnv1a_str_update(fnv1a_u64(h, 2), s),
+        Expr.CharLit(s) => fnv1a_str_update(fnv1a_u64(h, 3), s),
+        Expr.StringLit(s) => fnv1a_str_update(fnv1a_u64(h, 4), s),
+        Expr.BoolLit(b) => fnv1a_u64(fnv1a_u64(h, 5), if b { 1 } else { 0 }),
+        Expr.NullLit => fnv1a_u64(h, 6),
+        Expr.Ident(s) => fnv1a_str_update(fnv1a_u64(h, 7), s),
+        Expr.ThisExpr => fnv1a_u64(h, 8),
+        Expr.SuperExpr => fnv1a_u64(h, 9),
+        Expr.FieldAccess(recv, m) => {
+            let acc = fnv1a_u64(h, 10)
+            acc = fnv1a_expr_vec(acc, recv, next)
+            fnv1a_str_update(acc, m)
+        },
+        Expr.Call(recv, name, args) => {
+            let acc = fnv1a_u64(h, 11)
+            acc = fnv1a_expr_vec(acc, recv, next)
+            acc = fnv1a_str_update(acc, name)
+            fnv1a_expr_vec(acc, args, next)
+        },
+        Expr.NewObj(ty, args) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 12), ty)
+            fnv1a_expr_vec(acc, args, next)
+        },
+        Expr.NewArray(ty, dims) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 13), ty)
+            fnv1a_expr_vec(acc, dims, next)
+        },
+        Expr.ArrayInit(ty, elems) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 14), ty)
+            fnv1a_expr_vec(acc, elems, next)
+        },
+        Expr.ArrayAccess(parts) => fnv1a_expr_vec(fnv1a_u64(h, 15), parts, next),
+        Expr.Unary(op, parts) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 16), op)
+            fnv1a_expr_vec(acc, parts, next)
+        },
+        Expr.PostUnary(op, parts) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 17), op)
+            fnv1a_expr_vec(acc, parts, next)
+        },
+        Expr.Binary(op, parts) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 18), op)
+            fnv1a_expr_vec(acc, parts, next)
+        },
+        Expr.Assign(op, parts) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 19), op)
+            fnv1a_expr_vec(acc, parts, next)
+        },
+        Expr.Ternary(parts) => fnv1a_expr_vec(fnv1a_u64(h, 20), parts, next),
+        Expr.Cast(ty, parts) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 21), ty)
+            fnv1a_expr_vec(acc, parts, next)
+        },
+        Expr.InstanceOf(parts, ty, bind) => {
+            let acc = fnv1a_u64(h, 22)
+            acc = fnv1a_expr_vec(acc, parts, next)
+            acc = fnv1a_str_update(acc, ty)
+            fnv1a_str_update(acc, bind)
+        },
+        Expr.Lambda(params, body, expr, is_block) => {
+            let acc = fnv1a_u64(h, 23)
+            acc = fnv1a_u64(acc, params.len())
+            for i in 0..params.len() {
+                acc = fnv1a_str_update(acc, params[i])
+            }
+            acc = fnv1a_u64(acc, if is_block { 1 } else { 0 })
+            if is_block {
+                fnv1a_u64(acc, body.len())
+            } else {
+                fnv1a_expr(acc, expr, next)
+            }
+        },
+        Expr.SwitchExpr(scrut, arms) => {
+            let acc = fnv1a_u64(h, 24)
+            acc = fnv1a_expr_vec(acc, scrut, next)
+            acc = fnv1a_u64(acc, arms.len())
+            for ai in 0..arms.len() {
+                let arm = arms[ai]
+                acc = fnv1a_u64(acc, if arm.is_default { 1 } else { 0 })
+                acc = fnv1a_expr_vec(acc, arm.labels, next)
+                acc = fnv1a_u64(acc, arm.patterns.len())
+                for pi in 0..arm.patterns.len() {
+                    acc = fnv1a_switch_pattern(acc, arm.patterns[pi], next)
+                }
+                acc = fnv1a_u64(acc, if arm.has_guard { 1 } else { 0 })
+                if arm.has_guard {
+                    acc = fnv1a_expr(acc, arm.guard, next)
+                }
+                acc = fnv1a_u64(acc, if arm.is_block { 1 } else { 0 })
+                if arm.is_block {
+                    acc = fnv1a_u64(acc, arm.body.len())
+                } else {
+                    acc = fnv1a_expr(acc, arm.expr, next)
+                }
+            }
+            acc
+        },
+        Expr.QualifiedNew(recv, ty, args) => {
+            let acc = fnv1a_u64(h, 25)
+            acc = fnv1a_expr_vec(acc, recv, next)
+            acc = fnv1a_str_update(acc, ty)
+            fnv1a_expr_vec(acc, args, next)
+        },
+        Expr.AnonClass(ty, args, methods) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 26), ty)
+            acc = fnv1a_expr_vec(acc, args, next)
+            fnv1a_u64(acc, methods.len())
+        },
+        Expr.MethodRef(owner, name) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 27), owner)
+            fnv1a_str_update(acc, name)
+        },
+        Expr.ClassLit(ty) => fnv1a_str_update(fnv1a_u64(h, 28), ty),
+        Expr.QualifiedThis(q) => fnv1a_str_update(fnv1a_u64(h, 29), q),
+        Expr.YieldExpr(parts) => fnv1a_expr_vec(fnv1a_u64(h, 30), parts, next),
+        Expr.AnnotationExpr(ann) => {
+            let acc = fnv1a_str_update(fnv1a_u64(h, 31), ann.name)
+            acc = fnv1a_u64(acc, ann.args.len())
+            for i in 0..ann.args.len() {
+                acc = fnv1a_str_update(acc, ann.args[i].name)
+                acc = fnv1a_expr(acc, ann.args[i].value, next)
+            }
+            acc
+        },
+    }
+}
+
+fn fnv1a_type_decl_abi(h: u64, t: TypeDecl, depth: u32) -> u64 {
+    if depth == 0u32 {
+        return fnv1a_u64(h, 999)
+    }
+    let acc = h
+    let kind_tag = type_kind_tag(t.kind)
+    let is_iface = kind_tag == 2
+    acc = fnv1a_u64(acc, kind_tag)
+    acc = fnv1a_str_update(acc, t.name)
+    acc = fnv1a_u64(acc, t.modifiers.to_u64())
+    acc = fnv1a_str_update(acc, t.super_name)
+    acc = fnv1a_u64(acc, t.annotations.len())
+    for a in 0..t.annotations.len() {
+        acc = fnv1a_str_update(acc, t.annotations[a])
+    }
+    acc = fnv1a_u64(acc, t.type_params.len())
+    for tp in 0..t.type_params.len() {
+        acc = fnv1a_str_update(acc, t.type_params[tp])
+    }
+    acc = fnv1a_u64(acc, t.interfaces.len())
+    for iface in 0..t.interfaces.len() {
+        acc = fnv1a_str_update(acc, t.interfaces[iface])
+    }
+    acc = fnv1a_u64(acc, t.permits.len())
+    for pm in 0..t.permits.len() {
+        acc = fnv1a_str_update(acc, t.permits[pm])
+    }
+    acc = fnv1a_u64(acc, t.record_components.len())
+    for rc in 0..t.record_components.len() {
+        acc = fnv1a_str_update(acc, t.record_components[rc].ty)
+        acc = fnv1a_str_update(acc, t.record_components[rc].name)
+    }
+    acc = fnv1a_u64(acc, t.enum_constants.len())
+    for ec in 0..t.enum_constants.len() {
+        acc = fnv1a_str_update(acc, t.enum_constants[ec])
+    }
+    // Fields (signature + constant initializers for final / interface fields)
+    acc = fnv1a_u64(acc, t.fields.len())
+    for fi in 0..t.fields.len() {
+        let f = t.fields[fi]
+        acc = fnv1a_str_update(acc, f.name)
+        acc = fnv1a_str_update(acc, f.ty)
+        acc = fnv1a_u64(acc, f.modifiers.to_u64())
+        acc = fnv1a_u64(acc, f.annotations.len())
+        for fa in 0..f.annotations.len() {
+            acc = fnv1a_str_update(acc, f.annotations[fa])
+        }
+        if is_iface || (f.modifiers & ACC_FINAL) != 0 {
+            acc = fnv1a_u64(acc, if f.has_init { 1 } else { 0 })
+            if f.has_init {
+                acc = fnv1a_expr(acc, f.init, MAX_ABI_HASH_DEPTH)
+            }
+        }
+    }
+    // Constructors (signature only - ignore body!)
+    acc = fnv1a_u64(acc, t.constructors.len())
+    for ci in 0..t.constructors.len() {
+        let c = t.constructors[ci]
+        acc = fnv1a_u64(acc, c.modifiers.to_u64())
+        acc = fnv1a_u64(acc, c.params.len())
+        for pi in 0..c.params.len() {
+            acc = fnv1a_str_update(acc, c.params[pi].ty)
+            acc = fnv1a_str_update(acc, c.params[pi].name)
+        }
+        acc = fnv1a_u64(acc, c.annotations.len())
+        for ca in 0..c.annotations.len() {
+            acc = fnv1a_str_update(acc, c.annotations[ca])
+        }
+    }
+    // Methods (signature only - ignore body!)
+    acc = fnv1a_u64(acc, t.methods.len())
+    for mi in 0..t.methods.len() {
+        let m = t.methods[mi]
+        acc = fnv1a_str_update(acc, m.name)
+        acc = fnv1a_str_update(acc, m.return_ty)
+        acc = fnv1a_u64(acc, m.modifiers.to_u64())
+        acc = fnv1a_u64(acc, m.params.len())
+        for pi in 0..m.params.len() {
+            acc = fnv1a_str_update(acc, m.params[pi].ty)
+            acc = fnv1a_str_update(acc, m.params[pi].name)
+        }
+        acc = fnv1a_u64(acc, m.annotations.len())
+        for ma in 0..m.annotations.len() {
+            acc = fnv1a_str_update(acc, m.annotations[ma])
+        }
+    }
+    // Nested types (recursive ABI)
+    acc = fnv1a_u64(acc, t.nested_types.len())
+    for ni in 0..t.nested_types.len() {
+        acc = fnv1a_type_decl_abi(acc, t.nested_types[ni], depth - 1u32)
+    }
+    acc
+}
+
 pub fn file_abi_hash(unit: ParsedUnit) -> u64 {
     let h = FNV_OFFSET_BASIS
     h = fnv1a_str_update(h, unit.package_name)
+    h = fnv1a_u64(h, unit.imports.len())
+    for ii in 0..unit.imports.len() {
+        h = fnv1a_str_update(h, unit.imports[ii])
+    }
     h = fnv1a_u64(h, unit.types.len())
-
     for i in 0..unit.types.len() {
-        let t = unit.types[i]
-        h = fnv1a_u64(h, type_kind_tag(t.kind))
-        h = fnv1a_str_update(h, t.name)
-        h = fnv1a_u64(h, t.modifiers.to_u64())
-        h = fnv1a_str_update(h, t.super_name)
-        h = fnv1a_u64(h, t.annotations.len())
-        for a in 0..t.annotations.len() {
-            h = fnv1a_str_update(h, t.annotations[a])
-        }
-        h = fnv1a_u64(h, t.type_params.len())
-        for tp in 0..t.type_params.len() {
-            h = fnv1a_str_update(h, t.type_params[tp])
-        }
-        h = fnv1a_u64(h, t.interfaces.len())
-        for iface in 0..t.interfaces.len() {
-            h = fnv1a_str_update(h, t.interfaces[iface])
-        }
-        h = fnv1a_u64(h, t.permits.len())
-        for pm in 0..t.permits.len() {
-            h = fnv1a_str_update(h, t.permits[pm])
-        }
-        h = fnv1a_u64(h, t.record_components.len())
-        for rc in 0..t.record_components.len() {
-            h = fnv1a_str_update(h, t.record_components[rc].ty)
-            h = fnv1a_str_update(h, t.record_components[rc].name)
-        }
-        h = fnv1a_u64(h, t.enum_constants.len())
-        for ec in 0..t.enum_constants.len() {
-            h = fnv1a_str_update(h, t.enum_constants[ec])
-        }
-        // Fields (signature only)
-        h = fnv1a_u64(h, t.fields.len())
-        for fi in 0..t.fields.len() {
-            let f = t.fields[fi]
-            h = fnv1a_str_update(h, f.name)
-            h = fnv1a_str_update(h, f.ty)
-            h = fnv1a_u64(h, f.modifiers.to_u64())
-            for fa in 0..f.annotations.len() {
-                h = fnv1a_str_update(h, f.annotations[fa])
-            }
-        }
-        // Constructors (signature only - ignore body!)
-        h = fnv1a_u64(h, t.constructors.len())
-        for ci in 0..t.constructors.len() {
-            let c = t.constructors[ci]
-            h = fnv1a_u64(h, c.modifiers.to_u64())
-            h = fnv1a_u64(h, c.params.len())
-            for pi in 0..c.params.len() {
-                h = fnv1a_str_update(h, c.params[pi].ty)
-            }
-            for ca in 0..c.annotations.len() {
-                h = fnv1a_str_update(h, c.annotations[ca])
-            }
-        }
-        // Methods (signature only - ignore body!)
-        h = fnv1a_u64(h, t.methods.len())
-        for mi in 0..t.methods.len() {
-            let m = t.methods[mi]
-            h = fnv1a_str_update(h, m.name)
-            h = fnv1a_str_update(h, m.return_ty)
-            h = fnv1a_u64(h, m.modifiers.to_u64())
-            h = fnv1a_u64(h, m.params.len())
-            for pi in 0..m.params.len() {
-                h = fnv1a_str_update(h, m.params[pi].ty)
-            }
-            for ma in 0..m.annotations.len() {
-                h = fnv1a_str_update(h, m.annotations[ma])
-            }
-        }
+        h = fnv1a_type_decl_abi(h, unit.types[i], MAX_ABI_HASH_DEPTH)
     }
     h
 }
