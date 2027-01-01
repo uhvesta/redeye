@@ -13,7 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -78,13 +78,44 @@ class DetectJavaHomeTests(unittest.TestCase):
                 return corpus.detect_java_home()
             return corpus.detect_java_home(min_release=min_release)
 
-    def test_java_home_env_takes_precedence_over_min_release(self) -> None:
-        got = self._detect(
-            [self.jdk24, self.jdk25],
-            min_release=25,
-            java_home_env=str(self.jdk17),
+    def test_java_home_env_takes_precedence_when_meeting_min_release(self) -> None:
+        self.assertEqual(
+            self._detect([self.jdk24, self.jdk25], min_release=0, java_home_env=str(self.jdk17)),
+            self.jdk17,
         )
-        self.assertEqual(got, self.jdk17)
+        self.assertEqual(
+            self._detect([self.jdk24, self.jdk25], min_release=17, java_home_env=str(self.jdk17)),
+            self.jdk17,
+        )
+        self.assertEqual(
+            self._detect([self.jdk24, self.jdk25, self.jdk26], min_release=25, java_home_env=str(self.jdk25)),
+            self.jdk25,
+        )
+
+    def test_java_home_older_than_min_release_exits_2(self) -> None:
+        jdk8 = _make_fake_jdk(self.tmp, "jdk-8", "1.8.0_402")
+        for jdk, ver, min_rel in (
+            (self.jdk21, 21, 25),
+            (self.jdk17, 17, 25),
+            (jdk8, 8, 17),
+        ):
+            with self.subTest(jdk=jdk.name, ver=ver, min_release=min_rel):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    self._detect([self.jdk24, self.jdk25], min_release=min_rel, java_home_env=str(jdk))
+                self.assertEqual(ctx.exception.code, 2)
+                msg = err.getvalue()
+                self.assertIn("JAVA_HOME", msg)
+                self.assertIn(str(jdk), msg)
+                self.assertIn(f"JDK {ver}", msg)
+                self.assertIn(str(min_rel), msg)
+
+    def test_java_home_without_release_file_is_allowed(self) -> None:
+        jdk_norel = self.tmp / "jdk-norel"
+        (jdk_norel / "bin").mkdir(parents=True)
+        (jdk_norel / "bin" / "javac").write_text("#!/bin/sh\n", encoding="utf-8")
+        got = self._detect([self.jdk24, self.jdk25], min_release=25, java_home_env=str(jdk_norel))
+        self.assertEqual(got, jdk_norel)
 
     def test_default_and_le_24_keep_jdk24_preference(self) -> None:
         jdks = [self.jdk17, self.jdk24, self.jdk25]
