@@ -1,0 +1,60 @@
+namespace redeye
+
+test "recheck_begin_round and recheck_note_retry are no-ops when disabled" {
+    let trace_buf = recheck_begin_round(false, 0u32, 12u64)
+    assert trace_buf.len() == 0u64
+
+    let asks: Vec<langserve.Want> = [.Class(10u64), .Class(20u64)]
+    recheck_note_retry(mut trace_buf, asks.view_of(), .Check, "A.java")
+    recheck_note_retry(mut trace_buf, asks.view_of(), .Generate, "B.java")
+    assert trace_buf.len() == 0u64
+}
+
+test "recheck wiring helpers aggregate check and generate retries and deduplicate per file" {
+    let trace_buf = recheck_begin_round(true, 1u32, 5u64)
+    assert trace_buf.len() == 1u64
+
+    let asks_a: Vec<langserve.Want> = [.Class(20u64), .Class(20u64), .Class(10u64)]
+    let asks_b: Vec<langserve.Want> = [.Class(20u64)]
+    let asks_c: Vec<langserve.Want> = [.Jars, .Class(30u64)]
+    recheck_note_retry(mut trace_buf, asks_a.view_of(), .Check, "src/A.java")
+    recheck_note_retry(mut trace_buf, asks_b.view_of(), .Generate, "src/B.java")
+    recheck_note_retry(mut trace_buf, asks_c.view_of(), .Generate, "src/C.java")
+    trace_buf[0].set_loaded(2u64)
+
+    assert trace_buf[0].round == 1u32
+    assert trace_buf[0].jobs == 5u64
+    assert trace_buf[0].retried == 3u64
+    assert trace_buf[0].check_retries == 1u64
+    assert trace_buf[0].gen_retries == 2u64
+    assert trace_buf[0].unique_wants() == 3u64
+    assert trace_buf[0].loaded == 2u64
+
+    let names = recheck_unresolved_names()
+    assert names.len() == 0u64
+    let got = trace_buf[0].format("demo", names)
+    let want = "[redeye:recheck] target=demo round=1 jobs=5 retried=3 check=1 gen=2 unique_wants=3 loaded=2\n  <unresolved> count=2 (check=1 gen=1) sample=src/A.java\n  <unresolved> count=1 (check=1 gen=0) sample=src/A.java\n  <unresolved> count=1 (check=0 gen=1) sample=src/C.java"
+    assert got == want
+}
+
+test "recheck_note_retry ignores empty want slices" {
+    let trace_buf = recheck_begin_round(true, 0u32, 3u64)
+    let empty_asks: Vec<langserve.Want> = []
+    recheck_note_retry(mut trace_buf, empty_asks.view_of(), .Check, "src/Empty.java")
+    trace_buf[0].set_loaded(0u64)
+
+    assert trace_buf[0].retried == 0u64
+    assert trace_buf[0].unique_wants() == 0u64
+    assert trace_buf[0].format("demo", recheck_unresolved_names()) == ""
+}
+
+test "recheck wiring handles loaded zero stalled round" {
+    let trace_buf = recheck_begin_round(true, 2u32, 1u64)
+    let asks: Vec<langserve.Want> = [.Class(42u64)]
+    recheck_note_retry(mut trace_buf, asks.view_of(), .Check, "src/Stalled.java")
+    trace_buf[0].set_loaded(0u64)
+
+    let got = trace_buf[0].format("0:||", recheck_unresolved_names())
+    let want = "[redeye:recheck] target=0:|| round=2 jobs=1 retried=1 check=1 gen=0 unique_wants=1 loaded=0\n  <unresolved> count=1 (check=1 gen=0) sample=src/Stalled.java"
+    assert got == want
+}
