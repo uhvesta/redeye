@@ -20,10 +20,14 @@ public class InfMrefGuards {
     static <T, U, R> R call(BiFunction<T, U, R> f, T a, U b) { return f.apply(a, b); }
     static <R> R call(VarFn<R> f, String... xs) { return f.apply(xs); }
     public static void main(String[] args) {
-        System.out.println(call(InfMrefGuards::tag));
-        System.out.println(call(InfMrefGuards::tag, "a"));
-        System.out.println(call(InfMrefGuards::tag, "a", "b"));
-        System.out.println(call(InfMrefGuards::tag, "a", "b", "c"));
+        String t0 = call(InfMrefGuards::tag);
+        String t1 = call(InfMrefGuards::tag, "a");
+        String t2 = call(InfMrefGuards::tag, "a", "b");
+        String t3 = call(InfMrefGuards::tag, "a", "b", "c");
+        System.out.println(t0);
+        System.out.println(t1);
+        System.out.println(t2);
+        System.out.println(t3);
         System.out.println(call(Item::new).s);
         System.out.println(call(Item::new, "a").s);
         System.out.println(call(Item::new, "a", "b").s);

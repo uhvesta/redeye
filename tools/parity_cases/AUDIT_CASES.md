@@ -30,7 +30,7 @@ Small valid and invalid Java reproducers targeting bugs found by the static JLS/
 | `java9/ConcatLoneSurrogate.java` | accept (9+) | `gen` B-1 — lone surrogate `\uD800` / `\uDFFF` in `indy` concat (JLS 5.1.11) | `redeye` `fix/3e-gen-box-bugs-fix` (`fa086b1`) |
 | `java9/ConcatNullSideEffect.java` | accept (9+) | `gen` B-2 — non-trivial `null`-typed operand side effects in `indy` concat (JLS 15.18.1, 15.25) | `redeye` `fix/3e-gen-box-bugs-fix` (`fa086b1`) |
 | `java9/ConcatOver200Dynamic.java` | accept (9+) | `gen` B-3 — 200 and >200 dynamic `indy` concat slots including `Object +=` (`StringConcatFactory` spec) | `redeye` `fix/3e-gen-box-bugs-fix` (`fa086b1`) |
-| `java16/NullInstanceofPattern.java` | accept (16+) | `gen` B-10 — `null instanceof String s` (JLS 15.20.2) | `redeye` `fix/3e-gen-pattern-b6-fix` (`0fd53bb`) |
+| `java21/NullInstanceofPattern.java` | accept (21+) | `gen` B-10 — `null instanceof String s` (JLS 21 §15.20.2; rejected in 16–20 as unconditional pattern) | `redeye` `fix/3e-gen-pattern-b6-fix` (`0fd53bb`) |
 | `java21/SwitchGuardPatternJoin.java` | accept (21+) | `gen` B-5 — joined record pattern `switch` cases with `when`-guard and unblocked body pattern vars | `redeye` `fix/3e-gen-audit-tail-fixes` (`5b89ec8`) |
 | `java8_codegen/SelfStringCompoundAssign.java` | accept (8+) | `gen` Rank #15 — self-referential `String +=` on instance field (`gen/expr.blood:1082`) | `redeye` `fix/3e-gen-refusal-audit` (`2d49308`; unfixed) |
 | `java8_codegen/ProtectedWrapperCompound/` | accept (8+) | `gen` Rank #15 — `++`/`--`/`+=` on inherited `protected` field via `super` wrapper (`gen/expr.blood:1227`) | `redeye` `fix/3e-gen-refusal-audit` (`2d49308`; unfixed) |
