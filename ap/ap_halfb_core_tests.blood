@@ -284,6 +284,68 @@ test "halfb_build_ap_args strips output dirs and forces single -proc:only" {
     assert(!halfb_has_non_java_positional(["--", "src/A.java"]))
 }
 
+test "halfb_build_ap_args handles -- terminator, bare @, and extra value flags" {
+    // -- stops option parsing; -proc:only is inserted before -- and trailing args pass verbatim
+    let term = halfb_build_ap_args([
+        "-d", "out/classes",
+        "-proc:full",
+        "-cp", "lib.jar",
+        "--",
+        "-proc:none",
+        "@not-an-argfile.java",
+        "-Weird.java",
+    ]).value()?
+    assert(term.len() == 7)
+    assert(term[0] == "-cp")
+    assert(term[1] == "lib.jar")
+    assert(term[2] == "-proc:only")
+    assert(term[3] == "--")
+    assert(term[4] == "-proc:none")
+    assert(term[5] == "@not-an-argfile.java")
+    assert(term[6] == "-Weird.java")
+
+    // Empty tail after --
+    let empty_term = halfb_build_ap_args(["--"]).value()?
+    assert(empty_term.len() == 2)
+    assert(empty_term[0] == "-proc:only")
+    assert(empty_term[1] == "--")
+
+    // Bare "@" is not treated as an @argfile token, while "@file" still is
+    let bare_at = halfb_build_ap_args(["@", "src/A.java"]).value()?
+    assert(bare_at.len() == 3)
+    assert(bare_at[0] == "@")
+    assert(bare_at[1] == "src/A.java")
+    assert(bare_at[2] == "-proc:only")
+    assert(halfb_build_ap_args(["@f"]) is .Err(_))
+
+    // -- used as the value of a value-taking option does not terminate option parsing
+    assert(halfb_build_ap_args(["-cp", "--", "-proc:none"]) is .Err(_))
+
+    // Newly added value-taking flags reject dangling values and consume their next token
+    let flags: Vec<str> = [
+        "-profile",
+        "-m",
+        "--module",
+        "--module-version",
+        "--source",
+        "--target",
+        "-bootclasspath",
+        "--boot-class-path",
+        "-extdirs",
+        "-endorseddirs",
+    ]
+    for f in flags {
+        assert(halfb_build_ap_args([f.clone()]) is .Err(_))
+        let ok = halfb_build_ap_args([f.clone(), "-proc:none", "src/A.java"]).value()?
+        assert(ok.len() == 4)
+        assert(ok[0] == f)
+        assert(ok[1] == "-proc:none")
+        assert(ok[2] == "src/A.java")
+        assert(ok[3] == "-proc:only")
+        assert(!halfb_has_non_java_positional([f.clone(), "val-not-java", "src/A.java"]))
+    }
+}
+
 test "halfb OP_RUN_AP request framing round-trip and strict validation" {
     let args: Vec<str> = ["-cp", "a.jar", "-Aopt=1", "src/Outer$$Inner.java", "-proc:only"]
     let frame_bytes = halfb_encode_op_run_ap_frame(HALFB_SEQ_WARM_START, "/ws/proj", args).value()?
