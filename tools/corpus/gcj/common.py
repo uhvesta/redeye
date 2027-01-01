@@ -124,7 +124,7 @@ def write_cp_argfile(path: str | pathlib.Path, cp: str) -> str:
     """Write a javac/redeye @argfile for -cp to avoid Linux MAX_ARG_STRLEN limits."""
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    cp_clean = cp.strip().replace("\n", "")
+    cp_clean = cp.strip().replace("\r", "").replace("\n", "")
     if not cp_clean:
         cp_clean = str(empty_dir())
     if any(ch in cp_clean for ch in (" ", "\t", '"', "'", "\\")):
