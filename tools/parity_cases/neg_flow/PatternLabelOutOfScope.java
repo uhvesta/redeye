@@ -1,7 +1,7 @@
 class PatternLabelOutOfScope {
-    void withoutBreak(Object o) {
+    void withBreak(Object o) {
         L: if (!(o instanceof String s)) {
-            return;
+            break L;
         }
         System.out.println(s.length());
     }

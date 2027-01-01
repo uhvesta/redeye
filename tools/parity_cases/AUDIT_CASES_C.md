@@ -20,7 +20,7 @@ Disjoint third batch of small valid and invalid Java reproducers derived from th
 
 | Case | Min release | Expected | Covers |
 | --- | --- | --- | --- |
-| `neg_types/BoxedNarrowFromByte` | — | reject (line 3) | H-8: `Short s = (byte) 1;` — boxed narrowing assignment is only permitted from constant `int` (JLS §5.2) |
+| `java8_types/BoxedConstFromByte` | 8 | accept | H-8 correction: `Short s = (byte) 1;` is valid per JLS §5.2 — constant expressions of type `byte`, `short`, `char`, or `int` may convert to `Byte`, `Short`, or `Character` when representable (moved from `neg_types/BoxedNarrowFromByte`) |
 | `neg_types/NonConstFinalNarrow` | — | reject (line 4) | H-8: `final int runtime = hashCode(); byte b = runtime;` — non-constant `final` local cannot narrow implicitly to `byte` (JLS §4.12.4, §5.2, §15.28) |
 | `neg_types/NonFinalFieldNarrow` | — | reject (line 5) | H-8: `int field = 1; byte b = field;` — non-final field cannot narrow implicitly to `byte` (JLS §4.12.4, §15.28) |
 | `java8_types/SuperWildcardCast` | 8 | accept | H-4: `(short) list.get(0)` on `List<? super Integer>` (`CAP#1 -> Short -> short`) and `(Integer) list.get(0)` on `List<? super String>`, plus `ClassCastException` on mismatch (JLS §5.1.10, §5.5) |
