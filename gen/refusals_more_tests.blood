@@ -1,0 +1,295 @@
+/// Unit tests for 3B.3b/3B.4 refusal fixes: multi-erasure lambdas via `LambdaMetafactory.altMetafactory`
+/// (`FLAG_BRIDGES = 4`), unnamed type/record patterns, and multi-pattern unnamed `switch` cases.
+/// Expected bytecode and bootstrap methods are verified against javac 24 (`javap -c -v`).
+namespace redeye.gen
+
+test "gen/lambda_multi_erasure_basic_and_reversed_order" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface C1a extends A, B {}
+    interface C1b extends B, A {}
+    static C1a a() { return () -> "hi"; }
+    static C1b b() { return () -> "hi"; }
+}
+"#)
+    assert method_code(cs.clone(), "T", "a") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$C1a;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "b") == std.text.join([
+        "0: invokedynamic bsm#1:f:()LT$$C1b;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$a$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$b$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/lambda_multi_erasure_three_level_covariant_order" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface A { Object f(); }
+    interface B { Number f(); }
+    interface C { Integer f(); }
+    interface D extends C, B, A {}
+    static D d() { return () -> 1; }
+}
+"#, box_stubs())
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Integer;, invokeStatic T.lambda$$d$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 2, ()Ljava/lang/Object;, ()Ljava/lang/Number;]"
+}
+
+test "gen/lambda_multi_erasure_generic_tie_order" {
+    let cs = gen_compile(r#"
+class T {
+    interface Q1 { void f(String x); }
+    interface Q2<U> { void f(U x); }
+    interface Q3 extends Q1, Q2<String> {}
+    interface Q4 extends Q2<String>, Q1 {}
+    static Q3 q3() { return s -> {}; }
+    static Q4 q4() { return s -> {}; }
+}
+"#)
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)V, invokeStatic T.lambda$$q3$$0:(Ljava/lang/String;)V, (Ljava/lang/String;)V, 4, 1, (Ljava/lang/String;)V]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/String;)V, invokeStatic T.lambda$$q4$$0:(Ljava/lang/String;)V, (Ljava/lang/String;)V, 4, 1, (Ljava/lang/Object;)V]",
+    ], "\n")
+}
+
+test "gen/lambda_multi_erasure_generic_narrower_return" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface H1<U> { U f(); }
+    interface H2 { Number f(); }
+    interface H3 extends H1<Integer>, H2 {}
+    static H3 h3() { return () -> 1; }
+}
+"#, box_stubs())
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/Object;, invokeStatic T.lambda$$h3$$0:()Ljava/lang/Integer;, ()Ljava/lang/Integer;, 4, 1, ()Ljava/lang/Number;]"
+}
+
+test "gen/lambda_multi_erasure_ignores_default_overload" {
+    let cs = gen_compile(r#"
+class T {
+    interface M1 { Object f(Object x); default Object f(CharSequence c) { return c; } }
+    interface M2 { String f(Object x); }
+    interface M3 extends M1, M2 {}
+    static M3 m3() { return o -> "s"; }
+}
+"#)
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.lambda$$m3$$0:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;)Ljava/lang/Object;]"
+}
+
+test "gen/lambda_multi_erasure_method_ref" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(); }
+    interface B { String f(); }
+    interface C extends A, B {}
+    static class Helper { static String make() { return "hi"; } }
+    static C m() { return Helper::make; }
+}
+"#)
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T$$Helper.make:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]"
+}
+
+test "gen/lambda_multi_erasure_redundant_super_order" {
+    let cs = gen_compile(r#"
+class T {
+    interface A { Object f(); }
+    interface B extends A { @Override String f(); }
+    interface C_AB extends A, B {}
+    interface C_BA extends B, A {}
+    static C_AB ab() { return () -> "a"; }
+    static C_BA ba() { return () -> "a"; }
+}
+"#)
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$ab$$0:()Ljava/lang/String;, ()Ljava/lang/String;]",
+        "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()Ljava/lang/String;, invokeStatic T.lambda$$ba$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/lambda_serializable_still_refused" {
+    match gen_compile_full([("T.java", r#"
+import java.io.Serializable;
+class T {
+    interface SRun extends Runnable, Serializable {}
+    static SRun f() { return () -> {}; }
+}
+"#)], func_stubs().view_of(), JAVA_24, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("serializable lambda"),
+    }
+}
+
+test "gen/unnamed_instanceof_type_pattern" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static boolean inst(Object o) {
+        if (o instanceof Integer _) {
+            return true;
+        }
+        return false;
+    }
+    static int instCond(Object o) {
+        return o instanceof Integer _ ? 1 : 0;
+    }
+}
+"#, box_stubs())
+    assert method_code(cs.clone(), "T", "inst") == std.text.join([
+        "0: aload_0",
+        "1: instanceof java/lang/Integer",
+        "4: ifeq 9",
+        "7: iconst_1",
+        "8: ireturn",
+        "9: iconst_0",
+        "10: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "instCond") == std.text.join([
+        "0: aload_0",
+        "1: instanceof java/lang/Integer",
+        "4: ifeq 11",
+        "7: iconst_1",
+        "8: goto 12",
+        "11: iconst_0",
+        "12: ireturn",
+    ], "\n")
+}
+
+test "gen/unnamed_record_pattern_if_stmt" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x, int y) {}
+    static int f(Object o) {
+        if (o instanceof P(int x, _)) { return x; }
+        return 0;
+    }
+}
+"#, record_stubs())
+    let code = method_code(cs, "T", "f")
+    assert code.contains("invokevirtual T$$P.x:()I")
+    assert code.contains("invokevirtual T$$P.y:()I")
+    assert code.contains("new java/lang/MatchException")
+}
+
+test "gen/switch_multi_unnamed_type_patterns" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String f(Object o) {
+        return switch (o) {
+            case Integer _, Long _ -> "num";
+            case String _ -> "str";
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), objects_stubs()]))
+    let code = method_code(cs.clone(), "T", "f")
+    assert code.contains(std.text.join([
+        "11: invokedynamic bsm#0:typeSwitch:(Ljava/lang/Object;I)I",
+        "16: tableswitch 0:44 1:44 2:74 default:79",
+        "44: aload_1",
+        "45: instanceof java/lang/Integer",
+        "48: ifeq 54",
+        "51: goto 69",
+        "54: aload_1",
+        "55: instanceof java/lang/Long",
+        "58: ifeq 64",
+        "61: goto 69",
+        "64: iconst_2",
+        "65: istore_2",
+        "66: goto 9",
+        "69: ldc \"num\"",
+    ], "\n"))
+    assert class_bsms(cs, "T").contains("[java/lang/Integer, java/lang/Long, java/lang/String]")
+}
+
+test "gen/switch_multi_unnamed_record_patterns" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record A(int i) {}
+    record B(int i) {}
+    record C() {}
+    static int f(Object o) {
+        return switch (o) {
+            case A(_), B(_) -> 1;
+            case C _ -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs()]))
+    let code = method_code(cs, "T", "f")
+    assert code.contains(std.text.join([
+        "44: aload_1",
+        "45: instanceof T$$A",
+        "48: ifeq 65",
+        "51: aload_1",
+        "52: checkcast T$$A",
+        "55: astore_3",
+        "56: aload_3",
+        "57: invokevirtual T$$A.i:()I",
+        "60: istore 5",
+        "62: goto 93",
+        "65: aload_1",
+        "66: instanceof T$$B",
+        "69: ifeq 88",
+        "72: aload_1",
+        "73: checkcast T$$B",
+        "76: astore 4",
+        "78: aload 4",
+        "80: invokevirtual T$$B.i:()I",
+        "83: istore 5",
+        "85: goto 93",
+        "88: iconst_2",
+        "89: istore_2",
+        "90: goto 9",
+        "93: iconst_1",
+    ], "\n"))
+}
+
+test "gen/switch_multi_unnamed_guarded" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record A(int i) {}
+    record B(int i) {}
+    static int g(Object o) {
+        return switch (o) {
+            case A(_), B(_) when o.hashCode() > 0 -> 1;
+            case Integer _, Long _ when o.toString().length() > 0 -> 2;
+            default -> 0;
+        };
+    }
+}
+"#, concat_stubs([box_stubs(), record_stubs(), objects_stubs()]))
+    let code = method_code(cs, "T", "g")
+    assert code.contains("16: tableswitch 0:48 1:48 2:105 3:105 default:141")
+    assert code.contains("invokevirtual java/lang/Object.hashCode:()I")
+    assert code.contains("iconst_2\n97: istore_2\n98: goto 9")
+    assert code.contains("invokevirtual java/lang/String.length:()I")
+    assert code.contains("iconst_4\n133: istore_2\n134: goto 9")
+}
+
+test "gen/switch_unnamed_record_parts_unjoined" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    record P(int x, Object y) {}
+    static String f(Object o) {
+        return switch (o) {
+            case P(_, String s) -> s;
+            case P(int x, _) when x > 5 -> "big";
+            case P _ -> "p";
+            default -> "?";
+        };
+    }
+}
+"#, concat_stubs([record_stubs(), objects_stubs()]))
+    let code = method_code(cs, "T", "f")
+    assert code.contains("invokevirtual T$$P.x:()I")
+    assert code.contains("invokevirtual T$$P.y:()Ljava/lang/Object;")
+    assert code.contains("ldc \"big\"")
+    assert code.contains("ldc \"p\"")
+}

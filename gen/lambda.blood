@@ -258,51 +258,125 @@ fn Gen.uses_this(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     false
 }
 
-/// Whether the function object needs more than `metafactory` gives: it can be written out, or is called through several
-/// erasures.
-fn Gen.odd_target(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, s: langserve.JSam) -> bool needs { langserve.Stop } {
+/// The chosen SAM method and bridge descriptors for a functional interface target.
+struct BridgeShape { m: langserve.Ref, calls: Vec<str> }
+
+/// Returns the erased return type of method `zr` declared in `r` when viewed as a member of `target`, or `JT_UNK`.
+fn erased_ret_in(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, zr: langserve.Ref) -> u32 needs { langserve.Stop } {
+    let up = q.java_as(target, r) ?? return langserve.JT_UNK
+    if up.args.len() != q.java_arity(r) { return langserve.JT_UNK }
+    let ret = q.java_sig(zr)
+    erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
+}
+
+/// Collects the abstract declarations of `m` in interface `r` and its superinterfaces that are not overridden by an
+/// already-collected subtype, visiting superinterfaces in reverse `extends` order. Returns false when matching is
+/// ambiguous or raw/uncertain (so the caller keeps the refusal).
+fn bridge_callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>) -> bool needs { langserve.Stop } {
+    for o in out { let oh = home_of(q, o.0); if q.java_is_sub(oh, r) { return true } }
+    let yh = q.w.x.sym(m).h
+    let d = q.jattr_method_desc(m) ?? ""
+    let own: Vec<(langserve.Ref, u32)> = []
+    let fsyms = q.w.x.files[r.file.to_u64()].file.syms.len()
+    for i in 0..fsyms {
+        let z = q.w.x.files[r.file.to_u64()].file.syms[i]
+        if z.parent != r.sym || z.h != yh || z.kind != langserve.K_METHOD || z.flags & (langserve.S_STATIC | langserve.S_PRIVATE | langserve.S_BODY) != 0u16 { continue }
+        let zr = langserve.Ref { file: r.file, sym: i.to_u32() }
+        if same(zr, m) {
+            let ir = erased_ret_in(mut q, target, r, zr)
+            own = [(zr, ir)]
+            break
+        }
+        let ps = q.java_params_of(zr)
+        if ps.len() != params.len() { continue }
+        let up = q.java_as(target, r) ?? return false
+        if up.args.len() != q.java_arity(r) { return false }
+        let fit = true
+        for j in 0..ps.len() {
+            let sp = if up.args.len() > 0 { langserve.java_subst(ps[j], r, up.args.view_of()) } else { ps[j].clone() }
+            let ep = erased(mut q, sp)
+            let tp = erased(mut q, params[j])
+            if ep == langserve.JT_UNK || tp == langserve.JT_UNK { return false }
+            if ep != tp { fit = false; break }
+        }
+        if !fit { continue }
+        let ret = q.java_sig(zr)
+        let ir = erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
+        own.push((zr, ir))
+    }
+    if own.len() > 1 {
+        let like: Vec<(langserve.Ref, u32)> = []
+        for o in own { if (q.jattr_method_desc(o.0) ?? "") == d { like.push(o) } }
+        if like.len() != 1 { return false }
+        own = like
+    }
+    if own.len() == 1 { out.push(own[0]) }
+    let (_, ifs) = bases_of(mut q, r)
+    let k = ifs.len()
+    while k > 0 { k -= 1; if !bridge_callers(mut q, target, ifs[k], m, params, mut out) { return false } }
+    true
+}
+
+/// Checks whether the function object can be written out (still refused here) and computes its primary SAM method and
+/// any `altMetafactory` bridge descriptors for superinterfaces with different erasures.
+fn Gen.bridge_shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, s: langserve.JSam) -> Option<BridgeShape> needs { langserve.Stop } {
     let ups: Vec<langserve.Ref> = [s.target.r]
     bridge_order(mut q, s.target.r, mut ups)
-    let y = q.w.x.sym(s.m)
-    let home = langserve.Ref { file: s.m.file, sym: y.parent }
-    let hups: Vec<langserve.Ref> = [home]
-    bridge_order(mut q, home, mut hups)
-    let d = q.jattr_method_desc(s.m) ?? ""
     for u in ups {
-        if q.jattr_binary(u) == "java/io/Serializable" { g.no(cx, n, "serializable lambda"); return true }
-        let known = false
-        for h in hups { if h.file == u.file && h.sym == u.sym { known = true } }
-        if known { continue }
-        for i in 0..q.w.x.files[u.file.to_u64()].file.syms.len() {
-            let z = q.w.x.files[u.file.to_u64()].file.syms[i]
-            if z.parent != u.sym || z.h != y.h || !langserve.is_callable(z.kind) || z.flags & langserve.S_STATIC != 0u16 { continue }
-            let zr = langserve.Ref { file: u.file, sym: i.to_u32() }
-            if (q.jattr_method_desc(zr) ?? "") != d && q.java_params_of(zr).len() == s.params.len() { g.no(cx, n, "lambda with several erasures"); return true }
-        }
+        if q.jattr_binary(u) == "java/io/Serializable" { g.no(cx, n, "serializable lambda"); return .None }
     }
-    false
+    let found: Vec<(langserve.Ref, u32)> = []
+    if !bridge_callers(mut q, s.target, s.target.r, s.m, s.params.view_of(), mut found) { g.no(cx, n, "lambda with several erasures"); return .None }
+    if found.len() == 0 { g.no(cx, n, "function type not certain"); return .None }
+    // Among override-equivalent declarations, javac picks the one with the most specific instantiated return type
+    // (breaking ties by reverse `extends` order), and bridges every other distinct erased descriptor in order.
+    let best: u64 = 0
+    for idx in 1..found.len() {
+        let (ir, br) = (found[idx].1, found[best].1)
+        if ir != br && ir != langserve.JT_UNK && br != langserve.JT_UNK && is_ref(ir) && is_ref(br) && q.java_goes_j(br, ir) == 1u8 { best = idx }
+    }
+    let m = found[best].0
+    let first = q.jattr_method_desc(m) ?? ""
+    if first.is_empty() { g.no(cx, n, "function type not certain"); return .None }
+    let seen: Vec<str> = [first]
+    let calls: Vec<str> = []
+    for idx in 0..found.len() {
+        if idx == best { continue }
+        let bd = q.jattr_method_desc(found[idx].0) ?? ""
+        if bd.is_empty() { g.no(cx, n, "lambda with several erasures"); return .None }
+        if !seen.contains(bd) { seen.push(bd.clone()); calls.push(bd) }
+    }
+    .Some(BridgeShape { m, calls })
 }
 
 /// Makes the function object from the handle; what it carries is on the stack, `carried` its descriptors.
 fn Gen.metafactory(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, s: langserve.JSam, handle: u32, carried: str) -> u32 needs { langserve.Stop } {
     if s.target.k != langserve.TY_INST { g.no(cx, n, "function type not certain"); return langserve.JT_VOID }
-    if g.odd_target(mut q, cx, n, s) { return langserve.JT_VOID }
+    let bs = g.bridge_shape(mut q, cx, n, s) ?? return langserve.JT_VOID
     let t = erased(mut q, s.target)
     let as_seen = "("
     for p in s.params { let e = erased(mut q, p); as_seen.push(desc(mut q, e)) }
     as_seen.push(")")
     let re = erased(mut q, s.ret)
     as_seen.push(desc(mut q, re))
-    let d = q.jattr_method_desc(s.m) ?? ""
+    let d = q.jattr_method_desc(bs.m) ?? ""
     if d.is_empty() { g.no(cx, n, "function type not certain"); return langserve.JT_VOID }
-    let h0 = g.method_const("java/lang/invoke/LambdaMetafactory", "metafactory", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+    let odd = bs.calls.len() > 0
+    let to = if odd { "[Ljava/lang/Object;" } else { "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;" }
+    let h0 = g.method_const("java/lang/invoke/LambdaMetafactory", if odd { "altMetafactory" } else { "metafactory" }, "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;$to)Ljava/lang/invoke/CallSite;")
     let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, h0)
     let k1 = g.w.cp.sym(d)
     let t1 = g.w.cp.k_method_type(k1)
     let k2 = g.w.cp.sym(as_seen)
     let t2 = g.w.cp.k_method_type(k2)
-    let b = g.w.cp.bootstrap(h, [t1, handle, t2])
-    let name = g.w.cp.sym(q.w.x.name(s.m))
+    let bargs: Vec<u32> = [t1, handle, t2]
+    if odd {
+        bargs.push(g.w.cp.k_int(4i32))
+        bargs.push(g.w.cp.k_int(bs.calls.len().to_i32()))
+        for bd in bs.calls { let bk = g.w.cp.sym(bd); bargs.push(g.w.cp.k_method_type(bk)) }
+    }
+    let b = g.w.cp.bootstrap(h, bargs.view_of())
+    let name = g.w.cp.sym(q.w.x.name(bs.m))
     let _ = g.cname(mut q, t)
     let dk = g.w.cp.sym("($carried)${desc(mut q, t)}")
     let k = g.w.cp.k_invoke_dynamic(b, name, dk)

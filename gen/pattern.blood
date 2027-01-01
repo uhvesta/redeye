@@ -149,6 +149,7 @@ fn Gen.bind(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         g.secret(cx, n, 0u32, "", "")
         return
     }
+    if is_unnamed_part(cx, n) || is_unnamed_pat(cx, n) { return }
     let t = n.t
     let l = if t == langserve.NONE { langserve.NONE } else { local_at(cx, t) }
     if l == langserve.NONE { g.no(cx, n, "pattern without a variable"); return }
@@ -226,7 +227,7 @@ fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let from = g.type_of(mut q, cx, mut a, ks[0])
     let t = g.type_of(mut q, cx, mut a, a.c.tree.kid(p, 0))
     if !g.why.is_empty() { return none }
-    if slot == langserve.NONE || !is_ref(from) || !is_ref(t) || from == langserve.JT_NULL { g.no(cx, n, "pattern"); return none }
+    if (slot == langserve.NONE && !is_unnamed_pat(cx, p)) || !is_ref(from) || !is_ref(t) || from == langserve.JT_NULL { g.no(cx, n, "pattern"); return none }
     if (if g.opts.level != 0u16 { g.opts.level } else { g.w.major_version() }) < 65u16 && q.java_goes_j(t, from) == 1u8 { g.no(cx, n, "newer than the source level"); return none }
     // A variable is read twice, anything else is kept.
     let e = ks[0]
@@ -252,11 +253,13 @@ fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let k = g.w.cp.k_class(g.cname(mut q, t))
     g.m.instance_of(mut g.w.cp, k)
     let no = g.m.branch(redeye.classfile.OP_IFEQ)
-    g.line(cx, p.a)
-    if plain { g.expr(mut q, cx, mut a, e, from) } else { g.m.load(kept) }
-    if q.java_goes_j(t, from) != 1u8 { g.m.checkcast(mut g.w.cp, k) }
-    g.m.store(slot)
-    g.take_apart(mut q, cx, mut a, ks[1], 0, mut no)
+    if !is_unnamed_pat(cx, p) {
+        g.line(cx, p.a)
+        if plain { g.expr(mut q, cx, mut a, e, from) } else { g.m.load(kept) }
+        if q.java_goes_j(t, from) != 1u8 { g.m.checkcast(mut g.w.cp, k) }
+        g.m.store(slot)
+        g.take_apart(mut q, cx, mut a, ks[1], 0, mut no)
+    }
     Cond { op: redeye.classfile.OP_GOTO, t: 0u32, f: no }
 }
 
@@ -278,6 +281,30 @@ fn tests_of(a: langserve.JAttr, id: u32, mut out: Vec<(u32, u64)>) {
 
 fn tested(a: langserve.JAttr, t: (u32, u64)) -> u32 { a.c.tree.kid(a.c.tree.node(t.0), t.1 + 1) }
 
+/// Whether `pn` is an unnamed record pattern component `_` (JLS 22+ 14.30.1).
+fn is_unnamed_part(cx: langserve.Cx, pn: langserve.JNode) -> bool {
+    pn.k == langserve.J_TYPE && pn.b == pn.a + 1u32 && cx.toks[pn.a.to_u64()].kind == langserve.T_IDENT && cx.toks[pn.a.to_u64()].h == langserve.hash_str("_")
+}
+
+/// Whether `pn` is an unnamed type pattern `T _` (JLS 22+ 14.30.1).
+fn is_unnamed_pat(cx: langserve.Cx, pn: langserve.JNode) -> bool {
+    pn.k == langserve.J_PAT && pn.t != langserve.NONE && cx.toks[pn.t.to_u64()].h == langserve.hash_str("_")
+}
+
+/// Whether pattern node `id` contains no named pattern variables (so it may share a `case` label).
+fn is_unnamed_case_label(cx: langserve.Cx, a: langserve.JAttr, id: u32) -> bool {
+    let l = a.c.tree.node(id)
+    if l.k == langserve.J_PAT { return is_unnamed_pat(cx, l) }
+    if l.k == langserve.J_RECPAT {
+        for i in 1..l.n.to_u64() {
+            let k = a.c.tree.kid(l, i)
+            if !is_unnamed_part(cx, a.c.tree.node(k)) && !is_unnamed_case_label(cx, a, k) { return false }
+        }
+        return true
+    }
+    false
+}
+
 /// Makes the tests of pattern `id` from number `first` on, whose record is in its slot; `no` gets the jumps for a mismatch.
 fn Gen.take_apart(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, first: u64, mut no: u32) needs { langserve.Stop } {
     if !g.why.is_empty() { return }
@@ -287,6 +314,17 @@ fn Gen.take_apart(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         let t = ts[i]
         let p = tested(a, t)
         let pn = a.c.tree.node(p)
+        if is_unnamed_part(cx, pn) {
+            g.line(cx, a.c.tree.node(t.0).a)
+            g.m.load(g.rec_slots.lookup(t.0) ?? 0u32)
+            let ct = g.call_part(mut q, cx, mut a, t.0, t.1)
+            if !g.why.is_empty() { return }
+            let v = g.vtype(mut q, ct)
+            let kept = g.m.new_local(v)
+            g.m.store(kept)
+            g.m.end_scopes(kept)
+            continue
+        }
         let slot = g.pattern_slot(cx, a, p)
         if slot == langserve.NONE { g.no(cx, pn, "pattern without a variable"); return }
         let pt = g.part_type(mut q, cx, mut a, p)
@@ -508,6 +546,7 @@ struct Open { subject: u32, from: u32, again: u32, restarts: bool, of: u32, last
 
 /// Whether case `c` can fail after its label fits.
 fn Gen.guarded(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: langserve.JNode) -> bool needs { langserve.Stop } {
+    if c.x > 1u32 { return true }
     if c.x > 0u32 { let l = a.c.tree.node(a.c.tree.kid(c, 0)); if l.k == langserve.J_RECPAT && l.n > 1u32 { return true } }
     has_guard(mut q, cx, mut a, c)
 }
@@ -528,8 +567,11 @@ fn Gen.open_rows(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
             if l.k == langserve.J_PAT || l.k == langserve.J_RECPAT {
                 let pt = g.type_of(mut q, cx, mut a, a.c.tree.kid(l, 0))
                 if !g.why.is_empty() { return rows }
-                if !is_ref(pt) || c.x > 1u32 { g.no(cx, l, "pattern"); return rows }
-                if l.k == langserve.J_RECPAT {
+                if !is_ref(pt) { g.no(cx, l, "pattern"); return rows }
+                if c.x > 1u32 {
+                    for l_idx in 0..c.x.to_u64() { if !is_unnamed_case_label(cx, a, a.c.tree.kid(c, l_idx)) { g.no(cx, l, "pattern"); return rows } }
+                }
+                if l.k == langserve.J_RECPAT || c.x > 1u32 {
                     row.push(args.len().to_i32())
                 } else if i + 1 == ks.len() && q.java_goes_j(pt, t) == 1u8 && !g.guarded(mut q, cx, mut a, c) { o.last_all = i } else { row.push(args.len().to_i32()) }
                 args.push(g.w.cp.k_class(g.cname(mut q, pt)))
@@ -622,6 +664,7 @@ fn Gen.open_ask(mut g: Gen, mut q: langserve.Q, args: Vec<u32>, mut o: Open) nee
 
 /// Sets the variable of pattern `p`, a label of open `switch` `o`.
 fn Gen.load_subject(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, p: u32, o: Open) needs { langserve.Stop } {
+    if is_unnamed_pat(cx, a.c.tree.node(p)) { return }
     let t = g.type_of(mut q, cx, mut a, a.c.tree.kid(a.c.tree.node(p), 0))
     g.m.load(o.subject)
     if q.java_goes_j(t, o.of) != 1u8 { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.checkcast(mut g.w.cp, k) }
@@ -645,6 +688,45 @@ fn Gen.case_head(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     if !g.why.is_empty() { return }
     let spot = if c.x > 0u32 { a.c.tree.node(a.c.tree.kid(c, 0)).a } else { c.a }
     g.line(cx, spot)
+    if c.x > 1u32 {
+        let hits: u32 = 0u32
+        let last_miss: u32 = 0u32
+        let has_g = has_guard(mut q, cx, mut a, c)
+        let step = Step { from: o.from, again: o.again, next, set: spot, back: spot }
+        for j in 0..c.x.to_u64() {
+            let kid = a.c.tree.kid(c, j)
+            let l = a.c.tree.node(kid)
+            let pt = g.type_of(mut q, cx, mut a, a.c.tree.kid(l, 0))
+            if !g.why.is_empty() { return }
+            let k = g.w.cp.k_class(g.cname(mut q, pt))
+            g.m.load(o.subject)
+            g.m.instance_of(mut g.w.cp, k)
+            let miss = g.m.branch(redeye.classfile.OP_IFEQ)
+            if l.k == langserve.J_RECPAT {
+                g.m.load(o.subject)
+                if q.java_goes_j(pt, o.of) != 1u8 { g.m.checkcast(mut g.w.cp, k) }
+                g.m.store(g.pattern_slot(cx, a, kid))
+                g.take_apart(mut q, cx, mut a, kid, 0, mut miss)
+                if !g.why.is_empty() { return }
+            }
+            if j + 1 < c.x.to_u64() || !has_g {
+                let hit = g.m.branch(redeye.classfile.OP_GOTO)
+                hits = g.m.merge_chains(hits, hit)
+                g.m.land_here(miss)
+            } else {
+                last_miss = miss
+            }
+        }
+        if !has_g {
+            g.go_on(cx, step)
+            o.restarts = true
+            g.m.land_here(hits)
+            return
+        }
+        g.m.land_here(hits)
+        if g.or_on(mut q, cx, mut a, c, last_miss, step) { o.restarts = true }
+        return
+    }
     let no: u32 = 0u32
     for j in 0..c.x.to_u64() {
         let l = a.c.tree.node(a.c.tree.kid(c, j))
