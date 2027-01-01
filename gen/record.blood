@@ -172,8 +172,10 @@ fn Gen.comp_field(mut g: Gen, mut q: langserve.Q, f: langserve.Ref) -> u32 needs
 /// Gives the fields the values of the parameters, whose slots `parts` has.
 fn Gen.comp_inits(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
     for c in g.comps.clone() {
+        let slot = g.parts.lookup(c.f.sym) ?? { if g.why.is_empty() { g.why = "record component slot not certain" }; return }
+        if slot == langserve.NONE { if g.why.is_empty() { g.why = "record component slot not certain" }; return }
         g.m.load(0u32)
-        g.m.load(g.parts.lookup(c.f.sym) ?? 0u32)
+        g.m.load(slot)
         let f = g.comp_field(mut q, c.f)
         g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
     }
@@ -208,7 +210,15 @@ fn Gen.record_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: l
     let me = g.c.name.clone()
     let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
     let had: Vec<str> = []
-    for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_METHOD { let r = g.declared(cx, c.t); had.push("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}") } }
+    for k in ks {
+        let c = a.c.tree.node(k)
+        if c.k == langserve.J_METHOD {
+            let r = g.declared(cx, c.t)
+            let md = q.jattr_method_desc(r) ?? ""
+            if md.is_empty() { g.no(cx, c, "method descriptor not certain"); return }
+            had.push("${q.w.x.name(r)}$md")
+        }
+    }
     let args: Vec<u32> = [g.cls]
     let names = ""
     for c in g.comps { if !names.is_empty() { names.push(";") }; names.push(q.w.x.name(c.f)) }
@@ -230,7 +240,7 @@ fn Gen.record_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: l
         g.indy = true
         g.m.invoke_dynamic(mut g.w.cp, k)
         g.m.emit(m.3)
-        let _ = g.seal(cx, n, mut tries)
+        if !g.seal(cx, n, mut tries) { return }
         if g.opts.params && !m.1.is_empty() { g.param_names([("o", 0u16)]) }
         g.w.end_method()
     }
@@ -238,13 +248,17 @@ fn Gen.record_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: l
         if !c.made { continue }
         let ty = q.java_sig(c.f)
         let t = erased(mut q, ty)
-        g.made(0x0001u16, q.w.x.name(c.f), "()${q.jattr_method_desc(c.f) ?? ""}", major, line)
+        if t == langserve.JT_UNK { g.no(cx, n, "record component type not certain"); return }
+        let md = q.jattr_method_desc(c.f) ?? ""
+        if md.is_empty() { g.no(cx, n, "record component descriptor not certain"); return }
+        g.made(0x0001u16, q.w.x.name(c.f), "()$md", major, line)
         g.m.load(0u32)
         let f = g.comp_field(mut q, c.f)
         g.m.field(mut g.w.cp, redeye.classfile.OP_GETFIELD, f)
         g.give(t)
-        let _ = g.seal(cx, n, mut tries)
+        if !g.seal(cx, n, mut tries) { return }
         let m = g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_METHOD)
+        if !g.why.is_empty() { return }
         put_deprecated(mut g.w.methods, mut g.w.cp, m)
         if is_generic(ty) { let s = "()"; if !sig_of(mut q, ty, mut s) { g.no(cx, n, "signature not certain"); return }; g.method_sig(s) }
         put_marks(mut g.w.methods, mut g.w.cp, m)
@@ -269,6 +283,7 @@ fn Gen.record_attr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
         descs.push(d)
         sigs.push(s)
         all.push(g.comp_marks(mut q, cx, mut a, n, c, langserve.AT_RECORD_COMPONENT))
+        if !g.why.is_empty() { return }
     }
     g.w.attrs.begin_attr(mut g.w.cp, "Record")
     g.w.attrs.count(g.comps.len())
@@ -294,35 +309,60 @@ fn Gen.shelve(mut g: Gen, mut to: redeye.classfile.Blob) {
 }
 
 /// Finds the contextual `permits` keyword in a class/interface header after `name_tok`,
-/// skipping annotations, `<...>` type parameters/arguments, and `extends`/`implements` type names.
+/// skipping annotations, `<...>` type parameters/arguments, `(...)` groups, and `extends`/`implements` type names.
 /// Returns `end` if the header has no `permits` clause.
 fn find_permits(cx: langserve.Cx, name_tok: u32, end: u64) -> u64 {
     let i = name_tok.to_u64() + 1
     let expect_type = false
+    let parens: u32 = 0u32
+    let angles: u32 = 0u32
     while i < end {
+        let tok = cx.toks[i]
+        if parens > 0u32 {
+            if is_punct(tok, 40u32) { parens += 1u32 }
+            else if is_punct(tok, 41u32) { parens -= 1u32 }
+            i += 1
+            continue
+        }
+        if angles > 0u32 {
+            if is_punct(tok, P_LT) { angles += 1u32 }
+            else if is_punct(tok, P_GT) { angles -= 1u32 }
+            i += 1
+            continue
+        }
         if is_anno(cx, i) {
             let next = langserve.past_ann(cx.toks, i)
             i = if next > i { next } else { i + 1 }
             continue
         }
-        if is_punct(cx.toks[i], P_LT) {
+        if is_punct(tok, 40u32) {
+            parens = 1u32
+            i += 1
+            continue
+        }
+        if is_punct(tok, P_LT) {
             let next = langserve.past_angles(cx.toks, i)
-            i = if next > i { next } else { i + 1 }
+            if next > i {
+                i = next
+            } else {
+                angles = 1u32
+                i += 1
+            }
             expect_type = false
             continue
         }
-        if is_punct(cx.toks[i], P_DOT) || is_punct(cx.toks[i], 44u32) {
+        if is_punct(tok, P_DOT) || is_punct(tok, 44u32) {
             expect_type = true
             i += 1
             continue
         }
-        if cx.toks[i].kind == langserve.T_IDENT {
+        if tok.kind == langserve.T_IDENT {
             if expect_type {
                 expect_type = false
                 i += 1
                 continue
             }
-            let h = cx.toks[i].h
+            let h = tok.h
             if h == langserve.hash_str("extends") || h == langserve.hash_str("implements") {
                 expect_type = true
                 i += 1
@@ -344,9 +384,20 @@ fn Gen.permitted(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.
         while i < end {
             let from = i + 1
             i = from
-            while i < end && !is_punct(cx.toks[i], 44u32) { i += 1 }
+            let angles: u32 = 0u32
+            let parens: u32 = 0u32
+            while i < end {
+                let tok = cx.toks[i]
+                if is_punct(tok, P_LT) { angles += 1u32 }
+                else if is_punct(tok, P_GT) && angles > 0u32 { angles -= 1u32 }
+                else if is_punct(tok, 40u32) { parens += 1u32 }
+                else if is_punct(tok, 41u32) && parens > 0u32 { parens -= 1u32 }
+                else if is_punct(tok, 44u32) && angles == 0u32 && parens == 0u32 { break }
+                i += 1
+            }
+            if from >= i { g.no(cx, n, "permitted class not certain"); return [] }
             let t = q.java_type_at(cx, from, i)
-            if t.k != langserve.TY_INST { g.no(cx, n, "permitted class not certain"); return [] }
+            if t.k != langserve.TY_INST || t.r.file == langserve.NONE || t.r.sym == langserve.NONE || !t.name.is_empty() { g.no(cx, n, "permitted class not certain"); return [] }
             out.push(t.r)
         }
         return out
