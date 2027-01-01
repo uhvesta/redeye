@@ -50,9 +50,8 @@ def detect_java_home() -> pathlib.Path:
             rel = p / "release"
             if not rel.is_file() or not (p / "bin" / "javac").exists():
                 continue
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-            if m:
-                ver = int(m.group(1))
+            ver, _ = detect_java_version(p)
+            if ver:
                 if ver == 24:
                     return p
                 found.append((ver, p))
@@ -72,9 +71,10 @@ def detect_java_version(java_home: pathlib.Path) -> tuple[int, str]:
         m = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.M)
         if m:
             ver_str = m.group(1)
-            lead = re.match(r"(\d+)", ver_str)
-            if lead:
-                return int(lead.group(1)), ver_str
+            parts = re.findall(r"\d+", ver_str)
+            if parts:
+                major = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+                return major, ver_str
     return 0, "unknown"
 
 
