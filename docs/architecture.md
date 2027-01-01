@@ -12,12 +12,11 @@ The Blood workspace (`workspace.blood`) is organized into the following packages
 | --- | --- | --- |
 | `classfile` | JVM `.class` binary reader/writer, constant pool, `StackMapTable`, attributes, opcodes, JDK metadata, `.jar` and header-jar (`ijar`) writers. | _(none)_ |
 | `gen` | Typed JVM bytecode generator that lowers `langserve`'s attributed Java tree (`JAttr`) into `.class` bytes. Refuses any construct it is uncertain about with a reason. | `redeye.classfile`, `langserve` |
-| `ir` | Java desugaring definitions and partial built-in native transforms for Lombok annotations and Error Prone / NullAway static checks. | `redeye.classfile` |
 | `ap` | Warm helper JVM bridge (`live.blood`, `pool.blood`, `shm.blood`, `helper_java.blood`) for standard `javax.annotation.processing` and `javac` fallback. Uses mmap/shared-memory framing (`REDA` header, `u32` handle table) and daemon lifecycle management (idle GC/exit, recycle thresholds). | `redeye.classfile` |
 | `worker` | Bazel JavaBuilder protobuf persistent worker protocol (`proto.blood`), `.jdeps` emitter, and AST-incremental target cache (`target_cache.blood`). | `redeye.classfile`, `redeye.ap` |
 | `cli` | Entry point (`redeye.main`), flag/`@argfile` parsing, 4-tier fast-path router (`router.blood`), typed compilation driver (`typed.blood`), Turbine-style header stripping (`strip_class_to_header`), and persistent worker loop (`worker_loop.blood`). | `redeye.classfile`, `redeye.gen`, `redeye.ap`, `redeye.worker`, `langserve`, `java_frontend` |
 
-> **Legacy `emit` package:** The old untyped emitter package (`emit/`) is still listed in `workspace.blood` on this branch, and only `cli/` still references it (`worker/` no longer depends on or references `redeye.emit`), but it is superseded by `gen/` and **removed on `fix/3g-emit-cleanup`**. New code should target `gen/`.
+> **Removed legacy packages:** The old untyped emitter package (`emit/`), the unused `ir/` package, and the `emit`-backed pure in-memory worker handler have been removed from `workspace.blood` and the repository (cherry-picked from `fix/3g-remove-emit-ir`). New code should target `gen/`.
 
 Additional top-level directories:
 - `bazel/`: Bazel integration (`MODULE.bazel`, `BUILD.bazel`, `redeye_rules.bzl`).
@@ -39,7 +38,7 @@ Additional top-level directories:
 ### Current Dispatch Behavior (`cli/main.blood`)
 
 - **`Hottest`** invokes `compile_request` in `cli/typed.blood`. If every file succeeds natively, zero JVMs are started. If only a subset of files are refused, `redeye` emits the native classes into a temporary jar and invokes the warm helper JVM (`javac`) only for the refused files plus their required source dependencies (`files_above`); if the whole target or an unsupported flag/option is refused, the entire request falls back to `Normal`.
-- **`Hot`** currently forwards to `Normal` (`compile_via_helper`) because the native Lombok and Error Prone implementations in `ir/native_plugins.blood` cover only a subset of real-world behavior.
+- **`Hot`** currently forwards to `Normal` (`compile_via_helper`) while native Lombok and Error Prone support is incomplete (the unused `ir/` prototype package has been removed).
 - **`Hotish`** and **`Normal`** both invoke `compile_via_helper` to run inside the warm helper JVM.
 
 ---
