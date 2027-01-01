@@ -1,0 +1,587 @@
+/// Pure cached unit tests for Java 8–16 bytecode generation and release gating (3C.2).
+/// Expectations match black-box `javac --release 8..16` and `javap -v -p` output.
+namespace redeye.gen
+
+priv fn lr_stubs() -> Vec<(str, str)> {
+    let extra: Vec<(str, str)> = [
+        ("java/lang/StringBuilder.java", r#"package java.lang;
+public final class StringBuilder implements CharSequence {
+    public StringBuilder() {}
+    public StringBuilder(String s) {}
+    public StringBuilder append(Object obj) { return this; }
+    public StringBuilder append(String str) { return this; }
+    public StringBuilder append(boolean b) { return this; }
+    public StringBuilder append(char c) { return this; }
+    public StringBuilder append(int i) { return this; }
+    public StringBuilder append(long l) { return this; }
+    public StringBuilder append(float f) { return this; }
+    public StringBuilder append(double d) { return this; }
+    public int length() { return 0; }
+    public char charAt(int i) { return '\0'; }
+    public CharSequence subSequence(int s, int e) { return ""; }
+    public String toString() { return ""; }
+}
+"#),
+        ("java/lang/IncompatibleClassChangeError.java", r#"package java.lang;
+public class IncompatibleClassChangeError extends Error {
+    public IncompatibleClassChangeError() {}
+    public IncompatibleClassChangeError(String s) {}
+}
+"#),
+    ]
+    concat_stubs([box_stubs(), enum_stubs(), func_stubs(), objects_stubs(), record_stubs(), iter_stubs(), extra])
+}
+
+priv fn lr_u2(b: Vec<u8>, mut pos: u64) -> u16 {
+    let v = (b[pos].to_u16() << 8u16) | b[pos + 1].to_u16()
+    pos += 2
+    v
+}
+
+priv fn lr_u4(b: Vec<u8>, mut pos: u64) -> u64 {
+    let v = (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+    pos += 4
+    v
+}
+
+/// Returns the names of all class-level attributes in a raw JVM class file.
+priv fn lr_class_attrs(b: Vec<u8>) -> Vec<str> {
+    let pos: u64 = 8
+    let cp_cnt = lr_u2(b, mut pos).to_u64()
+    let utf8: Vec<str> = Vec.filled(cp_cnt, "")
+    let i: u64 = 1
+    while i < cp_cnt {
+        let tag = b[pos]
+        pos += 1
+        if tag == 1u8 {
+            let n = lr_u2(b, mut pos).to_u64()
+            utf8[i] = std.text.from_utf8_lossy(b[pos..pos + n])
+            pos += n
+        } else if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            pos += 2
+        } else if tag == 15u8 {
+            pos += 3
+        } else if tag == 5u8 || tag == 6u8 {
+            pos += 8
+            i += 1
+        } else {
+            pos += 4
+        }
+        i += 1
+    }
+    pos += 6 // access_flags, this_class, super_class
+    let if_cnt = lr_u2(b, mut pos).to_u64()
+    pos += if_cnt * 2
+    for _ in 0..2 {
+        let m_cnt = lr_u2(b, mut pos).to_u64()
+        for _ in 0..m_cnt {
+            pos += 6 // access_flags, name_index, descriptor_index
+            let a_cnt = lr_u2(b, mut pos).to_u64()
+            for _ in 0..a_cnt {
+                pos += 2
+                let len = lr_u4(b, mut pos)
+                pos += len
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let a_cnt = lr_u2(b, mut pos).to_u64()
+    for _ in 0..a_cnt {
+        let ni = lr_u2(b, mut pos).to_u64()
+        let len = lr_u4(b, mut pos)
+        if ni < utf8.len() { out.push(utf8[ni].clone()) }
+        pos += len
+    }
+    out
+}
+
+priv fn lr_find_bytes(cs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for c in cs { if c.name == name { return .Some(c.bytes.clone()) } }
+    .None
+}
+
+priv fn lr_has_class(cs: Vec<ClassOut>, name: str) -> bool {
+    for c in cs { if c.name == name { return true } }
+    false
+}
+
+priv fn lr_has_attr(cs: Vec<ClassOut>, cls: str, attr: str) -> bool {
+    match lr_find_bytes(cs, cls) {
+        .Some(b) => lr_class_attrs(b).contains(attr),
+        .None => false,
+    }
+}
+
+priv fn lr_has_method_prefix(cs: Vec<ClassOut>, cls: str, prefix: str) -> bool {
+    let pc = find_parsed(cs, cls)
+    for m in pc.methods { if m.name.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn lr_compile(src: str, major: u16, opts: Opts) -> Result<Vec<ClassOut>, str> {
+    gen_compile_full([("T.java", src.clone())], lr_stubs().view_of(), major, opts)
+}
+
+priv fn lr_ok(src: str, major: u16, opts: Opts) -> Vec<ClassOut> {
+    match lr_compile(src, major, opts) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn lr_refused(src: str, major: u16, opts: Opts) -> bool {
+    lr_compile(src, major, opts) is .Err(_)
+}
+
+test "gen/legacy_switch_int_8_11_16" {
+    let src = r#"
+class T {
+    static int table(int x) {
+        switch (x) {
+            case 0: return 10;
+            case 1: return 20;
+            case 2: return 30;
+            default: return -1;
+        }
+    }
+    static int lookup(int x) {
+        switch (x) {
+            case 1: return 10;
+            case 100: return 20;
+            default: return 0;
+        }
+    }
+}
+"#
+    let want_table = std.text.join([
+        "0: iload_0",
+        "1: tableswitch 0:28 1:31 2:34 default:37",
+        "28: bipush 10",
+        "30: ireturn",
+        "31: bipush 20",
+        "33: ireturn",
+        "34: bipush 30",
+        "36: ireturn",
+        "37: iconst_m1",
+        "38: ireturn",
+    ], "\n")
+    let want_lookup = std.text.join([
+        "0: iload_0",
+        "1: lookupswitch 1:28 100:31 default:34",
+        "28: bipush 10",
+        "30: ireturn",
+        "31: bipush 20",
+        "33: ireturn",
+        "34: iconst_0",
+        "35: ireturn",
+    ], "\n")
+    for major in [52u16, 55u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert find_parsed(cs, "T").major == major
+        assert method_code(cs, "T", "table") == want_table
+        assert method_code(cs, "T", "lookup") == want_lookup
+    }
+}
+
+test "gen/legacy_switch_enum_8_16_javac17_vs_24" {
+    let src = r#"
+class T {
+    enum E { A, B, C }
+    static int f(E e) {
+        switch (e) {
+            case A: return 1;
+            case C: return 3;
+            default: return 0;
+        }
+    }
+}
+"#
+    let want_direct = std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$E.ordinal:()I",
+        "4: lookupswitch 0:32 2:34 default:36",
+        "32: iconst_1",
+        "33: ireturn",
+        "34: iconst_3",
+        "35: ireturn",
+        "36: iconst_0",
+        "37: ireturn",
+    ], "\n")
+    for major in [52u16, 55u16, 60u16] {
+        let o17 = lr_ok(src, major, Opts { javac: 17u16 })
+        assert lr_has_class(o17, "T$$1")
+        assert find_parsed(o17, "T$$1").flags == 0x1020u16
+        assert lr_has_attr(o17, "T$$1", "EnclosingMethod")
+        assert class_fields(o17, "T$$1").contains("$$SwitchMap$$T$$E:[I")
+
+        let o24 = lr_ok(src, major, Opts { javac: 24u16 })
+        assert !lr_has_class(o24, "T$$1")
+        assert method_code(o24, "T", "f") == want_direct
+    }
+
+    let ext: Vec<(str, str)> = [("Ext.java", "enum Ext { A, B, C }\n"), ("T.java", "class T { static int f(Ext e) { switch (e) { case A: return 1; case C: return 3; default: return 0; } } }\n")]
+    let res = gen_compile_full(ext.view_of(), lr_stubs().view_of(), 52u16, Opts { javac: 24u16 })
+    assert res is .Ok(_)
+    if res is .Ok(cs) {
+        assert lr_has_class(cs, "T$$1")
+        assert class_fields(cs, "T$$1").contains("$$SwitchMap$$Ext:[I")
+    }
+}
+
+test "gen/legacy_switch_string_8_11_16" {
+    let src = r#"
+class T {
+    static int f(String s) {
+        switch (s) {
+            case "Aa": return 1;
+            case "BB": return 2;
+            default: return 0;
+        }
+    }
+    static void empty(String s) {
+        switch (s) {}
+    }
+}
+"#
+    let want_f = std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: iconst_m1",
+        "3: istore_2",
+        "4: aload_1",
+        "5: invokevirtual java/lang/String.hashCode:()I",
+        "8: lookupswitch 2112:28 default:53",
+        "28: aload_1",
+        "29: ldc \"BB\"",
+        "31: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "34: ifeq 42",
+        "37: iconst_1",
+        "38: istore_2",
+        "39: goto 53",
+        "42: aload_1",
+        "43: ldc \"Aa\"",
+        "45: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "48: ifeq 53",
+        "51: iconst_0",
+        "52: istore_2",
+        "53: iload_2",
+        "54: lookupswitch 0:80 1:82 default:84",
+        "80: iconst_1",
+        "81: ireturn",
+        "82: iconst_2",
+        "83: ireturn",
+        "84: iconst_0",
+        "85: ireturn",
+    ], "\n")
+    let want_empty = std.text.join([
+        "0: aload_0",
+        "1: dup",
+        "2: invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;",
+        "5: pop",
+        "6: pop",
+        "7: return",
+    ], "\n")
+    for major in [52u16, 55u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert method_code(cs, "T", "f") == want_f
+        assert method_code(cs, "T", "empty") == want_empty
+    }
+}
+
+test "gen/legacy_switch_expr_gated_and_icce" {
+    let arrow = "class T { static int f(int x) { return switch (x) { case 1 -> 10; default -> 0; }; } }\n"
+    let yld = "class T { static int f(int x) { return switch (x) { default: yield 1; }; } }\n"
+    let thr = "class T { static int f(int x) { return switch (x) { default: throw new RuntimeException(); }; } }\n"
+    for major in [52u16, 55u16, 57u16] {
+        assert lr_refused(arrow, major, Opts {})
+        assert lr_refused(yld, major, Opts {})
+        assert lr_refused(thr, major, Opts {})
+    }
+    let enum_expr = r#"
+class T {
+    enum E { A, B }
+    static int f(E e) {
+        return switch (e) {
+            case A -> 1;
+            case B -> 2;
+        };
+    }
+}
+"#
+    for major in [58u16, 60u16] {
+        let cs = lr_ok(enum_expr, major, Opts {})
+        let code = method_code(cs, "T", "f")
+        assert code.contains("new java/lang/IncompatibleClassChangeError")
+        assert !code.contains("MatchException")
+    }
+}
+
+test "gen/legacy_concat_8_stringbuilder_vs_9_indy" {
+    let src = r#"
+class T {
+    String f;
+    static String cat(byte b, short s, char c, boolean z, Object o, String st) {
+        return "a" + "b" + b + s + c + z + o + null + st;
+    }
+    static String assignLocal(String s, Object o) {
+        s += o;
+        return s;
+    }
+    static String assignArr(String[] a, int i, Object o) {
+        a[i] += o;
+        return a[i];
+    }
+    static String assignField(T t, int x) {
+        return t.f += x;
+    }
+}
+"#
+    let c8 = lr_ok(src, 52u16, Opts {})
+    assert class_bsms(c8, "T") == ""
+    assert method_code(c8, "T", "cat") == std.text.join([
+        "0: new java/lang/StringBuilder",
+        "3: dup",
+        "4: invokespecial java/lang/StringBuilder.<init>:()V",
+        "7: ldc \"ab\"",
+        "9: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        "12: iload_0",
+        "13: invokevirtual java/lang/StringBuilder.append:(I)Ljava/lang/StringBuilder;",
+        "16: iload_1",
+        "17: invokevirtual java/lang/StringBuilder.append:(I)Ljava/lang/StringBuilder;",
+        "20: iload_2",
+        "21: invokevirtual java/lang/StringBuilder.append:(C)Ljava/lang/StringBuilder;",
+        "24: iload_3",
+        "25: invokevirtual java/lang/StringBuilder.append:(Z)Ljava/lang/StringBuilder;",
+        "28: aload 4",
+        "30: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        "33: aconst_null",
+        "34: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        "37: aload 5",
+        "39: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        "42: invokevirtual java/lang/StringBuilder.toString:()Ljava/lang/String;",
+        "45: areturn",
+    ], "\n")
+    assert method_code(c8, "T", "assignLocal") == std.text.join([
+        "0: new java/lang/StringBuilder",
+        "3: dup",
+        "4: invokespecial java/lang/StringBuilder.<init>:()V",
+        "7: aload_0",
+        "8: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        "11: aload_1",
+        "12: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        "15: invokevirtual java/lang/StringBuilder.toString:()Ljava/lang/String;",
+        "18: astore_0",
+        "19: aload_0",
+        "20: areturn",
+    ], "\n")
+    assert method_code(c8, "T", "assignArr") == std.text.join([
+        "0: new java/lang/StringBuilder",
+        "3: dup",
+        "4: invokespecial java/lang/StringBuilder.<init>:()V",
+        "7: aload_0",
+        "8: iload_1",
+        "9: dup2_x1",
+        "10: aaload",
+        "11: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        "14: aload_2",
+        "15: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        "18: invokevirtual java/lang/StringBuilder.toString:()Ljava/lang/String;",
+        "21: aastore",
+        "22: aload_0",
+        "23: iload_1",
+        "24: aaload",
+        "25: areturn",
+    ], "\n")
+    assert method_code(c8, "T", "assignField") == std.text.join([
+        "0: new java/lang/StringBuilder",
+        "3: dup",
+        "4: invokespecial java/lang/StringBuilder.<init>:()V",
+        "7: aload_0",
+        "8: dup_x1",
+        "9: getfield T.f:Ljava/lang/String;",
+        "12: invokevirtual java/lang/StringBuilder.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+        "15: iload_1",
+        "16: invokevirtual java/lang/StringBuilder.append:(I)Ljava/lang/StringBuilder;",
+        "19: invokevirtual java/lang/StringBuilder.toString:()Ljava/lang/String;",
+        "22: dup_x1",
+        "23: putfield T.f:Ljava/lang/String;",
+        "26: areturn",
+    ], "\n")
+
+    for major in [53u16, 55u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert class_bsms(cs, "T").contains("StringConcatFactory.makeConcatWithConstants")
+        assert method_code(cs, "T", "cat").contains("invokedynamic")
+        assert !method_code(cs, "T", "cat").contains("StringBuilder")
+        assert method_code(cs, "T", "assignLocal").contains("invokedynamic")
+        assert method_code(cs, "T", "assignField").contains("invokedynamic")
+    }
+}
+
+test "gen/legacy_nestmates_8_10_vs_11_16" {
+    let src = r#"
+class T {
+    private int p = 1;
+    private String s = "a";
+    private T() {}
+    private int get() { return p; }
+    class In {
+        int peek() {
+            p += 10;
+            s += "b";
+            return p + get();
+        }
+    }
+    static class S {
+        static T make() { return new T(); }
+    }
+    enum E {
+        X { int v() { return hid(); } };
+        private static int hid() { return 7; }
+        abstract int v();
+    }
+}
+"#
+    for major in [52u16, 54u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert !lr_has_attr(cs, "T", "NestMembers")
+        assert !lr_has_attr(cs, "T$$In", "NestHost")
+        assert lr_has_class(cs, "T$$1")
+        assert find_parsed(cs, "T$$1").flags == 0x1020u16
+        assert lr_has_attr(cs, "T$$1", "EnclosingMethod")
+        assert lr_has_method_prefix(cs, "T", "access$$")
+        assert method_code(cs, "T$$In", "peek").contains("invokestatic T.access$$")
+        let enum_ctor = find_method(find_parsed(cs, "T$$E$$1"), "<init>", "")
+        assert (enum_ctor.flags & 0x0002u16) == 0u16
+    }
+    for major in [55u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert lr_has_attr(cs, "T", "NestMembers")
+        assert lr_has_attr(cs, "T$$In", "NestHost")
+        assert !lr_has_class(cs, "T$$1")
+        assert !lr_has_method_prefix(cs, "T", "access$$")
+        assert method_code(cs, "T$$In", "peek").contains("invokevirtual T.get:()I")
+        let enum_ctor = find_method(find_parsed(cs, "T$$E$$1"), "<init>", "")
+        assert (enum_ctor.flags & 0x0002u16) == 0x0002u16
+    }
+}
+
+test "gen/legacy_lambda_mref_8_14_vs_15_16" {
+    let src = r#"
+import java.util.function.IntUnaryOperator;
+import java.util.function.Supplier;
+class T {
+    int base = 1;
+    private int priv(int x) { return x + base; }
+    static class S { private S() {} }
+    IntUnaryOperator cap(int k) { return x -> x + k + base; }
+    IntUnaryOperator ref() { return this::priv; }
+    Supplier<S> ctor() { return S::new; }
+}
+interface I {
+    default IntUnaryOperator f(int k) { return x -> x + k + h(); }
+    default int h() { return 1; }
+}
+"#
+    for major in [52u16, 55u16, 58u16] {
+        let cs = lr_ok(src, major, Opts {})
+        let bsms = class_bsms(cs, "T")
+        assert bsms.contains("invokeSpecial T.lambda$$cap$$0:(II)I")
+        assert bsms.contains("invokeSpecial T.priv:(I)I")
+        assert bsms.contains("invokeStatic T.lambda$$ctor$$0:()LT$$S;")
+        assert class_bsms(cs, "I").contains("invokeSpecial I.lambda$$f$$0:(II)I")
+    }
+    for major in [59u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        let bsms = class_bsms(cs, "T")
+        assert bsms.contains("invokeVirtual T.lambda$$cap$$0:(II)I")
+        assert bsms.contains("invokeVirtual T.priv:(I)I")
+        assert bsms.contains("newInvokeSpecial T$$S.<init>:()V")
+        assert class_bsms(cs, "I").contains("invokeInterface I.lambda$$f$$0:(II)I")
+    }
+}
+
+test "gen/legacy_private_iface_call_9_10_vs_11" {
+    let src = r#"
+interface T {
+    private int p() { return 4; }
+    default int f() { return p(); }
+}
+"#
+    assert lr_refused(src, 52u16, Opts {})
+    for major in [53u16, 54u16] {
+        let cs = lr_ok(src, major, Opts {})
+        assert method_code(cs, "T", "f").contains("invokespecial T.p:()I")
+    }
+    let c11 = lr_ok(src, 55u16, Opts {})
+    assert method_code(c11, "T", "f").contains("invokeinterface T.p:()I")
+}
+
+test "gen/legacy_strictfp_8_16_vs_17" {
+    let src = r#"
+strictfp enum T {
+    A;
+    static double x = 1.0;
+    double f(double a) { return a * x; }
+}
+"#
+    for major in [52u16, 60u16] {
+        let cs = lr_ok(src, major, Opts {})
+        let pc = find_parsed(cs, "T")
+        assert (pc.flags & 0x0800u16) == 0u16
+        assert (find_method(pc, "f", "").flags & 0x0800u16) == 0x0800u16
+        assert (find_method(pc, "values", "").flags & 0x0800u16) == 0x0800u16
+        assert (find_method(pc, "valueOf", "").flags & 0x0800u16) == 0x0800u16
+        assert (find_method(pc, "<clinit>", "").flags & 0x0800u16) == 0x0800u16
+        assert (find_method(pc, "$$values", "").flags & 0x0800u16) == 0u16
+    }
+    let c17 = lr_ok(src, 61u16, Opts {})
+    let pc17 = find_parsed(c17, "T")
+    assert (find_method(pc17, "f", "").flags & 0x0800u16) == 0u16
+    assert (find_method(pc17, "values", "").flags & 0x0800u16) == 0u16
+}
+
+test "gen/legacy_source_level_gating_8_16" {
+    let diamond = "class T { static Object f() { return new Comparable<String>() { public int compareTo(String o) { return 0; } }; } }\n"
+    let diamond_open = "class T { static Object f() { Comparable<String> c = new Comparable<>() { public int compareTo(String o) { return 0; } }; return c; } }\n"
+    assert lr_ok(diamond, 52u16, Opts {}).len() > 0
+    assert lr_refused(diamond_open, 52u16, Opts {})
+    assert lr_ok(diamond_open, 53u16, Opts {}).len() > 0
+
+    let twr_ef = "class T { static void f(AutoCloseable r) throws Exception { try (r) {} } }\n"
+    assert lr_refused(twr_ef, 52u16, Opts {})
+    assert lr_ok(twr_ef, 53u16, Opts {}).len() > 0
+
+    let var_local = "class T { static int f() { var x = 1; return x; } }\n"
+    let var_foreach = "import java.util.List; class T { static int f(List<String> xs) { int n = 0; for (var x : xs) n += x.length(); return n; } }\n"
+    assert lr_refused(var_local, 53u16, Opts {})
+    assert lr_ok(var_local, 54u16, Opts {}).len() > 0
+    assert lr_refused(var_foreach, 53u16, Opts {})
+    assert lr_ok(var_foreach, 54u16, Opts {}).len() > 0
+
+    let var_lam = "import java.util.function.IntUnaryOperator; class T { static IntUnaryOperator f() { return (var x) -> x + 1; } }\n"
+    assert lr_refused(var_lam, 54u16, Opts {})
+    assert lr_ok(var_lam, 55u16, Opts {}).len() > 0
+
+    let text_block = "class T { static String s() { return \"\"\"\n    hi\"\"\"; } }\n"
+    assert lr_refused(text_block, 58u16, Opts {})
+    assert lr_ok(text_block, 59u16, Opts {}).len() > 0
+
+    let rec = "record T(int x) {}\n"
+    let static_inner = "class T { class In { static int n = 3; } }\n"
+    let local_iface = "class T { void f() { interface I {} } }\n"
+    let pat_instof = "class T { static int f(Object o) { return o instanceof String s ? s.length() : 0; } }\n"
+    for src in [rec, static_inner, local_iface, pat_instof] {
+        assert lr_refused(src, 59u16, Opts {})
+        assert lr_ok(src, 60u16, Opts {}).len() > 0
+    }
+
+    let sealed_src = "sealed interface T permits A {}\nfinal class A implements T {}\n"
+    let pat_sw = "class T { static int f(Object o) { return switch (o) { case String s -> 1; default -> 0; }; } }\n"
+    assert lr_refused(sealed_src, 60u16, Opts {})
+    assert lr_refused(pat_sw, 60u16, Opts {})
+
+    // -source 8 -target 11 must still enforce Java 8 source-level gating.
+    assert lr_refused(twr_ef, 55u16, Opts { level: 52u16 })
+    assert lr_refused(var_foreach, 55u16, Opts { level: 52u16 })
+}
