@@ -335,15 +335,128 @@ pub fn plain_config(text: str) -> bool {
     true
 }
 
-/// The `lombok.config` above file `path` that these rules do not follow.
-fn config_above(path: str, mut seen: Map<str, str>) -> str needs { std.sys.Fs } {
+/// Supported directives parsed from a single `lombok.config` file, in line order.
+pub struct LombokCfgPatch {
+    pub stop_bubbling: bool = false
+    /// -1 unset, 0 false, 1 true
+    pub add_generated: i32 = -1
+    /// `(is_add, fqcn)` for `lombok.copyableAnnotations += / -=`.
+    pub ops: Vec<(bool, str)> = []
+}
+
+struct LombokCfgState {
+    bad: str = ""
+    found: bool = false
+    cfg: LombokCfg = LombokCfg {}
+}
+
+fn clone_lombok_cfg_state(s: LombokCfgState) -> LombokCfgState {
+    LombokCfgState { bad: s.bad.clone(), found: s.found, cfg: clone_lombok_cfg(s.cfg) }
+}
+
+fn is_java_ident_start(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 }
+fn is_java_ident_part(b: u8) -> bool { is_java_ident_start(b) || (b >= 48u8 && b <= 57u8) }
+
+fn is_java_fqcn(s: str) -> bool {
+    if s == "" { return false }
+    let seg_start = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if seg_start { return false }
+            seg_start = true
+        } else if seg_start {
+            if !is_java_ident_start(b) { return false }
+            seg_start = false
+        } else if !is_java_ident_part(b) {
+            return false
+        }
+    }
+    !seg_start
+}
+
+/// Parses a single `lombok.config`. Returns `.None` on any unknown or unsupported directive.
+pub fn parse_lombok_config_patch(text: str) -> Option<LombokCfgPatch> {
+    let stop_bubbling = false
+    let add_generated = -1
+    let ops: Vec<(bool, str)> = []
+    for l in text.lines() {
+        let t = l.trim().clone()
+        if t == "" || t.starts_with("#") { continue }
+        if t.find("+=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 2..t.len()].trim().clone()
+            if key == "lombok.copyableAnnotations" && is_java_fqcn(val) { ops.push((true, val)); continue }
+            return .None
+        }
+        if t.find("-=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 2..t.len()].trim().clone()
+            if key == "lombok.copyableAnnotations" && is_java_fqcn(val) { ops.push((false, val)); continue }
+            return .None
+        }
+        if t.find("=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 1..t.len()].trim().clone()
+            if key == "config.stopBubbling" && val == "true" { stop_bubbling = true; continue }
+            if key == "lombok.addLombokGeneratedAnnotation" && val == "true" { add_generated = 1; continue }
+            if key == "lombok.addLombokGeneratedAnnotation" && val == "false" { add_generated = 0; continue }
+            return .None
+        }
+        return .None
+    }
+    .Some(LombokCfgPatch { stop_bubbling, add_generated, ops })
+}
+
+/// Applies `patch` on top of `base` (parent-then-child order).
+pub fn apply_lombok_cfg_patch(base: LombokCfg, patch: LombokCfgPatch) -> LombokCfg {
+    let add_generated = if patch.add_generated == 1 { true } else if patch.add_generated == 0 { false } else { base.add_generated }
+    let copyable: Vec<str> = []
+    for x in base.copyable { copyable.push(x.clone()) }
+    for op in patch.ops {
+        if op.0 {
+            if !copyable.contains(op.1) { copyable.push(op.1.clone()) }
+        } else {
+            let next: Vec<str> = []
+            for x in copyable { if x != op.1 { next.push(x.clone()) } }
+            copyable = next
+        }
+    }
+    LombokCfg { add_generated, copyable }
+}
+
+/// Parses a single `lombok.config` onto default settings. Returns `.None` if unsupported.
+pub fn parse_lombok_config(text: str) -> Option<LombokCfg> {
+    match parse_lombok_config_patch(text) {
+        .Some(p) => .Some(apply_lombok_cfg_patch(LombokCfg {}, p)),
+        .None => .None,
+    }
+}
+
+/// Resolves effective `LombokCfg` above file `path`, respecting `stopBubbling = true` and refusing any unsupported config.
+fn lombok_cfg_above(path: str, mut seen: Map<str, LombokCfgState>) -> LombokCfgState needs { std.sys.Fs } {
     let dir = parent_dir_of(path)
-    if seen.lookup(dir) is .Some(s) { return s }
+    if seen.lookup(dir) is .Some(s) { return clone_lombok_cfg_state(s) }
     let at = "$dir/lombok.config"
-    let bad = ""
-    if (std.sys.Fs.exists(at) ?? true) && !plain_config(std.sys.Fs.read_text(at) ?? "?") { bad = at } else if dir != "" { bad = config_above(dir, mut seen) }
-    seen.insert(dir, bad.clone())
-    bad
+    let out = LombokCfgState {}
+    if std.sys.Fs.exists(at) ?? true {
+        match parse_lombok_config_patch(std.sys.Fs.read_text(at) ?? "?") {
+            .None => { out = LombokCfgState { bad: at, found: true, cfg: LombokCfg {} } }
+            .Some(patch) => {
+                if patch.stop_bubbling || dir == "" {
+                    out = LombokCfgState { bad: "", found: true, cfg: apply_lombok_cfg_patch(LombokCfg {}, patch) }
+                } else {
+                    let parent = lombok_cfg_above(dir, mut seen)
+                    if parent.bad != "" { out = parent }
+                    else { out = LombokCfgState { bad: "", found: true, cfg: apply_lombok_cfg_patch(parent.cfg, patch) } }
+                }
+            }
+        }
+    } else if dir != "" {
+        out = lombok_cfg_above(dir, mut seen)
+    }
+    seen.insert(dir, clone_lombok_cfg_state(out))
+    out
 }
 
 /// The feature version of the JDK, from the text of its `release` file.
@@ -656,29 +769,36 @@ fn compile_expand_at(mut keep: TypedKeep, jdk: java_frontend.Jdk, build: TypedBu
 /// are looked at.
 fn expand_units(mut s: java_frontend.JavaSession, expand: Expand) -> Vec<UnitNote> needs { std.sys.Fs, std.tasks.Tasks } {
     let notes: Vec<UnitNote> = Vec.with_capacity(s.units.len())
-    let todo: Vec<(u64, str)> = []
+    let todo: Vec<(u64, str, LombokCfg)> = []
+    let bads: Vec<(u64, str)> = []
+    let configs: Map<str, LombokCfgState> = Map.new()
     for i in 0..s.units.len() {
         notes.push(UnitNote { written: [], left: "", blur: "" })
-        if expand.lombok && s.mentions(i, "lombok") { todo.push((i, s.units[i].source.clone())) }
-        else if s.mentions(i, "UtilityClass") { let t = without_utility_class(s.units[i].source); s.replace(i, t) }
+        if expand.lombok && s.mentions(i, "lombok") {
+            let p = at_dir(expand.cwd, s.units[i].path)
+            let cfg_st = lombok_cfg_above(p, mut configs)
+            if cfg_st.bad == "" {
+                let real = std.sys.Fs.resolve(p) ?? p.clone()
+                if real != p {
+                    let real_st = lombok_cfg_above(real, mut configs)
+                    if real_st.bad != "" || (!cfg_st.found && real_st.found) { cfg_st = real_st }
+                }
+            }
+            if cfg_st.bad != "" { bads.push((i, cfg_st.bad.clone())) }
+            else { todo.push((i, s.units[i].source.clone(), clone_lombok_cfg(cfg_st.cfg))) }
+        } else if s.mentions(i, "UtilityClass") { let t = without_utility_class(s.units[i].source); s.replace(i, t) }
     }
+    for b in bads { notes[b.0] = UnitNote { written: [], left: b.1.clone(), blur: b.1 } }
     if todo.len() == 0 { return notes }
     let quiet = expand.quiet
-    let made = std.tasks.par_map_dynamic(todo.view_of(), 1, { t => unlombok(t.1, quiet) })
-    let configs: Map<str, str> = Map.new()
+    let made = std.tasks.par_map_dynamic(todo.view_of(), 1, { t => unlombok(t.1, quiet, t.2) })
     for k in 0..made.len() {
         let i = todo[k].0
         let u = made[k]
         let written: Vec<redeye.gen.Written> = []
         for x in u.spans { written.push(redeye.gen.Written { at: x.0, len: x.1, line: x.2, close: u.closes.contains(x.0) }) }
-        let left = u.left.clone()
-        let blur = u.blur.clone()
-        let p = at_dir(expand.cwd, s.units[i].path)
-        let config = config_above(p, mut configs)
-        if config == "" { let real = std.sys.Fs.resolve(p) ?? p.clone(); config = config_above(real, mut configs) }
-        if config != "" { left = config.clone(); blur = config }
         if u.text != todo[k].1 { s.replace(i, u.text) }
-        notes[i] = UnitNote { written, left, blur, after: u.text.contains("sneakyThrow") }
+        notes[i] = UnitNote { written, left: u.left.clone(), blur: u.blur.clone(), after: u.text.contains("sneakyThrow") }
     }
     notes
 }

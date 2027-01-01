@@ -1,0 +1,154 @@
+/// Pure unit tests for `lombok.config` parsing, merging, and `LombokCfg` expansion behavior.
+namespace redeye
+
+fn must_patch(text: str) -> LombokCfgPatch {
+    match parse_lombok_config_patch(text) {
+        .Some(p) => p,
+        .None => { assert false; LombokCfgPatch {} }
+    }
+}
+
+fn must_cfg(text: str) -> LombokCfg {
+    match parse_lombok_config(text) {
+        .Some(c) => c,
+        .None => { assert false; LombokCfg {} }
+    }
+}
+
+test "parse_lombok_config_patch handles stopBubbling, addLombokGeneratedAnnotation, and copyableAnnotations" {
+    let empty = must_patch("  \t\r\n# comment\n")
+    assert !empty.stop_bubbling
+    assert empty.add_generated == -1
+    assert empty.ops.len() == 0
+
+    let p = must_patch("config.stopBubbling = true\nlombok.addLombokGeneratedAnnotation = false\nlombok.copyableAnnotations += org.example.Foo\nlombok.copyableAnnotations -= org.example.Bar\nlombok.copyableAnnotations += org.example.Outer.Inner\nlombok.copyableAnnotations += org.example.Outer$$Nested\n")
+    assert p.stop_bubbling
+    assert p.add_generated == 0
+    assert p.ops.len() == 4
+    assert p.ops[0].0 && p.ops[0].1 == "org.example.Foo"
+    assert !p.ops[1].0 && p.ops[1].1 == "org.example.Bar"
+    assert p.ops[2].0 && p.ops[2].1 == "org.example.Outer.Inner"
+    assert p.ops[3].0 && p.ops[3].1 == "org.example.Outer$$Nested"
+
+    let on = must_patch("lombok.addLombokGeneratedAnnotation=false\nlombok.addLombokGeneratedAnnotation\t=\ttrue\n")
+    assert !on.stop_bubbling
+    assert on.add_generated == 1
+    assert on.ops.len() == 0
+}
+
+test "apply_lombok_cfg_patch merges parent and child in order without duplicates" {
+    let parent = must_patch("lombok.addLombokGeneratedAnnotation = false\nlombok.copyableAnnotations += org.a.One\nlombok.copyableAnnotations += org.a.Two\nlombok.copyableAnnotations += org.a.One\n")
+    let cfg1 = apply_lombok_cfg_patch(LombokCfg {}, parent)
+    assert !cfg1.add_generated
+    assert cfg1.copyable.len() == 2
+    assert cfg1.copyable[0] == "org.a.One"
+    assert cfg1.copyable[1] == "org.a.Two"
+
+    let child = must_patch("lombok.copyableAnnotations -= org.a.One\nlombok.copyableAnnotations += org.b.Three\nlombok.addLombokGeneratedAnnotation = true\n")
+    let cfg2 = apply_lombok_cfg_patch(cfg1, child)
+    assert cfg2.add_generated
+    assert cfg2.copyable.len() == 2
+    assert cfg2.copyable[0] == "org.a.Two"
+    assert cfg2.copyable[1] == "org.b.Three"
+
+    // Unset add_generated in child inherits parent false.
+    let child_keep = must_patch("lombok.copyableAnnotations += org.c.Four\n")
+    let cfg3 = apply_lombok_cfg_patch(cfg1, child_keep)
+    assert !cfg3.add_generated
+    assert cfg3.copyable.len() == 3
+    assert cfg3.copyable[2] == "org.c.Four"
+
+    // Remove then re-add in one file keeps the annotation.
+    let flip = must_patch("lombok.copyableAnnotations -= org.a.One\nlombok.copyableAnnotations += org.a.One\n")
+    let cfg4 = apply_lombok_cfg_patch(cfg1, flip)
+    assert cfg4.copyable.len() == 2
+    assert cfg4.copyable.contains("org.a.One")
+}
+
+test "parse_lombok_config refuses unknown keys, bad operators, inline comments, and invalid FQCNs" {
+    assert parse_lombok_config("config.stopBubbling = false\n") is .None
+    assert parse_lombok_config("config.stopBubbling = true # note\n") is .None
+    assert parse_lombok_config("lombok.addLombokGeneratedAnnotation = TRUE\n") is .None
+    assert parse_lombok_config("lombok.addLombokGeneratedAnnotation = tr ue\n") is .None
+    assert parse_lombok_config("lombok.addJavaxGeneratedAnnotation = false\n") is .None
+    assert parse_lombok_config("lombok.accessors.chain = true\n") is .None
+    assert parse_lombok_config("lombok.accessors.prefix += m_\n") is .None
+    assert parse_lombok_config("lombok.log.fieldName = LOG\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations = org.example.Foo\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += \n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += org..Foo\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += .org.Foo\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += org.Foo.\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += org.1Foo\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += org.Foo # note\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations += org.Foo bar\n") is .None
+    assert parse_lombok_config("lombok.copyableAnnotations -= org.Foo += org.Bar\n") is .None
+    assert parse_lombok_config("clear lombok.copyableAnnotations\n") is .None
+    assert parse_lombok_config("import other.config\n") is .None
+    assert parse_lombok_config("config.stopBubbling = true\nlombok.anyConstructor.addConstructorProperties = true\n") is .None
+}
+
+test "plain_config keeps its strict changes-nothing contract" {
+    assert plain_config("# c\nconfig.stopBubbling = true\nlombok.addLombokGeneratedAnnotation = true\n")
+    assert !plain_config("lombok.addLombokGeneratedAnnotation = false\n")
+    assert !plain_config("lombok.copyableAnnotations += org.example.Foo\n")
+    assert !plain_config("lombok.copyableAnnotations -= org.example.Foo\n")
+}
+
+test "unlombok honors addLombokGeneratedAnnotation = false and true" {
+    let off = LombokCfg { add_generated: false, copyable: [] }
+    let on = LombokCfg { add_generated: true, copyable: [] }
+    let src = "import lombok.*;\nimport lombok.extern.slf4j.Slf4j;\n@Data @Builder @With @Slf4j class A { @Getter(lazy = true) private final int z = 1; int x; @Synchronized void f() { } }"
+
+    let u_off = unlombok(src, false, off)
+    assert u_off.left == ""
+    assert u_off.blur == ""
+    assert !u_off.text.contains("@lombok.Generated")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public int getX()")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public void setX(")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public A withX(")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public static class ABuilder")
+    assert u_off.text.contains("@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) public int getZ()")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public boolean equals(")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public int hashCode()")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") public java.lang.String toString()")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") private static final org.slf4j.Logger log =")
+    assert u_off.text.contains("@java.lang.SuppressWarnings(\"all\") private final java.lang.Object $$lock =")
+
+    let u_on = unlombok(src, false, on)
+    assert u_on.left == ""
+    assert u_on.text.contains("@java.lang.SuppressWarnings(\"all\") @lombok.Generated public int getX()")
+    assert u_on.text.contains("@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) @lombok.Generated public int getZ()")
+}
+
+test "unlombok copies configured copyableAnnotations and guards unresolved or multiline ones" {
+    let cfg = must_cfg("lombok.copyableAnnotations += org.example.Keep\nlombok.copyableAnnotations += com.acme.Nullable\n")
+    let src = "import lombok.*;\nimport org.example.Keep;\nimport com.acme.Nullable;\n@Getter @Setter @AllArgsConstructor @Builder @With class A { @Keep(\"k\") int x; @Nullable String y; @Deprecated String z; }"
+    let u = unlombok(src, false, cfg)
+    assert u.left == ""
+    assert u.blur == ""
+    assert u.text.contains("@Keep(\"k\") public int getX()")
+    assert u.text.contains("public void setX(@Keep(\"k\") final int x)")
+    assert u.text.contains("public A(@Keep(\"k\") final int x, @Nullable final String y, final String z)")
+    assert u.text.contains("public A.ABuilder x(@Keep(\"k\") final int x)")
+    assert u.text.contains("public A withX(@Keep(\"k\") final int x)")
+    assert u.text.contains("@Nullable public String getY()")
+    assert u.text.contains("public void setY(@Nullable final String y)")
+
+    // Wildcard import leaves annotation unresolved (`?Keep`); must refuse safely.
+    let wild = unlombok("import lombok.Getter;\nimport org.example.*;\n@Getter class A { @Keep int x; }", false, cfg)
+    assert wild.left != ""
+
+    // Without copyableAnnotations config, @Keep is not copied.
+    let plain = unlombok("import lombok.Getter;\nimport org.example.Keep;\n@Getter class A { @Keep int x; }")
+    assert plain.left == ""
+    assert !plain.text.contains("@Keep public int getX()")
+
+    // Multi-line text-block arg is refused safely via Un.spaced.
+    let ml = unlombok("import lombok.Getter;\nimport org.example.Keep;\n@Getter class A { @Keep(\"\"\"\nline\n\"\"\") int x; }", false, cfg)
+    assert ml.left != ""
+
+    // @Singular with a copied annotation is refused safely.
+    let sing = unlombok("import lombok.*;\nimport org.example.Keep;\n@Builder class A { @Keep @Singular java.util.List<String> items; }", false, cfg)
+    assert sing.left != ""
+}

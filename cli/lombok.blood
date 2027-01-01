@@ -86,6 +86,19 @@ const LM_STATIC: u16 = 8u16
 const LM_FINAL: u16 = 16u16
 const LM_TRANSIENT: u16 = 32u16
 
+/// Parsed `lombok.config` settings that these rules follow.
+pub struct LombokCfg {
+    pub add_generated: bool = true
+    pub copyable: Vec<str> = []
+}
+
+/// Returns a copy of `c`.
+pub fn clone_lombok_cfg(c: LombokCfg) -> LombokCfg {
+    let copyable: Vec<str> = []
+    for x in c.copyable { copyable.push(x.clone()) }
+    LombokCfg { add_generated: c.add_generated, copyable }
+}
+
 struct Un {
     src: str
     toks: Vec<langserve.Tok>
@@ -102,13 +115,14 @@ struct Un {
     made: Set<str>
     /// The classes that are dealt with.
     seen: Set<u32>
+    cfg: LombokCfg
     left: str
     blur: str
 }
 
 /// What Lombok makes of `source`. A file without its name is as it was.
 /// `quiet` is `-nowarn`: without it Lombok has something to say about some classes, and javac has to say it.
-pub fn unlombok(source: str, quiet: bool = false) -> Unlombok {
+pub fn unlombok(source: str, quiet: bool = false, cfg: LombokCfg = LombokCfg {}) -> Unlombok {
     if !source.contains("lombok") { return Unlombok { text: source.clone(), spans: [], closes: Set.new(), left: "", blur: "" } }
     let src = std.bytes.of_str(source)
     let toks: Vec<langserve.Tok> = []
@@ -116,7 +130,7 @@ pub fn unlombok(source: str, quiet: bool = false) -> Unlombok {
     let tree = langserve.java_tree(toks.view_of())
     let starts: Vec<u32> = [0u32]
     for i in 0..src.len() { if src[i] == 10u8 || src[i] == 13u8 && !(i + 1 < src.len() && src[i + 1] == 10u8) { starts.push((i + 1).to_u32()) } }
-    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new() }
+    let u = Un { src: source.clone(), toks, tree, starts, singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), left: "", blur: "", quiet, made: Set.new(), seen: Set.new(), cfg: clone_lombok_cfg(cfg) }
     if u.tree.bad.len() > 0 || u.tree.bad_semi.len() > 0 || u.tree.bad_syn.len() > 0 { u.no("the source cannot be read"); return u.finish() }
     u.imports()
     for n in u.tree.nodes { if n.k == langserve.J_CLASS { let s = u.word(n.t.to_u64()); u.declared.insert(s) } }
@@ -375,6 +389,9 @@ fn Un.fields(mut u: Un, x: langserve.JNode, mut c: LClass) {
 
 /// `@Generated`, before every member.
 const LG: str = "@java.lang.SuppressWarnings(\"all\") @lombok.Generated "
+const LG_NO_GEN: str = "@java.lang.SuppressWarnings(\"all\") "
+
+fn Un.lg(u: Un) -> str { if u.cfg.add_generated { LG } else { LG_NO_GEN } }
 
 fn is_primitive(t: str) -> bool { t == "int" || t == "long" || t == "boolean" || t == "byte" || t == "char" || t == "short" || t == "float" || t == "double" }
 
@@ -485,6 +502,19 @@ fn may_copy(a: LAnno) -> bool {
 
 fn non_null(f: LField) -> bool { for a in f.annos { if one_of(a.name, NOT_NULL) { return true } }; false }
 
+fn is_copyable_fqcn(name: str, copyable: Vec<str>) -> bool {
+    for c in copyable { if c == name { return true } }
+    false
+}
+
+fn matches_unresolved_copyable(name: str, copyable: Vec<str>) -> bool {
+    if !name.starts_with("?") { return false }
+    let short = name[1..name.len()].clone()
+    let tail = ".$short"
+    for c in copyable { if c == short || c.ends_with(tail) { return true } }
+    false
+}
+
 /// The annotations of `f` that go on a getter or a parameter.
 fn Un.copies(mut u: Un, f: LField) -> str {
     let out = ""
@@ -493,6 +523,10 @@ fn Un.copies(mut u: Un, f: LField) -> str {
             if is_primitive(f.ty) { u.no("${a.name} on a primitive field") }
             if a.args.len() > 0 { u.no("arguments of ${a.name}") }
             out.push("${u.words(a.a, a.b)} ")
+        } else if is_copyable_fqcn(a.name, u.cfg.copyable) {
+            out.push("${u.spaced(a.a, a.b)} ")
+        } else if matches_unresolved_copyable(a.name, u.cfg.copyable) {
+            u.no("annotation ${a.name} may match copyableAnnotations")
         } else if may_copy(a) { u.vague("annotation ${a.name} may be copied to what Lombok makes") }
     }
     if f.ty.contains("@") { u.no("annotated field type") }
@@ -581,7 +615,7 @@ fn Un.read(u: Un, c: LClass, f: LField, of: str, plain: bool) -> str {
     if !plain && (u.getter_of(c, f) != "none" || has_method(c, getter_names(f), g, 0) == 1u8) { "$of.$g()" } else { "$of.${f.name}" }
 }
 
-fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if acc == "none" { return }
     if acc == "?" { u.vague("access level of a getter"); return }
     let g = getter_name(f)
@@ -591,10 +625,11 @@ fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let marks = u.copies(f)
     let st = f.mods & LM_STATIC != 0u16
     if g == "getClass" { u.vague("a field named class"); return }
-    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$LG$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
+    let lg = u.lg()
+    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$extra$lg$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
 }
 
-fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if acc == "none" { return }
     if acc == "?" { u.vague("access level of a setter"); return }
     let g = setter_name(f)
@@ -605,7 +640,50 @@ fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let st = f.mods & LM_STATIC != 0u16
     let chain = f.way.chains()
     if chain && st { u.no("a static setter in a chain"); return }
-    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$LG$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+    let lg = u.lg()
+    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$extra$lg$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+}
+
+/// Extra annotations from `onMethod_` (JDK 8+ underscore syntax) on `@Getter` or `@Setter`.
+/// Refuses malformed values, multi-line annotations, duplicates, or nested `lombok.*` annotations with `u.no`.
+fn Un.on_method_marks(mut u: Un, a: LAnno) -> Option<str> {
+    let out = ""
+    let seen = false
+    for x in a.args {
+        if x.0 != "onMethod_" { continue }
+        if seen { u.no("duplicate onMethod_ of ${a.name}"); return .None }
+        seen = true
+        if x.1 >= x.2 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+        if u.is(x.1, "{") {
+            let close = u.past(x.1)
+            if close != x.2 || close <= x.1 + 1 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+            let k = x.1 + 1
+            let stop = close - 1
+            while k < stop {
+                if !u.is(k, "@") || !u.name_at(k + 1) || u.is(k + 1, "interface") { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                let m = u.anno(k)
+                if m.b > stop { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                if m.name.starts_with("lombok.") { u.no("unsupported onMethod_ of ${a.name}"); return .None }
+                if u.line_of(u.toks[m.a].at) != u.line_of(u.toks[m.b - 1].at) { u.no("multi-line onMethod_ of ${a.name}"); return .None }
+                out.push("${u.spaced(m.a, m.b)} ")
+                k = m.b
+                if k < stop {
+                    if !u.is(k, ",") { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                    k += 1
+                }
+            }
+        } else if u.is(x.1, "@") && u.name_at(x.1 + 1) && !u.is(x.1 + 1, "interface") {
+            let m = u.anno(x.1)
+            if m.b != x.2 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+            if m.name.starts_with("lombok.") { u.no("unsupported onMethod_ of ${a.name}"); return .None }
+            if u.line_of(u.toks[m.a].at) != u.line_of(u.toks[m.b - 1].at) { u.no("multi-line onMethod_ of ${a.name}"); return .None }
+            out.push("${u.spaced(m.a, m.b)} ")
+        } else {
+            u.no("malformed onMethod_ of ${a.name}")
+            return .None
+        }
+    }
+    .Some(out)
 }
 
 /// Marks an annotation as dealt with, or its file as not, for arguments beyond `keys`.
@@ -692,8 +770,8 @@ fn Un.members_of(mut u: Un, c: LClass) {
     for a in c.annos {
         match a.name {
             "lombok.Data" => u.data(c, a)
-            "lombok.Getter" => if u.take(a, ["value"]) { u.getters(c, u.access(a, "value")) }
-            "lombok.Setter" => if u.take(a, ["value"]) { u.setters(c, u.access(a, "value"), a.line) }
+            "lombok.Getter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { u.getters(c, u.access(a, "value"), extra) } }
+            "lombok.Setter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { u.setters(c, u.access(a, "value"), a.line, extra) } }
             "lombok.ToString" => u.to_string(c, .Some(a.clone()), a.line)
             "lombok.EqualsAndHashCode" => u.equals(c, .Some(a.clone()), a.line)
             "lombok.NoArgsConstructor" | "lombok.AllArgsConstructor" | "lombok.RequiredArgsConstructor" => u.ctor_for(c, a)
@@ -705,9 +783,9 @@ fn Un.members_of(mut u: Un, c: LClass) {
     for f in c.fields {
         for a in f.annos {
             match a.name {
-                "lombok.Getter" => if u.take(a, ["value", "lazy"]) { if u.flag(a, "lazy") == 1 { u.lazy(c, f, a) } else { u.getter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Getter" => if u.take(a, ["value", "lazy", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { if u.flag(a, "lazy") == 1 { if extra != "" { u.no("onMethod_ on @Getter(lazy = true)") } else { u.lazy(c, f, a) } } else { u.getter(c, f, u.access(a, "value"), a.line, extra) } } }
                 "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) { if a.name == "lombok.experimental.Wither" && (find(c.annos, "lombok.With") is .Some(_) || find(c.annos, "lombok.experimental.Wither") is .Some(_)) { u.vague("@Wither on a field of a class with @With or @Wither") } else { u.wither(c, f, u.access(a, "value"), a.line) } }
-                "lombok.Setter" => if u.take(a, ["value"]) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Setter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line, extra) } } }
                 "lombok.Builder.Default" => if find(c.annos, "lombok.Builder") is .None { u.vague("@Builder.Default without @Builder") } else { let _ = u.done.insert(a.a) }
                 "lombok.NonNull" | "lombok.ToString.Exclude" | "lombok.EqualsAndHashCode.Exclude" => { let _ = u.done.insert(a.a) }
                 _ => {}
@@ -719,14 +797,14 @@ fn Un.members_of(mut u: Un, c: LClass) {
 /// The fields for which the class as a whole asks for accessors.
 fn wants(f: LField, own: str) -> bool { f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && find(f.annos, own) is .None }
 
-fn Un.getters(mut u: Un, c: LClass, acc: str) {
+fn Un.getters(mut u: Un, c: LClass, acc: str, extra: str) {
     if c.kind != "class" && c.kind != "enum" { u.vague("@Getter on ${c.kind}"); return }
-    for f in c.fields { if wants(f, "lombok.Getter") { u.getter(c, f, acc, f.line) } }
+    for f in c.fields { if wants(f, "lombok.Getter") { u.getter(c, f, acc, f.line, extra) } }
 }
 
-fn Un.setters(mut u: Un, c: LClass, acc: str, line: u32) {
+fn Un.setters(mut u: Un, c: LClass, acc: str, line: u32, extra: str) {
     if c.kind != "class" { u.vague("@Setter on ${c.kind}"); return }
-    for f in c.fields { if wants(f, "lombok.Setter") && f.mods & LM_FINAL == 0u16 { u.setter(c, f, acc, line) } }
+    for f in c.fields { if wants(f, "lombok.Setter") && f.mods & LM_FINAL == 0u16 { u.setter(c, f, acc, line, extra) } }
 }
 
 fn asks_ctor(c: LClass) -> bool {
@@ -745,8 +823,8 @@ fn Un.data(mut u: Un, c: LClass, a: LAnno) {
     let st = u.text_arg(a, "staticConstructor")
     if st == "?" { u.vague("static constructor"); return }
     if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, required(c), "public ", st, a.line, false) }
-    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
-    if find(c.annos, "lombok.Setter") is .None { u.setters(c, "public ", a.line) }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ", "") }
+    if find(c.annos, "lombok.Setter") is .None { u.setters(c, "public ", a.line, "") }
     if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
     if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
 }
@@ -780,7 +858,7 @@ fn Un.value(mut u: Un, c: LClass, a: LAnno) {
     let st = u.text_arg(a, "staticConstructor")
     if st == "?" { u.vague("static constructor"); return }
     if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, every(c), "public ", st, a.line, false) }
-    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ", "") }
     if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
     if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
 }
@@ -847,14 +925,15 @@ fn Un.ctor(mut u: Un, c: LClass, fields: Vec<LField>, acc: str, st: str, line: u
         sets.push("this.${f.name} = ${f.name}; ")
     }
     if force { for f in required(c) { if f.mods & LM_FINAL != 0u16 { sets.push("this.${f.name} = ${zero(f.ty)}; ") } } }
-    for f in c.fields { for a in f.annos { if may_copy(a) { u.vague("annotation ${a.name} may be one that Lombok knows") } } }
+    for f in c.fields { for a in f.annos { if !is_copyable_fqcn(a.name, u.cfg.copyable) && may_copy(a) { u.vague("annotation ${a.name} may be one that Lombok knows") } } }
     let own = if c.kind == "enum" || st != "" { "private " } else { acc.clone() }
-    u.put(c, line, "$LG$own${c.name}($params) { $checks$sets}")
+    let lg = u.lg()
+    u.put(c, line, "$lg$own${c.name}($params) { $checks$sets}")
     if st == "" { return }
     if c.kind == "enum" { u.vague("static constructor of an enum"); return }
     if !c.alone { u.vague("static constructor of an inner class"); return }
     if fields.len() > 0 { for f in fields { if non_null(f) { u.no("static constructor with @NonNull") } } }
-    u.put(c, line, "$LG${acc}static ${if c.tps != "" { "${c.tps} " } else { "" }}${c.name}${c.tas} $st($params) { return new ${c.name}${c.tas}($names); }")
+    u.put(c, line, "$lg${acc}static ${if c.tps != "" { "${c.tps} " } else { "" }}${c.name}${c.tas} $st($params) { return new ${c.name}${c.tas}($names); }")
 }
 
 /// The fields for `toString`, or for `equals` and `hashCode`. None when the arguments are beyond these rules.
@@ -941,7 +1020,8 @@ fn Un.to_string(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
         first = false
     }
     if first { s.push(")\"") } else { s.push(" + \")\"") }
-    u.put(c, line, "@java.lang.Override ${LG}public java.lang.String toString() { return $s; }")
+    let lg = u.lg()
+    u.put(c, line, "@java.lang.Override ${lg}public java.lang.String toString() { return $s; }")
 }
 
 fn Un.equals(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
@@ -964,12 +1044,12 @@ fn Un.equals(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
     let fields: Vec<LField> = []
     for rank in 0..3 { for f in all { let r = if is_primitive(f.ty) { 0 } else if is_boxed(f.ty) { 1 } else { 2 }; if r == rank { fields.push(f.clone()) } } }
     let needs = !(c.mods & LM_FINAL != 0u16 && !c.above)
-    
-    let s = "@java.lang.Override ${LG}public boolean equals(final java.lang.Object o) { if (o == this) return true; if (!(o instanceof ${c.path})) return false; "
+    let lg = u.lg()
+    let s = "@java.lang.Override ${lg}public boolean equals(final java.lang.Object o) { if (o == this) return true; if (!(o instanceof ${c.path})) return false; "
     if fields.len() > 0 || needs { s.push("final ${c.wild} other = (${c.wild}) o; ") }
     if needs { s.push("if (!other.canEqual((java.lang.Object) this)) return false; ") }
     if sup == 1 { s.push("if (!super.equals(o)) return false; ") }
-    let k = "@java.lang.Override ${LG}public int hashCode() { "
+    let k = "@java.lang.Override ${lg}public int hashCode() { "
     if fields.len() == 0 { if sup == 1 { u.no("hashCode with nothing but that of the superclass") }; k.push("final int result = 1; ") } else { k.push("final int PRIME = 59; int result = ${if sup == 1 { "super.hashCode()" } else { "1" }}; ") }
     for f in fields {
         let (n, x, y) = (f.name.clone(), u.read(c, f, "this", plain), u.read(c, f, "other", plain))
@@ -991,7 +1071,7 @@ fn Un.equals(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
         }
     }
     u.put(c, line, "${s}return true; }")
-    if needs && !can { u.put(c, line, "${LG}protected boolean canEqual(final java.lang.Object other) { return other instanceof ${c.path}; }") }
+    if needs && !can { u.put(c, line, "${lg}protected boolean canEqual(final java.lang.Object other) { return other instanceof ${c.path}; }") }
     u.put(c, line, "${k}return result; }")
 }
 
@@ -1021,7 +1101,8 @@ fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
         let (p, q) = (u.toks[f.eq].at.to_u64(), u.toks[f.stop - 1].end.to_u64())
         if u.is(f.eq + 1, "{") { u.no("@Builder.Default with an array") }
         u.edits.push(LEdit { at: p, cut: q - p, text: u.ends(p, q), line: 0u32 })
-        u.put(c, a.line, "${LG}private static ${f.ty} $$default$$${f.name}() { return")
+        let lg = u.lg()
+        u.put(c, a.line, "${lg}private static ${f.ty} $$default$$${f.name}() { return")
         u.put_value(c, f.eq + 1, f.stop)
         u.put(c, a.line, "; }")
     }
@@ -1031,7 +1112,8 @@ fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
         let whole = ""
         for f in fields { if defaulted(f) || c.tps != "" || find(f.annos, "lombok.Singular") is .Some(_) { u.no("toBuilder with these fields") }; whole.push(".${f.name}(this.${f.name})") }
         let me = "${c.path}.$own${c.tas}"
-        u.put(c, a.line, "$LG$acc$me toBuilder() { return new $me()$whole; }")
+        let lg = u.lg()
+        u.put(c, a.line, "$lg$acc$me toBuilder() { return new $me()$whole; }")
     }
 }
 
@@ -1142,16 +1224,17 @@ fn singular(name: str) -> str {
 fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: str, make: str, done: str, own: str, tps: str, tas: str, kind: str, call: str, fails: str) {
     let me = "${c.path}.$own$tas"
     if !u.made.insert("${c.path}.$own") { u.vague("two builders with one name"); return }
-    let s = "$LG${acc}static class $own$tps { "
+    let lg = u.lg()
+    let s = "$lg${acc}static class $own$tps { "
     let many: Vec<Option<LMany>> = []
     for f in fields { let m = u.many(f); many.push(m) }
     for i in 0..fields.len() {
         let f = fields[i].clone()
         if many[i] is .Some(m) {
-            if m.kind == 2u8 { s.push("${LG}private java.util.ArrayList<${m.k}> ${f.name}$$key; ${LG}private java.util.ArrayList<${m.v}> ${f.name}$$value; ") } else { s.push("${LG}private java.util.ArrayList<${m.k}> ${f.name}; ") }
-        } else if defaulted(f) { s.push("${LG}private boolean ${f.name}$$set; ${LG}private ${f.ty} ${f.name}$$value; ") } else { s.push("${LG}private ${f.ty} ${f.name}; ") }
+            if m.kind == 2u8 { s.push("${lg}private java.util.ArrayList<${m.k}> ${f.name}$$key; ${lg}private java.util.ArrayList<${m.v}> ${f.name}$$value; ") } else { s.push("${lg}private java.util.ArrayList<${m.k}> ${f.name}; ") }
+        } else if defaulted(f) { s.push("${lg}private boolean ${f.name}$$set; ${lg}private ${f.ty} ${f.name}$$value; ") } else { s.push("${lg}private ${f.ty} ${f.name}; ") }
     }
-    s.push("$LG$own() { } ")
+    s.push("$lg$own() { } ")
     let (pass, show, first) = ("", "", "")
     for i in 0..fields.len() {
         let f = fields[i].clone()
@@ -1162,7 +1245,7 @@ fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: st
             if marks != "" || f.old { u.no("@Singular with an annotation that is copied") }
             let _ = u.setter_marks(f)
             let up = upper(n)
-            let head = "$LG$acc$me "
+            let head = "$lg$acc$me "
             let gone = "if ($n == null) { throw new java.lang.NullPointerException(\"$n cannot be null\"); } "
             pass.push(n)
             if m.kind == 2u8 {
@@ -1189,17 +1272,17 @@ fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: st
         let marks = "${u.copies(f)}"
         if f.old { s.push("@java.lang.Deprecated ") }
         let to = if defaulted(f) { "this.$n$$value = $n; $n$$set = true; " } else { "this.$n = $n; " }
-        s.push("${u.setter_marks(f)}$LG$acc$me $n(${marks}final ${f.ty} $n) { ${if non_null(f) { null_check(n) } else { "" }}${to}return this; } ")
+        s.push("${u.setter_marks(f)}$lg$acc$me $n(${marks}final ${f.ty} $n) { ${if non_null(f) { null_check(n) } else { "" }}${to}return this; } ")
         let v = if defaulted(f) { "$n$$value" } else { n.clone() }
         pass.push(if defaulted(f) { v.clone() } else { "this.$v" })
         if defaulted(f) { first.push("${f.ty} $v = this.$v; if (!this.$n$$set) $v = ${c.path}.$$default$$$n(); ") }
         let r = if f.dims == 0 { "this.$v" } else if f.dims == 1 && is_primitive(f.ty[0..f.ty.len() - 2]) { "java.util.Arrays.toString(this.$v)" } else { "java.util.Arrays.deepToString(this.$v)" }
         show.push("${if show == "" { "" } else { " + \", " }}$v=\" + $r")
     }
-    s.push("$LG$acc$kind $done() $fails{ ${first}return $call($pass); } ")
-    s.push("@java.lang.Override ${LG}public java.lang.String toString() { return \"${c.path}.$own($show${if show == "" { ")\"" } else { " + \")\"" }}; } }")
+    s.push("$lg$acc$kind $done() $fails{ ${first}return $call($pass); } ")
+    s.push("@java.lang.Override ${lg}public java.lang.String toString() { return \"${c.path}.$own($show${if show == "" { ")\"" } else { " + \")\"" }}; } }")
     u.put(c, line, s)
-    u.put(c, line, "$LG${acc}static ${if tps != "" { "$tps " } else { "" }}$me $make() { return new $me(); }")
+    u.put(c, line, "$lg${acc}static ${if tps != "" { "$tps " } else { "" }}$me $make() { return new $me(); }")
 }
 
 /// All fields a constructor can set, those with `@Builder.Default` too though they are final and have a value.
@@ -1224,7 +1307,8 @@ fn Un.wither(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let args = ""
     for x in every(c) { if args != "" { args.push(", ") }; args.push(if x.name == f.name { x.name.clone() } else { "this.${x.name}" }) }
     let me = "${c.path}${c.tas}"
-    u.put(c, line, "$LG$acc$me $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}return this.${f.name} == ${f.name} ? this : new $me($args); }")
+    let lg = u.lg()
+    u.put(c, line, "$lg$acc$me $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}return this.${f.name} == ${f.name} ? this : new $me($args); }")
 }
 
 /// `@Getter(lazy = true)`: the value is made at the first call and kept in a reference.
@@ -1241,7 +1325,8 @@ fn Un.lazy(mut u: Un, c: LClass, f: LField, a: LAnno) {
     let kind = "java.util.concurrent.atomic.AtomicReference<java.lang.Object>"
     u.edits.push(LEdit { at: p, cut: q - p, text: u.ends(p, q), line: 0u32 })
     u.edits.push(LEdit { at: q, cut: 0, text: " $kind ${f.name} = new $kind()", line: if st { f.line } else { a.line } })
-    u.put(c, a.line, "$marks@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) @lombok.Generated $acc${if st { "static " } else { "" }}${f.ty} $g() { java.lang.Object $$value = $at.get(); if ($$value == null) { synchronized ($at) { $$value = $at.get(); if ($$value == null) { final ${f.ty} actualValue =")
+    let gen_mark = if u.cfg.add_generated { "@lombok.Generated " } else { "" }
+    u.put(c, a.line, "$marks@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) $gen_mark$acc${if st { "static " } else { "" }}${f.ty} $g() { java.lang.Object $$value = $at.get(); if ($$value == null) { synchronized ($at) { $$value = $at.get(); if ($$value == null) { final ${f.ty} actualValue =")
     u.put_value(c, f.eq + 1, f.stop)
     let prim = is_primitive(f.ty)
     let back = if prim { "($$BOX) $$value".replace("$$BOX", boxed(f.ty)) } else { "(${f.ty}) ($$value == $at ? null : $$value)" }
@@ -1255,7 +1340,8 @@ fn Un.utility(mut u: Un, c: LClass, a: LAnno) {
     u.done.insert(a.a)
     if c.kind != "class" || !c.alone || c.ctors > 0 || a.args.len() > 0 { u.vague("@UtilityClass here"); return }
     for x in c.annos { if x.name.starts_with("lombok.") && !x.name.starts_with("lombok.extern.") && x.name != a.name { u.vague("@UtilityClass with ${x.name}"); return } }
-    u.put(c, c.line, "${LG}private ${c.name}() { throw new java.lang.UnsupportedOperationException(\"This is a utility class and cannot be instantiated\"); }")
+    let lg = u.lg()
+    u.put(c, c.line, "${lg}private ${c.name}() { throw new java.lang.UnsupportedOperationException(\"This is a utility class and cannot be instantiated\"); }")
 }
 
 /// Makes the members of a utility class static, and gives the fields of `@FieldDefaults` their modifiers.
@@ -1321,7 +1407,8 @@ fn Un.log(mut u: Un, c: LClass, a: LAnno) {
     if logs > 1 { u.no("two logs"); return }
     if c.kind != "class" && c.kind != "enum" { u.no("${a.name} on ${c.kind}"); return }
     for f in c.fields { if f.name == "log" { u.no("a field log"); return } }
-    u.edits.push(LEdit { at: c.open, cut: 0, text: " ${LG}private static final $kind log = $get;", line: a.line })
+    let lg = u.lg()
+    u.edits.push(LEdit { at: c.open, cut: 0, text: " ${lg}private static final $kind log = $get;", line: a.line })
 }
 
 /// The null checks of parameters, and everything of Lombok's that no rule above took.
@@ -1376,7 +1463,8 @@ fn Un.locks(mut u: Un, c: LClass, ks: Vec<u32>) {
             lock = "this.$n"
         } else if !(if st { all } else { one }) {
             for f in c.fields { if f.name == "$$lock" || f.name == "$$LOCK" { u.no("a field ${f.name}") } }
-            u.edits.push(LEdit { at: c.open, cut: 0, text: " ${LG}private ${if st { "static " } else { "" }}final java.lang.Object ${if st { "$$LOCK" } else { "$$lock" }} = new java.lang.Object[0];", line: a.line })
+            let lg = u.lg()
+            u.edits.push(LEdit { at: c.open, cut: 0, text: " ${lg}private ${if st { "static " } else { "" }}final java.lang.Object ${if st { "$$LOCK" } else { "$$lock" }} = new java.lang.Object[0];", line: a.line })
             if st { all = true } else { one = true }
         }
         let e = u.toks[m.b.to_u64() - 1].end.to_u64()
