@@ -71,13 +71,17 @@ test "lint_ask matches javac 24 defaults, mandatory flags, and refusals" {
     assert full.on & langserve.jl_bit(langserve.JL_UNCHECKED) != 0u64
     assert full.on & langserve.jl_bit(langserve.JL_RAWTYPES) != 0u64
 
+    // -Xmaxwarns 0 means unlimited warnings (matching javac 24 and cli/diag.blood).
+    let unlim = must_lint_ask(["-Xmaxwarns", "0", "A.java"])
+    assert unlim.max == 0u64
+
     // Unsupported, conflicting, unknown, and invalid warning options defer to javac.
     assert lint_ask(lint_parse(["-Xlint:all", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:options", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:serial", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:bogus", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xlint:all", "-Xlint:none", "A.java"])) is .Err(_)
-    assert lint_ask(lint_parse(["-Xmaxwarns", "0", "A.java"])) is .Err(_)
+    assert lint_ask(lint_parse(["-Xmaxwarns", "-1", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xmaxwarns", "abc", "A.java"])) is .Err(_)
     assert parse_flags(["-Xmaxwarns"]) is .Err(_)
     let raw_maxwarns = default_opts()
@@ -180,8 +184,16 @@ test "lint_text handles -Xmaxwarns clipping, Notes, and -Werror placement" {
     }
     let s_ask = LintAsk { on: langserve.jl_bit(langserve.JL_STRICTFP), max: 1u64, werror: false }
     let s_order = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
-    let s_said = lint_text(s_ask, [s1], s_order)
+    let s_said = lint_text(s_ask, [s1.clone()], s_order)
     assert s_said.text.contains("only showing the first 1 warnings, of 2 total; use -Xmaxwarns if you would like to see more\n")
+
+    // -Xmaxwarns 0 does not cap warnings.
+    let s_unlim_ask = LintAsk { on: langserve.jl_bit(langserve.JL_STRICTFP), max: 0u64, werror: false }
+    let s_unlim_order = langserve.JLintOrder { all: [(0u32, 0u32), (0u32, 1u32)], first: 2u64, before: Set.new() }
+    let s_unlim = lint_text(s_unlim_ask, [s1], s_unlim_order)
+    assert !s_unlim.failed
+    assert !s_unlim.text.contains("only showing the first")
+    assert s_unlim.text.ends_with("2 warnings\n")
 
     // -Werror with -Xlint:none does not fail when only Note bits are set.
     let n_src = LintSource {
