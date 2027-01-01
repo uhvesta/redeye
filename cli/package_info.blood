@@ -8,28 +8,42 @@ fn declared_package(source: str) -> Option<str> {
     let i: u64 = 0u64
     let name = ""
     let seen = false
+    let want_ident = false
     while i < b.len() {
         let c = b[i]
         if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 { while i < b.len() && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }; continue }
         if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 {
             i += 2u64
             while i + 1u64 < b.len() && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            if i + 1u64 >= b.len() { return .None }
             i += 2u64
             continue
         }
         if c == 32u8 || (c >= 9u8 && c <= 13u8) { i += 1u64; continue }
         if !seen {
             if i + 7u64 >= b.len() || std.text.from_utf8_lossy(b.view_of()[i..i + 7u64]) != "package" { return .None }
+            let after = b[i + 7u64]
+            let is_ws = after == 32u8 || (after >= 9u8 && after <= 13u8)
+            let is_cmt = after == 47u8 && i + 8u64 < b.len() && (b[i + 8u64] == 47u8 || b[i + 8u64] == 42u8)
+            if !is_ws && !is_cmt { return .None }
             seen = true
+            want_ident = true
             i += 7u64
             continue
         }
+        if want_ident {
+            if c == 59u8 || c == 46u8 { return .None }
+            let from = i
+            while i < b.len() && !(b[i] <= 32u8 || b[i] == 46u8 || b[i] == 47u8 || b[i] == 59u8) { i += 1u64 }
+            if i == from { return .None }
+            if name != "" { name.push("/") }
+            name.push(std.text.from_utf8_lossy(b.view_of()[from..i]))
+            want_ident = false
+            continue
+        }
         if c == 59u8 { return if name == "" { .None } else { .Some(name) } }
-        if c == 46u8 { name.push("/"); i += 1u64; continue }
-        let from = i
-        while i < b.len() && !(b[i] <= 32u8 || b[i] == 46u8 || b[i] == 47u8 || b[i] == 59u8) { i += 1u64 }
-        if i == from { return .None }
-        name.push(std.text.from_utf8_lossy(b.view_of()[from..i]))
+        if c == 46u8 { want_ident = true; i += 1u64; continue }
+        return .None
     }
     .None
 }
@@ -61,13 +75,98 @@ fn plain_package_info(package: str, major: u16, source_attr: bool) -> Vec<u8> {
     out
 }
 
-/// Whether the constant pool names an attribute for annotations that are kept in the class file.
+priv fn u2_at(b: [u8], i: u64) -> u64 {
+    (b[i].to_u64() << 8u64) | b[i + 1u64].to_u64()
+}
+
+priv fn u4_at(b: [u8], i: u64) -> u64 {
+    (u2_at(b, i) << 16u64) | u2_at(b, i + 2u64)
+}
+
+/// Skips `count` field_info or method_info entries starting at `start`; returns `b.len + 1` if truncated.
+priv fn skip_members(b: [u8], start: u64, count: u64) -> u64 {
+    let pos = start
+    for _ in 0u64..count {
+        if pos + 8u64 > b.len { return b.len + 1u64 }
+        let attrs = u2_at(b, pos + 6u64)
+        pos += 8u64
+        for _ in 0u64..attrs {
+            if pos + 6u64 > b.len { return b.len + 1u64 }
+            let len = u4_at(b, pos + 2u64)
+            pos += 6u64
+            if len > b.len - pos { return b.len + 1u64 }
+            pos += len
+        }
+    }
+    pos
+}
+
+/// Whether the class attributes include `RuntimeVisibleAnnotations` or `RuntimeInvisibleAnnotations` (JVMS §4.7.16/§4.7.17).
 priv fn keeps_annotations(class: Vec<u8>) -> bool {
     let b = class.view_of()
-    for n in ["RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"] {
-        let e: Vec<u8> = []
-        utf8_entry(mut e, n)
-        if std.bytes.find(b, 0u64, b.len, e.view_of()) < b.len { return true }
+    if b.len < 10u64 || b[0] != 0xCAu8 || b[1] != 0xFEu8 || b[2] != 0xBAu8 || b[3] != 0xBEu8 { return false }
+    let cp_count = u2_at(b, 8u64)
+    if cp_count == 0u64 { return false }
+    let anno_cp: Vec<u64> = []
+    let pos = 10u64
+    let k = 1u64
+    while k < cp_count {
+        if pos >= b.len { return false }
+        let tag = b[pos]
+        let size: u64 = match tag {
+            1u8 => {
+                if pos + 3u64 > b.len { return false }
+                let len = u2_at(b, pos + 1u64)
+                if pos + 3u64 + len > b.len { return false }
+                if len == 25u64 || len == 27u64 {
+                    let s = std.text.from_utf8_lossy(b[pos + 3u64..pos + 3u64 + len])
+                    if s == "RuntimeVisibleAnnotations" || s == "RuntimeInvisibleAnnotations" { anno_cp.push(k) }
+                }
+                3u64 + len
+            }
+            3u8 | 4u8 | 9u8 | 10u8 | 11u8 | 12u8 | 17u8 | 18u8 => 5u64
+            5u8 | 6u8 => 9u64
+            7u8 | 8u8 | 16u8 | 19u8 | 20u8 => 3u64
+            15u8 => 4u64
+            _ => 0u64
+        }
+        if size == 0u64 || size > b.len - pos { return false }
+        pos += size
+        if tag == 5u8 || tag == 6u8 {
+            if k + 1u64 >= cp_count { return false }
+            k += 1u64
+        }
+        k += 1u64
+    }
+    if anno_cp.len() == 0u64 { return false }
+    // access_flags(2) + this_class(2) + super_class(2) + interfaces_count(2)
+    if pos + 8u64 > b.len { return false }
+    let ifaces = u2_at(b, pos + 6u64)
+    pos += 8u64
+    if ifaces * 2u64 > b.len - pos { return false }
+    pos += ifaces * 2u64
+    // fields
+    if pos + 2u64 > b.len { return false }
+    let fields = u2_at(b, pos)
+    pos = skip_members(b, pos + 2u64, fields)
+    if pos > b.len { return false }
+    // methods
+    if pos + 2u64 > b.len { return false }
+    let methods = u2_at(b, pos)
+    pos = skip_members(b, pos + 2u64, methods)
+    if pos > b.len { return false }
+    // class attributes
+    if pos + 2u64 > b.len { return false }
+    let attrs = u2_at(b, pos)
+    pos += 2u64
+    for _ in 0u64..attrs {
+        if pos + 6u64 > b.len { return false }
+        let name_idx = u2_at(b, pos)
+        let len = u4_at(b, pos + 2u64)
+        pos += 6u64
+        if len > b.len - pos { return false }
+        for j in 0u64..anno_cp.len() { if anno_cp[j] == name_idx { return true } }
+        pos += len
     }
     false
 }
@@ -94,8 +193,9 @@ fn with_package_info(move made: TypedOutcome, opts: CompileOpts, major: u16, uni
     let have: Set<str> = Set.new()
     let annotated = 0u64
     for c in classes {
-        if c.0.ends_with("/package-info.class") { annotated += 1u64 }
-        if mode == "nonempty" && c.0.ends_with("/package-info.class") && !keeps_annotations(c.1) { continue }
+        let is_pkg_info = c.0 == "package-info.class" || c.0.ends_with("/package-info.class")
+        if is_pkg_info { annotated += 1u64 }
+        if mode == "nonempty" && is_pkg_info && !keeps_annotations(c.1) { continue }
         have.insert(c.0.clone())
         out.push((c.0.clone(), c.1.clone()))
     }

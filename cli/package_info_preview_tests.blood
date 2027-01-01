@@ -6,7 +6,35 @@ namespace redeye
 test "the package that a package-info.java declares" {
     assert declared_package("/** Doc; package no; */\n// package x;\npackage pk . doc ;\n") is .Some("pk/doc")
     assert declared_package("package a.b;") is .Some("a/b")
+    assert declared_package("package/*c*/a/*d*/./*e*/b;") is .Some("a/b")
     assert declared_package("@Deprecated package a;") is .None
+    assert declared_package("packagefoo;") is .None
+    assert declared_package("package a b;") is .None
+    assert declared_package("package a..b;") is .None
+    assert declared_package("package .a;") is .None
+    assert declared_package("package a.;") is .None
+    assert declared_package("package;") is .None
+    assert declared_package("package ;") is .None
+}
+
+priv fn pkg_info_with_rva(in_class_attr: bool) -> Vec<u8> {
+    let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 61u8]
+    u2(mut out, 6u64)
+    out.push(7u8); u2(mut out, 2u64)
+    utf8_entry(mut out, "package-info")
+    out.push(7u8); u2(mut out, 4u64)
+    utf8_entry(mut out, "java/lang/Object")
+    utf8_entry(mut out, "RuntimeVisibleAnnotations")
+    for v in [0x1600u64, 1u64, 3u64, 0u64, 0u64, 0u64] { u2(mut out, v) }
+    if in_class_attr {
+        u2(mut out, 1u64)
+        u2(mut out, 5u64)
+        u2(mut out, 0u64); u2(mut out, 2u64)
+        u2(mut out, 1u64)
+    } else {
+        u2(mut out, 0u64)
+    }
+    out
 }
 
 test "plain package-info class header and keeps_annotations" {
@@ -15,6 +43,8 @@ test "plain package-info class header and keeps_annotations" {
     assert cls[0] == 0xCAu8 && cls[1] == 0xFEu8 && cls[2] == 0xBAu8 && cls[3] == 0xBEu8
     assert cls[6] == 0u8 && cls[7] == 61u8
     assert !keeps_annotations(cls)
+    assert !keeps_annotations(pkg_info_with_rva(false))
+    assert keeps_annotations(pkg_info_with_rva(true))
     let cls_no_src = plain_package_info("pk/doc", 65u16, false)
     assert cls_no_src[6] == 0u8 && cls_no_src[7] == 65u8
     assert cls_no_src.len() < cls.len()
@@ -45,6 +75,36 @@ test "with_package_info preserves TypedOutcome variants and synthesizes under al
     let dropped = with_package_info(made_pkg, nonempty, 61u16, [])
     match move dropped {
         .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+
+    let made_unnamed_empty: TypedOutcome = .Classes([("package-info.class", pkg_info_with_rva(false))], [], "")
+    let unnamed_dropped = with_package_info(made_unnamed_empty, nonempty, 61u16, [])
+    match move unnamed_dropped {
+        .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+
+    let made_unnamed_anno: TypedOutcome = .Classes([("package-info.class", pkg_info_with_rva(true))], [], "")
+    let unnamed_kept = with_package_info(made_unnamed_anno, nonempty, 61u16, [])
+    match move unnamed_kept {
+        .Classes(cs, _, _) => {
+            assert cs.len() == 1u64
+            assert cs[0].0 == "package-info.class"
+        }
+        _ => assert false
+    }
+
+    let unnamed_units: Vec<java_frontend.JavaUnit> = [
+        java_frontend.JavaUnit { path: "package-info.java", source: "@Deprecated\n" },
+    ]
+    let made_unnamed_always: TypedOutcome = .Classes([("package-info.class", pkg_info_with_rva(true))], [], "")
+    let unnamed_always = with_package_info(made_unnamed_always, opts, 61u16, unnamed_units)
+    match move unnamed_always {
+        .Classes(cs, _, _) => {
+            assert cs.len() == 1u64
+            assert cs[0].0 == "package-info.class"
+        }
         _ => assert false
     }
 
@@ -86,5 +146,6 @@ test "odd_letter accepts plain ASCII and common Unicode letters" {
     assert odd_letter("class A { int x = 1; }") == 0u32
     assert odd_letter("class A { String s = \"\\u0022\"; }") == 0u32
     assert odd_letter("class A { int café = 1; }") == 0u32
+    assert odd_letter("class A { int Α = 1; }") == 0u32
     assert odd_letter("class A { int \\u0061 = 1; }") == 92u32
 }
