@@ -41,6 +41,22 @@ Audit of native Lombok support in `06a1110` (`cli/lombok.blood`, `cli/sneaky.blo
 - **Subtle gap found during audit:** `lombok.extern.jackson.Jacksonized` is missing from `LOGS` in `cli/lombok.blood`. Explicit `import lombok.extern.jackson.Jacksonized;` is caught and refused via `u.singles`, whereas a wildcard `import lombok.extern.jackson.*;` would resolve `@Jacksonized` to `"?Jacksonized"` instead of `"lombok.extern.jackson.Jacksonized"`.
 - **Warning-gated fallbacks (`Un.warn`, native only with `-nowarn`):** `@EqualsAndHashCode` / `@Data` on a subclass without explicit `callSuper`, `@Builder` skipping initialized non-defaulted fields, `@SneakyThrows` on empty bodies, and classes defining only one of `equals`/`hashCode`.
 
+### Follow-up fixes on `fix/3b1-lombok-fixes`
+
+- **`lombok.extern.jackson.Jacksonized` wildcard import:** added to `LOGS` in `cli/lombok.blood`, so `import lombok.extern.jackson.*;` + `@Jacksonized` resolves to `"lombok.extern.jackson.Jacksonized"` and refuses cleanly (`left != ""`, `blur == ""`) instead of resolving to `"?Jacksonized"`.
+- **`lombok.experimental.Wither`:** supported as an alias of `lombok.With` on classes and fields. Black-box `javac` + `javap -p -v` checks across Lombok `1.18.30`–`1.18.48` confirmed identical bytecode to `@With` for standalone class/field, generic, and `@NonNull` uses, and uncovered a Lombok quirk: class-level `@Wither` (and `@With`) only checks field-level `@With`, not field-level `@Wither` (so `@Wither` class + `@Wither(AccessLevel.NONE)` field still generates a `public` wither). Field-level `@Wither` on a class carrying `@With`/`@Wither` is therefore blurred (`u.vague`) to avoid duplicate methods or divergence.
+- **Qualified `lombok.val` / `lombok.var` / `lombok.experimental.var`:** kept refused (not rewritten to `final var`, which requires Java 10+ and differs semantically from `lombok.val`, e.g., `val x = null;` and enhanced-for/non-denotable types). `Un.rest` now walks back dotted qualifiers so qualified `lombok.val`/`lombok.var`/`lombok.experimental.var` are refused even without imports.
+- **Lombok JAR BLAKE3 allowlist (`cli/typed.blood` `LOMBOKS`):** black-box `javac` (JDK 21) + `javap -p -v` comparisons across `@Getter`, `@Setter`, `@Data`, `@Value`, `@Builder` (incl. `.Default`, `@Singular`, `toBuilder`), `@AllArgsConstructor`, `@NoArgsConstructor` (incl. `force`, `staticName`), `@RequiredArgsConstructor`, `@EqualsAndHashCode`, `@ToString`, `@Slf4j`, `@With`, `@Wither`, `@Getter(lazy = true)`, `@UtilityClass`, `@FieldDefaults`, `@Accessors`, `@Synchronized`, `@Cleanup`, `@SneakyThrows`, and `@NonNull`:
+  - **Added (0 diffs vs `1.18.36` across all compiled classes; `1.18.38` itself was not cached locally for direct re-run, and sits between `1.18.36` and `1.18.42`):**
+    - `1.18.34`: `efa733af44e0112aac63c41aee799340a70505030be77adcdee74f795cd385a4`
+    - `1.18.36`: `6a9f0945d973adedc4c79d1451ae95ab6d28ad67db228f5106e97d9a90785fa7`
+    - `1.18.42`: `1d1f2bac1652dc073e2800d1f10fc231918517d9db13dde9f52f2a1cd40665ec`
+    - `1.18.48`: `209eb298f2f6fd6f78255bd7b378376e5c9f0f45a1f6661528c9d7d353e097eb`
+  - **Excluded (version-specific bytecode differences):**
+    - `1.18.30` (`4b19cf7e118d4bf4d9a8028c740a724ff493714505acdf3a4fd10f5cf532b8a8`): defaults `lombok.addLombokGeneratedAnnotation = false` (all 20 classes differ), and even with `lombok.addLombokGeneratedAnnotation = true`, `@SneakyThrows` still emits `lombok.Lombok.sneakyThrow` instead of matching `cli/sneaky.blood`.
+    - `1.18.32` (`01921c69913f892f22a17d0160919a88da6f0a984c0aa99cf420a9f8f6f4cb59`): defaults `lombok.addLombokGeneratedAnnotation = false` (all 20 classes lack `@lombok.Generated`; matches `1.18.34+` only when `lombok.addLombokGeneratedAnnotation = true` is explicitly configured).
+  - (Note: on JDK 25 `--release 21`, `1.18.34`/`1.18.36` exited rc=3 due to JDK 25 internals, whereas `1.18.42`/`1.18.48` succeeded and matched each other identically, with only two `javac 25` differences vs JDK 21: an extra `LineNumberTable` entry in `Effects.class` and `StackMapTable` `java/io/Serializable` vs `java/lang/Object` in `LazyGetter.class`.)
+
 ## 3. Missing Features Ranked by Repo & File Count
 
 ### A. Consumer Repos (16 repos, 1,409 files — excluding `lombok` itself)

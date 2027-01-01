@@ -151,7 +151,6 @@ test "what Lombok warns about is native only when nobody wants to hear it" {
 }
 
 test "corpus audit: missing annotations are refused or blurred, never guessed" {
-    assert blur("@Wither class A { int a; }") != ""
     assert blur("class A { @Delegate Runnable r; }") != ""
     assert blur("@FieldNameConstants class A { int a; }") != ""
     assert blur("@StandardException class E extends Exception { }") != ""
@@ -164,6 +163,56 @@ test "corpus audit: missing annotations are refused or blurred, never guessed" {
     let jack = unlombok("import lombok.extern.jackson.Jacksonized;\n@Jacksonized class A { int a; }")
     assert jack.left != ""
     assert jack.blur == ""
+}
+
+test "wildcard import of Jacksonized is refused cleanly" {
+    let cls = unlombok("import lombok.extern.jackson.*;\n@Jacksonized class A { int a; }")
+    assert cls.left == "lombok.extern.jackson.Jacksonized"
+    assert cls.blur == ""
+    let bld = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\n@Builder @Jacksonized class A { int a; }")
+    assert bld.left == "lombok.extern.jackson.Jacksonized"
+    assert bld.blur == ""
+    let mth = unlombok("import lombok.Builder;\nimport lombok.extern.jackson.*;\nclass A { @Builder @Jacksonized static A of(int a) { return null; } }")
+    assert mth.left == "lombok.extern.jackson.Jacksonized"
+    assert mth.blur == ""
+}
+
+test "deprecated @Wither matches @With and guards class+field combos" {
+    let cls = unlombok("import lombok.experimental.Wither;\n@Wither class A { int a; String b; A(int a, String b) { } }")
+    assert cls.left == ""
+    assert cls.blur == ""
+    assert cls.text.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b); }")
+    assert cls.text.contains("public A withB(final String b) { return this.b == b ? this : new A(this.a, b); }")
+    let fld = body("class A { @Wither int a; @Wither(AccessLevel.PRIVATE) String b; A(int a, String b) { } }")
+    assert fld.contains("public A withA(final int a) { return this.a == a ? this : new A(a, this.b); }")
+    assert fld.contains("private A withB(final String b) { return this.b == b ? this : new A(this.a, b); }")
+    let mixed = unlombok("import lombok.*;\nimport lombok.experimental.Wither;\n@Wither class A { int a; @With(AccessLevel.NONE) int b; @With(AccessLevel.PRIVATE) int c; A(int a, int b, int c) { } }")
+    assert mixed.left == ""
+    assert mixed.text.contains("public A withA(")
+    assert !mixed.text.contains("withB(")
+    assert mixed.text.contains("private A withC(")
+    let val_w = body("@Value @Wither class A<T> { @NonNull T x; boolean isOk; }")
+    assert val_w.contains("public A<T> withX(@NonNull final T x) { if (x == null)")
+    assert val_w.contains("public A<T> withOk(final boolean isOk) { return this.isOk == isOk ? this : new A<T>(this.x, isOk); }")
+    assert blur("@Wither class A { int a; @Wither(AccessLevel.NONE) int b; A(int a, int b) { } }") != ""
+    assert blur("@With class A { int a; @Wither(AccessLevel.PRIVATE) int b; A(int a, int b) { } }") != ""
+    assert left("class A { @Wither final int x = 1; }") != ""
+    assert left("class A { @Wither static int x; }") != ""
+}
+
+test "qualified lombok.val and var are refused without imports" {
+    let qval = unlombok("class A { void f() { lombok.val x = 1; } }")
+    assert qval.left == "lombok.val"
+    assert qval.blur == ""
+    let qvar = unlombok("class A { void f() { lombok.var x = 1; } }")
+    assert qvar.left == "lombok.var"
+    assert qvar.blur == ""
+    let qevar = unlombok("class A { void f() { lombok.experimental.var x = 1; } }")
+    assert qevar.left == "lombok.experimental.var"
+    assert qevar.blur == ""
+    let plain = unlombok("import lombok.Getter;\nclass A { void f() { var x = 1; foo.val y = 2; } }")
+    assert plain.left == ""
+    assert plain.blur == ""
 }
 
 test "corpus audit: unsupported lombok.config keys and directives fall back" {
