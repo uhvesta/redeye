@@ -79,7 +79,10 @@ test "lint_ask matches javac 24 defaults, mandatory flags, and refusals" {
     assert lint_ask(lint_parse(["-Xlint:all", "-Xlint:none", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xmaxwarns", "0", "A.java"])) is .Err(_)
     assert lint_ask(lint_parse(["-Xmaxwarns", "abc", "A.java"])) is .Err(_)
-    assert lint_ask(lint_parse(["-Xmaxwarns"])) is .Err(_)
+    assert parse_flags(["-Xmaxwarns"]) is .Err(_)
+    let raw_maxwarns = default_opts()
+    raw_maxwarns.extra_flags = ["-Xmaxwarns"]
+    assert lint_ask(raw_maxwarns) is .Err(_)
 }
 
 test "lint_text formats caret, continuation lines, tabs, and UTF-16 columns" {
@@ -289,4 +292,28 @@ test "module_plain_version, module_source_expand, and module_class_refs" {
     ]
     assert module_class_refs(bytes) == ["java/lang/String"]
     assert module_class_refs([0xCAu8, 0xFEu8]) == []
+}
+
+test "paths_refused_for_typed allows modular flags >= 9 and typed_options_refused rejects empty -g:" {
+    let mod_ok = lint_parse(["-p", "mods", "--add-modules", "ALL-MODULE-PATH", "--add-exports", "java.base/sun.misc=ALL-UNNAMED", "--add-reads", "m1=ALL-UNNAMED", "--limit-modules", "java.base", "--patch-module", "m1=src", "--module-source-path", "ms", "-m", "m1", "-d", "out"])
+    let mod_paths = path_opts(filter_javac_extra_flags(mod_ok.extra_flags))
+    assert paths_refused_for_typed(mod_ok, mod_paths) is .None
+    assert paths_refused(mod_ok, mod_paths) is .Some("module path")
+
+    let mod_old = lint_parse(["-source", "8", "-target", "8", "--add-modules", "java.sql", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(mod_old, path_opts(filter_javac_extra_flags(mod_old.extra_flags))) is .Some("option --add-modules")
+
+    let mod_ver = lint_parse(["--module-version", "1.0", "-d", "out", "module-info.java"])
+    assert paths_refused_for_typed(mod_ver, path_opts(filter_javac_extra_flags(mod_ver.extra_flags))) is .Some("option --module-version")
+
+    let opens = lint_parse(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(opens, path_opts(filter_javac_extra_flags(opens.extra_flags))) is .Some("option --add-opens")
+
+    let empty_g = default_opts()
+    empty_g.debug_info = .Custom("")
+    assert typed_options_refused(empty_g, 24u16) == .Some("-g:")
+
+    let trailing_g = default_opts()
+    trailing_g.debug_info = .Custom("lines,")
+    assert typed_options_refused(trailing_g, 24u16) is .None
 }
