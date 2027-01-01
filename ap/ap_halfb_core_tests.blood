@@ -1,0 +1,508 @@
+namespace redeye.ap
+
+priv fn halfb_test_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+priv fn halfb_test_push_bytes(mut buf: Vec<u8>, data: [u8]) {
+    halfb_test_push_u32_be(mut buf, data.len().to_u32())
+    for b in data {
+        buf.push(b)
+    }
+}
+
+priv fn halfb_test_push_str(mut buf: Vec<u8>, s: str) {
+    let data = std.bytes.of_str(s)
+    halfb_test_push_u32_be(mut buf, data.len().to_u32())
+    for b in data {
+        buf.push(b)
+    }
+}
+
+priv fn halfb_test_gen(path: str, content: str) -> GeneratedSource {
+    GeneratedSource { path: path, content: content }
+}
+
+test "halfb fallback labels cover every variant deterministically" {
+    let all = halfb_all_fallback_reasons()
+    assert(all.len() == 12)
+    assert(halfb_fallback_label(.Disabled) == "disabled")
+    assert(halfb_fallback_label(.UnsupportedFlag) == "unsupported_flag")
+    assert(halfb_fallback_label(.MissingSourceOutDir) == "missing_s")
+    assert(halfb_fallback_label(.NonEmptySourceOutDir) == "non_empty_s")
+    assert(halfb_fallback_label(.DaemonError) == "daemon_err")
+    assert(halfb_fallback_label(.NonZeroExit) == "exit_code_nonzero")
+    assert(halfb_fallback_label(.HasNonSourceOutputs) == "has_non_source_outputs")
+    assert(halfb_fallback_label(.InvalidGeneratedPath) == "invalid_generated_path")
+    assert(halfb_fallback_label(.NativePartly) == "partly")
+    assert(halfb_fallback_label(.NativeRefused) == "native_refused")
+    assert(halfb_fallback_label(.ProtocolError) == "protocol_err")
+    assert(halfb_fallback_label(.RoundLimitExceeded) == "round_limit_exceeded")
+}
+
+test "halfb state machine happy path with and without -s preserves diagnostics" {
+    // With -s directory: commits generated sources before emitting Done
+    let s0 = halfb_state_new(true, 0)
+    assert(s0.max_rounds == HALFB_DEFAULT_MAX_ROUNDS)
+    assert(!halfb_is_terminal(s0))
+
+    let (s1, a1) = halfb_step(s0, .BeginWarm)
+    assert(s1.phase is .AwaitingApWarm)
+    assert(s1.seq == HALFB_SEQ_WARM_START)
+    assert(a1 is .SendApRequest(4))
+
+    // Non-empty Messager note/warning at exit code 0 must NOT fall back
+    let (s2, a2) = halfb_step(s1, .ApReplyOk("note: processing round 1\n", 2))
+    assert(s2.phase is .ValidatingOutputs)
+    assert(s2.generated_count == 2)
+    assert(a2 is .ValidateGenerated)
+
+    let (s3, a3) = halfb_step(s2, .OutputsValidated)
+    assert(s3.phase is .StagingGenerated)
+    assert(a3 is .StageGenerated)
+
+    let (s4, a4) = halfb_step(s3, .StagingComplete)
+    assert(s4.phase is .RunningNative)
+    assert(s4.staging_active)
+    assert(a4 is .RunNativeCompile)
+
+    let (s5, a5) = halfb_step(s4, .NativeSucceeded("warning: rawtypes\n"))
+    assert(s5.phase is .CommittingSources)
+    assert(a5 is .CommitSourceOutAndCleanup)
+
+    let (s6, a6) = halfb_step(s5, .CommitComplete)
+    assert(s6.phase is .Done)
+    assert(!s6.staging_active)
+    assert(halfb_is_terminal(s6))
+    match a6 {
+        .EmitDone(combined) => assert(combined == "note: processing round 1\nwarning: rawtypes\n")
+        _ => assert(false)
+    }
+
+    // Terminal state is absorbing
+    let (s7, a7) = halfb_step(s6, .BeginWarm)
+    assert(s7.phase is .Done)
+    assert(a7 is .None)
+
+    // Without -s directory: skips CommittingSources and emits Done directly
+    let t0 = halfb_state_new(false, 4)
+    let (t1, _) = halfb_step(t0, .BeginWarm)
+    let (t2, _) = halfb_step(t1, .ApReplyOk("info: ok\n", 1))
+    let (t3, _) = halfb_step(t2, .OutputsValidated)
+    let (t4, _) = halfb_step(t3, .StagingComplete)
+    let (t5, ta5) = halfb_step(t4, .NativeSucceeded(""))
+    assert(t5.phase is .Done)
+    assert(!t5.staging_active)
+    match ta5 {
+        .EmitDone(combined) => assert(combined == "info: ok\n")
+        _ => assert(false)
+    }
+}
+
+test "halfb state machine warm retry, fallbacks, and staging cleanup" {
+    // Warm daemon failure retries once on cold daemon (seq 5), then succeeds
+    let (s1, _) = halfb_step(halfb_state_new(false, 8), .BeginWarm)
+    let (s2, a2) = halfb_step(s1, .WarmAttemptFailed("connection reset"))
+    assert(s2.phase is .AwaitingApCold)
+    assert(s2.tried_cold_daemon)
+    assert(s2.seq == HALFB_SEQ_COLD_START)
+    assert(a2 is .StartColdDaemonAndSend(5))
+
+    let (s3, a3) = halfb_step(s2, .ColdAttemptFailed("spawn failed"))
+    assert(s3.phase is .Fallback)
+    assert(halfb_is_terminal(s3))
+    match a3 {
+        .EmitFallback(.DaemonError, detail, cleanup) => {
+            assert(detail == "spawn failed")
+            assert(!cleanup)
+        }
+        _ => assert(false)
+    }
+
+    // Warm protocol error retries cold once, then non-source reply falls back without cleanup
+    let (p1, _) = halfb_step(halfb_state_new(true, 8), .BeginWarm)
+    let (p2, pa2) = halfb_step(p1, .ApReplyProtocolError("bad seq"))
+    assert(p2.phase is .AwaitingApCold)
+    assert(pa2 is .StartColdDaemonAndSend(5))
+    let (p3, pa3) = halfb_step(p2, .ApReplyNonSource("wrote resource"))
+    assert(p3.phase is .Fallback)
+    match pa3 {
+        .EmitFallback(.HasNonSourceOutputs, _, cleanup) => assert(!cleanup)
+        _ => assert(false)
+    }
+
+    // Non-zero exit preserves AP diagnostics and falls back without staging cleanup
+    let (e1, _) = halfb_step(halfb_state_new(false, 8), .BeginCold)
+    let (e2, ea2) = halfb_step(e1, .ApReplyNonZero(1, "error: bad annotation\n"))
+    assert(e2.phase is .Fallback)
+    assert(e2.ap_diagnostics == "error: bad annotation\n")
+    match ea2 {
+        .EmitFallback(.NonZeroExit, _, cleanup) => assert(!cleanup)
+        _ => assert(false)
+    }
+
+    // Invalid generated path falls back without staging cleanup
+    let (v1, _) = halfb_step(halfb_state_new(false, 8), .BeginWarm)
+    let (v2, _) = halfb_step(v1, .ApReplyOk("", 1))
+    let (v3, va3) = halfb_step(v2, .OutputsInvalid("../Escape.java"))
+    assert(v3.phase is .Fallback)
+    match va3 {
+        .EmitFallback(.InvalidGeneratedPath, detail, cleanup) => {
+            assert(detail == "../Escape.java")
+            assert(!cleanup)
+        }
+        _ => assert(false)
+    }
+
+    // StagingFailed triggers cleanup_staging = true
+    let (st1, _) = halfb_step(halfb_state_new(false, 8), .BeginWarm)
+    let (st2, _) = halfb_step(st1, .ApReplyOk("", 1))
+    let (st3, _) = halfb_step(st2, .OutputsValidated)
+    let (st4, sta4) = halfb_step(st3, .StagingFailed("disk full"))
+    assert(st4.phase is .Fallback)
+    assert(!st4.staging_active)
+    match sta4 {
+        .EmitFallback(.DaemonError, detail, cleanup) => {
+            assert(detail == "disk full")
+            assert(cleanup)
+        }
+        _ => assert(false)
+    }
+
+    // NativePartly and NativeRefused after StagingComplete request staging cleanup
+    let (n1, _) = halfb_step(halfb_state_new(true, 8), .BeginWarm)
+    let (n2, _) = halfb_step(n1, .ApReplyOk("", 1))
+    let (n3, _) = halfb_step(n2, .OutputsValidated)
+    let (n4, _) = halfb_step(n3, .StagingComplete)
+    let (n5, na5) = halfb_step(n4, .NativePartly("unsupported lambda"))
+    assert(n5.phase is .Fallback)
+    match na5 {
+        .EmitFallback(.NativePartly, _, cleanup) => assert(cleanup)
+        _ => assert(false)
+    }
+
+    let (r1, _) = halfb_step(halfb_state_new(true, 8), .BeginWarm)
+    let (r2, _) = halfb_step(r1, .ApReplyOk("", 1))
+    let (r3, _) = halfb_step(r2, .OutputsValidated)
+    let (r4, _) = halfb_step(r3, .StagingComplete)
+    let (r5, ra5) = halfb_step(r4, .NativeRefused("refused"))
+    assert(r5.phase is .Fallback)
+    match ra5 {
+        .EmitFallback(.NativeRefused, _, cleanup) => assert(cleanup)
+        _ => assert(false)
+    }
+
+    // CommitFailed cleans up staging
+    let (c1, _) = halfb_step(halfb_state_new(true, 8), .BeginWarm)
+    let (c2, _) = halfb_step(c1, .ApReplyOk("", 1))
+    let (c3, _) = halfb_step(c2, .OutputsValidated)
+    let (c4, _) = halfb_step(c3, .StagingComplete)
+    let (c5, _) = halfb_step(c4, .NativeSucceeded(""))
+    let (c6, ca6) = halfb_step(c5, .CommitFailed("permission denied"))
+    assert(c6.phase is .Fallback)
+    match ca6 {
+        .EmitFallback(.DaemonError, _, cleanup) => assert(cleanup)
+        _ => assert(false)
+    }
+
+    // Abort from mid-flight honors staging cleanup flag
+    let (ab1, _) = halfb_step(halfb_state_new(true, 8), .BeginWarm)
+    let (ab2, _) = halfb_step(ab1, .ApReplyOk("", 1))
+    let (ab3, _) = halfb_step(ab2, .OutputsValidated)
+    let (ab4, _) = halfb_step(ab3, .StagingComplete)
+    let (ab5, aba5) = halfb_step(ab4, .Abort(.UnsupportedFlag, "late"))
+    assert(ab5.phase is .Fallback)
+    match aba5 {
+        .EmitFallback(.UnsupportedFlag, detail, cleanup) => {
+            assert(detail == "late")
+            assert(cleanup)
+        }
+        _ => assert(false)
+    }
+
+    // Sequence allocator skips 0 on wraparound
+    assert(halfb_next_seq(4) == 5)
+    assert(halfb_next_seq(0xFFFFFFFF) == 1)
+    assert(halfb_next_seq(0) == 1)
+}
+
+test "halfb_build_ap_args strips output dirs and forces single -proc:only" {
+    let raw: Vec<str> = [
+        "-d", "out/classes",
+        "-s", "out/gen",
+        "-h", "out/hdr",
+        "-cp", "lib/a.jar:lib/b.jar",
+        "-processorpath", "proc/p.jar",
+        "-processor", "com.example.MyProc",
+        "-Afoo=bar",
+        "--release", "21",
+        "-proc:full",
+        "-proc:only",
+        "-Xmaxerrs", "50",
+        "src/Main.java",
+    ]
+    let built = halfb_build_ap_args(raw).value()?
+    let proc_only_count: u64 = 0
+    let saw_d = false
+    let saw_s = false
+    let saw_h = false
+    let saw_a = false
+    let saw_src = false
+    for a in built {
+        if a == "-proc:only" { proc_only_count += 1 }
+        if a == "-d" { saw_d = true }
+        if a == "-s" { saw_s = true }
+        if a == "-h" { saw_h = true }
+        if a == "-Afoo=bar" { saw_a = true }
+        if a == "src/Main.java" { saw_src = true }
+    }
+    assert(proc_only_count == 1)
+    assert(!saw_d)
+    assert(!saw_s)
+    assert(!saw_h)
+    assert(saw_a)
+    assert(saw_src)
+    assert(built[built.len() - 1] == "-proc:only")
+
+    // Rejects @argfile, -Xstdout, -proc:none, unknown -proc:*, and dangling values
+    assert(halfb_build_ap_args(["@sources.txt"]) is .Err(_))
+    assert(halfb_build_ap_args(["-Xstdout", "out.txt"]) is .Err(_))
+    assert(halfb_build_ap_args(["-proc:none", "A.java"]) is .Err(_))
+    assert(halfb_build_ap_args(["-proc:bogus", "A.java"]) is .Err(_))
+    assert(halfb_build_ap_args(["-d"]) is .Err(_))
+    assert(halfb_build_ap_args(["-s"]) is .Err(_))
+    assert(halfb_build_ap_args(["-cp"]) is .Err(_))
+    assert(halfb_build_ap_args(["-processor"]) is .Err(_))
+
+    // Positional .java detection ignores option values and handles --
+    assert(!halfb_has_non_java_positional(["-cp", "foo.jar", "-processor", "com.Proc", "src/A.java"]))
+    assert(halfb_has_non_java_positional(["-cp", "foo.jar", "com.example.BinaryClass"]))
+    assert(halfb_has_non_java_positional(["--", "not-java"]))
+    assert(!halfb_has_non_java_positional(["--", "src/A.java"]))
+}
+
+test "halfb OP_RUN_AP request framing round-trip and strict validation" {
+    let args: Vec<str> = ["-cp", "a.jar", "-Aopt=1", "src/Outer$$Inner.java", "-proc:only"]
+    let frame_bytes = halfb_encode_op_run_ap_frame(HALFB_SEQ_WARM_START, "/ws/proj", args).value()?
+    let (seq, cwd, decoded_args) = halfb_decode_op_run_ap_request_frame(frame_bytes.view_of()).value()?
+    assert(seq == HALFB_SEQ_WARM_START)
+    assert(cwd == "/ws/proj")
+    assert(decoded_args.len() == 5)
+    assert(decoded_args[3] == "src/Outer$$Inner.java")
+    assert(decoded_args[4] == "-proc:only")
+
+    // Rejects seq == 0 on encode
+    assert(halfb_encode_op_run_ap_frame(0, "/ws", []) is .Err(_))
+
+    // Rejects wrong opcode
+    let wrong_op = encode_frame(OP_RUN_JAVAC_FALLBACK, 4, [0, 0, 0, 0, 0, 0, 0, 0])
+    assert(halfb_decode_op_run_ap_request_frame(wrong_op.view_of()) is .Err(_))
+
+    // Rejects trailing bytes in payload
+    let trailing: Vec<u8> = []
+    halfb_test_push_str(mut trailing, "/ws")
+    halfb_test_push_u32_be(mut trailing, 0)
+    trailing.push(0x99)
+    let trailing_frame = encode_frame(OP_RUN_AP, 4, trailing.view_of())
+    assert(halfb_decode_op_run_ap_request_frame(trailing_frame.view_of()) is .Err(_))
+
+    // Rejects invalid UTF-8 in cwd
+    let bad_utf8: Vec<u8> = []
+    halfb_test_push_bytes(mut bad_utf8, [0xFF, 0xFE])
+    halfb_test_push_u32_be(mut bad_utf8, 0)
+    let bad_utf8_frame = encode_frame(OP_RUN_AP, 4, bad_utf8.view_of())
+    assert(halfb_decode_op_run_ap_request_frame(bad_utf8_frame.view_of()) is .Err(_))
+
+    // Rejects excessive argc even inside a small payload
+    let huge_argc: Vec<u8> = []
+    halfb_test_push_str(mut huge_argc, "/ws")
+    halfb_test_push_u32_be(mut huge_argc, HALFB_MAX_REQ_ARGS + 1)
+    let huge_argc_frame = encode_frame(OP_RUN_AP, 4, huge_argc.view_of())
+    assert(halfb_decode_op_run_ap_request_frame(huge_argc_frame.view_of()) is .Err(_))
+
+    // Rejects corrupted checksum
+    let corrupted = frame_bytes
+    let last = corrupted.len() - 1
+    corrupted[last] = corrupted[last] ^ 0xFF
+    assert(halfb_decode_op_run_ap_request_frame(corrupted.view_of()) is .Err(_))
+
+    // Response frame header validation checks magic, version, opcode, seq, and min payload size
+    let ok_frame = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 4,
+        payload: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    assert(halfb_validate_response_frame_header(ok_frame, 4) is .Ok(_))
+    assert(halfb_validate_response_frame_header(ok_frame, 5) is .Err(_))
+
+    let short_frame = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 4,
+        payload: [0, 0, 0, 0],
+    }
+    assert(halfb_validate_response_frame_header(short_frame, 4) is .Err(_))
+
+    let bad_ver = ShmFrame {
+        magic: SHM_MAGIC,
+        version: 99,
+        opcode: OP_RUN_AP,
+        seq: 4,
+        payload: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    assert(halfb_validate_response_frame_header(bad_ver, 4) is .Err(_))
+}
+
+test "halfb_truncate_diag_utf8 respects multi-byte code point boundaries" {
+    let (same, trunc0) = halfb_truncate_diag_utf8("hello", 10)
+    assert(same == "hello")
+    assert(!trunc0)
+
+    let (cut_ascii, trunc1) = halfb_truncate_diag_utf8("abcdef", 3)
+    assert(cut_ascii == "abc")
+    assert(trunc1)
+
+    // "é" is 2 UTF-8 bytes (0xC3 0xA9); capping at 2 bytes keeps "a" without splitting "é"
+    let (cut_utf8, trunc2) = halfb_truncate_diag_utf8("aéZ", 2)
+    assert(cut_utf8 == "a")
+    assert(trunc2)
+
+    let (keep_utf8, trunc3) = halfb_truncate_diag_utf8("aéZ", 3)
+    assert(keep_utf8 == "aé")
+    assert(trunc3)
+}
+
+test "halfb round ledger tracks multi-round convergence and enforces limits" {
+    let ledger = halfb_ledger_new(2)
+
+    // Round 0 generates one source -> continues
+    let r0 = HalfBRoundSnapshot {
+        round: 0,
+        new_sources: [halfb_test_gen("p/Gen0.java", "class Gen0 {}")],
+        non_source_emitted: false,
+        diagnostics: "r0\n",
+        error_raised: false,
+    }
+    assert(halfb_ledger_record_round(mut ledger, r0) is .Ok(true))
+    assert(ledger.current_round == 1)
+    assert(ledger.collected.len() == 1)
+
+    // Round 1 generates no new sources -> converged
+    let r1 = HalfBRoundSnapshot {
+        round: 1,
+        new_sources: [],
+        non_source_emitted: false,
+        diagnostics: "r1\n",
+        error_raised: false,
+    }
+    assert(halfb_ledger_record_round(mut ledger, r1) is .Ok(false))
+    assert(halfb_ledger_finish_final_round(mut ledger, "final\n", false, false) is .Ok(_))
+    assert(ledger.processing_over)
+    assert(ledger.diagnostics == "r0\nr1\nfinal\n")
+    // Sealed ledger rejects further rounds
+    assert(halfb_ledger_finish_final_round(mut ledger, "", false, false) is .Err(.ProtocolError))
+
+    // Duplicate generated path across rounds is rejected
+    let dup = halfb_ledger_new(4)
+    assert(halfb_ledger_record_round(mut dup, HalfBRoundSnapshot {
+        round: 0,
+        new_sources: [halfb_test_gen("p/Same.java", "class Same {}")],
+        non_source_emitted: false,
+        diagnostics: "",
+        error_raised: false,
+    }) is .Ok(true))
+    assert(halfb_ledger_record_round(mut dup, HalfBRoundSnapshot {
+        round: 1,
+        new_sources: [halfb_test_gen("p/Same.java", "class Same {}")],
+        non_source_emitted: false,
+        diagnostics: "",
+        error_raised: false,
+    }) is .Err(.InvalidGeneratedPath))
+
+    // Round limit exceeded when new sources keep arriving at max_rounds
+    let lim = halfb_ledger_new(1)
+    assert(halfb_ledger_record_round(mut lim, HalfBRoundSnapshot {
+        round: 0,
+        new_sources: [halfb_test_gen("p/A.java", "class A {}")],
+        non_source_emitted: false,
+        diagnostics: "",
+        error_raised: false,
+    }) is .Ok(true))
+    assert(halfb_ledger_record_round(mut lim, HalfBRoundSnapshot {
+        round: 1,
+        new_sources: [halfb_test_gen("p/B.java", "class B {}")],
+        non_source_emitted: false,
+        diagnostics: "",
+        error_raised: false,
+    }) is .Err(.RoundLimitExceeded))
+
+    // Non-source output and error raised fail cleanly
+    let ns = halfb_ledger_new(4)
+    assert(halfb_ledger_record_round(mut ns, HalfBRoundSnapshot {
+        round: 0,
+        new_sources: [],
+        non_source_emitted: true,
+        diagnostics: "",
+        error_raised: false,
+    }) is .Err(.HasNonSourceOutputs))
+    assert(ns.non_source_seen)
+
+    let err_l = halfb_ledger_new(4)
+    assert(halfb_ledger_record_round(mut err_l, HalfBRoundSnapshot {
+        round: 0,
+        new_sources: [],
+        non_source_emitted: false,
+        diagnostics: "boom",
+        error_raised: true,
+    }) is .Err(.NonZeroExit))
+    assert(err_l.failed)
+}
+
+test "halfb canonical UTF-8 sorting, staging plans, and telemetry summary" {
+    let unsorted: Vec<GeneratedSource> = [
+        halfb_test_gen("z/Last.java", "class Last {}"),
+        halfb_test_gen("a/é.java", "class E {}"),
+        halfb_test_gen("a/B.java", "class B {}"),
+        halfb_test_gen("a/a.java", "class A {}"),
+    ]
+    let sorted = halfb_canonical_sort_generated(unsorted.clone())
+    assert(sorted.len() == 4)
+    assert(sorted[0].path == "a/B.java")
+    assert(sorted[1].path == "a/a.java")
+    assert(sorted[2].path == "a/é.java")
+    assert(sorted[3].path == "z/Last.java")
+
+    let staged = halfb_plan_stage_paths("/tmp/stage/", unsorted.clone())
+    assert(staged.len() == 4)
+    assert(staged[0].0 == "a/B.java")
+    assert(staged[0].1 == "/tmp/stage/a/B.java")
+
+    let no_s = halfb_plan_source_out_writes(.None, unsorted.clone())
+    assert(no_s.len() == 0)
+
+    let with_s = halfb_plan_source_out_writes(.Some("/out/gen"), unsorted)
+    assert(with_s.len() == 4)
+    assert(with_s[3].1 == "/out/gen/z/Last.java")
+
+    let m = halfb_metrics_new()
+    halfb_metrics_record_success(mut m, 12, 3)
+    halfb_metrics_record_fallback(mut m, .HasNonSourceOutputs, 8)
+    halfb_metrics_record_fallback(mut m, .HasNonSourceOutputs, 4)
+    halfb_metrics_record_fallback(mut m, .NativePartly, 5)
+    assert(m.attempts == 4)
+    assert(m.successes == 1)
+    assert(m.fallbacks == 3)
+    assert(m.ap_phase_ms == 29)
+    assert(m.native_phase_ms == 3)
+    assert(halfb_metrics_fallback_count(m, .HasNonSourceOutputs) == 2)
+    assert(halfb_metrics_fallback_count(m, .NativePartly) == 1)
+    assert(halfb_metrics_fallback_count(m, .DaemonError) == 0)
+    let summary = halfb_metrics_format_summary(m)
+    assert(summary == "attempts=4 ok=1 fallback=3 ap_ms=29 native_ms=3 has_non_source_outputs=2 partly=1")
+}
