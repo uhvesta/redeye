@@ -1,0 +1,745 @@
+namespace redeye.classfile
+
+priv fn pp_vecs_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+priv fn pp_slices_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.bytes.eq(a, b)
+}
+
+priv fn pp_fill(n: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(fill)
+        i = i + 1
+    }
+    out
+}
+
+priv fn pp_ascii_seq(n: u64, base: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        // Cycles strictly through printable ASCII 'a'..'z' (never NUL, never ';', never >= 0x80).
+        out.push_byte((base.to_u64() + (i % 26u64)).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+priv fn pp_ref_find_semi(text: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && text[i] != ';' {
+        i = i + 1
+    }
+    i
+}
+
+priv fn pp_ref_is_plain_from(s: [u8], start: u64) -> bool {
+    let i = start
+    while i < s.len() {
+        let b = s[i]
+        if b == 0u8 || b >= 0xF0u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn pp_assert_class_str_memos(mut cp: ConstPool, raw: [u8]) {
+    let sym = cp.sym(raw)
+    assert cp.nodes[sym.to_u64()].array == 0u32
+    assert cp.nodes[sym.to_u64()].c == 0u32
+
+    let before_cls = cp.nodes.len()
+    let c1 = cp.k_class_of(sym)
+    assert cp.nodes.len() == before_cls + 1
+    assert cp.nodes[sym.to_u64()].array == c1
+    assert cp.nodes[sym.to_u64()].c == 0u32
+    assert cp.tag_of(c1) == TAG_CLASS
+    assert cp.name_of(c1) == sym
+
+    let c2 = cp.k_class_of(sym)
+    assert c2 == c1
+    assert cp.nodes.len() == before_cls + 1
+
+    let c3 = cp.k_class(raw)
+    assert c3 == c1
+    assert cp.nodes.len() == before_cls + 1
+
+    let before_str = cp.nodes.len()
+    let s1 = cp.k_string_of(sym)
+    assert cp.nodes.len() == before_str + 1
+    assert cp.nodes[sym.to_u64()].c == s1
+    assert cp.nodes[sym.to_u64()].array == c1
+    assert cp.tag_of(s1) == TAG_STRING
+    assert cp.nodes[s1.to_u64()].a == sym
+    assert s1 != c1
+
+    let s2 = cp.k_string_of(sym)
+    assert s2 == s1
+    assert cp.nodes.len() == before_str + 1
+
+    let s3 = cp.k_string(raw)
+    assert s3 == s1
+    assert cp.nodes.len() == before_str + 1
+}
+
+// ---------------------------------------------------------------------------
+// 1. k_class_of / k_string_of memo hit/miss parity and dedup
+// ---------------------------------------------------------------------------
+
+test "perf: k_class_of and k_string_of memo hit/miss parity, dedup, and independent slots" {
+    let cp = ConstPool.new()
+
+    // Same UTF-8 symbol memoizes Class in .array and String in .c without colliding.
+    pp_assert_class_str_memos(mut cp, "com/example/PerfClass")
+    pp_assert_class_str_memos(mut cp, "dual/Entry")
+
+    // Separate class-only and string-only symbols.
+    let only_cls_sym = cp.sym("pkg/OnlyClass")
+    assert cp.nodes[only_cls_sym.to_u64()].array == 0u32
+    let n0 = cp.nodes.len()
+    let oc1 = cp.k_class_of(only_cls_sym)
+    assert cp.nodes.len() == n0 + 1
+    assert cp.k_class_of(only_cls_sym) == oc1
+    assert cp.nodes[only_cls_sym.to_u64()].c == 0u32
+    assert cp.nodes.len() == n0 + 1
+
+    let only_str_sym = cp.sym("hello perf string")
+    assert cp.nodes[only_str_sym.to_u64()].c == 0u32
+    let n1 = cp.nodes.len()
+    let os1 = cp.k_string_of(only_str_sym)
+    assert cp.nodes.len() == n1 + 1
+    assert cp.k_string_of(only_str_sym) == os1
+    assert cp.nodes[only_str_sym.to_u64()].array == 0u32
+    assert cp.nodes.len() == n1 + 1
+
+    // Placement preserves memoized constant IDs and slot mapping.
+    let oc_slot = cp.place(oc1)
+    let os_slot = cp.place(os1)
+    assert oc_slot != os_slot
+    assert cp.constant_at(oc_slot) == oc1
+    assert cp.constant_at(os_slot) == os1
+    assert cp.k_class_of(only_cls_sym) == oc1
+    assert cp.k_string_of(only_str_sym) == os1
+    assert cp.place(oc1) == oc_slot
+    assert cp.place(os1) == os_slot
+
+    // Deduplication across many distinct entries (forces table growth too).
+    let class_ids: Vec<u32> = Vec.with_capacity(128)
+    let str_ids: Vec<u32> = Vec.with_capacity(128)
+    let syms: Vec<u32> = Vec.with_capacity(128)
+    let i: u64 = 0
+    while i < 128 {
+        let name = "com/example/Gen${i}"
+        let sym = cp.sym(name)
+        syms.push(sym)
+        class_ids.push(cp.k_class_of(sym))
+        str_ids.push(cp.k_string_of(sym))
+        i = i + 1
+    }
+    let stable_nodes = cp.nodes.len()
+    i = 0
+    while i < 128 {
+        let name = "com/example/Gen${i}"
+        let sym = syms[i]
+        assert cp.k_class_of(sym) == class_ids[i]
+        assert cp.k_class(name) == class_ids[i]
+        assert cp.k_string_of(sym) == str_ids[i]
+        assert cp.k_string(name) == str_ids[i]
+        assert class_ids[i] != str_ids[i]
+        i = i + 1
+    }
+    assert cp.nodes.len() == stable_nodes
+
+    // Descriptor parsing shares the same memoized class constant.
+    let desc_sym = cp.sym("Lpkg/OnlyClass;")
+    assert cp.v_desc(desc_sym) == v_object(oc1)
+    assert cp.fault is .None
+
+    // Cached attribute name helpers return exact sym() IDs and reset on clear().
+    let k_code = cp.attr_code()
+    let k_lnt = cp.attr_lnt()
+    let k_smt = cp.attr_smt()
+    assert k_code == cp.sym("Code") && cp.attr_code() == k_code
+    assert k_lnt == cp.sym("LineNumberTable") && cp.attr_lnt() == k_lnt
+    assert k_smt == cp.sym("StackMapTable") && cp.attr_smt() == k_smt
+
+    cp.clear()
+    assert cp.k_code == 0u32 && cp.k_lnt == 0u32 && cp.k_smt == 0u32
+    pp_assert_class_str_memos(mut cp, "pkg/OnlyClass")
+}
+
+// ---------------------------------------------------------------------------
+// 2. find_semi SWAR helper across all byte alignments
+// ---------------------------------------------------------------------------
+
+test "perf: find_semi matches scalar scan across len 0..24, pos 0..23, and alignments 0..8" {
+    let start: u64 = 0
+    while start <= 8 {
+        let len: u64 = 0
+        while len <= 24 {
+            let total = start + len + 4
+            let end = start + len
+
+            let buf = pp_fill(total, 'a')
+            if start > 0 {
+                buf[start - 1] = ';'
+            }
+            buf[end] = ';'
+            buf[end + 1] = ';'
+            assert find_semi(buf.view_of(), start, end) == end
+            assert find_semi(buf.view_of(), start, end) == pp_ref_find_semi(buf.view_of(), start, end)
+
+            let pos: u64 = 0
+            while pos < len {
+                let single = pp_fill(total, 'x')
+                if start > 0 {
+                    single[start - 1] = ';'
+                }
+                single[end] = ';'
+                single[start + pos] = ';'
+                assert find_semi(single.view_of(), start, end) == start + pos
+                assert find_semi(single.view_of(), start, end) == pp_ref_find_semi(single.view_of(), start, end)
+
+                if pos + 1 < len {
+                    single[start + len - 1] = ';'
+                    assert find_semi(single.view_of(), start, end) == start + pos
+                }
+                pos = pos + 1
+            }
+            len = len + 1
+        }
+        start = start + 1
+    }
+}
+
+test "perf: find_semi rejects neighbor bytes and borrow-edge false positives" {
+    let neighbors: Vec<u8> = [0x00u8, 0x01u8, 0x3Au8, 0x3Cu8, 0x7Bu8, 0x7Fu8, 0x80u8, 0xBBu8, 0xFEu8, 0xFFu8]
+    let base: u64 = 0
+    while base < neighbors.len() {
+        let len: u64 = 0
+        while len <= 24 {
+            let buf: Vec<u8> = Vec.with_capacity(len)
+            let i: u64 = 0
+            while i < len {
+                buf.push_byte(neighbors[(base + i) % neighbors.len()])
+                i = i + 1
+            }
+            assert find_semi(buf.view_of(), 0u64, len) == len
+
+            let pos: u64 = 0
+            while pos < len {
+                let saved = buf[pos]
+                buf[pos] = ';'
+                let got = find_semi(buf.view_of(), 0u64, len)
+                assert got == pos
+                assert got == pp_ref_find_semi(buf.view_of(), 0u64, len)
+                buf[pos] = saved
+                pos = pos + 1
+            }
+            len = len + 1
+        }
+        base = base + 1
+    }
+
+    // Specific 8-byte word borrow test: x = w ^ 0x3B.. has 0x00 in high byte and 0x01 in low byte.
+    let borrow_buf = pp_fill(16u64, 0x3Au8)
+    borrow_buf[1] = 0x3Bu8
+    assert find_semi(borrow_buf.view_of(), 0u64, 16u64) == 1u64
+    borrow_buf[1] = 0x3Au8
+    borrow_buf[7] = 0x3Bu8
+    assert find_semi(borrow_buf.view_of(), 0u64, 16u64) == 7u64
+    borrow_buf[7] = 0x3Au8
+    borrow_buf[8] = 0x3Bu8
+    assert find_semi(borrow_buf.view_of(), 0u64, 16u64) == 8u64
+
+    // Descriptor integration across 8-byte boundaries (L...;, [L...;, missing ';').
+    let cp = ConstPool.new()
+    let name_len: u64 = 1
+    while name_len <= 24 {
+        let name = pp_ascii_seq(name_len, 'a')
+        let desc: Vec<u8> = []
+        desc.push_byte('L')
+        desc.push_bytes(name.view_of())
+        desc.push_byte(';')
+        let d_sym = cp.sym(desc.view_of())
+        let expected_k = cp.k_class(name.view_of())
+        assert cp.v_desc(d_sym) == v_object(expected_k)
+        assert cp.fault is .None
+
+        let arr_desc: Vec<u8> = []
+        arr_desc.push_byte('[')
+        arr_desc.push_bytes(desc.view_of())
+        let ad_sym = cp.sym(arr_desc.view_of())
+        let expected_ak = cp.k_class(arr_desc.view_of())
+        assert cp.v_desc(ad_sym) == v_object(expected_ak)
+        assert cp.fault is .None
+        name_len = name_len + 1
+    }
+
+    let missing_semi = cp.sym("Ljava/lang/String")
+    let bad_v = cp.v_desc(missing_semi)
+    assert bad_v == V_TOP
+    assert cp.fault == .Some(.BadDescriptor)
+}
+
+// ---------------------------------------------------------------------------
+// 3. sym_mutf8_hashed / sym_within_hashed / is_plain_from parity
+// ---------------------------------------------------------------------------
+
+test "perf: is_plain_from matches reference on ASCII, multi-byte UTF-8, NUL, and astral bytes" {
+    let empty: Vec<u8> = []
+    assert is_plain_from(empty.view_of(), 0u64)
+    assert is_plain_from(empty.view_of(), 0u64) == pp_ref_is_plain_from(empty.view_of(), 0u64)
+
+    let plain_bytes: Vec<u8> = [
+        0x01u8, 0x61u8, 0x7Fu8, 0x80u8,
+        0xC3u8, 0xA9u8,
+        0xE2u8, 0x82u8, 0xACu8,
+        0xEDu8, 0xA0u8, 0x80u8,
+        0xEFu8, 0xBFu8, 0xBDu8,
+    ]
+    let s: u64 = 0
+    while s <= plain_bytes.len() {
+        assert is_plain_from(plain_bytes.view_of(), s)
+        assert is_plain_from(plain_bytes.view_of(), s) == pp_ref_is_plain_from(plain_bytes.view_of(), s)
+        s = s + 1
+    }
+
+    let specials: Vec<u8> = [0x00u8, 0xF0u8, 0xF4u8, 0xFFu8]
+    let si: u64 = 0
+    while si < specials.len() {
+        let mark = specials[si]
+        let pos: u64 = 0
+        while pos < 16 {
+            let buf = pp_ascii_seq(16u64, 'a')
+            buf[pos] = mark
+            let start: u64 = 0
+            while start <= 16 {
+                let want = start > pos
+                let got = is_plain_from(buf.view_of(), start)
+                assert got == want
+                assert got == pp_ref_is_plain_from(buf.view_of(), start)
+                start = start + 1
+            }
+            pos = pos + 1
+        }
+        si = si + 1
+    }
+}
+
+test "perf: sym and sym_mutf8_hashed parity across all tails (0..24), UTF-8, and NUL" {
+    let cp_fast = ConstPool.new()
+    let cp_ref = ConstPool.new()
+
+    // Pure ASCII lengths 0..24 (hits rem = 0..7 across 0..3 full blocks).
+    let len: u64 = 0
+    while len <= 24 {
+        let buf = pp_ascii_seq(len, 'a')
+        let view = buf.view_of()
+        let h = hash_text(view)
+        let id_sym = cp_fast.sym(view)
+        let id_hashed = cp_fast.sym_mutf8_hashed(view, h)
+        let id_mutf8 = cp_fast.sym_mutf8(view)
+        assert id_sym == id_hashed
+        assert id_sym == id_mutf8
+        assert pp_slices_eq(cp_fast.text_of(id_sym), view)
+
+        let ref_id = cp_ref.sym_mutf8(view)
+        assert pp_slices_eq(cp_fast.text_of(id_sym), cp_ref.text_of(ref_id))
+        len = len + 1
+    }
+
+    // NUL byte at every position for lengths 1..24 (checks SWAR 8/4/2/1 tail borrow handling).
+    len = 1
+    while len <= 24 {
+        let pos: u64 = 0
+        while pos < len {
+            let raw = pp_ascii_seq(len, 'b')
+            raw[pos] = 0x00u8
+            let enc = encode_mutf8(raw.view_of())
+            let h_enc = hash_text(enc.view_of())
+            let id_sym = cp_fast.sym(raw.view_of())
+            let id_hashed = cp_fast.sym_mutf8_hashed(enc.view_of(), h_enc)
+            let id_mutf8 = cp_fast.sym_mutf8(enc.view_of())
+            assert id_sym == id_hashed
+            assert id_sym == id_mutf8
+            assert pp_slices_eq(cp_fast.text_of(id_sym), enc.view_of())
+            pos = pos + 1
+        }
+        len = len + 1
+    }
+
+    let samples: Vec<Vec<u8>> = []
+    samples.push([0xC3u8, 0xA9u8])
+    samples.push([0xC3u8, 0xA9u8, 0x7Au8])
+    samples.push([0xE2u8, 0x82u8, 0xACu8])
+    samples.push([0x61u8, 0x62u8, 0x63u8, 0x64u8, 0xC3u8, 0xA9u8])
+    samples.push([0x61u8, 0x62u8, 0x63u8, 0x64u8, 0xE2u8, 0x82u8, 0xACu8])
+    samples.push([0xEDu8, 0xA0u8, 0x80u8])
+    samples.push([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    samples.push([0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0xC3u8, 0xA9u8])
+    samples.push([0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    samples.push([0x01u8, 0x00u8])
+    samples.push([0x00u8, 0x01u8])
+    samples.push([0x01u8, 0x7Fu8])
+    samples.push([0x80u8, 0x01u8])
+    samples.push([0x01u8, 0x00u8, 0x41u8, 0x41u8])
+    samples.push([0x00u8])
+    samples.push([0x01u8])
+    samples.push([0x7Fu8])
+    samples.push([0x80u8])
+    samples.push([0xEFu8])
+    let i: u64 = 0
+    while i < samples.len() {
+        let raw = samples[i].view_of()
+        let enc = encode_mutf8(raw)
+        let enc_view = enc.view_of()
+        let id_sym = cp_fast.sym(raw)
+        let h_enc = hash_text(enc_view)
+        let id_hashed = cp_fast.sym_mutf8_hashed(enc_view, h_enc)
+        let id_mutf8 = cp_fast.sym_mutf8(enc_view)
+        assert id_sym == id_hashed
+        assert id_sym == id_mutf8
+        assert pp_slices_eq(cp_fast.text_of(id_sym), enc_view)
+        i = i + 1
+    }
+}
+
+test "perf: sym_within_hashed is zero-copy on miss and matches sym_within and sym_mutf8" {
+    let cp = ConstPool.new()
+
+    let spans: Vec<(u64, u64)> = []
+    let len: u64 = 0
+    while len <= 24 {
+        let from = cp.text.len()
+        let chunk = pp_ascii_seq(len, 'k')
+        cp.text.push_bytes(chunk.view_of())
+        let to = cp.text.len()
+        cp.text.push_byte('|')
+        spans.push((from, to))
+        len = len + 1
+    }
+
+    let extra_mutf8: Vec<Vec<u8>> = []
+    extra_mutf8.push([0xC0u8, 0x80u8])
+    extra_mutf8.push([0xC3u8, 0xA9u8])
+    extra_mutf8.push([0xE2u8, 0x82u8, 0xACu8, 0x21u8])
+    extra_mutf8.push([0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8])
+    extra_mutf8.push([0x70u8, 0xC0u8, 0x80u8, 0x71u8, 0xC3u8, 0xA9u8, 0x72u8])
+    let ei: u64 = 0
+    while ei < extra_mutf8.len() {
+        let from = cp.text.len()
+        cp.text.push_bytes(extra_mutf8[ei].view_of())
+        let to = cp.text.len()
+        cp.text.push_byte('|')
+        spans.push((from, to))
+        ei = ei + 1
+    }
+
+    let text_len_before = cp.text.len()
+    let ids: Vec<u32> = Vec.with_capacity(spans.len())
+    let si: u64 = 0
+    while si < spans.len() {
+        let (from, to) = spans[si]
+        let h = hash_text(cp.text[from..to])
+        let id = cp.sym_within_hashed(from, to, h)
+        assert cp.text.len() == text_len_before
+        assert id == cp.sym_within(from, to)
+        assert pp_slices_eq(cp.text_of(id), cp.text[from..to])
+        ids.push(id)
+        si = si + 1
+    }
+
+    let copy_check: Vec<Vec<u8>> = []
+    si = 0
+    while si < spans.len() {
+        let (from, to) = spans[si]
+        copy_check.push(cp.text[from..to].to_vec())
+        si = si + 1
+    }
+    si = 0
+    while si < copy_check.len() {
+        let view = copy_check[si].view_of()
+        let h = hash_text(view)
+        assert cp.sym_mutf8(view) == ids[si]
+        assert cp.sym_mutf8_hashed(view, h) == ids[si]
+        si = si + 1
+    }
+    assert cp.text.len() == text_len_before
+
+    // Also test hit when pre-interned via sym_mutf8 BEFORE sym_within_hashed.
+    let pre = pp_ascii_seq(13u64, 'm')
+    let pre_id = cp.sym_mutf8(pre.view_of())
+    let p_from = cp.text.len()
+    cp.text.push_bytes(pre.view_of())
+    let p_to = cp.text.len()
+    let p_h = hash_text(cp.text[p_from..p_to])
+    assert cp.sym_within_hashed(p_from, p_to, p_h) == pre_id
+    assert cp.text.len() == p_to
+}
+
+// ---------------------------------------------------------------------------
+// 4. Blob.begin_attr_k vs Blob.begin_attr byte equality
+// ---------------------------------------------------------------------------
+
+test "perf: Blob.begin_attr_k matches Blob.begin_attr for standalone, list, and nested attributes" {
+    let cp1 = ConstPool.new()
+    let cp2 = ConstPool.new()
+    let b1 = Blob.new()
+    let b2 = Blob.new()
+
+    b1.begin_attr(mut cp1, "SourceFile")
+    b1.u2(0x1234u16)
+    b1.end_attr()
+
+    let k_sf = cp2.sym("SourceFile")
+    b2.begin_attr_k(k_sf)
+    b2.u2(0x1234u16)
+    b2.end_attr()
+
+    assert pp_vecs_eq(b1.bytes, b2.bytes)
+    assert b1.refs.len() == b2.refs.len()
+    assert b1.open.is_empty() && b2.open.is_empty()
+
+    b1.resolve(mut cp1)
+    b2.resolve(mut cp2)
+    assert pp_vecs_eq(b1.bytes, b2.bytes)
+    assert !b1.too_large && !b2.too_large
+
+    let cp_a = ConstPool.new()
+    let cp_b = ConstPool.new()
+    let ba = Blob.new()
+    let bb = Blob.new()
+
+    ba.begin_attrs()
+    ba.begin_attr(mut cp_a, "Code")
+    ba.u2(2u16)
+    ba.u2(1u16)
+    ba.u4(1u32)
+    ba.u1(0xB1u8)
+    ba.u2(0u16)
+    ba.begin_attrs()
+    ba.begin_attr(mut cp_a, "LineNumberTable")
+    ba.u2(1u16)
+    ba.u2(0u16)
+    ba.u2(10u16)
+    ba.end_attr()
+    ba.begin_attr(mut cp_a, "StackMapTable")
+    ba.u2(0u16)
+    ba.end_attr()
+    ba.end_attrs()
+    ba.end_attr()
+    ba.begin_attr(mut cp_a, "Deprecated")
+    ba.end_attr()
+    ba.end_attrs()
+
+    bb.begin_attrs()
+    bb.begin_attr_k(cp_b.attr_code())
+    bb.u2(2u16)
+    bb.u2(1u16)
+    bb.u4(1u32)
+    bb.u1(0xB1u8)
+    bb.u2(0u16)
+    bb.begin_attrs()
+    bb.begin_attr_k(cp_b.attr_lnt())
+    bb.u2(1u16)
+    bb.u2(0u16)
+    bb.u2(10u16)
+    bb.end_attr()
+    bb.begin_attr_k(cp_b.attr_smt())
+    bb.u2(0u16)
+    bb.end_attr()
+    bb.end_attrs()
+    bb.end_attr()
+    let k_dep = cp_b.sym("Deprecated")
+    bb.begin_attr_k(k_dep)
+    bb.end_attr()
+    bb.end_attrs()
+
+    assert ba.refs.len() == bb.refs.len()
+    let ri: u64 = 0
+    while ri < ba.refs.len() {
+        assert ba.refs[ri] == bb.refs[ri]
+        ri = ri + 1
+    }
+    assert pp_vecs_eq(ba.bytes, bb.bytes)
+
+    ba.resolve(mut cp_a)
+    bb.resolve(mut cp_b)
+    assert pp_vecs_eq(ba.bytes, bb.bytes)
+    assert ba.open.is_empty() && bb.open.is_empty()
+    assert !ba.too_large && !bb.too_large
+
+    let out_a: Vec<u8> = []
+    let out_b: Vec<u8> = []
+    cp_a.write_to(mut out_a)
+    cp_b.write_to(mut out_b)
+    assert pp_vecs_eq(out_a, out_b)
+
+    let bz = Blob.new()
+    bz.begin_attrs()
+    bz.begin_attr_k(0u32)
+    bz.u4(0xDEAD_BEEFu32)
+    bz.end_attr()
+    bz.end_attrs()
+    assert bz.refs.is_empty()
+    assert bz.open.is_empty()
+    assert bz.bytes.len() == 12u64
+    assert read_u2(bz.bytes, 0u64) == 1u16
+    assert read_u2(bz.bytes, 2u64) == 0u16
+    assert read_u4(bz.bytes, 4u64) == 4u32
+    assert read_u4(bz.bytes, 8u64) == 0xDEAD_BEEFu32
+}
+
+// ---------------------------------------------------------------------------
+// 5. MethodBuilder.begin and pop_arguments fast/slow paths
+// ---------------------------------------------------------------------------
+
+test "perf: MethodBuilder.begin sets locals, seen, vars, changes, and initial snapshot" {
+    let cp = ConstPool.new()
+    let m = MethodBuilder.new()
+    let owner = cp.k_class("com/example/Init")
+    let desc = cp.sym("(IJLjava/lang/String;D)V")
+    m.begin(mut cp, MethodShape { is_static: false, is_init: true, owner: owner, desc: desc, major: JAVA_21 })
+
+    assert m.fault() is .None
+    assert m.locals.len() == 7
+    assert m.seen.len() == 7
+    assert m.vars.len() == 7
+    assert m.max_locals == 7u32
+    assert m.locals[0] == V_UNINIT_THIS
+    assert m.vars[0].declared == v_object(owner)
+    assert m.locals[1] == V_INT
+    assert m.locals[2] == V_LONG
+    assert m.locals[3] == V_TOP
+    assert m.locals[4] == v_object(K_STRING)
+    assert m.locals[5] == V_DOUBLE
+    assert m.locals[6] == V_TOP
+    let li: u64 = 0
+    while li < m.locals.len() {
+        assert m.seen[li] == m.locals[li]
+        li = li + 1
+    }
+    assert m.changes.len() == 5
+    assert m.changes[0].slot == 0u32 && m.changes[0].v == V_UNINIT_THIS && m.changes[0].pc == 0u32
+    assert m.changes[1].slot == 1u32 && m.changes[1].v == V_INT
+    assert m.changes[2].slot == 2u32 && m.changes[2].v == V_LONG
+    assert m.changes[3].slot == 4u32 && m.changes[3].v == v_object(K_STRING)
+    assert m.changes[4].slot == 5u32 && m.changes[4].v == V_DOUBLE
+    // Initial snapshot trims trailing V_TOP from the trailing double parameter.
+    assert m.snaps.len() == 1
+    assert m.snaps[0].at == 0u32
+    assert m.snaps[0].n_locals == 6u32
+    assert m.snaps[0].n_stack == 0u32
+    assert m.snaps[0].depth == 0u32
+    assert m.snap_types.len() == 6
+    assert m.snap_types[5] == V_DOUBLE
+
+    // Static zero-arg method leaves locals/changes/snapshot empty.
+    let no_arg = cp.sym("()I")
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: no_arg, major: JAVA_21 })
+    assert m.fault() is .None
+    assert m.locals.is_empty() && m.seen.is_empty() && m.changes.is_empty()
+    assert m.max_locals == 0u32
+    assert m.snaps.len() == 1 && m.snaps[0].n_locals == 0u32 && m.snap_types.is_empty()
+
+    // >255 parameter words still records TooManyParameters.
+    let big_desc: Vec<u8> = []
+    big_desc.push_byte('(')
+    let ji: u64 = 0
+    while ji < 128 {
+        big_desc.push_byte('J')
+        ji = ji + 1
+    }
+    big_desc.push_byte(')')
+    big_desc.push_byte('V')
+    let big_sym = cp.sym(big_desc.view_of())
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: big_sym, major: JAVA_21 })
+    assert m.max_locals == 256u32
+    assert m.fault() is .Some(e) && e.fault == .TooManyParameters
+}
+
+test "perf: MethodBuilder.pop_arguments fast path and slow fault fallback match semantics" {
+    let cp = ConstPool.new()
+    let m = MethodBuilder.new()
+    let owner = cp.k_class("com/example/Calls")
+    let void_desc = cp.sym("()V")
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: void_desc, major: JAVA_21 })
+
+    // Zero-arg fast path.
+    let sig0 = cp.sig_of(void_desc)
+    m.push(V_INT)
+    m.pop_arguments(cp, sig0)
+    assert m.stack.len() == 1 && m.depth == 1u32 && m.fault() is .None
+
+    // Mixed narrow, wide, and null->object arguments on fast path.
+    let mix_desc = cp.sym("(IJLjava/lang/String;FD)V")
+    let sig_mix = cp.sig_of(mix_desc)
+    m.push(V_INT)
+    m.push(V_LONG)
+    m.push(V_NULL)
+    m.push(V_FLOAT)
+    m.push(V_DOUBLE)
+    // Stack has sentinel V_INT beneath the 5 args (7 arg words -> total depth 8).
+    assert m.stack.len() == 6 && m.depth == 8u32
+    m.pop_arguments(cp, sig_mix)
+    assert m.fault() is .None
+    assert m.stack.len() == 1 && m.stack[0] == V_INT && m.depth == 1u32
+
+    // Underflow falls back to slow path.
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: void_desc, major: JAVA_21 })
+    m.push(V_INT)
+    m.pop_arguments(cp, sig_mix)
+    assert m.fault() is .Some(e) && e.fault == .StackUnderflow
+
+    // Type mismatch falls back to slow path.
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: void_desc, major: JAVA_21 })
+    m.push(V_INT)
+    m.push(V_INT) // expected V_LONG
+    m.push(V_NULL)
+    m.push(V_FLOAT)
+    m.push(V_DOUBLE)
+    m.pop_arguments(cp, sig_mix)
+    assert m.fault() is .Some(e) && e.fault == .OperandType
+}
+
+test "perf: MethodBuilder.finish_open reuses cached Code and LineNumberTable constants" {
+    let cp = ConstPool.new()
+    let m = MethodBuilder.new()
+    let owner = cp.k_class("com/example/AttrCache")
+    let desc = cp.sym("()V")
+    let out = Blob.new()
+    out.begin_attrs()
+
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: desc, major: JAVA_21 })
+    m.line(1u32)
+    m.emit(OP_RETURN)
+    assert m.finish(mut cp, mut out, DebugTables { lines: true, vars: false }).is_ok()
+
+    let k_code = cp.k_code
+    let k_lnt = cp.k_lnt
+    assert k_code != 0u32 && k_code == cp.sym("Code")
+    assert k_lnt != 0u32 && k_lnt == cp.sym("LineNumberTable")
+
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: desc, major: JAVA_21 })
+    m.line(2u32)
+    m.emit(OP_RETURN)
+    assert m.finish(mut cp, mut out, DebugTables { lines: true, vars: false }).is_ok()
+    assert cp.k_code == k_code
+    assert cp.k_lnt == k_lnt
+    out.end_attrs()
+    out.resolve(mut cp)
+    assert !out.too_large
+}
