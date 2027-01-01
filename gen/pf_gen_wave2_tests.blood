@@ -1,0 +1,221 @@
+/// Pure cached unit tests for the wave-2 `redeye/gen` speed wins adopting `langserve` `JGenMemo`,
+/// `ClassFacts.has_hidden`, and `Q.jattr_const_of`.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test execution
+/// were not run here. Requires `package.lock` to expose the wave-2 `langserve` `JGenMemo` APIs.
+namespace redeye.gen
+
+priv fn pw_query(src: str) -> (langserve.Q, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 24
+    let scratch = langserve.Scratch.new()
+    for s in core_stubs() {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    let bytes = std.bytes.of_str(src)
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put("/w/T.java", move parsed, false, .Some(move bytes), 0, 0)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? langserve.NONE
+    (q, fid)
+}
+
+priv fn pw_find_type(q: langserve.Q, fid: u32, name: str) -> langserve.Ref {
+    for i in 0..q.w.x.files[fid.to_u64()].file.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        if langserve.is_type_kind(q.w.x.sym(r).kind) && q.w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+test "gen/pf_wave2_types_above_caches_and_preserves_order" {
+    provide { langserve.Never } {
+        let src = r#"
+class T {
+    interface I0 {}
+    interface I1 extends I0 {}
+    static class Base implements I1 {}
+    static class Sub extends Base {}
+}
+"#
+        let (q, fid) = pw_query(src)
+        assert fid != langserve.NONE
+        let sub = pw_find_type(q, fid, "Sub")
+        assert sub.sym != langserve.NONE
+        assert q.jt.gen.above.lookup(sub) is .None
+        let first = types_above(mut q, sub)
+        let want: Vec<langserve.Ref> = []
+        bridge_order(mut q, sub, mut want)
+        assert first.len() == want.len()
+        for i in 0..want.len() {
+            assert first[i].file == want[i].file && first[i].sym == want[i].sym
+        }
+        assert q.jt.gen.above.lookup(sub) is .Some(_)
+        let second = types_above(mut q, sub)
+        assert second.len() == want.len()
+        for i in 0..want.len() {
+            assert second[i].file == want[i].file && second[i].sym == want[i].sym
+        }
+    }
+}
+
+test "gen/pf_wave2_types_above_skips_cache_when_tired_or_doubt" {
+    provide { langserve.Never } {
+        let src = "class T { static class Base {} static class Sub extends Base {} }"
+        let (q, fid) = pw_query(src)
+        let sub = pw_find_type(q, fid, "Sub")
+        q.doubt = true
+        let _ = types_above(mut q, sub)
+        assert q.jt.gen.above.lookup(sub) is .None
+        q.doubt = false
+        q.tired = true
+        let _ = types_above(mut q, sub)
+        assert q.jt.gen.above.lookup(sub) is .None
+        q.tired = false
+        q.jt.tired = true
+        let _ = types_above(mut q, sub)
+        assert q.jt.gen.above.lookup(sub) is .None
+    }
+}
+
+test "gen/pf_wave2_bridges_covariant_and_open_methods" {
+    let cs = gen_compile(r#"
+class T {
+    static class Base {
+        Object get() { return null; }
+        private Object hidden() { return null; }
+        static Object stat() { return null; }
+    }
+    static class Sub extends Base {
+        @Override String get() { return "ok"; }
+    }
+}
+"#)
+    assert class_methods(cs, "T$$Sub") == std.text.join([
+        "<init>()V",
+        "get()Ljava/lang/String;",
+        "get()Ljava/lang/Object;",
+    ], "\n")
+    assert method_code_desc(cs, "T$$Sub", "get", "()Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$Sub.get:()Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$Sub"), "get", "()Ljava/lang/Object;")
+    assert bm.flags == 0x1040u16
+}
+
+test "gen/pf_wave2_same_in_generic_and_plain_bridges" {
+    let cs = gen_compile(r#"
+class T {
+    interface Fn<A, B> { B apply(A x); }
+    interface StrFn extends Fn<String, String> {}
+    static class Impl implements StrFn {
+        public String apply(String x) { return x; }
+    }
+}
+"#)
+    assert method_code_desc(cs, "T$$Impl", "apply", "(Ljava/lang/String;)Ljava/lang/String;") == "0: aload_1\n1: areturn"
+    assert method_code_desc(cs, "T$$Impl", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: checkcast java/lang/String",
+        "5: invokevirtual T$$Impl.apply:(Ljava/lang/String;)Ljava/lang/String;",
+        "8: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$Impl"), "apply", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    assert bm.flags == 0x1041u16
+}
+
+test "gen/pf_wave2_desc_and_class_name_match_jty_helpers" {
+    provide { langserve.Never } {
+        let src = "class T { static class Box {} }"
+        let (q, fid) = pw_query(src)
+        let box_r = pw_find_type(q, fid, "Box")
+        let box_t = q.jt.inst(box_r, 0u32, 0u8)
+        let arr_t = q.jt.array(box_t, 0u8)
+        assert desc(mut q, langserve.JT_INT) == "I"
+        assert desc(mut q, box_t) == "LT$$Box;"
+        assert desc(mut q, arr_t) == "[LT$$Box;"
+        assert class_name(mut q, box_t) == "T$$Box"
+        assert class_name(mut q, arr_t) == "[LT$$Box;"
+        assert desc(mut q, langserve.JT_UNK) == ""
+        assert class_name(mut q, langserve.JT_UNK) == ""
+    }
+}
+
+test "gen/pf_wave2_const_of_fields_and_inits" {
+    let cs = gen_compile(r#"
+class T {
+    static final int K = 1 + 2 * 3;
+    static final int RT = f();
+    static int f() { return 9; }
+    static int read() { return K + RT; }
+}
+"#)
+    let pc = find_parsed(cs, "T")
+    assert class_fields(cs, "T") == "K:I = 7\nRT:I"
+    assert class_methods(cs, "T") == std.text.join([
+        "<init>()V",
+        "f()I",
+        "read()I",
+        "<clinit>()V",
+    ], "\n")
+    assert method_code_desc(cs, "T", "<clinit>", "()V") == std.text.join([
+        "0: invokestatic T.f:()I",
+        "3: putstatic T.RT:I",
+        "6: return",
+    ], "\n")
+    assert method_code_desc(cs, "T", "read", "()I") == std.text.join([
+        "0: bipush 7",
+        "2: getstatic T.RT:I",
+        "5: iadd",
+        "6: ireturn",
+    ], "\n")
+    assert pc.fields.len() == 2
+}
+
+test "gen/pf_wave2_known_field_and_load_erased_sig" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    final int C = 42;
+    String s = "hi";
+    static int via(T t) { return t.C; }
+    static String readS(T t) { return t.s; }
+}
+"#, objects_stubs())
+    assert method_code_desc(cs, "T", "via", "(LT;)I") == std.text.join([
+        "0: aload_0",
+        "1: invokestatic java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;",
+        "4: pop",
+        "5: bipush 42",
+        "7: ireturn",
+    ], "\n")
+    assert method_code_desc(cs, "T", "readS", "(LT;)Ljava/lang/String;") == std.text.join([
+        "0: aload_0",
+        "1: getfield T.s:Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+}
+
+test "gen/pf_wave2_bridged_dedup_across_source_chain" {
+    let cs = gen_compile(r#"
+class T {
+    interface I { Object m(); }
+    static class A implements I { public String m() { return "a"; } }
+    static class B extends A implements I {}
+}
+"#)
+    assert class_methods(cs, "T$$A") == std.text.join([
+        "<init>()V",
+        "m()Ljava/lang/String;",
+        "m()Ljava/lang/Object;",
+    ], "\n")
+    assert class_methods(cs, "T$$B") == "<init>()V"
+}

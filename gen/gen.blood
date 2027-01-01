@@ -296,76 +296,14 @@ fn erased_sig_j(mut q: langserve.Q, r: langserve.Ref) -> u32 needs { langserve.S
     if e != langserve.NONE { e } else { erased(mut q, q.java_sig(r)) }
 }
 
-/// Writes the descriptor of an interned Java type id without round-tripping through `Ty`
-/// for primitives, void, plain class/type refs, arrays, and intersections.
-fn desc_j_into(mut q: langserve.Q, t: u32, mut out: str, depth: u32) -> bool needs { langserve.Stop } {
-    if depth > 300u32 || t == langserve.JT_UNK { return false }
-    let n = q.jt.g(t)
-    if n.w == 0u8 {
-        if n.k == langserve.JK_PRIM {
-            let c = match n.aux {
-                0u8 => "I", 1u8 => "J", 2u8 => "Z", 3u8 => "B",
-                4u8 => "C", 5u8 => "S", 6u8 => "F", 7u8 => "D",
-                _ => return false,
-            }
-            out.push(c)
-            return true
-        }
-        if n.k == langserve.JK_VOID { out.push("V"); return true }
-        if n.k == langserve.JK_INST || n.k == langserve.JK_TYPE {
-            let name = q.jattr_binary(langserve.Ref { file: n.file, sym: n.sym })
-            if name.is_empty() { return false }
-            out.push("L")
-            out.push(name)
-            out.push(";")
-            return true
-        }
-        if n.k == langserve.JK_ARRAY {
-            out.push("[")
-            return desc_j_into(mut q, n.list, mut out, depth + 1u32)
-        }
-        if n.k == langserve.JK_INTER {
-            if q.jt.len_of(n.list) == 0u32 { return false }
-            return desc_j_into(mut q, q.jt.at(n.list, 0u32), mut out, depth + 1u32)
-        }
-        if n.k == langserve.JK_NULL || n.k == langserve.JK_UNK || n.k == langserve.JK_FUNC { return false }
-    }
-    let ty = q.jty_to(t)
-    if q.jattr_desc(ty) is .Some(d) { out.push(d); true } else { false }
-}
-
 /// Descriptor of an erased type; empty when unknown.
 fn desc(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
-    let out = ""
-    if desc_j_into(mut q, t, mut out, 0u32) { out } else { "" }
-}
-
-/// Helper for `class_name` that preserves recursion depth through intersections.
-fn class_name_j(mut q: langserve.Q, t: u32, depth: u32) -> str needs { langserve.Stop } {
-    if depth > 300u32 || t == langserve.JT_UNK { return "" }
-    let n = q.jt.g(t)
-    if n.w == 0u8 {
-        if n.k == langserve.JK_INST || n.k == langserve.JK_TYPE {
-            return q.jattr_binary(langserve.Ref { file: n.file, sym: n.sym })
-        }
-        if n.k == langserve.JK_INTER {
-            if q.jt.len_of(n.list) == 0u32 { return "" }
-            return class_name_j(mut q, q.jt.at(n.list, 0u32), depth + 1u32)
-        }
-        if n.k == langserve.JK_ARRAY || n.k == langserve.JK_PRIM || n.k == langserve.JK_VOID {
-            let out = ""
-            return if desc_j_into(mut q, t, mut out, depth) { out } else { "" }
-        }
-        if n.k == langserve.JK_NULL || n.k == langserve.JK_UNK || n.k == langserve.JK_FUNC { return "" }
-    }
-    let out = ""
-    if !desc_j_into(mut q, t, mut out, depth) { return "" }
-    if out.len() > 2 && out.byte(0) == 76u8 && out.byte(out.len() - 1) == 59u8 { out[1..out.len() - 1].clone() } else { out }
+    q.jty_desc(t)
 }
 
 /// The name a class constant takes: internal for a class, a descriptor for an array.
 fn class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
-    class_name_j(mut q, t, 0u32)
+    q.jty_binary(t)
 }
 
 /// `class_name`, noting nested classes for `InnerClasses`.
@@ -404,8 +342,16 @@ fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.St
 /// Notes the nested classes in the type of a member someone uses.
 fn Gen.note_member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
     g.settled(q, r)
-    for t in q.java_params_of(r) { let e = erased(mut q, t); let _ = g.cname(mut q, e) }
-    if q.w.x.sym(r).kind != langserve.K_CTOR { let e = erased_sig_j(mut q, r); if e != langserve.JT_VOID { let _ = g.cname(mut q, e) } }
+    let is_ctor = q.w.x.sym(r).kind == langserve.K_CTOR
+    let (ps, _) = q.java_params_erased(r)
+    for i in 0..q.jt.len_of(ps) {
+        let pt = q.jt.at(ps, i)
+        let _ = g.cname(mut q, pt)
+    }
+    if !is_ctor {
+        let e = q.java_sig_erased(r)
+        if e != langserve.JT_VOID { let _ = g.cname(mut q, e) }
+    }
 }
 
 /// Notes the nested classes written in a type of the class's own.
@@ -527,7 +473,7 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
             if (mods & 0x0008u16 != 0u16) != statics { continue }
             for i in 1..vs.len() {
                 let v = a.c.tree.node(vs[i])
-                if v.n == 0u32 || statics && g.fixed(mut q, cx, v, mods) { continue }
+                if v.n == 0u32 || statics && g.fixed(mut q, cx, mut a, v, mods) { continue }
                 t = line_at(g.lines, cx.toks[(if statics { v.a } else { c.a }).to_u64()].at)
                 if statics { done = true; break }
             }
@@ -617,7 +563,7 @@ fn Gen.fields(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         let name = g.w.cp.sym(q.w.x.name(r))
         let dk = g.w.cp.sym(d)
         g.w.begin_field(mods & 0x00DFu16, name, dk)
-        let c = if mods & 0x0010u16 != 0u16 && v.n > 0u32 { q.jattr_field_const(r) } else { langserve.JConst.None }
+        let c = if mods & 0x0010u16 != 0u16 && v.n > 0u32 { q.jattr_const_of(cx, mut a, r) } else { langserve.JConst.None }
         if c is .Unknown { g.no(cx, v, "constant not certain"); return false }
         g.plain_code(mut q, cx, mut a, v, v.a, v.b)
         if g.konst(c) is .Some(k) { g.w.fields.ref_attr(mut g.w.cp, "ConstantValue", k) }
@@ -653,9 +599,9 @@ fn Gen.konst(mut g: Gen, c: langserve.JConst) -> Option<u32> {
 }
 
 /// Whether field `v`, declared static with `mods`, is a constant without code.
-fn Gen.fixed(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, v: langserve.JNode, mods: u16) -> bool needs { langserve.Stop } {
+fn Gen.fixed(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, v: langserve.JNode, mods: u16) -> bool needs { langserve.Stop } {
     if mods & 0x0010u16 == 0u16 { return false }
-    let c = q.jattr_field_const(g.declared(cx, v.t))
+    let c = q.jattr_const_of(cx, mut a, g.declared(cx, v.t))
     !(c is .None) && !(c is .Unknown)
 }
 
@@ -676,15 +622,15 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
         if g.c.kind == langserve.K_INTERFACE { mods |= 0x0019u16 }
         if (mods & 0x0008u16 != 0u16) != is_static {
-            if !is_static { for i in 1..vs.len() { let v = a.c.tree.node(vs[i]); if v.n > 0u32 && !g.fixed(mut q, cx, v, mods) { g.trail = line_at(g.lines, cx.toks[v.a.to_u64()].at) } } }
+            if !is_static { for i in 1..vs.len() { let v = a.c.tree.node(vs[i]); if v.n > 0u32 && !g.fixed(mut q, cx, mut a, v, mods) { g.trail = line_at(g.lines, cx.toks[v.a.to_u64()].at) } } }
             continue
         }
         for i in 1..vs.len() {
             let v = a.c.tree.node(vs[i])
             if v.n == 0u32 { continue }
             let r = g.declared(cx, v.t)
-            if is_static && g.fixed(mut q, cx, v, mods) { continue }
-            let t = erased_sig_j(mut q, r)
+            if is_static && g.fixed(mut q, cx, mut a, v, mods) { continue }
+            let t = q.java_sig_erased(r)
             g.line(cx, if is_static { v.a } else { c.a })
             if is_static { last = v.a }
             if !is_static { g.trail = line_at(g.lines, cx.toks[c.a.to_u64()].at); g.ran = true }

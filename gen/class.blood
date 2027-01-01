@@ -616,6 +616,16 @@ fn bridge_order_seen(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserv
     for b in ifs { if add_once_seen(b, mut out, mut seen) { bridge_order_seen(mut q, b, mut out, mut seen) } }
 }
 
+/// The same as a list of its own, remembered in `q.jt.gen.above`.
+fn types_above(mut q: langserve.Q, r: langserve.Ref) -> Vec<langserve.Ref> needs { langserve.Stop } {
+    if q.jt.gen.above.lookup(r) is .Some(v) { return v }
+    let missed = q.missed
+    let out: Vec<langserve.Ref> = []
+    bridge_order(mut q, r, mut out)
+    if q.missed == missed && !q.doubt && !q.tired && !q.jt.tired && q.fuel > 0 && !q.rung() { q.jt.gen.above.insert(r, out.clone()) }
+    out
+}
+
 /// The other source files that declare a type above one of file `fid`.
 pub fn files_above(mut q: langserve.Q, fid: u32) -> Vec<u32> needs { langserve.Stop } {
     let above: Vec<langserve.Ref> = []
@@ -727,8 +737,7 @@ fn Gen.open_to_all(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
 /// Methods with an overridden method's erasure that call the one written here, and public methods of a class that others
 /// cannot name, which a public class passes on.
 fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
-    let ups: Vec<langserve.Ref> = []
-    bridge_order(mut q, g.c.r, mut ups)
+    let ups = types_above(mut q, g.c.r)
     let had: Set<str> = Set.new()
     let own: Vec<(langserve.Ref, u32)> = []
     let own_by_h: Map<u32, Vec<u32>> = Map.new()
@@ -762,30 +771,16 @@ fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
             if !g.open_to_all(q, c) { hidden.insert(ref_key(c)) }
         }
     }
-    // Index callable non-ctor symbols once per distinct file in descending sym order (exact order preserved).
-    let by_owner: Map<u64, Vec<u32>> = Map.new()
-    let indexed_files: Set<u32> = Set.new()
-    for u in ups {
-        if indexed_files.contains(u.file) { continue }
-        indexed_files.insert(u.file)
-        let j = q.w.x.files[u.file.to_u64()].file.syms.len()
-        while j > 0 {
-            j -= 1
-            let z = q.w.x.files[u.file.to_u64()].file.syms[j]
-            if !langserve.is_callable(z.kind) || z.kind == langserve.K_CTOR { continue }
-            by_owner.push_entry((u.file.to_u64() << 32) | z.parent.to_u64(), j.to_u32())
-        }
-    }
     let seen: Vec<langserve.Ref> = []
     let seen_by_h: Map<u32, Vec<u32>> = Map.new()
     for u in ups {
         let passes = hidden.contains(ref_key(u))
-        let idxs = by_owner.get_view(ref_key(u)) ?? continue
-        for idx in idxs {
-            let i = idx.to_u64()
-            let z = q.w.x.files[u.file.to_u64()].file.syms[i]
-            if z.parent != u.sym || !langserve.is_callable(z.kind) || z.kind == langserve.K_CTOR || !can_override(q, g.c.r, u, z.flags) { continue }
-            let s = langserve.Ref { file: u.file, sym: i.to_u32() }
+        let (first, i) = q.java_open_methods(u)
+        while i > first {
+            i -= 1
+            let z = q.jt.gen.meths[i]
+            if !can_override(q, g.c.r, u, z.flags) { continue }
+            let s = langserve.Ref { file: u.file, sym: z.sym }
             let zh = z.h
             let zflags = z.flags
             let hit = false
@@ -864,15 +859,18 @@ fn above(q: langserve.Q, m: langserve.Ref) -> bool {
 fn same_in(mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, s: langserve.Ref) -> bool needs { langserve.Stop } {
     let (my, sy) = (q.w.x.sym(m), q.w.x.sym(s))
     if my.pmin == my.pmax && sy.pmin == sy.pmax && my.pmax != sy.pmax { return false }
-    let (ps, ss) = (q.java_params_of(m), q.java_params_of(s))
-    if ps.len() != ss.len() { return false }
+    let (pm, plain) = q.java_params_erased(m)
+    let (ps, too) = q.java_params_erased(s)
+    if q.jt.len_of(pm) != q.jt.len_of(ps) || plain && too && pm != ps { return false }
     let me = q.java_self(r)
     let mh = home_of(q, m)
     let sh = home_of(q, s)
     let mt = q.java_as(me, mh) ?? return false
     let st = q.java_as(me, sh) ?? return false
-    for i in 0..ps.len() {
-        let x = if mt.args.len() > 0 { langserve.java_subst(ps[i], mh, mt.args.view_of()) } else { ps[i].clone() }
+    if plain && too { return true }
+    let (ms, ss) = (q.java_params_of(m), q.java_params_of(s))
+    for i in 0..ms.len() {
+        let x = if mt.args.len() > 0 { langserve.java_subst(ms[i], mh, mt.args.view_of()) } else { ms[i].clone() }
         let y = if st.args.len() > 0 { langserve.java_subst(ss[i], sh, st.args.view_of()) } else { ss[i].clone() }
         if erased(mut q, x) != erased(mut q, y) { return false }
     }
@@ -893,7 +891,6 @@ fn Gen.finish(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserv
 /// Whether a superclass of `r` has a bridge to `m` with descriptor `d`; `made` asks for those there are when `r` gets its own.
 fn Gen.bridged(g: Gen, mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, d: str, made: bool) -> bool needs { langserve.Stop } {
     let y = q.w.x.sym(m)
-    let name = q.w.x.name(m).clone()
     let c = r
     loop {
         let up = NOWHERE
@@ -903,19 +900,18 @@ fn Gen.bridged(g: Gen, mut q: langserve.Q, r: langserve.Ref, m: langserve.Ref, d
         c = up
         // A header jar leaves bridges out, and javac goes by what is there.
         if q.w.class_facts.get_view(c.file) is .Some(t) {
-            for h in t.hidden_of(c.sym) { if h.0 == name && t.desc(h.1) == d { return true } }
+            if t.has_hidden(c.sym, q.w.x.name(m), d) { return true }
             if c.file == m.file && c.sym == y.parent { return false }
             continue
         }
         let late = made && c.file == r.file && (g.ends.lookup(c.sym) ?? 0u32) > (g.ends.lookup(r.sym) ?? 0u32)
         if !late {
-            let all: Vec<langserve.Ref> = []
-            bridge_order(mut q, c, mut all)
-            for u in all {
-                for i in 0..q.w.x.files[u.file.to_u64()].file.syms.len() {
-                    let z = q.w.x.files[u.file.to_u64()].file.syms[i]
-                    if z.parent != u.sym || z.h != y.h || !langserve.is_callable(z.kind) || z.flags & (langserve.S_STATIC | langserve.S_PRIVATE) != 0u16 { continue }
-                    if (q.jattr_method_desc(langserve.Ref { file: u.file, sym: i.to_u32() }) ?? "") == d { return true }
+            for u in types_above(mut q, c) {
+                let (i, end) = q.java_open_methods(u)
+                while i < end {
+                    let z = q.jt.gen.meths[i]
+                    i += 1
+                    if z.h == y.h && (q.jattr_method_desc(langserve.Ref { file: u.file, sym: z.sym }) ?? "") == d { return true }
                 }
             }
         }
@@ -948,16 +944,18 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let name = q.w.x.name(r).clone()
     let (d, sd) = (q.jattr_method_desc(r) ?? "", q.jattr_method_desc(s) ?? "")
     if d.is_empty() || sd.is_empty() { g.no(cx, n, "bridge method descriptor not certain"); return }
-    let (ps, ss) = (q.java_params_of(r), q.java_params_of(s))
-    if ps.len() != ss.len() { g.no(cx, n, "bridge parameter count not certain"); return }
-    let rt = erased_sig_j(mut q, r)
-    let to = erased_sig_j(mut q, s)
+    let (ps, _) = q.java_params_erased(r)
+    let (ss, _) = q.java_params_erased(s)
+    let count = q.jt.len_of(ps).to_u64()
+    if count != q.jt.len_of(ss).to_u64() { g.no(cx, n, "bridge parameter count not certain"); return }
+    let rt = q.java_sig_erased(r)
+    let to = q.java_sig_erased(s)
     if rt == langserve.JT_UNK || rt == langserve.JT_NULL || to == langserve.JT_UNK || to == langserve.JT_NULL { g.no(cx, n, "bridge return type not certain"); return }
     let pts: Vec<u32> = []
     let sts: Vec<u32> = []
-    for j in 0..ps.len() {
-        let pt = erased(mut q, ps[j])
-        let st = erased(mut q, ss[j])
+    for j in 0..count.to_u32() {
+        let pt = q.jt.at(ps, j)
+        let st = q.jt.at(ss, j)
         if pt == langserve.JT_UNK || pt == langserve.JT_NULL || st == langserve.JT_UNK || st == langserve.JT_NULL { g.no(cx, n, "bridge parameter type not certain"); return }
         pts.push(pt)
         sts.push(st)
@@ -1001,17 +999,17 @@ fn Gen.bridge(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         fails.push(g.w.cp.k_class(cn))
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
-    let finals = if node == langserve.NONE { final_params(q, r, ps.len()) } else { [] }
-    if ps.len() > 0 {
+    let finals = if node == langserve.NONE { final_params(q, r, count) } else { [] }
+    if count > 0 {
         let fs: Vec<u16> = []
-        for j in 0..ps.len() { fs.push(if node == langserve.NONE && finals[j] || node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
+        for j in 0..count { fs.push(if node == langserve.NONE && finals[j] || node != langserve.NONE && a.c.tree.node(a.c.tree.kid(a.c.tree.node(node), j)).f & langserve.JF_FINAL != 0u8 { 0x1010u16 } else { 0x1000u16 }) }
         let names: Vec<str> = []
         if g.opts.params {
-            if node == langserve.NONE { names = g.names_of(mut q, r, ps.len()) ?? { g.no(cx, n, "parameter names not certain"); return } }
-            else { for j in 0..ps.len() { let pn = param_of(cx, a, a.c.tree.kid(a.c.tree.node(node), j), 0u16); names.push(pn.0.clone()) } }
+            if node == langserve.NONE { names = g.names_of(mut q, r, count) ?? { g.no(cx, n, "parameter names not certain"); return } }
+            else { for j in 0..count { let pn = param_of(cx, a, a.c.tree.kid(a.c.tree.node(node), j), 0u16); names.push(pn.0.clone()) } }
         }
         let ns: Vec<(str, u16)> = []
-        for j in 0..ps.len() { ns.push((if g.opts.params { names[j].clone() } else { "" }, fs[j])) }
+        for j in 0..count { ns.push((if g.opts.params { names[j].clone() } else { "" }, fs[j])) }
         g.param_list(ns)
     }
     g.bridge_marks(mut q, cx, mut a, n, r)
