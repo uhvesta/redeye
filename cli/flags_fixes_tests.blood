@@ -1,0 +1,131 @@
+namespace redeye
+
+priv fn flags_fix_must_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn flags_fix_must_err(args: Vec<str>, expected: str) {
+    match parse_flags(args) {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(msg) => {
+            assert msg == expected
+        }
+    }
+}
+
+test "takes_value includes --add-opens and standard module value flags" {
+    assert takes_value("--add-opens")
+    for f in [
+        "--add-opens",
+        "--add-exports",
+        "--add-modules",
+        "--add-reads",
+        "--patch-module",
+        "--upgrade-module-path",
+        "--processor-module-path",
+        "--limit-modules",
+        "--default-module-for-created-files",
+        "--module",
+        "-m",
+        "--module-version",
+        "--module-source-path",
+        "--system",
+    ] {
+        assert takes_value(f)
+    }
+}
+
+test "parse_flags consumes --add-opens value into extra_flags instead of sources" {
+    let space = flags_fix_must_parse([
+        "--add-opens", "java.base/java.lang=ALL-UNNAMED",
+        "Main.java",
+    ])
+    assert space.extra_flags.len() == 2
+    assert space.extra_flags[0] == "--add-opens"
+    assert space.extra_flags[1] == "java.base/java.lang=ALL-UNNAMED"
+    assert space.sources.len() == 1
+    assert space.sources[0] == "Main.java"
+
+    let eq = flags_fix_must_parse([
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "Main.java",
+    ])
+    assert eq.extra_flags.len() == 1
+    assert eq.extra_flags[0] == "--add-opens=java.base/java.lang=ALL-UNNAMED"
+    assert eq.sources.len() == 1
+    assert eq.sources[0] == "Main.java"
+
+    let trailing = flags_fix_must_parse(["--add-opens"])
+    assert trailing.extra_flags.len() == 1
+    assert trailing.extra_flags[0] == "--add-opens"
+    assert trailing.sources.len() == 0
+
+    let mixed = flags_fix_must_parse([
+        "--upgrade-module-path", "mods/up",
+        "--patch-module", "my.mod=patches",
+        "--add-opens", "java.base/java.util=ALL-UNNAMED",
+        "--add-exports", "java.base/sun.security.util=ALL-UNNAMED",
+        "--add-reads", "my.mod=ALL-UNNAMED",
+        "App.java",
+    ])
+    assert mixed.extra_flags.len() == 10
+    assert mixed.extra_flags[0] == "--upgrade-module-path"
+    assert mixed.extra_flags[1] == "mods/up"
+    assert mixed.extra_flags[2] == "--patch-module"
+    assert mixed.extra_flags[3] == "my.mod=patches"
+    assert mixed.extra_flags[4] == "--add-opens"
+    assert mixed.extra_flags[5] == "java.base/java.util=ALL-UNNAMED"
+    assert mixed.extra_flags[6] == "--add-exports"
+    assert mixed.extra_flags[7] == "java.base/sun.security.util=ALL-UNNAMED"
+    assert mixed.extra_flags[8] == "--add-reads"
+    assert mixed.extra_flags[9] == "my.mod=ALL-UNNAMED"
+    assert mixed.sources.len() == 1
+    assert mixed.sources[0] == "App.java"
+}
+
+test "parse_flags rejects unsupported -source and --source versions" {
+    flags_fix_must_err(["-source", "4"], "unsupported -source version: 4")
+    flags_fix_must_err(["-source", "1.4"], "unsupported -source version: 1.4")
+    flags_fix_must_err(["-source", "26"], "unsupported -source version: 26")
+    flags_fix_must_err(["--source", "4"], "unsupported -source version: 4")
+    flags_fix_must_err(["--source", "26"], "unsupported -source version: 26")
+    flags_fix_must_err(["--source=4"], "unsupported --source version: 4")
+    flags_fix_must_err(["--source=1.4"], "unsupported --source version: 1.4")
+    flags_fix_must_err(["--source=26"], "unsupported --source version: 26")
+
+    // Invalid syntax errors are preserved.
+    flags_fix_must_err(["-source", "0"], "invalid -source version: 0")
+    flags_fix_must_err(["-source", "abc"], "invalid -source version: abc")
+    flags_fix_must_err(["--source=xyz"], "invalid --source version: xyz")
+
+    // Matches --release and -target/--target error format.
+    flags_fix_must_err(["-target", "4"], "unsupported -target version: 4")
+    flags_fix_must_err(["--target=26"], "unsupported -target version: 26")
+    flags_fix_must_err(["--release", "4"], "unsupported --release version: 4")
+    flags_fix_must_err(["--release=26"], "unsupported --release version: 26")
+
+    // Boundary supported versions continue to parse and map to classfile majors.
+    let s5 = flags_fix_must_parse(["-source", "5"])
+    assert s5.source_ver is .Some(5)
+    assert effective_major_version(s5) == 49
+
+    let s8 = flags_fix_must_parse(["-source", "1.8"])
+    assert s8.source_ver is .Some(8)
+    assert effective_major_version(s8) == 52
+
+    let s21 = flags_fix_must_parse(["--source", "21"])
+    assert s21.source_ver is .Some(21)
+    assert effective_major_version(s21) == 65
+
+    let s25 = flags_fix_must_parse(["--source=25"])
+    assert s25.source_ver is .Some(25)
+    assert effective_major_version(s25) == 69
+}
