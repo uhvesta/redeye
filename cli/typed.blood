@@ -22,17 +22,30 @@ pub struct TypedPart {
     pub why: str
 }
 
-/// What a worker keeps between requests: the classes read of one JDK and release, the jars of class paths, and of the targets
-/// compiled last the sources, checked and with their classes.
+/// What a worker keeps between requests: the classes read of bounded JDK release slots, the jars of class paths, and of the
+/// targets compiled last the sources, checked and with their classes.
 pub struct TypedKeep {
-    key: str
-    jdk: Option<java_frontend.Jdk>
+    jdks: Map<str, KeptJdk>
     shelf: langserve.JarShelf
     targets: Map<str, Target>
     now: u64
     /// About how many bytes all of it may take.
     most: u64
+    /// At most how many targets stay cached.
+    max_targets: u64
+    /// At most how many JDK release slots stay cached.
+    max_jdks: u64
     pub stats: TypedStats
+}
+
+struct KeptJdk {
+    jdk: Option<java_frontend.Jdk>
+    used: u64
+    bytes: u64
+}
+
+fn KeptJdk.size(j: KeptJdk) -> u64 {
+    if j.jdk is .Some(x) { x.layer.bytes } else { j.bytes }
 }
 
 /// What has been done since the start, for tests and `--verbose`.
@@ -40,9 +53,24 @@ pub struct TypedKeep {
 pub struct TypedStats { pub read: u64, pub compiled: u64, pub reused: u64, pub fresh: u64 }
 
 pub const TYPED_KEEP_BYTES: u64 = 1610612736u64
+pub const TYPED_KEEP_TARGETS: u64 = 64u64
+pub const TYPED_KEEP_JDKS: u64 = 4u64
 
 pub fn TypedKeep.new(most: u64 = TYPED_KEEP_BYTES) -> TypedKeep {
-    TypedKeep { key: "", jdk: .None, shelf: langserve.JarShelf.new(), targets: Map.new(), now: 0u64, most, stats: TypedStats { read: 0u64, compiled: 0u64, reused: 0u64, fresh: 0u64 } }
+    TypedKeep.with_limits(TYPED_KEEP_TARGETS, most)
+}
+
+pub fn TypedKeep.with_limits(max_targets: u64, most: u64, max_jdks: u64 = TYPED_KEEP_JDKS) -> TypedKeep {
+    TypedKeep {
+        jdks: Map.new(),
+        shelf: langserve.JarShelf.new(),
+        targets: Map.new(),
+        now: 0u64,
+        most,
+        max_targets,
+        max_jdks,
+        stats: TypedStats { read: 0u64, compiled: 0u64, reused: 0u64, fresh: 0u64 },
+    }
 }
 
 /// How many jars were opened so far.
@@ -50,6 +78,8 @@ pub fn TypedKeep.jars_opened(k: TypedKeep) -> u64 { k.shelf.opened }
 
 /// One target: its sources as they were compiled last, and the classes of them.
 struct Target {
+    /// The JDK release/home/version slot this target's workspace was built against.
+    jdk_key: str
     /// The options, the class path and the names of the sources; and what tells the contents of the class path.
     key: str
     marks: Vec<Vec<u8>>
@@ -192,17 +222,11 @@ pub struct SourceAt { pub name: str, pub path: str, pub digest: Vec<u8>, pub hea
 pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str, jdk_text: str, build: TypedBuild, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
     for u in at { if u.name.ends_with("module-info.java") { return .Refused("module-info.java") } }
     keep.now += 1u64
-    let key = "${build.library} $java_home $jdk_text"
-    let big = if keep.jdk is .Some(j) { j.layer.bytes > keep.most / 4u64 } else { false }
-    if keep.key != key || big {
-        if keep.key != key { keep.targets.clear() }
-        keep.key = ""
-        match java_frontend.Jdk.open(java_home, build.library) {
-            .Ok(j) => { keep.jdk = .Some(j); keep.key = key }
-            .Err(e) => return .Refused(e)
-        }
+    let jdk_key = jdk_slot_key(build.library, java_home, jdk_text)
+    let jdk = match take_or_open_jdk(mut keep, jdk_key, java_home, build.library) {
+        .Ok(j) => j
+        .Err(e) => return .Refused(e)
     }
-    let jdk = std.mem.replace(mut keep.jdk, .None) ?? { keep.key = ""; return .Refused("no JDK") }
     let marks = keep.shelf.hold(cp)
     let all = opts.clone()
     for c in cp { all.push("\n${c.name}") }
@@ -211,35 +235,171 @@ pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str,
     let out: TypedOutcome = .Refused("")
     let old = keep.targets.remove(label)
     let known: Option<Target> = .None
-    if move old is .Some(o) { if o.key == all && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
+    if move old is .Some(o) { if o.jdk_key == jdk_key && o.key == all && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
     match move known {
-        .Some(o) => { out = o.again(mut keep, mut jdk, build, at); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
-        .None => match Target.fresh(mut keep, mut jdk, move all, move marks, at, cp) {
+        .Some(o) => {
+            out = o.again(mut keep, mut jdk, build, at)
+            o.used = keep.now
+            o.bytes = o.size()
+            keep.targets.insert(label.clone(), move o)
+        }
+        .None => match Target.fresh(mut keep, mut jdk, jdk_key.clone(), move all, move marks, at, cp) {
             .Ok(o) => {
                 out = o.compile(mut keep, mut jdk, build)
                 if !is_typed_success(out) { clear_all_digests(mut o.files) }
                 o.used = keep.now
+                o.bytes = o.size()
                 keep.targets.insert(label.clone(), move o)
             }
             .Err(why) => { out = .Refused(why) }
         }
     }
-    keep.jdk = .Some(jdk)
-    keep.shrink(label)
+    let jb = jdk.layer.bytes
+    keep.jdks.insert(jdk_key.clone(), KeptJdk { jdk: .Some(jdk), used: keep.now, bytes: jb })
+    keep.shrink(label, jdk_key)
     out
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if b > 0xFFFFFFFFFFFFFFFFu64 - a { 0xFFFFFFFFFFFFFFFFu64 } else { a + b }
+}
+
+fn jdk_slot_key(library: u32, java_home: str, jdk_text: str) -> str {
+    "$library|${java_home.len()}:$java_home|${jdk_text.len()}:$jdk_text"
+}
+
+/// Takes an existing JDK slot or opens a new one without disturbing any cached targets or other JDK slots on failure.
+fn take_or_open_jdk(mut keep: TypedKeep, jdk_key: str, java_home: str, library: u32) -> Result<java_frontend.Jdk, str> needs { std.sys.Fs } {
+    if move keep.jdks.remove(jdk_key) is .Some(slot) {
+        if move slot.jdk is .Some(j) { return .Ok(j) }
+    }
+    java_frontend.Jdk.open(java_home, library)
 }
 
 /// A directory on the class path has no mark, and may hold anything the next time.
 fn has_empty(marks: Vec<Vec<u8>>) -> bool { for m in marks { if m.len() == 0u64 { return true } }; false }
 
-/// Lets go of what was used longest ago when all takes too much, but not of target `last`.
-fn TypedKeep.shrink(mut keep: TypedKeep, last: str) {
+fn TypedKeep.jdk_bytes(keep: TypedKeep) -> u64 {
+    let sum: u64 = 0u64
+    keep.jdks.for_each { _, j => sum = sat_add(sum, j.size()) }
+    sum
+}
+
+fn TypedKeep.target_bytes(keep: TypedKeep) -> u64 {
+    let sum: u64 = 0u64
+    keep.targets.for_each { _, t => sum = sat_add(sum, t.bytes) }
+    sum
+}
+
+fn TypedKeep.total_bytes(keep: TypedKeep) -> u64 {
+    let sum = sat_add(keep.shelf.bytes, keep.jdk_bytes())
+    sat_add(sum, keep.target_bytes())
+}
+
+fn pick_evict_target(targets: Map<str, Target>, skip: str) -> str {
+    let at = ""
+    let used: u64 = 0u64
+    let found = false
+    targets.for_each { n, t =>
+        let skip_it = skip != "" && n == skip
+        if !skip_it && (!found || t.used < used) {
+            at = n.clone()
+            used = t.used
+            found = true
+        }
+    }
+    at
+}
+
+fn pick_evict_jdk(jdks: Map<str, KeptJdk>, skip: str) -> str {
+    let at = ""
+    let used: u64 = 0u64
+    let found = false
+    jdks.for_each { k, j =>
+        let skip_it = skip != "" && k == skip
+        if !skip_it && (!found || j.used < used) {
+            at = k.clone()
+            used = j.used
+            found = true
+        }
+    }
+    at
+}
+
+fn TypedKeep.drop_jdk(mut keep: TypedKeep, jdk_key: str) {
+    let _ = keep.jdks.remove(jdk_key)
+    let doomed: Vec<str> = []
+    keep.targets.for_each { n, t =>
+        if t.jdk_key == jdk_key { doomed.push(n.clone()) }
+    }
+    for n in doomed {
+        let _ = keep.targets.remove(n)
+    }
+}
+
+/// Lets go of what was used longest ago when targets, JDK slots, or estimated bytes exceed limits.
+/// When `max_targets == 0` (or when `last` still pushes total bytes over `most` after evicting
+/// other targets, inactive JDKs, and old shelf jars), `last` is evicted too.
+fn TypedKeep.shrink(mut keep: TypedKeep, last: str, active_jdk: str = "") {
+    let shrank_shelf = false
     loop {
-        let (sum, at, used) = (keep.shelf.bytes, "", keep.now)
-        keep.targets.for_each { n, t => sum += t.bytes; if n != last && t.used < used { at = n.clone(); used = t.used } }
-        if sum <= keep.most { return }
-        if at != "" { let _ = keep.targets.remove(at); continue }
-        keep.shelf.shrink(keep.most / 8u64)
+        let sum = keep.total_bytes()
+        let over_bytes = sum > keep.most
+        let over_targets = keep.targets.len() > keep.max_targets
+        let over_jdks = keep.jdks.len() > keep.max_jdks
+        if !over_bytes && !over_targets && !over_jdks { return }
+
+        if over_bytes || over_targets {
+            let victim = pick_evict_target(keep.targets, last)
+            if victim != "" {
+                let _ = keep.targets.remove(victim)
+                continue
+            }
+        }
+
+        if over_bytes || over_jdks {
+            let jdk_victim = pick_evict_jdk(keep.jdks, active_jdk)
+            if jdk_victim != "" {
+                keep.drop_jdk(jdk_victim)
+                continue
+            }
+        }
+
+        if over_bytes && !shrank_shelf {
+            shrank_shelf = true
+            let non_shelf = if sum >= keep.shelf.bytes { sum - keep.shelf.bytes } else { 0u64 }
+            let target_cap = keep.most / 8u64
+            let shelf_cap = if keep.most > non_shelf {
+                let avail = keep.most - non_shelf
+                if avail < target_cap { avail } else { target_cap }
+            } else {
+                0u64
+            }
+            let before = keep.shelf.bytes
+            keep.shelf.shrink(shelf_cap)
+            if keep.shelf.bytes < before { continue }
+        }
+
+        if (over_targets || over_bytes) && last != "" && keep.targets.get_view_str(last) is .Some(_) {
+            let _ = keep.targets.remove(last)
+            continue
+        }
+
+        if (over_jdks || over_bytes) && active_jdk != "" && keep.jdks.get_view_str(active_jdk) is .Some(_) {
+            keep.drop_jdk(active_jdk)
+            continue
+        }
+
+        if over_targets {
+            let any_t = pick_evict_target(keep.targets, "")
+            if any_t != "" { let _ = keep.targets.remove(any_t); continue }
+        }
+
+        if over_jdks {
+            let any_j = pick_evict_jdk(keep.jdks, "")
+            if any_j != "" { keep.drop_jdk(any_j); continue }
+        }
+
         return
     }
 }
@@ -262,7 +422,7 @@ fn read_all(at: Vec<SourceAt>) -> Result<Vec<(str, Vec<u8>)>, str> needs { std.s
     .Ok(out)
 }
 
-fn Target.fresh(mut keep: TypedKeep, mut jdk: java_frontend.Jdk, move key: str, move marks: Vec<Vec<u8>>, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>) -> Result<Target, str> needs { std.sys.Fs, std.tasks.Tasks } {
+fn Target.fresh(mut keep: TypedKeep, mut jdk: java_frontend.Jdk, jdk_key: str, move key: str, move marks: Vec<Vec<u8>>, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>) -> Result<Target, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let texts = read_all(at)?
     keep.stats.read += at.len()
     keep.stats.fresh += 1u64
@@ -277,7 +437,7 @@ fn Target.fresh(mut keep: TypedKeep, mut jdk: java_frontend.Jdk, move key: str, 
         let u = at[i]
         files.push(Source { path: u.name.clone(), name: last_part(u.name), digest: u.digest.clone(), fid: ids[i], shape: Shape.none(), stale: true, why: "", classes: [] })
     }
-    .Ok(Target { key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
+    .Ok(Target { jdk_key, key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
 }
 
 /// Finds out which files were edited and what that reaches, and compiles it.
@@ -495,12 +655,38 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
     .Partly(part)
 }
 
+fn theirs_bytes(theirs: Option<(Vec<(str, Vec<u8>)>, str)>) -> u64 {
+    let n: u64 = 0u64
+    if theirs is .Some(pair) {
+        for c in pair.0 {
+            n = sat_add(n, sat_add(c.0.len(), sat_add(c.1.len(), 64u64)))
+        }
+        n = sat_add(n, pair.1.len())
+    }
+    n
+}
+
+fn marks_bytes(marks: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = 0u64
+    for m in marks {
+        n = sat_add(n, sat_add(m.len(), 24u64))
+    }
+    n
+}
+
 /// About how many bytes it takes.
 fn Target.size(t: Target) -> u64 {
-    let n = t.ws.w.jar_classes.len() * 40u64
-    for e in t.ws.w.x.files { n += 2u64 * e.file.size.to_u64() + e.file.text.len() + 160u64 * e.file.syms.len() + 4u64 * e.file.uses.len() + 512u64 }
-    for f in t.files { n += f.shape.size(); for c in f.classes { n += c.1.len() + 64u64 } }
-    n
+    let n = sat_add(t.ws.w.jar_classes.len() * 40u64, sat_add(t.jdk_key.len(), t.key.len()))
+    n = sat_add(n, marks_bytes(t.marks))
+    for e in t.ws.w.x.files {
+        n = sat_add(n, 2u64 * e.file.size.to_u64() + e.file.text.len() + 160u64 * e.file.syms.len() + 4u64 * e.file.uses.len() + 512u64)
+    }
+    for f in t.files {
+        n = sat_add(n, f.shape.size())
+        n = sat_add(n, sat_add(f.digest.len(), f.why.len()))
+        for c in f.classes { n = sat_add(n, sat_add(c.0.len(), sat_add(c.1.len(), 64u64))) }
+    }
+    sat_add(n, theirs_bytes(t.theirs))
 }
 
 fn above(w: langserve.World, fid: u32) -> Vec<u32> {
@@ -702,10 +888,28 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
     if rc == 0 { collect_class_files(out, "", mut theirs) }
     let _ = try std.sys.Fs.remove_tree(tmp)
     if rc != 0 { return .Refused(part.why) }
-    let _ = keep.targets.modify(typed_label(opts, dir), { mut t => t.theirs = .Some((theirs.clone(), said.clone())) })
+    keep.record_theirs(typed_label(opts, dir), theirs.clone(), said.clone())
     let all = part.classes
     let ours: Set<str> = Set.new()
     for c in all { ours.insert(c.0.clone()) }
     for c in theirs { if !ours.contains(c.0) { all.push((c.0.clone(), c.1.clone())) } }
     .Done(all, part.left.len(), said)
+}
+
+fn TypedKeep.record_theirs(mut keep: TypedKeep, lbl: str, theirs: Vec<(str, Vec<u8>)>, said: str) {
+    let has_lbl = false
+    let new_bytes: u64 = 0u64
+    let active_jdk = ""
+    let _ = keep.targets.modify(lbl, { mut t =>
+        t.theirs = .Some((theirs.clone(), said.clone()))
+    })
+    if keep.targets.get_view_str(lbl) is .Some(t) {
+        has_lbl = true
+        new_bytes = t.size()
+        active_jdk = t.jdk_key.clone()
+    }
+    if has_lbl {
+        let _ = keep.targets.modify(lbl, { mut t => t.bytes = new_bytes })
+    }
+    keep.shrink(lbl, active_jdk)
 }

@@ -1,0 +1,217 @@
+namespace redeye
+
+// ============================================================================
+// Pure Cached Native Tests for WB-03 / WB-16 / WB-21 TypedKeep Multi-JDK & Eviction
+// ============================================================================
+
+priv fn wb03_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _i in 0..len {
+        v.push(fill)
+    }
+    v
+}
+
+priv fn wb03_target(jdk_key: str, key: str, used: u64, bytes: u64) -> Target {
+    Target {
+        jdk_key,
+        key,
+        marks: Vec.new(),
+        ws: langserve.Workspace.new(),
+        files: Vec.new(),
+        theirs: .None,
+        used,
+        bytes,
+    }
+}
+
+priv fn wb03_jdk(used: u64, bytes: u64) -> KeptJdk {
+    KeptJdk {
+        jdk: .None,
+        used,
+        bytes,
+    }
+}
+
+test "jdk_slot_key separates library, java_home, and jdk_text without delimiter collision" {
+    let k17 = jdk_slot_key(17u32, "/opt/jdk", "JAVA_VERSION=\"21\"")
+    let k21 = jdk_slot_key(21u32, "/opt/jdk", "JAVA_VERSION=\"21\"")
+    let k0 = jdk_slot_key(0u32, "/opt/jdk", "JAVA_VERSION=\"21\"")
+    let k_home = jdk_slot_key(17u32, "/opt/jdk2", "JAVA_VERSION=\"21\"")
+    let k_text = jdk_slot_key(17u32, "/opt/jdk", "JAVA_VERSION=\"22\"")
+    assert k17 != k21
+    assert k17 != k0
+    assert k17 != k_home
+    assert k17 != k_text
+
+    let amb1 = jdk_slot_key(17u32, "a|b", "c")
+    let amb2 = jdk_slot_key(17u32, "a", "b|c")
+    assert amb1 != amb2
+}
+
+test "sat_add adds normally and saturates at u64 max" {
+    assert sat_add(10u64, 25u64) == 35u64
+    assert sat_add(0u64, 0u64) == 0u64
+    let max_u64 = 0xFFFFFFFFFFFFFFFFu64
+    assert sat_add(max_u64, 1u64) == max_u64
+    assert sat_add(max_u64 - 5u64, 10u64) == max_u64
+    assert sat_add(max_u64 - 5u64, 5u64) == max_u64
+}
+
+test "TypedKeep.new uses bounded default limits" {
+    let keep = TypedKeep.new()
+    assert keep.most == TYPED_KEEP_BYTES
+    assert keep.max_targets == TYPED_KEEP_TARGETS
+    assert keep.max_jdks == TYPED_KEEP_JDKS
+    assert keep.targets.len() == 0u64
+    assert keep.jdks.len() == 0u64
+    assert keep.total_bytes() == 0u64
+}
+
+test "Target.size includes theirs fallback classes, diagnostic text, and marks" {
+    let t = wb03_target("17|3:jdk|2:v1", "opts", 1u64, 0u64)
+    let base = t.size()
+
+    t.marks.push(wb03_bytes(16u64, 1u8))
+    let with_marks = t.size()
+    assert with_marks == sat_add(base, 40u64)
+
+    let theirs: Vec<(str, Vec<u8>)> = Vec.new()
+    theirs.push(("pkg/A.class", wb03_bytes(100u64, 2u8)))
+    let said = "note text"
+    t.theirs = .Some((theirs, said))
+    let with_theirs = t.size()
+    let expected_theirs = sat_add(11u64 + 100u64 + 64u64, said.len())
+    assert with_theirs == sat_add(with_marks, expected_theirs)
+    assert theirs_bytes(t.theirs) == expected_theirs
+}
+
+test "TypedKeep.total_bytes includes jdk layer bytes and target bytes" {
+    let keep = TypedKeep.with_limits(8u64, 1000u64, 4u64)
+    keep.jdks.insert("k17", wb03_jdk(1u64, 300u64))
+    keep.jdks.insert("k21", wb03_jdk(2u64, 250u64))
+    keep.targets.insert("t1", wb03_target("k17", "a", 1u64, 100u64))
+    keep.targets.insert("t2", wb03_target("k21", "b", 2u64, 120u64))
+    assert keep.jdk_bytes() == 550u64
+    assert keep.target_bytes() == 220u64
+    assert keep.total_bytes() == 770u64
+}
+
+test "TypedKeep.shrink keeps multi-JDK targets when within limits and jdk exceeds most/4" {
+    let keep = TypedKeep.with_limits(8u64, 1000u64, 4u64)
+    // JDK slot exceeds keep.most / 4 (250), but total bytes (700) is <= most (1000).
+    keep.jdks.insert("k17", wb03_jdk(1u64, 400u64))
+    keep.jdks.insert("k21", wb03_jdk(2u64, 200u64))
+    keep.targets.insert("t17", wb03_target("k17", "a", 1u64, 50u64))
+    keep.targets.insert("t21", wb03_target("k21", "b", 2u64, 50u64))
+    keep.now = 2u64
+    keep.shrink("t21", "k21")
+    assert keep.jdks.len() == 2u64
+    assert keep.targets.len() == 2u64
+    assert keep.jdks.get_view_str("k17") is .Some(_)
+    assert keep.jdks.get_view_str("k21") is .Some(_)
+    assert keep.targets.get_view_str("t17") is .Some(_)
+    assert keep.targets.get_view_str("t21") is .Some(_)
+}
+
+test "TypedKeep.shrink evicts LRU target before active target even when used equals now" {
+    let keep = TypedKeep.with_limits(8u64, 200u64, 4u64)
+    keep.now = 5u64
+    keep.jdks.insert("k21", wb03_jdk(5u64, 50u64))
+    keep.targets.insert("old", wb03_target("k21", "a", 5u64, 100u64))
+    keep.targets.insert("last", wb03_target("k21", "b", 5u64, 100u64))
+    keep.shrink("last", "k21")
+    assert keep.targets.len() == 1u64
+    assert keep.targets.get_view_str("old") is .None
+    assert keep.targets.get_view_str("last") is .Some(_)
+    assert keep.total_bytes() == 150u64
+}
+
+test "TypedKeep.shrink enforces max_targets cap independent of byte budget" {
+    let keep = TypedKeep.with_limits(2u64, 1000000u64, 4u64)
+    keep.now = 4u64
+    keep.jdks.insert("k21", wb03_jdk(4u64, 10u64))
+    keep.targets.insert("t1", wb03_target("k21", "a", 1u64, 1u64))
+    keep.targets.insert("t2", wb03_target("k21", "b", 2u64, 1u64))
+    keep.targets.insert("t3", wb03_target("k21", "c", 3u64, 1u64))
+    keep.targets.insert("t4", wb03_target("k21", "d", 4u64, 1u64))
+    keep.shrink("t4", "k21")
+    assert keep.targets.len() == 2u64
+    assert keep.targets.get_view_str("t1") is .None
+    assert keep.targets.get_view_str("t2") is .None
+    assert keep.targets.get_view_str("t3") is .Some(_)
+    assert keep.targets.get_view_str("t4") is .Some(_)
+}
+
+test "TypedKeep.shrink evicts LRU inactive JDK slot and its bound targets on max_jdks" {
+    let keep = TypedKeep.with_limits(8u64, 10000u64, 2u64)
+    keep.now = 3u64
+    keep.jdks.insert("k17", wb03_jdk(1u64, 100u64))
+    keep.jdks.insert("k21", wb03_jdk(2u64, 100u64))
+    keep.jdks.insert("k25", wb03_jdk(3u64, 100u64))
+    keep.targets.insert("t17", wb03_target("k17", "a", 1u64, 50u64))
+    keep.targets.insert("t21", wb03_target("k21", "b", 2u64, 50u64))
+    keep.targets.insert("t25", wb03_target("k25", "c", 3u64, 50u64))
+    keep.shrink("t25", "k25")
+    assert keep.jdks.len() == 2u64
+    assert keep.jdks.get_view_str("k17") is .None
+    assert keep.jdks.get_view_str("k21") is .Some(_)
+    assert keep.jdks.get_view_str("k25") is .Some(_)
+    assert keep.targets.get_view_str("t17") is .None
+    assert keep.targets.get_view_str("t21") is .Some(_)
+    assert keep.targets.get_view_str("t25") is .Some(_)
+}
+
+test "TypedKeep.shrink does not return early with total_bytes over most when jdk alone exceeds most" {
+    let keep = TypedKeep.with_limits(4u64, 100u64, 4u64)
+    keep.now = 1u64
+    keep.jdks.insert("k21", wb03_jdk(1u64, 150u64))
+    keep.targets.insert("last", wb03_target("k21", "a", 1u64, 20u64))
+    keep.shrink("last", "k21")
+    assert keep.targets.len() == 0u64
+    assert keep.jdks.len() == 0u64
+    assert keep.total_bytes() == 0u64
+}
+
+test "TypedKeep.with_limits with max_targets 0 retains zero targets" {
+    let keep = TypedKeep.with_limits(0u64, 10000u64, 4u64)
+    keep.now = 1u64
+    keep.jdks.insert("k21", wb03_jdk(1u64, 10u64))
+    keep.targets.insert("last", wb03_target("k21", "a", 1u64, 10u64))
+    keep.shrink("last", "k21")
+    assert keep.targets.len() == 0u64
+    assert keep.targets.get_view_str("last") is .None
+    assert keep.jdks.len() == 1u64
+}
+
+test "TypedKeep.with_limits with max_jdks 0 retains zero JDK slots and zero targets" {
+    let keep = TypedKeep.with_limits(4u64, 10000u64, 0u64)
+    keep.now = 1u64
+    keep.jdks.insert("k21", wb03_jdk(1u64, 10u64))
+    keep.targets.insert("last", wb03_target("k21", "a", 1u64, 10u64))
+    keep.shrink("last", "k21")
+    assert keep.jdks.len() == 0u64
+    assert keep.targets.len() == 0u64
+}
+
+test "TypedKeep.record_theirs updates target bytes and triggers eviction when over most" {
+    let keep = TypedKeep.with_limits(4u64, 200u64, 4u64)
+    keep.now = 2u64
+    keep.jdks.insert("k21", wb03_jdk(2u64, 20u64))
+    keep.targets.insert("old", wb03_target("k21", "a", 1u64, 60u64))
+    keep.targets.insert("cur", wb03_target("k21", "b", 2u64, 20u64))
+    let theirs: Vec<(str, Vec<u8>)> = Vec.new()
+    theirs.push(("A.class", wb03_bytes(80u64, 7u8)))
+    keep.record_theirs("cur", theirs, "warn")
+    assert keep.targets.get_view_str("old") is .None
+    assert keep.targets.get_view_str("cur") is .Some(_)
+    assert keep.total_bytes() <= keep.most
+}
+
+test "TypedKeep.record_theirs on missing label is a safe no-op" {
+    let keep = TypedKeep.with_limits(4u64, 200u64, 4u64)
+    let theirs: Vec<(str, Vec<u8>)> = Vec.new()
+    theirs.push(("A.class", wb03_bytes(16u64, 3u8)))
+    keep.record_theirs("missing", theirs, "")
+    assert keep.targets.len() == 0u64
+}
