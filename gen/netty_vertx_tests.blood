@@ -1,0 +1,244 @@
+/// Pure cached unit tests for vert.x JsonPointerImpl LineNumberTable parity fix
+/// and signature-polymorphic constant-pool key deduplication (`poly_arg_key`).
+namespace redeye.gen
+
+priv const NV_LANG: str = r#"package java.lang;
+public class Object { public Object() { } public String toString() { return null; } }
+public class Throwable { public Throwable() { } }
+public final class String { }
+public final class Integer { }
+public final class Class<T> { }
+public final class Void { }
+public final class Boolean {
+    public static Boolean valueOf(boolean b) { return null; }
+    public boolean booleanValue() { return false; }
+}
+"#
+
+priv const NV_MH: str = r#"package java.lang.invoke;
+public abstract class MethodHandle {
+    public final native Object invokeExact(Object... args) throws Throwable;
+}
+"#
+
+priv const NV_VH: str = r#"package java.lang.invoke;
+public abstract class VarHandle {
+    public final native void set(Object... args);
+}
+"#
+
+priv const NV_UTIL: str = r#"package java.util;
+public interface List<E> { }
+"#
+
+priv fn nv_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn nv_compile(text: str) -> Option<Vec<ClassOut>> { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    nv_put(mut w, "/jdk/src/java/lang/Lang.java", NV_LANG)
+    nv_put(mut w, "/jdk/src/java/lang/invoke/MethodHandle.java", NV_MH)
+    nv_put(mut w, "/jdk/src/java/lang/invoke/VarHandle.java", NV_VH)
+    nv_put(mut w, "/jdk/src/java/util/List.java", NV_UTIL)
+    nv_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return .None
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, 65u16, "T.java") { return .None }
+    let out: Vec<ClassOut> = []
+    for c in g.out {
+        out.push(ClassOut { name: c.name.clone(), bytes: c.bytes.clone() })
+    }
+    .Some(out)
+} }
+
+priv fn nv_u2(bytes: Vec<u8>, i: u64) -> u64 {
+    (bytes[i].to_u64() << 8) | bytes[i + 1].to_u64()
+}
+
+priv fn nv_count_methodrefs(bytes: Vec<u8>, owner: str, name: str, descriptor: str) -> u32 {
+    let n = bytes.len()
+    if n < 10 { return 0u32 }
+    let cp_count = nv_u2(bytes, 8)
+    let tags: Vec<u8> = [0u8]
+    let utf8s: Vec<str> = [""]
+    let cls_name: Vec<u64> = [0]
+    let nat_n: Vec<u64> = [0]
+    let nat_d: Vec<u64> = [0]
+    let ref_c: Vec<u64> = [0]
+    let ref_nt: Vec<u64> = [0]
+    let p: u64 = 10
+    let idx: u64 = 1
+    while idx < cp_count {
+        let tag = bytes[p]
+        p += 1
+        tags.push(tag)
+        utf8s.push("")
+        cls_name.push(0)
+        nat_n.push(0)
+        nat_d.push(0)
+        ref_c.push(0)
+        ref_nt.push(0)
+        if tag == 1u8 {
+            let len = nv_u2(bytes, p)
+            p += 2
+            let s = ""
+            for j in 0..len { s.push_byte(bytes[p + j]) }
+            utf8s[idx] = s
+            p += len
+        } else if tag == 7u8 {
+            cls_name[idx] = nv_u2(bytes, p)
+            p += 2
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 12u8 {
+            nat_n[idx] = nv_u2(bytes, p)
+            nat_d[idx] = nv_u2(bytes, p + 2)
+            p += 4
+        } else if tag == 9u8 || tag == 10u8 || tag == 11u8 {
+            ref_c[idx] = nv_u2(bytes, p)
+            ref_nt[idx] = nv_u2(bytes, p + 2)
+            p += 4
+        } else if tag == 3u8 || tag == 4u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            idx += 1
+            tags.push(0u8)
+            utf8s.push("")
+            cls_name.push(0)
+            nat_n.push(0)
+            nat_d.push(0)
+            ref_c.push(0)
+            ref_nt.push(0)
+        } else if tag == 15u8 {
+            p += 3
+        } else {
+            return 0u32
+        }
+        idx += 1
+    }
+    let hits: u32 = 0u32
+    for i in 1..tags.len() {
+        if tags[i] == 10u8 {
+            let ci = ref_c[i]
+            let nti = ref_nt[i]
+            if utf8s[cls_name[ci]] == owner && utf8s[nat_n[nti]] == name && utf8s[nat_d[nti]] == descriptor {
+                hits += 1u32
+            }
+        }
+    }
+    hits
+}
+
+test "gen/vertx_multiline_generic_call_unbox_keeps_call_line" {
+    let src = r#"class T {
+    static class Box<U> {
+        U orElse(U other) { return other; }
+        Box<U> step() { return this; }
+    }
+    static Box<Boolean> start() { return null; }
+    boolean f(boolean ok) {
+        return ok
+            && start()
+                .step()
+                .orElse(true);
+    }
+}
+"#
+    let cs = nv_compile(src) ?? { assert false; return }
+    let m = find_method(find_parsed(cs, "T"), "f", "")
+    let count_9: u32 = 0u32
+    let saw_11 = false
+    let back_to_9 = false
+    for entry in m.lines {
+        if entry.ends_with(":11") { saw_11 = true }
+        if entry.ends_with(":9") {
+            count_9 += 1u32
+            if saw_11 { back_to_9 = true }
+        }
+    }
+    assert saw_11
+    assert count_9 == 1u32
+    assert !back_to_9
+}
+
+test "gen/multiline_boxed_field_cond_keeps_field_line" {
+    let src = r#"class T {
+    Boolean a;
+    Boolean b;
+    int check(T p) {
+        if (p != null) {
+            if (p.a != null && p.a
+                && p.b != null && p.b) {
+                return 1;
+            }
+            return 2;
+        }
+        return 0;
+    }
+}
+"#
+    let cs = nv_compile(src) ?? { assert false; return }
+    let m = find_method(find_parsed(cs, "T"), "check", "")
+    let saw_7 = false
+    for entry in m.lines {
+        if entry.ends_with(":7") { saw_7 = true }
+    }
+    assert saw_7
+}
+
+test "gen/poly_call_key_erases_type_args_keeps_tvars" {
+    let src = r#"import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+import java.util.List;
+class T<E> {
+    void f(MethodHandle mh, VarHandle vh, List<String> ls, List<Integer> li, List rawList,
+           Class<int[]> ci, Class<long[]> cl, Class rawCls, E e, Object o, E[] ea, Object[] oa, String[] sa) throws Throwable {
+        mh.invokeExact(int[].class, o);
+        mh.invokeExact(long[].class, o);
+        mh.invokeExact(ls);
+        mh.invokeExact(li);
+        mh.invokeExact(rawList);
+        mh.invokeExact(e);
+        mh.invokeExact(o);
+        vh.set(ci);
+        vh.set(cl);
+        vh.set(rawCls);
+        vh.set(ls);
+        vh.set(li);
+        vh.set(rawList);
+        vh.set(e);
+        vh.set(o);
+        vh.set(ea);
+        vh.set(oa);
+        vh.set(sa);
+    }
+}
+"#
+    let cs = nv_compile(src) ?? { assert false; return }
+    let raw: Vec<u8> = []
+    for c in cs {
+        if c.name == "T" { raw = c.bytes.clone() }
+    }
+    assert raw.len() > 0
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/lang/Class;Ljava/lang/Object;)V") == 1u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/util/List;)V") == 1u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/lang/Object;)V") == 2u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Class;)V") == 1u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "(Ljava/util/List;)V") == 1u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 2u32
+    assert nv_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([Ljava/lang/Object;)V") == 2u32
+    assert nv_count_methodrefs(raw, "java/lang/invoke/VarHandle", "set", "([Ljava/lang/String;)V") == 1u32
+}
