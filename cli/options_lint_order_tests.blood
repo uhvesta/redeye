@@ -1,0 +1,110 @@
+/// Pure unit tests for `-Xlint` flag-order handling in `options_lint()` and
+/// `--system ""` defense-in-depth refusal in `paths_refused_for_typed()`.
+namespace redeye
+
+priv fn olo_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn olo_paths(opts: CompileOpts) -> PathOpts {
+    path_opts(filter_javac_extra_flags(opts.extra_flags))
+}
+
+priv fn olo_said(args: Vec<str>) -> str {
+    let o = olo_parse(args)
+    let s = options_said(o, path_opts(o.extra_flags), 24u16) ?? return "not certain"
+    if s.fatal { "2: ${s.text}" } else { s.text }
+}
+
+priv fn olo_raw_xlint(tokens: Vec<str>) -> CompileOpts {
+    let o = default_opts()
+    o.xlint = tokens
+    o
+}
+
+test "options_lint honors left-to-right order of -Xlint tokens" {
+    // Base cases.
+    assert options_lint(olo_parse(["A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:-options", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:none", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:all", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint", "A.java"]))
+
+    // Combined comma-separated tokens.
+    assert options_lint(olo_parse(["-Xlint:-options,options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:options,-options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:all,-options", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:-options,all", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:none,options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:options,none", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:none,all", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:all,none", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:all,-options,options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:none,options,-options", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:none,-options,options", "A.java"]))
+
+    // Repeated separate -Xlint flags.
+    assert options_lint(olo_parse(["-Xlint:-options", "-Xlint:options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:options", "-Xlint:-options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint", "-Xlint:-options", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:-options", "-Xlint", "A.java"]))
+    assert options_lint(olo_parse(["-Xlint:none", "-Xlint:options", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:options", "-Xlint:none", "A.java"]))
+
+    // Unrelated lint keys preserve current options state.
+    assert !options_lint(olo_parse(["-Xlint:all,-options,serial", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:-options,serial,-serial", "A.java"]))
+    assert !options_lint(olo_parse(["-Xlint:none,serial", "A.java"]))
+
+    // -nowarn disables options lint unconditionally.
+    assert !options_lint(olo_parse(["-nowarn", "-Xlint:options", "A.java"]))
+
+    // Unsplit comma-separated entries passed directly in opts.xlint.
+    assert options_lint(olo_raw_xlint(["-options,options"]))
+    assert !options_lint(olo_raw_xlint(["options,-options"]))
+    assert !options_lint(olo_raw_xlint(["all,-options"]))
+    assert options_lint(olo_raw_xlint(["-options,all"]))
+    assert options_lint(olo_raw_xlint(["none,options"]))
+    assert !options_lint(olo_raw_xlint(["options,none"]))
+    assert options_lint(olo_raw_xlint(["all,-options,,options"]))
+    assert !options_lint(olo_raw_xlint(["-options,serial"]))
+}
+
+test "options_said reflects -Xlint flag order for options warnings" {
+    let sys_w = "warning: [options] location of system modules is not set in conjunction with -source 17\n  not setting the location of system modules may lead to class files that cannot run on JDK 17\n    --release 17 is recommended instead of -source 17 -target 17 because it sets the location of system modules automatically\n"
+    assert olo_said(["-source", "17", "-target", "17", "-Xlint:-options,options", "A.java"]) == sys_w
+    assert olo_said(["-source", "17", "-target", "17", "-Xlint:options,-options", "A.java"]) == ""
+    assert olo_said(["-source", "17", "-target", "17", "-Xlint:all,-options", "A.java"]) == ""
+    assert olo_said(["-source", "17", "-target", "17", "-Xlint:-options,all", "A.java"]) == sys_w
+    assert olo_said(["-source", "17", "-target", "17", "-Xlint:none", "-Xlint:options", "A.java"]) == sys_w
+
+    let ao_w = "warning: [options] --add-opens has no effect at compile time\n"
+    assert olo_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:-options,options", "A.java"]) == ao_w
+    assert olo_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:options,-options", "A.java"]) == ""
+    assert olo_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:all,-options", "A.java"]) == ""
+    assert olo_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:-options,all", "A.java"]) == ao_w
+    assert olo_said(["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-Xlint:none,options", "A.java"]) == ao_w
+}
+
+test "paths_refused_for_typed refuses empty --system alongside none" {
+    let sys_empty = olo_parse(["-source", "17", "-target", "17", "--system", "", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_empty, olo_paths(sys_empty)) == .Some("option --system")
+    assert typed_options_refused(sys_empty, 24u16) == .Some("option --system")
+
+    let sys_empty_eq = olo_parse(["-source", "17", "-target", "17", "--system=", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_empty_eq, olo_paths(sys_empty_eq)) == .Some("option --system")
+    assert typed_options_refused(sys_empty_eq, 24u16) == .Some("option --system")
+
+    let sys_none = olo_parse(["-source", "17", "-target", "17", "--system", "none", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_none, olo_paths(sys_none)) == .Some("option --system")
+
+    let sys_ok = olo_parse(["-source", "17", "-target", "17", "--system", "/opt/jdk17", "-d", "out", "A.java"])
+    assert paths_refused_for_typed(sys_ok, olo_paths(sys_ok)) is .None
+}
