@@ -37,8 +37,8 @@ const ENDS_YES: u8 = 1u8
 const ENDS_WHO: u8 = 2u8
 
 /// The condition and the body of a loop, none for a `for` over elements.
-fn loop_parts(ks: Vec<u32>, k: u8) -> Option<(u32, u32)> {
-    if k == langserve.J_WHILE { .Some((ks[0], ks[1])) } else if k == langserve.J_DO { .Some((ks[1], ks[0])) } else if k == langserve.J_FOR { .Some((ks[1], ks[3])) } else { .None }
+fn loop_parts(a: langserve.JAttr, n: langserve.JNode) -> Option<(u32, u32)> {
+    if n.k == langserve.J_WHILE { .Some((a.c.tree.kid(n, 0), a.c.tree.kid(n, 1))) } else if n.k == langserve.J_DO { .Some((a.c.tree.kid(n, 1), a.c.tree.kid(n, 0))) } else if n.k == langserve.J_FOR { .Some((a.c.tree.kid(n, 1), a.c.tree.kid(n, 3))) } else { .None }
 }
 
 /// Whether case `c` has an unguarded pattern label guaranteed to match every non-null `sel_t` value.
@@ -61,15 +61,15 @@ fn is_uncond_pattern(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAtt
 /// Whether a statement with these labels can complete normally (JLS 14.22).
 fn ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, labels: Vec<u32>) -> u8 needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    let ks = kids(a, n)
+    let kn = n.n.to_u64()
     if n.k == langserve.J_RETURN || n.k == langserve.J_THROW || n.k == langserve.J_BREAK || n.k == langserve.J_CONTINUE || n.k == langserve.J_YIELD { return ENDS_NO }
-    if n.k == langserve.J_BLOCK { for k in ks { let e = ends(mut q, cx, mut a, k, []); if e != ENDS_YES { return e } }; return ENDS_YES }
+    if n.k == langserve.J_BLOCK { for i in 0..kn { let e = ends(mut q, cx, mut a, a.c.tree.kid(n, i), []); if e != ENDS_YES { return e } }; return ENDS_YES }
     if n.k == langserve.J_IF {
-        if ks.len() < 3 { return ENDS_YES }
-        let (x, y) = (ends(mut q, cx, mut a, ks[1], []), ends(mut q, cx, mut a, ks[2], []))
+        if kn < 3 { return ENDS_YES }
+        let (x, y) = (ends(mut q, cx, mut a, a.c.tree.kid(n, 1), []), ends(mut q, cx, mut a, a.c.tree.kid(n, 2), []))
         return if x == ENDS_YES || y == ENDS_YES { ENDS_YES } else if x == ENDS_NO && y == ENDS_NO { ENDS_NO } else { ENDS_WHO }
     }
-    if loop_parts(ks, n.k) is .Some((c, body)) {
+    if loop_parts(a, n) is .Some((c, body)) {
         let left = if leaves(cx, a, body, labels, true) { ENDS_YES } else { ENDS_NO }
         let on = a.c.tree.node(c).k == langserve.J_EMPTY
         if !on { let v = q.jattr_const(cx, mut a, c); if v is .Unknown { return ENDS_WHO }; if v is .Bool(true) { on = true } }
@@ -77,32 +77,33 @@ fn ends(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, l
     }
     if n.k == langserve.J_LABEL {
         let own = with_label(cx, labels, n)
-        let to = ks[ks.len() - 1]
+        let to = a.c.tree.kid(n, kn - 1)
         return if leaves(cx, a, to, own, false) { ENDS_YES } else { ends(mut q, cx, mut a, to, own) }
     }
-    if n.k == langserve.J_SYNC { return ends(mut q, cx, mut a, ks[1], []) }
+    if n.k == langserve.J_SYNC { return ends(mut q, cx, mut a, a.c.tree.kid(n, 1), []) }
     if n.k == langserve.J_TRY {
-        let to = ks.len()
-        if n.f & langserve.JF_BODY != 0u8 { to -= 1; let e = ends(mut q, cx, mut a, ks[to], []); if e != ENDS_YES { return e } }
+        let to = kn
+        if n.f & langserve.JF_BODY != 0u8 { to -= 1; let e = ends(mut q, cx, mut a, a.c.tree.kid(n, to), []); if e != ENDS_YES { return e } }
         let all = ENDS_NO
         for i in (n.x >> 16u32).to_u64()..to {
-            let k = a.c.tree.node(ks[i])
-            let e = ends(mut q, cx, mut a, if k.k == langserve.J_CATCH { a.c.tree.kid(k, k.n.to_u64() - 1) } else { ks[i] }, [])
+            let ki = a.c.tree.kid(n, i)
+            let k = a.c.tree.node(ki)
+            let e = ends(mut q, cx, mut a, if k.k == langserve.J_CATCH { a.c.tree.kid(k, k.n.to_u64() - 1) } else { ki }, [])
             if e == ENDS_YES || all == ENDS_NO { all = e }
         }
         return all
     }
     if n.k == langserve.J_SWITCH {
         let open = is_open(cx, a, n)
-        let sel_ty = if open && ks.len() > 0 { q.jattr_ty(cx, mut a, ks[0]) } else { langserve.Ty {} }
-        let sel_t = if open && ks.len() > 0 { if sel_ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, sel_ty) } } else { langserve.JT_UNK }
+        let sel_ty = if open && kn > 0 { q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0)) } else { langserve.Ty {} }
+        let sel_t = if open && kn > 0 { if sel_ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, sel_ty) } } else { langserve.JT_UNK }
         let all = false
         let who = false
-        for i in 1..ks.len() {
-            let c = a.c.tree.node(ks[i])
+        for i in 1..kn {
+            let c = a.c.tree.node(a.c.tree.kid(n, i))
             if c.f & langserve.JF_DEFAULT != 0u8 || open && !all && is_uncond_pattern(mut q, cx, mut a, c, sel_ty, sel_t) { all = true }
             for k in case_body_at(c)..c.n.to_u64() { let b = a.c.tree.kid(c, k); if leaves(cx, a, b, labels, true) { return ENDS_YES } }
-            if c.f & langserve.JF_ARROW == 0u8 && i + 1 < ks.len() { continue }
+            if c.f & langserve.JF_ARROW == 0u8 && i + 1 < kn { continue }
             let e = case_ends(mut q, cx, mut a, c, X_SWITCH)
             if e == ENDS_YES { return e }
             if e == ENDS_WHO { who = true }
@@ -124,23 +125,29 @@ fn has_continue(a: langserve.JAttr, id: u32) -> bool {
 /// declares those before the outermost one too. False when that is not certain.
 fn stay(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, labels: Vec<u32>, mut out: Vec<u32>) -> bool needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    let ks = kids(a, n)
+    let kn = n.n.to_u64()
     if n.k == langserve.J_IF {
+        let k0 = a.c.tree.kid(n, 0)
         let vs: Vec<u32> = []
-        known_when(a, ks[0], false, mut vs)
+        known_when(a, k0, false, mut vs)
         let no = vs.len()
-        if ks.len() > 2 { known_when(a, ks[0], true, mut vs) }
+        if kn > 2 { known_when(a, k0, true, mut vs) }
         if vs.len() > 0 {
-            let (x, y) = (ends(mut q, cx, mut a, ks[1], []), if ks.len() > 2 { ends(mut q, cx, mut a, ks[2], []) } else { ENDS_YES })
+            let (x, y) = (ends(mut q, cx, mut a, a.c.tree.kid(n, 1), []), if kn > 2 { ends(mut q, cx, mut a, a.c.tree.kid(n, 2), []) } else { ENDS_YES })
             if x == ENDS_WHO && y != ENDS_NO || y == ENDS_WHO && x != ENDS_NO { return false }
             for i in 0..vs.len() { if if i < no { x == ENDS_NO && y == ENDS_YES } else { y == ENDS_NO && x == ENDS_YES } { out.push(vs[i]) } }
         }
-        for i in 1..ks.len() { if !stay(mut q, cx, mut a, ks[i], [], mut out) { return false } }
-    } else if loop_parts(ks, n.k) is .Some((c, body)) {
+        for i in 1..kn { if !stay(mut q, cx, mut a, a.c.tree.kid(n, i), [], mut out) { return false } }
+    } else if loop_parts(a, n) is .Some((c, body)) {
         if !leaves(cx, a, body, labels, true) { known_when(a, c, false, mut out) }
         return stay(mut q, cx, mut a, body, [], mut out)
-    } else if n.k == langserve.J_FOREACH || n.k == langserve.J_LABEL { return stay(mut q, cx, mut a, ks[ks.len() - 1], if n.k == langserve.J_LABEL { with_label(cx, labels, n) } else { [] }, mut out) }
-    else if n.k == langserve.J_SWITCH { for i in 1..ks.len() { for k in kids(a, a.c.tree.node(ks[i])) { if !stay(mut q, cx, mut a, k, [], mut out) { return false } } } }
+    } else if n.k == langserve.J_FOREACH || n.k == langserve.J_LABEL { return stay(mut q, cx, mut a, a.c.tree.kid(n, kn - 1), if n.k == langserve.J_LABEL { with_label(cx, labels, n) } else { [] }, mut out) }
+    else if n.k == langserve.J_SWITCH {
+        for i in 1..kn {
+            let c = a.c.tree.node(a.c.tree.kid(n, i))
+            for j in 0..c.n.to_u64() { if !stay(mut q, cx, mut a, a.c.tree.kid(c, j), [], mut out) { return false } }
+        }
+    }
     true
 }
 
@@ -500,10 +507,26 @@ fn Gen.call_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 /// Where javac's place in the tree is after `id`: the last use of a pattern variable outside what declares it, or the
 /// last statement, `case` or condition that declares some.
 fn Gen.last_place(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, inside: bool, mut at: u32) needs { langserve.Stop } {
+    let pat_ats: Set<u32> = Set.new()
+    let pat_ready = false
+    g.last_place_in(mut q, cx, mut a, id, inside, mut at, mut pat_ats, mut pat_ready)
+}
+
+priv fn Gen.last_place_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, inside: bool, mut at: u32, mut pat_ats: Set<u32>, mut pat_ready: bool) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_NAME {
         let r = q.jattr_name(cx, mut a, id)
-        if r.k == langserve.JN_LOCAL { for p in a.c.tree.nodes { if p.k == langserve.J_PAT && p.t != langserve.NONE && cx.toks[p.t.to_u64()].at == cx.locals[r.local.to_u64()].at { at = n.t } } }
+        if r.k == langserve.JN_LOCAL {
+            if !pat_ready {
+                pat_ready = true
+                for p in a.c.tree.nodes {
+                    if p.k == langserve.J_PAT && p.t != langserve.NONE {
+                        pat_ats.insert(cx.toks[p.t.to_u64()].at)
+                    }
+                }
+            }
+            if pat_ats.contains(cx.locals[r.local.to_u64()].at) { at = n.t }
+        }
         return
     }
     // Nested/local/anonymous classes have separate Code attributes and LineNumberTables;
@@ -517,7 +540,7 @@ fn Gen.last_place(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         opens = vs.len() > 0 && (n.k != langserve.J_CASE || is_open(cx, a, a.c.tree.node(g.up[id.to_u64()])))
     }
     let within = opens || inside && n.k != langserve.J_BLOCK && n.k != langserve.J_LAMBDA
-    for i in 0..n.n.to_u64() { g.last_place(mut q, cx, mut a, a.c.tree.kid(n, i), within, mut at) }
+    for i in 0..n.n.to_u64() { g.last_place_in(mut q, cx, mut a, a.c.tree.kid(n, i), within, mut at, mut pat_ats, mut pat_ready) }
     if !opens { return }
     at = if g.joined.lookup(id) is .Some(j) { j } else if stmt { n.a } else { context_spot(a, id) }
 }
