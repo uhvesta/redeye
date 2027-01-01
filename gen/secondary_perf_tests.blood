@@ -1,0 +1,233 @@
+/// Pure cached unit tests for secondary `redeye` hotspot fixes:
+/// 1. `classfile/writer.blood`: `emit_class_internal` uses `std.mem.take(mut code_attr.bytes)` instead of cloning.
+/// 2. `gen/switch.blood`: `Gen.word_index` groups words by hash in `Map<u32, Vec<u64>>` in `O(K)` preserving
+///    first-seen hash bucket order and reverse collision-chain order.
+/// 3. `gen/serial.blood`: `Gen.read_back` groups serializable lambdas once by called name (`Map<str, Vec<u32>>`),
+///    buckets names in `O(N + size)` HashMap order, and checks hash collisions via `Set<u32>`.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test execution were
+/// not run here.
+namespace redeye.gen
+
+priv fn sec_count_sub(s: str, pat: str) -> u64 {
+    let parts = std.text.split(s, pat)
+    if parts.len() == 0 { 0 } else { parts.len() - 1 }
+}
+
+priv fn sec_pos_of(s: str, pat: str) -> u64 {
+    let parts = std.text.split(s, pat)
+    assert parts.len() >= 2
+    parts[0].len()
+}
+
+priv fn sec_find_lambda(classes: Vec<ClassOut>, cls: str, prefix: str, suffix: str) -> str {
+    let pc = find_parsed(classes, cls)
+    for m in pc.methods {
+        if m.name.starts_with(prefix) && m.name.ends_with(suffix) { return m.name.clone() }
+    }
+    assert false
+    ""
+}
+
+priv fn sec_writer_model() -> redeye.classfile.ClassModel {
+    let m = redeye.classfile.ClassModel.new(
+        redeye.classfile.JAVA_21,
+        redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        "SecWriter",
+        "java/lang/Object",
+    )
+    let desc = m.cp.sym("()V")
+    let owner = m.cp.k_class("SecWriter")
+    let mb = redeye.classfile.MethodBuilder.new()
+    mb.begin(mut m.cp, redeye.classfile.MethodShape { is_static: true, owner: owner, desc: desc, major: redeye.classfile.JAVA_21 })
+    mb.line(3u32)
+    mb.emit(redeye.classfile.OP_RETURN)
+    let code = redeye.classfile.Blob.new()
+    assert mb.finish(mut m.cp, mut code, .{}).is_ok()
+    m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_STATIC,
+        name: "run",
+        descriptor: "()V",
+        code: .Some(code),
+        attributes: [],
+    })
+    m.methods.push(redeye.classfile.MethodModel {
+        access_flags: redeye.classfile.ACC_PUBLIC | redeye.classfile.ACC_ABSTRACT,
+        name: "abs",
+        descriptor: "()V",
+        code: .None,
+        attributes: [],
+    })
+    m
+}
+
+test "gen/secondary_word_index_collisions_and_neg_hash" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(String s) {
+        switch (s) {
+            case "Ba": return 1;
+            case "CB": return 2;
+            case "polygenelubricants": return 3;
+            case "Aa": return 4;
+            case "BB": return 5;
+            default: return 0;
+        }
+    }
+}
+"#)
+    // Case order in source: "Ba"(2143), "CB"(2143), "polygenelubricants"(-2147483648), "Aa"(2112), "BB"(2112).
+    // `lookupswitch` sorts keys signed ascending; bucket bodies remain in first-seen hash order with each
+    // colliding bucket checking higher indices first and eliding the final trailing goto.
+    assert method_code(cs, "T", "f") == std.text.join([
+        "0: aload_0",
+        "1: astore_1",
+        "2: iconst_m1",
+        "3: istore_2",
+        "4: aload_1",
+        "5: invokevirtual java/lang/String.hashCode:()I",
+        "8: lookupswitch -2147483648:72 2112:86 2143:44 default:111",
+        "44: aload_1",
+        "45: ldc \"CB\"",
+        "47: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "50: ifeq 58",
+        "53: iconst_1",
+        "54: istore_2",
+        "55: goto 111",
+        "58: aload_1",
+        "59: ldc \"Ba\"",
+        "61: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "64: ifeq 111",
+        "67: iconst_0",
+        "68: istore_2",
+        "69: goto 111",
+        "72: aload_1",
+        "73: ldc \"polygenelubricants\"",
+        "75: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "78: ifeq 111",
+        "81: iconst_2",
+        "82: istore_2",
+        "83: goto 111",
+        "86: aload_1",
+        "87: ldc \"BB\"",
+        "89: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "92: ifeq 100",
+        "95: iconst_4",
+        "96: istore_2",
+        "97: goto 111",
+        "100: aload_1",
+        "101: ldc \"Aa\"",
+        "103: invokevirtual java/lang/String.equals:(Ljava/lang/Object;)Z",
+        "106: ifeq 111",
+        "109: iconst_3",
+        "110: istore_2",
+        "111: iload_2",
+        "112: tableswitch 0:148 1:150 2:152 3:154 4:156 default:158",
+        "148: iconst_1",
+        "149: ireturn",
+        "150: iconst_2",
+        "151: ireturn",
+        "152: iconst_3",
+        "153: ireturn",
+        "154: iconst_4",
+        "155: ireturn",
+        "156: iconst_5",
+        "157: ireturn",
+        "158: iconst_0",
+        "159: ireturn",
+    ], "\n")
+}
+
+test "gen/secondary_word_index_many_cases" {
+    let cs = gen_compile(r#"
+class T {
+    static int f(String s) {
+        switch (s) {
+            case "Aa": return 1;
+            case "BB": return 2;
+            case "Ba": return 3;
+            case "CB": return 4;
+            case "Ca": return 5;
+            case "DB": return 6;
+            case "Da": return 7;
+            case "EB": return 8;
+            case "k0": return 9;
+            case "k1": return 10;
+            case "k2": return 11;
+            case "k3": return 12;
+            case "k4": return 13;
+            case "k5": return 14;
+            case "k6": return 15;
+            case "k7": return 16;
+            case "k8": return 17;
+            case "k9": return 18;
+            default: return 0;
+        }
+    }
+}
+"#)
+    let code = method_code(cs, "T", "f")
+    // Each colliding pair appears once in lookupswitch and checks the later case label first.
+    assert sec_count_sub(code, "2112:") == 1
+    assert sec_count_sub(code, "2143:") == 1
+    assert sec_count_sub(code, "2174:") == 1
+    assert sec_count_sub(code, "2205:") == 1
+    assert sec_pos_of(code, "ldc \"BB\"") < sec_pos_of(code, "ldc \"Aa\"")
+    assert sec_pos_of(code, "ldc \"CB\"") < sec_pos_of(code, "ldc \"Ba\"")
+    assert sec_pos_of(code, "ldc \"DB\"") < sec_pos_of(code, "ldc \"Ca\"")
+    assert sec_pos_of(code, "ldc \"EB\"") < sec_pos_of(code, "ldc \"Da\"")
+    assert code.contains("tableswitch 0:")
+}
+
+test "gen/secondary_serial_lambdas_resize_and_dedup" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    static void helper() {}
+    static Object s0() { return (Runnable & Serializable) () -> {}; }
+    static Object s1() { return (Runnable & Serializable) () -> {}; }
+    static Object s2() { return (Runnable & Serializable) () -> {}; }
+    static Object s3() { return (Runnable & Serializable) () -> {}; }
+    static Object s4() { return (Runnable & Serializable) () -> {}; }
+    static Object s5() { return (Runnable & Serializable) () -> {}; }
+    static Object s6() { return (Runnable & Serializable) () -> {}; }
+    static Object s7() { return (Runnable & Serializable) () -> {}; }
+    static Object s8() { return (Runnable & Serializable) () -> {}; }
+    static Object s9() { return (Runnable & Serializable) () -> {}; }
+    static Object s10() { return (Runnable & Serializable) () -> {}; }
+    static Object s11() { return (Runnable & Serializable) () -> {}; }
+    static Object s12() { return (Runnable & Serializable) () -> {}; }
+    static Object s13() { return (Runnable & Serializable) () -> {}; }
+    static Object r0() { return (Runnable & Serializable) T::helper; }
+    static Object r1() { return (Runnable & Serializable) T::helper; }
+}
+"#, func_stubs())
+    let deser = method_code(cs.clone(), "T", "$$deserializeLambda$$")
+    assert deser.contains("getImplMethodName")
+    assert deser.contains("Invalid lambda deserialization")
+    assert deser.contains("tableswitch 0:")
+    // Two T::helper sites share one word_index entry ("helper") while emitting two read_one checks.
+    assert sec_count_sub(deser, "ldc \"helper\"") == 1
+    assert sec_count_sub(deser, "getImplMethodKind") == 16
+    for idx in 0..14 {
+        let lname = sec_find_lambda(cs.clone(), "T", "lambda$$s${idx}$$", "$$1")
+        assert sec_count_sub(deser, "ldc \"$lname\"") == 1
+    }
+}
+
+test "gen/secondary_writer_emit_class_zero_copy" {
+    let full_model = sec_writer_model()
+    let full = redeye.classfile.emit_class(mut full_model)
+    let hdr_model = sec_writer_model()
+    let hdr = redeye.classfile.emit_header_class(mut hdr_model)
+
+    assert hdr.len() < full.len()
+    let full_pc = read_class(full.view_of())
+    assert full_pc.name == "SecWriter"
+    let run_full = find_method(read_class(full.view_of()), "run", "()V")
+    assert std.text.join(run_full.code, "\n") == "0: return"
+    let abs_full = find_method(read_class(full.view_of()), "abs", "()V")
+    assert abs_full.code.len() == 0
+    let run_hdr = find_method(read_class(hdr.view_of()), "run", "()V")
+    assert run_hdr.code.len() == 0
+}
