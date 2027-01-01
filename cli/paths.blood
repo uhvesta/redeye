@@ -1,8 +1,8 @@
 /// The options that say where code comes from: source path, module path, the platform's classes, and native headers.
 /// What they mean and what javac says of them is taken from its documentation and from what it prints.
 ///
-/// Module-graph resolution (`module_opts`) is deferred until langserve 98ee8440 (`ModuleOpts`/`resolve_modules`/`JavaPlaces`)
-/// is pinned in redeye.
+/// Module-graph resolution is wired in `cli/typed.blood` via `module_opts_from_plan` and `compile_modular`
+/// against `langserve.ModuleOpts` and `langserve.JavaPlaces` (see `paths_refused_for_typed`).
 namespace redeye
 
 pub struct PathOpts {
@@ -157,11 +157,20 @@ pub fn path_opts(flags: Vec<str>) -> PathOpts {
 /// with exit code 2.
 pub struct OptionsSaid { pub text: str = "", pub warnings: u64 = 0, pub fatal: bool = false }
 
-/// The warnings of the lint category `options` are on unless something turns them off.
+/// The warnings of the lint category `options` are on unless the last relevant `-Xlint` token turns them off.
 fn options_lint(opts: CompileOpts) -> bool {
     if opts.nowarn { return false }
-    for x in opts.xlint { if x == "none" || x == "-options" { return false } }
-    true
+    let on = true
+    for raw in opts.xlint {
+        for x in raw.split(",") {
+            match x {
+                "options" | "all" => on = true
+                "-options" | "none" => on = false
+                _ => {}
+            }
+        }
+    }
+    on
 }
 
 /// None when it is not certain. `jdk` is the version of the JDK.
@@ -244,17 +253,49 @@ pub fn paths_refused(opts: CompileOpts, p: PathOpts) -> Option<str> {
     .None
 }
 
+/// Returns true if `opts.sources` includes a `module-info.java` file (matching `last_part(p) == "module-info.java"`).
+fn opts_has_module_info(opts: CompileOpts) -> bool {
+    for s in opts.sources {
+        if s == "module-info.java" || s.ends_with("/module-info.java") { return true }
+    }
+    false
+}
+
+/// Whether `--add-opens` can be safely ignored natively: target/source >= 9, no `--release`,
+/// and `options` lint is unambiguously off so javac emits no warning.
+pub fn add_opens_allowed(opts: CompileOpts) -> bool {
+    if opts.release is .Some(_) { return false }
+    if (opts.source_ver ?? 9u16) < 9u16 { return false }
+    if (opts.target_ver ?? 9u16) < 9u16 { return false }
+    !options_lint(opts)
+}
+
 /// Same as `paths_refused`, except module flags handled by `module_flags_refused` and `compile_modular`
-/// on release >= 9 are allowed. `--module-version` and unported path options remain refused.
+/// on release >= 9 are allowed. `-Xprefer:` is allowed only on the modular path where `compile_modular`
+/// forwards `plan.prefer_source` to `langserve.JavaPlaces`; non-modular `compile_typed` ignores it.
+/// Unported path options remain refused.
 pub fn paths_refused_for_typed(opts: CompileOpts, p: PathOpts) -> Option<str> {
     let old = (opts.release ?? (opts.source_ver ?? 9u16)) < 9u16
+    let modular = !old && (
+        p.given.contains("--module-source-path")
+        || p.given.contains("--module")
+        || p.given.contains("--add-modules")
+        || p.given.contains("--add-exports")
+        || p.given.contains("--add-reads")
+        || p.given.contains("--limit-modules")
+        || p.given.contains("--patch-module")
+        || opts_has_module_info(opts)
+    )
+    let allow_opens = add_opens_allowed(opts)
     for o in p.given.items() {
         if o == "--source-path" || o == "-h" { continue }
-        if !old && opts.release is .None && o == "--system" && p.system != .Some("none") { continue }
+        if !old && opts.release is .None && o == "--system" && p.system != .Some("none") && p.system != .Some("") { continue }
         if o == "--processor-module-path" && opts.proc_mode is .None { continue }
-        if !old && (o == "--add-modules" || o == "--add-exports" || o == "--add-reads" || o == "--limit-modules" || o == "--patch-module" || o == "--module-source-path" || o == "--module") {
+        if allow_opens && o == "--add-opens" { continue }
+        if !old && (o == "--add-modules" || o == "--add-exports" || o == "--add-reads" || o == "--limit-modules" || o == "--patch-module" || o == "--module-source-path" || o == "--module" || o == "--module-version") {
             continue
         }
+        if modular && o == "-Xprefer:" { continue }
         return .Some("option $o")
     }
     .None

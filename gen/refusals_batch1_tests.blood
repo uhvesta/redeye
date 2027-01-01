@@ -1,0 +1,160 @@
+/// Pure cached unit tests for interface `assert` shared `$assertionsDisabled` holder
+/// (`gen/assert.blood`, `gen/switch.blood`, `gen/gen.blood`, `gen/class.blood`).
+///
+/// NOTE: Pure-authoring file; Blood code and tests are uncompiled/unrun.
+namespace redeye.gen
+
+priv const RB1_LANG: str = r#"package java.lang;
+public class Object { public Object() { } }
+public final class String { public String trim() { return this; } }
+public final class Class<T> { public boolean desiredAssertionStatus() { return false; } }
+public class Throwable { public Throwable() { } }
+public class Error extends Throwable { public Error() { } }
+public class AssertionError extends Error {
+    public AssertionError() { }
+    public AssertionError(Object detailMessage) { }
+    public AssertionError(int detailMessage) { }
+}
+public interface Runnable { void run(); }
+public abstract class Enum<E extends Enum<E>> {
+    protected Enum(String name, int ordinal) { }
+    public final int ordinal() { return 0; }
+}
+"#
+
+priv fn rb1_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn rb1_compile_files(files: Vec<(str, str)>, main_path: str, main_name: str, major: u16) -> (bool, str, Vec<str>) {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        rb1_put(mut w, "/jdk/src/java/lang/Lang.java", RB1_LANG)
+        let main_text = ""
+        for f in files {
+            rb1_put(mut w, f.0, f.1)
+            if f.0 == main_path { main_text = f.1.clone() }
+        }
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find(main_path) ?? return (false, "no file", [])
+        let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(main_text))
+        let a = langserve.JAttr.open(fid, std.bytes.of_str(main_text))
+        let g = Gen.new()
+        let ok = g.file(mut q, d.cx(), mut a, major, main_name)
+        let names: Vec<str> = []
+        for c in g.out { names.push(c.name.clone()) }
+        (ok, g.why.clone(), names)
+    }
+}
+
+test "refusals_b1/off_home_helpers_and_gen_init" {
+    let g = Gen.new()
+    assert g.offs.is_empty()
+    let offs: Vec<OffHome> = [
+        OffHome { top: 10u32, by: 20u32, line: 4u32 },
+        OffHome { top: 30u32, by: 40u32, line: 9u32 },
+    ]
+    assert has_off_top(offs.clone(), 10u32)
+    assert has_off_top(offs.clone(), 30u32)
+    assert !has_off_top(offs.clone(), 20u32)
+    assert is_off_by_sym(offs.clone(), 20u32)
+    assert is_off_by_sym(offs.clone(), 40u32)
+    assert !is_off_by_sym(offs.clone(), 10u32)
+
+    g.file_id = 1u32
+    g.offs = offs
+    assert g.has_map(langserve.Ref { file: 1u32, sym: 10u32 })
+    assert !g.has_map(langserve.Ref { file: 1u32, sym: 20u32 })
+    assert !g.has_map(langserve.Ref { file: 2u32, sym: 10u32 })
+}
+
+test "refusals_b1/top_level_interface_assert_emits_holder" {
+    let src = r#"interface I {
+    default void check(int i) { assert i > 0; }
+}
+"#
+    let (ok, why, names) = rb1_compile_files([("/w/I.java", src)], "/w/I.java", "I.java", 65u16)
+    assert ok
+    assert why == ""
+    assert names.contains("I")
+    assert names.contains("I$$1")
+}
+
+test "refusals_b1/nested_interfaces_and_class_assert_share_holder" {
+    let src = r#"class Ak {
+    interface M {
+        default void d(int i) {
+            Runnable r = () -> { assert i > 3; };
+            assert i > 4;
+        }
+        String S = "x".trim();
+    }
+    interface L {
+        static void d(int i) { assert i > 9 : i; }
+    }
+    class N {
+        int c = 3;
+        void d() { assert c == 3; }
+    }
+}
+"#
+    let (ok, why, names) = rb1_compile_files([("/w/Ak.java", src)], "/w/Ak.java", "Ak.java", 52u16)
+    assert ok
+    assert why == ""
+    assert names.contains("Ak")
+    assert names.contains("Ak$$M")
+    assert names.contains("Ak$$L")
+    assert names.contains("Ak$$N")
+    assert names.contains("Ak$$1")
+}
+
+test "refusals_b1/interface_const_true_assert_needs_no_holder" {
+    let src = r#"interface T {
+    default void f() { assert true; }
+}
+"#
+    let (ok, why, names) = rb1_compile_files([("/w/T.java", src)], "/w/T.java", "T.java", 65u16)
+    assert ok
+    assert why == ""
+    assert names.contains("T")
+    assert !names.contains("T$$1")
+}
+
+test "refusals_b1/interface_const_true_assert_with_local_class_still_refused" {
+    let src = r#"interface T {
+    default void f() { assert true; class Local { } }
+}
+"#
+    let (ok, why, _) = rb1_compile_files([("/w/T.java", src)], "/w/T.java", "T.java", 65u16)
+    assert !ok
+    assert why == "class in an assert that is always true"
+}
+
+test "refusals_b1/interface_assert_beside_enum_switch_map_still_refused" {
+    let enum_src = "public enum ExtE { A, B }\n"
+    let main_src = r#"class Both {
+    int s(ExtE e) {
+        switch (e) { case A: return 1; default: return 0; }
+    }
+    interface I {
+        default void f(int i) { assert i > 0; }
+    }
+}
+"#
+    let (ok, why, _) = rb1_compile_files(
+        [("/w/ExtE.java", enum_src), ("/w/Both.java", main_src)],
+        "/w/Both.java",
+        "Both.java",
+        65u16,
+    )
+    assert !ok
+    assert why == "assert in an interface beside a switch on an enum"
+}

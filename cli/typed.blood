@@ -156,6 +156,11 @@ fn harmless(a: str, value: Option<str>) -> bool {
     a == "-XDskipDuplicateBridges=true" || a == "-XDcompilePolicy=simple" || a == "--should-stop=ifError=FLOW" || a == "-implicit:none" || a == "-implicit:class" || a.starts_with("-Xdiags:") || a == "-XDuseUnsharedTable=true"
 }
 
+/// Whether `a` (with optional separate value `value`) is a complete `--add-opens` flag.
+pub fn is_add_opens_flag(a: str, value: Option<str>) -> bool {
+    a.starts_with("--add-opens=") || (a == "--add-opens" && value is .Some(_))
+}
+
 /// The value of the last `-sourcepath` or `-h`.
 fn extra_value(opts: CompileOpts, names: Vec<str>) -> Option<str> {
     let out: Option<str> = .None
@@ -205,9 +210,10 @@ pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str>
     let paths = path_opts(extra.clone())
     if paths_refused_for_typed(opts, paths) is .Some(why) { return .Some(why) }
     let i: u64 = 0u64
+    let allow_opens = add_opens_allowed(opts)
     while i < extra.len() {
         let next: Option<str> = if takes_value(extra[i]) && i + 1u64 < extra.len() { Option.Some(extra[i + 1u64].clone()) } else { Option.None }
-        if !harmless(extra[i], next) { return .Some("option ${extra[i]}") }
+        if !harmless(extra[i], next) && !(allow_opens && is_add_opens_flag(extra[i], next)) { return .Some("option ${extra[i]}") }
         i += if next is .Some(_) { 2u64 } else { 1u64 }
     }
     if opts.debug_info is .Custom(s) {
@@ -219,7 +225,7 @@ pub fn typed_options_refused(opts: CompileOpts, jdk_version: u16) -> Option<str>
     if source > (opts.target_ver ?? opts.release ?? jdk_version) { return .Some("-target is older than -source") }
     // Without --release or --system, javac warns that it sees the classes of the JDK itself.
     if opts.source_ver is .Some(v) {
-        if v < jdk_version && paths.system is .None && !opts.nowarn && !opts.xlint.contains("none") && !opts.xlint.contains("-options") {
+        if v < jdk_version && paths.system is .None && options_lint(opts) {
             return .Some("-source $v without --release has a warning")
         }
     }
@@ -304,7 +310,7 @@ pub fn processing(path: Vec<str>, named: Vec<str>, source: u16) -> Processing ne
                 if n.ends_with("$$AnnotationProcessor") { out.lombok = true }
                 continue
             }
-            match claims_of(p, n, source) { .Ok(c) => { for x in c { out.claims.push(x.clone()) } }, .Err(e) => { out.why = e.clone(); return out } }
+            match claims_of_with_mr(p, n, source, mr) { .Ok(c) => { for x in c { out.claims.push(x.clone()) } }, .Err(e) => { out.why = e.clone(); return out } }
         }
     }
     for n in named { if !met.contains(n) { out.why = "annotation processor $n is not found" } }
@@ -335,15 +341,128 @@ pub fn plain_config(text: str) -> bool {
     true
 }
 
-/// The `lombok.config` above file `path` that these rules do not follow.
-fn config_above(path: str, mut seen: Map<str, str>) -> str needs { std.sys.Fs } {
+/// Supported directives parsed from a single `lombok.config` file, in line order.
+pub struct LombokCfgPatch {
+    pub stop_bubbling: bool = false
+    /// -1 unset, 0 false, 1 true
+    pub add_generated: i32 = -1
+    /// `(is_add, fqcn)` for `lombok.copyableAnnotations += / -=`.
+    pub ops: Vec<(bool, str)> = []
+}
+
+struct LombokCfgState {
+    bad: str = ""
+    found: bool = false
+    cfg: LombokCfg = LombokCfg {}
+}
+
+fn clone_lombok_cfg_state(s: LombokCfgState) -> LombokCfgState {
+    LombokCfgState { bad: s.bad.clone(), found: s.found, cfg: clone_lombok_cfg(s.cfg) }
+}
+
+fn is_java_ident_start(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 }
+fn is_java_ident_part(b: u8) -> bool { is_java_ident_start(b) || (b >= 48u8 && b <= 57u8) }
+
+fn is_java_fqcn(s: str) -> bool {
+    if s == "" { return false }
+    let seg_start = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if seg_start { return false }
+            seg_start = true
+        } else if seg_start {
+            if !is_java_ident_start(b) { return false }
+            seg_start = false
+        } else if !is_java_ident_part(b) {
+            return false
+        }
+    }
+    !seg_start
+}
+
+/// Parses a single `lombok.config`. Returns `.None` on any unknown or unsupported directive.
+pub fn parse_lombok_config_patch(text: str) -> Option<LombokCfgPatch> {
+    let stop_bubbling = false
+    let add_generated = -1
+    let ops: Vec<(bool, str)> = []
+    for l in text.lines() {
+        let t = l.trim().clone()
+        if t == "" || t.starts_with("#") { continue }
+        if t.find("+=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 2..t.len()].trim().clone()
+            if key == "lombok.copyableAnnotations" && is_java_fqcn(val) { ops.push((true, val)); continue }
+            return .None
+        }
+        if t.find("-=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 2..t.len()].trim().clone()
+            if key == "lombok.copyableAnnotations" && is_java_fqcn(val) { ops.push((false, val)); continue }
+            return .None
+        }
+        if t.find("=") is .Some(at) {
+            let key = t[0..at].trim().clone()
+            let val = t[at + 1..t.len()].trim().clone()
+            if key == "config.stopBubbling" && val == "true" { stop_bubbling = true; continue }
+            if key == "lombok.addLombokGeneratedAnnotation" && val == "true" { add_generated = 1; continue }
+            if key == "lombok.addLombokGeneratedAnnotation" && val == "false" { add_generated = 0; continue }
+            return .None
+        }
+        return .None
+    }
+    .Some(LombokCfgPatch { stop_bubbling, add_generated, ops })
+}
+
+/// Applies `patch` on top of `base` (parent-then-child order).
+pub fn apply_lombok_cfg_patch(base: LombokCfg, patch: LombokCfgPatch) -> LombokCfg {
+    let add_generated = if patch.add_generated == 1 { true } else if patch.add_generated == 0 { false } else { base.add_generated }
+    let copyable: Vec<str> = []
+    for x in base.copyable { copyable.push(x.clone()) }
+    for op in patch.ops {
+        if op.0 {
+            if !copyable.contains(op.1) { copyable.push(op.1.clone()) }
+        } else {
+            let next: Vec<str> = []
+            for x in copyable { if x != op.1 { next.push(x.clone()) } }
+            copyable = next
+        }
+    }
+    LombokCfg { add_generated, copyable }
+}
+
+/// Parses a single `lombok.config` onto default settings. Returns `.None` if unsupported.
+pub fn parse_lombok_config(text: str) -> Option<LombokCfg> {
+    match parse_lombok_config_patch(text) {
+        .Some(p) => .Some(apply_lombok_cfg_patch(LombokCfg {}, p)),
+        .None => .None,
+    }
+}
+
+/// Resolves effective `LombokCfg` above file `path`, respecting `stopBubbling = true` and refusing any unsupported config.
+fn lombok_cfg_above(path: str, mut seen: Map<str, LombokCfgState>) -> LombokCfgState needs { std.sys.Fs } {
     let dir = parent_dir_of(path)
-    if seen.lookup(dir) is .Some(s) { return s }
+    if seen.lookup(dir) is .Some(s) { return clone_lombok_cfg_state(s) }
     let at = "$dir/lombok.config"
-    let bad = ""
-    if (std.sys.Fs.exists(at) ?? true) && !plain_config(std.sys.Fs.read_text(at) ?? "?") { bad = at } else if dir != "" { bad = config_above(dir, mut seen) }
-    seen.insert(dir, bad.clone())
-    bad
+    let out = LombokCfgState {}
+    if std.sys.Fs.exists(at) ?? true {
+        match parse_lombok_config_patch(std.sys.Fs.read_text(at) ?? "?") {
+            .None => { out = LombokCfgState { bad: at, found: true, cfg: LombokCfg {} } }
+            .Some(patch) => {
+                if patch.stop_bubbling || dir == "" {
+                    out = LombokCfgState { bad: "", found: true, cfg: apply_lombok_cfg_patch(LombokCfg {}, patch) }
+                } else {
+                    let parent = lombok_cfg_above(dir, mut seen)
+                    if parent.bad != "" { out = parent }
+                    else { out = LombokCfgState { bad: "", found: true, cfg: apply_lombok_cfg_patch(parent.cfg, patch) } }
+                }
+            }
+        }
+    } else if dir != "" {
+        out = lombok_cfg_above(dir, mut seen)
+    }
+    seen.insert(dir, clone_lombok_cfg_state(out))
+    out
 }
 
 /// The feature version of the JDK, from the text of its `release` file.
@@ -412,7 +531,7 @@ pub struct SourceAt { pub name: str, pub path: str, pub digest: Vec<u8>, pub hea
 
 /// Compiles the sources `at` against the jars `cp`, or refuses. Of the target `label` only what changed since the last time is
 /// read, and only what that can reach is compiled. `opts` tells which options hold, `jdk_text` which JDK it is; the options have passed `typed_options_refused`.
-pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str, jdk_text: str, build: TypedBuild, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>, ask: LintAsk = LintAsk { on: lint_default() | langserve.jl_bit(langserve.JL_INEXACT), max: 100u64, werror: false }, expand: Expand = Expand {}) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str, jdk_text: str, build: TypedBuild, at: Vec<SourceAt>, cp: Vec<langserve.JarAt>, ask: LintAsk = LintAsk { on: lint_default() | langserve.jl_bit(langserve.JL_INEXACT), max: 100u64, werror: false }, expand: Expand = Expand {}, trace_recheck: bool = false) -> TypedOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     for u in at { if u.name.ends_with("module-info.java") { return .Refused("module-info.java") } }
     keep.now += 1u64
     let jdk_key = jdk_slot_key(build.library, java_home, jdk_text)
@@ -439,14 +558,14 @@ pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str,
     if move old is .Some(o) { if o.jdk_key == jdk_key && o.key == all && o.marks == marks && !has_empty(marks) { known = .Some(o) } }
     match move known {
         .Some(o) => {
-            out = o.again(mut keep, mut jdk, build, at, ask)
+            out = o.again(mut keep, mut jdk, build, at, ask, label, trace_recheck)
             o.used = keep.now
             o.bytes = o.size()
             keep.targets.insert(label.clone(), move o)
         }
         .None => match Target.fresh(mut keep, mut jdk, jdk_key.clone(), move all, move marks, at, cp) {
             .Ok(o) => {
-                out = o.compile(mut keep, mut jdk, build, ask)
+                out = o.compile(mut keep, mut jdk, build, ask, label, trace_recheck)
                 if !is_typed_success(out) { clear_all_digests(mut o.files) }
                 o.used = keep.now
                 o.bytes = o.size()
@@ -656,31 +775,50 @@ fn compile_expand_at(mut keep: TypedKeep, jdk: java_frontend.Jdk, build: TypedBu
 /// are looked at.
 fn expand_units(mut s: java_frontend.JavaSession, expand: Expand) -> Vec<UnitNote> needs { std.sys.Fs, std.tasks.Tasks } {
     let notes: Vec<UnitNote> = Vec.with_capacity(s.units.len())
-    let todo: Vec<(u64, str)> = []
+    let todo: Vec<(u64, str, LombokCfg)> = []
+    let bads: Vec<(u64, str)> = []
+    let configs: Map<str, LombokCfgState> = Map.new()
     for i in 0..s.units.len() {
         notes.push(UnitNote { written: [], left: "", blur: "" })
-        if expand.lombok && s.mentions(i, "lombok") { todo.push((i, s.units[i].source.clone())) }
-        else if s.mentions(i, "UtilityClass") { let t = without_utility_class(s.units[i].source); s.replace(i, t) }
+        if expand.lombok && s.mentions(i, "lombok") {
+            let p = at_dir(expand.cwd, s.units[i].path)
+            let cfg_st = lombok_cfg_above(p, mut configs)
+            if cfg_st.bad == "" {
+                let real = std.sys.Fs.resolve(p) ?? p.clone()
+                if real != p {
+                    let real_st = lombok_cfg_above(real, mut configs)
+                    if real_st.bad != "" || (!cfg_st.found && real_st.found) { cfg_st = real_st }
+                }
+            }
+            if cfg_st.bad != "" { bads.push((i, cfg_st.bad.clone())) }
+            else { todo.push((i, s.units[i].source.clone(), clone_lombok_cfg(cfg_st.cfg))) }
+        } else if s.mentions(i, "UtilityClass") { let t = without_utility_class(s.units[i].source); s.replace(i, t) }
     }
+    for b in bads { notes[b.0] = UnitNote { written: [], left: b.1.clone(), blur: b.1.clone() } }
     if todo.len() == 0 { return notes }
     let quiet = expand.quiet
-    let made = std.tasks.par_map_dynamic(todo.view_of(), 1, { t => unlombok(t.1, quiet) })
-    let configs: Map<str, str> = Map.new()
+    let made = std.tasks.par_map_dynamic(todo.view_of(), 1, { t => unlombok(t.1, quiet, t.2) })
     for k in 0..made.len() {
         let i = todo[k].0
         let u = made[k]
-        let written: Vec<redeye.gen.Written> = []
-        for x in u.spans { written.push(redeye.gen.Written { at: x.0, len: x.1, line: x.2, close: u.closes.contains(x.0) }) }
-        let left = u.left.clone()
-        let blur = u.blur.clone()
-        let p = at_dir(expand.cwd, s.units[i].path)
-        let config = config_above(p, mut configs)
-        if config == "" { let real = std.sys.Fs.resolve(p) ?? p.clone(); config = config_above(real, mut configs) }
-        if config != "" { left = config.clone(); blur = config }
         if u.text != todo[k].1 { s.replace(i, u.text) }
-        notes[i] = UnitNote { written, left, blur, after: u.text.contains("sneakyThrow") }
+        notes[i] = unit_note_of(u)
     }
     notes
+}
+
+/// Builds a `UnitNote` from an `Unlombok` result.
+fn unit_note_of(u: Unlombok) -> UnitNote {
+    let written: Vec<redeye.gen.Written> = []
+    for x in u.spans { written.push(redeye.gen.Written { at: x.0, len: x.1, line: x.2, close: u.closes.contains(x.0) }) }
+    let left = u.left.clone()
+    let blur = u.blur.clone()
+    // Temporary guard until Wave 4 wires phase-2 @Delegate expansion.
+    if u.delegates.len() > 0u64 {
+        if left == "" { left = "lombok.experimental.Delegate" }
+        if blur == "" { blur = "lombok.experimental.Delegate" }
+    }
+    UnitNote { written, left, blur, after: u.text.contains("sneakyThrow") }
 }
 
 fn compile_with_expand(jdk: java_frontend.Jdk, build: TypedBuild, units: Vec<java_frontend.JavaUnit>, expand: Expand, classpath: Vec<str>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
@@ -845,11 +983,11 @@ fn Target.fresh(mut keep: TypedKeep, mut jdk: java_frontend.Jdk, jdk_key: str, m
         let u = at[i]
         files.push(Source { path: u.name.clone(), name: last_part(u.name), digest: u.digest.clone(), fid: ids[i], shape: Shape.none(), stale: true, why: "", classes: [], headers: [], found: langserve.JLintFile {} })
     }
-    .Ok(Target { jdk_key, key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
+    .Ok(Target { jdk_key: jdk_key.clone(), key, marks, ws, files, theirs: .None, used: 0u64, bytes: 0u64 })
 }
 
 /// Finds out which files were edited and what that reaches, and compiles it.
-fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, at: Vec<SourceAt>, ask: LintAsk) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, at: Vec<SourceAt>, ask: LintAsk, label: str, trace_recheck: bool) -> TypedOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let ask_edits: Vec<(u64, SourceAt)> = []
     for i in 0..at.len() {
         let u = at[i]
@@ -892,7 +1030,7 @@ fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, 
         if !reach.none() && t.tangled() { reach.whole = true }
         // Another top-level type can hide one of a jar, and be found where nothing was.
         if reach.whole {
-            let out = t.anew(mut keep, mut jdk, build, new, ask)
+            let out = t.anew(mut keep, mut jdk, build, new, ask, label, trace_recheck)
             let ok = is_typed_success(out)
             commit_digests(mut t.files, pending, ok)
             return out
@@ -920,7 +1058,7 @@ fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, 
             if hit is .Some(v) { for i in v { t.stale(i) } } else { for i in 0..t.files.len() { t.stale(i) } }
         }
     }
-    let out = t.compile(mut keep, mut jdk, build, ask)
+    let out = t.compile(mut keep, mut jdk, build, ask, label, trace_recheck)
     let ok = is_typed_success(out)
     commit_digests(mut t.files, pending, ok)
     out
@@ -983,7 +1121,7 @@ fn Target.tangled(t: Target) -> bool {
 }
 
 /// Starts the target again from the texts at hand and those of `new`.
-fn Target.anew(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, move new: Vec<(u64, Vec<u8>, Shape)>, ask: LintAsk) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn Target.anew(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, move new: Vec<(u64, Vec<u8>, Shape)>, ask: LintAsk, label: str, trace_recheck: bool) -> TypedOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let texts: Vec<(str, Vec<u8>)> = Vec.with_capacity(t.files.len())
     for f in t.files { let text: Vec<u8> = if t.ws.w.x.files[f.fid.to_u64()].text is .Some(x) { x.clone() } else { [] }; texts.push((f.path.clone(), text)) }
     for e in new { texts[e.0].1 = e.1.clone() }
@@ -996,13 +1134,13 @@ fn Target.anew(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, b
     let _ = t.ws.load_kept(mut jdk.layer, mut keep.shelf, first)
     t.theirs = .None
     for i in 0..t.files.len() { t.files[i].fid = ids[i]; t.files[i].stale = true }
-    t.compile(mut keep, mut jdk, build, ask)
+    t.compile(mut keep, mut jdk, build, ask, label, trace_recheck)
 }
 
 struct Job { fid: u32, at: u64, size: u64 }
 
 /// Compiles the files that are stale.
-fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, ask: LintAsk) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, build: TypedBuild, ask: LintAsk, label: str, trace_recheck: bool) -> TypedOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let src_major = if build.gen.level != 0u16 { build.gen.level } else { build.major }
     t.ws.w.proj.java_ver = if src_major > 44u16 { (src_major - 44u16).to_u64() } else { 0u64 }
     t.ws.w.proj.jdk_ver = build.gen.javac.to_u64()
@@ -1043,12 +1181,16 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
         for l in move done { for i in runs[n].from..runs[n].to { turn.push(i) }; n += 1u64; for m in move l { made.push(m) } }
         let again: Vec<Job> = []
         let wants: Vec<langserve.Want> = []
+        let trace_buf = recheck_begin_round(trace_recheck, round, jobs.len())
         let k: u64 = 0
         for m in move made {
             let j = jobs[turn[k]]
             k += 1u64
-            let TypedFile { error, why, classes, headers, wants: asks, shape, diags, broken, found } = move m
+            let TypedFile { error, why, classes, headers, wants: asks, want_origin, shape, diags, broken, found } = move m
             if asks.len() > 0u64 && round < 64u32 {
+                if trace_recheck {
+                    recheck_note_retry(mut trace_buf, asks.view_of(), want_origin, paths[j.at])
+                }
                 for x in move asks { wants.push(x) }
                 again.push(Job { fid: j.fid, at: j.at, size: j.size })
                 continue
@@ -1070,7 +1212,12 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
         }
         // With nothing left to load the last round answers without asking.
         if again.len() > 0u64 {
-            if t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants) == 0u64 {
+            let loaded = t.ws.load_kept(mut jdk.layer, mut keep.shelf, wants)
+            if trace_recheck {
+                trace_buf[0].set_loaded(loaded)
+                emit_recheck_round(label, trace_buf[0], recheck_unresolved_names())
+            }
+            if loaded == 0u64 {
                 round = 64u32
             } else {
                 round += 1u32
@@ -1107,7 +1254,7 @@ fn Target.compile(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk
             if why == "" { why = line }
         }
         lints.push((f.fid, f.found.clone()))
-        told.push(LintSource { path: f.path.clone(), src: sources[i].1.clone(), found: f.found.clone() })
+        told.push(LintSource { path: f.path.clone(), src: std.mem.take(mut sources[i].1), found: f.found.clone() })
     }
     let all: Vec<(str, Vec<u8>)> = Vec.with_capacity(seen.len())
     for f in t.files { for c in f.classes { all.push(("${c.0}.class", c.1.clone())) } }
@@ -1187,6 +1334,37 @@ fn last_part(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
+/// Starts a per-round trace buffer when `REDEYE_TRACE_RECHECK=1`.
+/// Returns an empty `Vec` (zero allocation, no `RecheckRound.new`) when disabled.
+fn recheck_begin_round(enabled: bool, round: u32, jobs: u64) -> Vec<RecheckRound> {
+    if !enabled { return [] }
+    [RecheckRound.new(true, round, jobs)]
+}
+
+/// Records one retried file's wants into the active per-round trace buffer.
+fn recheck_note_retry(mut trace_buf: Vec<RecheckRound>, asks: [langserve.Want], origin: RecheckOrigin, sample_file: str) {
+    if trace_buf.len() == 0u64 { return }
+    trace_buf[0].record_wants(asks, origin, sample_file)
+}
+
+/// Returns the name map passed to `emit_recheck_round`.
+///
+/// NOTE: `langserve` `6bcdb06d` (pinned in `cli/package.blood`) does not expose
+/// `Workspace.java_class_name(l, s, k)` yet, and its backing fields
+/// (`Workspace.on_shelf`, `Workspace.jars`, `Jar.dir`, `JdkLayer.ents`/`names`,
+/// `JarShelf.jars`) are private, so class keys cannot be resolved to binary names
+/// here without bumping the pin. Once `cli/package.blood` includes `langserve`
+/// `5b04ea94` (e.g. `fix/ls-wave2b-sync-triage2`), populate `names` with:
+/// ```blood
+/// let names: Map<u64, str> = Map.new()
+/// for k in trace.keys() {
+///     names.insert(k, t.ws.java_class_name(jdk.layer, keep.shelf, k))
+/// }
+/// ```
+fn recheck_unresolved_names() -> Map<u64, str> {
+    Map.new()
+}
+
 struct TypedFile {
     /// The first error in the source; it has no classes then.
     error: str
@@ -1194,6 +1372,7 @@ struct TypedFile {
     classes: Vec<(str, Vec<u8>)>
     headers: Vec<(str, Vec<u8>)>
     wants: Vec<langserve.Want>
+    want_origin: RecheckOrigin
     shape: Shape
     diags: Vec<NativeDiag>
     broken: bool
@@ -1237,7 +1416,7 @@ fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuil
     provide { langserve.Never } {
         let src: Vec<u8> = if w.x.files[fid.to_u64()].text is .Some(x) { x.clone() } else { [] }
         let d = langserve.Doc.open(fid, .Java, move src)
-        let out = TypedFile { error: "", why: "", classes: [], headers: [], wants: [], shape: Shape.none(), diags: [], broken: false, found: langserve.JLintFile {} }
+        let out = TypedFile { error: "", why: "", classes: [], headers: [], wants: [], want_origin: .Check, shape: Shape.none(), diags: [], broken: false, found: langserve.JLintFile {} }
         let raw_diags = q.check(d)
         let doubted = q.doubt
         for x in q.want { out.wants.push(x.clone()) }
@@ -1293,6 +1472,8 @@ fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuil
                 out.found = q.java_lint(d.cx(), mut a, marks, on)
                 for x in q.want { out.wants.push(x.clone()) }
             }
+            // Post-check wants (generate or java_lint) map to `.Generate`.
+            if out.wants.len() > 0u64 { out.want_origin = .Generate }
             return out
         }
         let next = langserve.Q.new(w)
@@ -1301,6 +1482,7 @@ fn typed_file(w: langserve.World, mut q: langserve.Q, fid: u32, build: TypedBuil
             out.found = next.java_lint(d.cx(), mut a, marks, on)
             for x in next.want { out.wants.push(x.clone()) }
         }
+        if out.wants.len() > 0u64 { out.want_origin = .Generate }
         out
     }
 }
@@ -1484,7 +1666,7 @@ fn compile_modular_with(
         for m in move made {
             let j = jobs[turn[k]]
             k += 1u64
-            let TypedFile { error, why, classes, headers: _, wants: asks, shape: _, diags: _, broken: _, found } = move m
+            let TypedFile { error, why, classes, headers: _, wants: asks, want_origin: _, shape: _, diags: _, broken: _, found } = move m
             if asks.len() > 0u64 && round < 64u32 {
                 for x in move asks { wants.push(x) }
                 again.push(Job { fid: j.fid, at: j.at, size: j.size })
@@ -1539,9 +1721,20 @@ fn compile_modular_with(
     .Classes(all, [], said.text)
 }
 
+/// Returns javac's fatal error text when `-d` resolves to a regular file instead of a directory.
+fn typed_out_dir_fatal(raw_dir: Option<str>, dir: str, kind: FileIs) -> Option<str> {
+    if raw_dir is .Some(raw_d) {
+        let resolved = at_dir(dir, raw_d)
+        if kind is .File && raw_d != "" && resolved != "" {
+            return .Some("error: not a directory: $raw_d\n")
+        }
+    }
+    .None
+}
+
 /// Compiles the request with the native compiler, or says why javac has to. Relative paths start at `dir` if it is given.
 /// `digests` are those that came with the request, by path.
-pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, dir: str, digests: Map<str, Vec<u8>>) -> TypedOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, dir: str, digests: Map<str, Vec<u8>>, trace_recheck: bool = false) -> TypedOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let text = std.sys.Fs.read_text("$java_home/release") ?? return .Refused("the JDK has no release file")
     let version = jdk_feature_version(text) ?? return .Refused("the version of the JDK is not known")
     let paths = path_opts(filter_javac_extra_flags(opts.extra_flags))
@@ -1554,6 +1747,14 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     if typed_options_refused(opts, version) is .Some(why) { return .Refused(why) }
     if opts.output_dir is .None && opts.output_jar is .None { return .Refused("no output directory") }
     let out_dir = if opts.output_dir is .Some(d) { at_dir(dir, d) } else { "" }
+    if opts.output_dir is .Some(raw_d) {
+        if raw_d != "" && out_dir != "" {
+            let out_kind = what_is(out_dir)
+            if typed_out_dir_fatal(.Some(raw_d.clone()), dir, out_kind) is .Some(msg) {
+                return .Fatal(msg)
+            }
+        }
+    }
     let build = typed_build(opts, version)
     let headers = false
     if extra_value(opts, ["-h"]) is .Some(raw_h) {
@@ -1580,6 +1781,7 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let plugin = plugins_in(if path.len() > 0 { path } else { classpath })
     if plugin != "" { return .Refused(plugin) }
     let lombok = false
+    let found_any = false
     let claims: Vec<str> = []
     if processors_run(opts, version) {
         let found = processing(if path.len() > 0 { path } else { classpath }, opts.processors, opts.source_ver ?? opts.release ?? version)
@@ -1587,6 +1789,7 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
         // JDK 21 and 22 report implicitly discovered processors even with zero claims.
         if implicit_processors_refused(found, opts, version) { return .Refused("processors on the class path without an option") }
         lombok = found.lombok
+        found_any = found.found_any
         claims = found.claims
         // javac asks for the directory of `-s` when processors run.
         if opts.source_out_dir is .Some(d) { if !(std.sys.Fs.exists(at_dir(dir, d)) ?? false) { return .Refused("-s names no directory") } }
@@ -1595,6 +1798,7 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let own_version = module_plain_version(plan.module_version)
     if own_version == "?" { return .Refused("--module-version") }
     if plan.module_source_path.len() > 0u64 || plan.only_modules is .Some(_) {
+        if lombok || claims.len() > 0u64 || found_any { return .Refused("annotation processors with modules") }
         if plan.patches.len() > 0u64 { return .Refused("--patch-module with --module-source-path") }
         let single = match module_resolve_single_sources(opts, plan, dir) {
             .Ok(x) => x
@@ -1625,6 +1829,7 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let mod_opts = match module_opts_from_plan(opts, plan, out_dir) { .Ok(m) => m, .Err(e) => return .Refused(e) }
     if module_check_path_entries(mut mod_opts, dir) is .Some(why) { return .Refused(why) }
     if has_mod_info || !mod_opts.is_empty() {
+        if lombok || claims.len() > 0u64 || found_any { return .Refused("annotation processors with modules") }
         let texts = match read_all(at) { .Ok(v) => v, .Err(why) => return .Refused(why) }
         let units: Vec<java_frontend.JavaUnit> = Vec.with_capacity(texts.len())
         for item in texts { units.push(java_frontend.JavaUnit { path: item.0.clone(), source: std.text.from_utf8_lossy(item.1.view_of()) }) }
@@ -1660,7 +1865,7 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     for x in opts.extra_flags { facts.push(" $x") }
     for x in opts.xlint { facts.push(" $x") }
     let expand = Expand { lombok, claims, quiet: opts.nowarn, cwd: std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "." }
-    compile_typed(mut keep, typed_label(opts, dir), facts, home, jdk_text, build, at, cp, ask, expand)
+    compile_typed(mut keep, typed_label(opts, dir), facts, home, jdk_text, build, at, cp, ask, expand, trace_recheck)
 }
 
 fn strip_trailing_slashes(dir: str) -> str {
@@ -1688,24 +1893,72 @@ fn at_dir(dir: str, path: str) -> str {
 
 /// A jar of the class files, or of what other targets need of them.
 pub fn jar_of(classes: Vec<(str, Vec<u8>)>, headers: bool) -> Vec<u8> {
+    if !headers {
+        return redeye.classfile.build_jar_from_classes(classes, true)
+    }
     let jb = redeye.classfile.JarBuilder.new()
     jb.set_manifest("", [])
     for c in classes {
-        if headers { jb.add_entry(c.0, strip_class_to_header(c.1)) } else { jb.add_entry(c.0, c.1) }
+        jb.add_entry_owned(c.0, strip_class_to_header(c.1))
     }
     jb.finish()
 }
 
-/// Writes the classes below `dir`, many at a time: opening a file can take milliseconds.
+priv fn last_slash_in(path: str) -> i64 {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn write_one_class(dir: str, rel: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let path = join_path(dir, rel)
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not write file: $path"),
+    }
+    .Ok(())
+}
+
+/// Writes the classes below `dir`, making each directory once and writing files in parallel tiles.
 pub fn write_classes(dir: str, classes: Vec<(str, Vec<u8>)>) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
     let made: Set<str> = Set.new()
+    let has_last = false
+    let last_rel = ""
+    let root_made = false
     for c in classes {
-        let d = parent_dir_of(join_path(dir, c.0))
-        if d == "" || made.contains(d) { continue }
-        std.sys.Fs.make_dir_all(d) ?? { return .Err("could not create directory: $d") }
-        made.insert(d)
+        let slash = last_slash_in(c.0)
+        if slash <= 0i64 {
+            if !root_made && dir != "" && dir != "." {
+                std.sys.Fs.make_dir_all(dir) ?? { return .Err("could not create directory: $dir") }
+                root_made = true
+            }
+            continue
+        }
+        let rel_dir = c.0[0..slash.to_u64()]
+        if has_last && rel_dir == last_rel { continue }
+        if made.contains(rel_dir) {
+            last_rel = rel_dir.clone()
+            has_last = true
+            continue
+        }
+        let owned_rel = rel_dir.clone()
+        let full_dir = join_path(dir, owned_rel)
+        std.sys.Fs.make_dir_all(full_dir) ?? { return .Err("could not create directory: $full_dir") }
+        made.insert(owned_rel.clone())
+        last_rel = owned_rel
+        has_last = true
     }
-    for r in std.tasks.par_map_dynamic(classes.view_of(), 1, { c => write_file_ensuring_parent(join_path(dir, c.0), c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
+    if classes.len() <= 16u64 {
+        for c in classes { write_one_class(dir, c.0, c.1)? }
+        return .Ok(())
+    }
+    for r in std.tasks.par_map_dynamic(classes.view_of(), 16, { c => write_one_class(dir, c.0, c.1) }) { if r is .Err(e) { return .Err(e.clone()) } }
     .Ok(())
 }
 
@@ -1725,7 +1978,7 @@ pub enum Compiled {
 /// Compiles the request; javac gets only the files that the native compiler refuses, with the other classes in a jar
 /// on its class path. A failure of javac is not reported from such a part: the caller then gives it everything.
 pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, dir: str, tag: str, digests: Map<str, Vec<u8>> = Map.new()) -> Compiled needs { std.sys.Host, std.tasks.Tasks } {
-    let part = match compile_typed_request(mut keep, opts, java_home, dir, digests) {
+    let part = match compile_typed_request(mut keep, opts, java_home, dir, digests, recheck_trace_enabled()) {
         .Joined(c, n, said) => return .Done(c, n, said)
         .Classes(c, hdrs, said) => {
             for h in hdrs {
@@ -1743,9 +1996,15 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
     let root = std.sys.Env.var("TMPDIR") ?? ""
     let tmp = redeye.worker.staging_dir_for_request(dir, root, std.sys.Process.pid().to_u64(), tag)
     let out = "$tmp/out"
-    std.sys.Fs.make_dir_all(out) ?? { return .Refused("no temporary directory") }
+    std.sys.Fs.make_dir_all(out) ?? {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        return .Refused("no temporary directory")
+    }
     let jar = "$tmp/native.jar"
-    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) { return .Refused(e) }
+    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        return .Refused(e)
+    }
     let some = opts.clone()
     some.given = part_flags(opts.given)
     some.sources = part.left.clone()

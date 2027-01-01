@@ -1,0 +1,183 @@
+/// Pure cached unit tests for `Gen.finish` (`gen/class.blood`) traversal order after replacing
+/// the `O(C^2)` linear scan over `g.all_of` with the `O(children)` `g.of_at`/`g.mate` adjacency walk.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test
+/// execution were not run here.
+namespace redeye.gen
+
+priv fn fo_query(src: str) -> (langserve.Q, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 24
+    let scratch = langserve.Scratch.new()
+    for s in core_stubs() {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    let bytes = std.bytes.of_str(src)
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put("/w/T.java", move parsed, false, .Some(move bytes), 0, 0)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? langserve.NONE
+    (q, fid)
+}
+
+priv fn fo_find_type(q: langserve.Q, fid: u32, name: str) -> langserve.Ref {
+    for i in 0..q.w.x.files[fid.to_u64()].file.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        if langserve.is_type_kind(q.w.x.sym(r).kind) && q.w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+/// Reference implementation of the original `O(C^2)` `g.all_of` scan for direct parity checks.
+priv fn fo_ref_finish(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { langserve.Stop } {
+    if g.ends.contains(r.sym) { return }
+    if bases_of(mut q, r).0 is .Some(s) { if s.file == r.file { fo_ref_finish(mut g, mut q, s) } }
+    if g.ends.contains(r.sym) { return }
+    g.ends.insert(r.sym, langserve.NONE)
+    for i in 0..g.all_of.len() {
+        if g.all_of[i].1 == r.sym { fo_ref_finish(mut g, mut q, langserve.Ref { file: r.file, sym: g.all_of[i].0 }) }
+    }
+    g.ended += 1u32
+    g.ends.insert(r.sym, g.ended)
+}
+
+priv fn fo_run_both(src: str) -> (langserve.Q, u32, Gen) needs { langserve.Stop } {
+    let (q, fid) = fo_query(src)
+    assert fid != langserve.NONE
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let g = Gen.new()
+    g.file_id = fid
+    g.survey(mut q, d.cx(), a)
+    assert g.why.is_empty()
+    let ref_g = Gen.new()
+    ref_g.file_id = fid
+    ref_g.survey(mut q, d.cx(), a)
+    assert ref_g.why.is_empty()
+    assert g.all_of.len() == ref_g.all_of.len()
+    for i in 0..g.all_of.len() {
+        assert g.all_of[i].0 == ref_g.all_of[i].0
+        assert g.all_of[i].1 == ref_g.all_of[i].1
+    }
+    for i in 0..g.all_of.len() {
+        let sym = g.all_of[i].0
+        g.finish(mut q, langserve.Ref { file: g.file_id, sym })
+    }
+    for i in 0..ref_g.all_of.len() {
+        let sym = ref_g.all_of[i].0
+        fo_ref_finish(mut ref_g, mut q, langserve.Ref { file: ref_g.file_id, sym })
+    }
+    assert g.ended == ref_g.ended
+    assert g.ended == g.all_of.len().to_u32()
+    for i in 0..g.all_of.len() {
+        let sym = g.all_of[i].0
+        let got = g.ends.lookup(sym) ?? 0u32
+        let want = ref_g.ends.lookup(sym) ?? 0u32
+        assert got > 0u32
+        assert got == want
+    }
+    (q, fid, g)
+}
+
+priv fn fo_end_of(g: Gen, q: langserve.Q, fid: u32, name: str) -> u32 {
+    let r = fo_find_type(q, fid, name)
+    assert r.sym != langserve.NONE
+    g.ends.lookup(r.sym) ?? 0u32
+}
+
+test "gen/finish_order_nested_and_siblings_matches_ref" {
+    provide { langserve.Never } {
+        let src = r#"
+class Outer {
+    static class A {
+        static class A1 {}
+        static class A2 {}
+    }
+    static class B {
+        static class B1 {}
+    }
+    static class C {}
+}
+"#
+        let (q, fid, g) = fo_run_both(src)
+        assert fo_end_of(g, q, fid, "A1") == 1u32
+        assert fo_end_of(g, q, fid, "A2") == 2u32
+        assert fo_end_of(g, q, fid, "A") == 3u32
+        assert fo_end_of(g, q, fid, "B1") == 4u32
+        assert fo_end_of(g, q, fid, "B") == 5u32
+        assert fo_end_of(g, q, fid, "C") == 6u32
+        assert fo_end_of(g, q, fid, "Outer") == 7u32
+    }
+}
+
+test "gen/finish_order_superclass_cross_edges_matches_ref" {
+    provide { langserve.Never } {
+        let src = r#"
+class Outer {
+    static class A extends C {
+        static class A1 {}
+    }
+    static class B extends A.A1 {}
+    static class C {
+        static class C1 {}
+    }
+}
+"#
+        let (q, fid, g) = fo_run_both(src)
+        assert fo_end_of(g, q, fid, "C1") == 1u32
+        assert fo_end_of(g, q, fid, "C") == 2u32
+        assert fo_end_of(g, q, fid, "A1") == 3u32
+        assert fo_end_of(g, q, fid, "A") == 4u32
+        assert fo_end_of(g, q, fid, "B") == 5u32
+        assert fo_end_of(g, q, fid, "Outer") == 6u32
+    }
+}
+
+test "gen/finish_order_local_and_anon_matches_ref" {
+    provide { langserve.Never } {
+        let src = r#"
+class Outer {
+    void m() {
+        class L1 {}
+        Object o = new Object() { void h() {} };
+        class L2 {}
+    }
+    static class After {}
+}
+"#
+        let (q, fid, g) = fo_run_both(src)
+        assert g.all_of.len() == 5
+        assert fo_end_of(g, q, fid, "L1") == 1u32
+        assert fo_end_of(g, q, fid, "L2") == 3u32
+        assert fo_end_of(g, q, fid, "After") == 4u32
+        assert fo_end_of(g, q, fid, "Outer") == 5u32
+    }
+}
+
+test "gen/finish_order_deep_and_wide_siblings_matches_ref" {
+    provide { langserve.Never } {
+        let src = "class Outer {\n"
+        for k in 0..24 {
+            src.push("    static class S$k {\n")
+            src.push("        static class L$k {}\n")
+            src.push("        static class R$k {}\n")
+            src.push("    }\n")
+        }
+        src.push("}\n")
+        let (q, fid, g) = fo_run_both(src)
+        // Each sibling finishes its two nested classes L then R before itself, then Outer last.
+        for k in 0..24 {
+            let base = (k * 3).to_u32()
+            assert fo_end_of(g, q, fid, "L$k") == base + 1u32
+            assert fo_end_of(g, q, fid, "R$k") == base + 2u32
+            assert fo_end_of(g, q, fid, "S$k") == base + 3u32
+        }
+        assert fo_end_of(g, q, fid, "Outer") == 73u32
+    }
+}

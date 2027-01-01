@@ -1,0 +1,351 @@
+/// Shared wiring helpers for two-phase annotation processing (Half B) across
+/// `cli/main.blood` and `cli/worker_loop.blood`.
+///
+/// Pure dispatch, flag-filtering, Phase-2 option builders, and cache-key helpers live at
+/// the top so unit tests stay 100% pure. Host-effectful orchestration lives below and
+/// falls back cleanly to the full `OP_RUN_JAVAC_FALLBACK` path on any refusal, error,
+/// non-source output, or partial native compile.
+namespace redeye
+
+/// Dispatch decision for a `.Hotish` annotation-processing target.
+pub enum HotishDispatch {
+    /// Gate checks passed; run Phase 1 (`OP_RUN_AP`) followed by Phase 2 native compile.
+    TwoPhase
+    /// Gate refused or disabled; fall back to full `OP_RUN_JAVAC_FALLBACK`.
+    Fallback(str)
+}
+
+/// Evaluates whether a `.Hotish` target should enter two-phase AP or fall back.
+pub fn decide_hotish_dispatch(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGateCtx) -> HotishDispatch {
+    match can_run_ap_two_phase(opts, jdk_version, ctx) {
+        .None => .TwoPhase
+        .Some(reason) => .Fallback(reason)
+    }
+}
+
+/// Classifies a gate refusal into a `HalfBFallbackReason` telemetry bucket.
+/// Returns `.None` when two-phase AP is allowed.
+pub fn decide_hotish_reason_kind(
+    opts: CompileOpts,
+    jdk_version: u16,
+    ctx: ApHalfBGateCtx,
+) -> Option<redeye.ap.HalfBFallbackReason> {
+    if can_run_ap_two_phase(opts, jdk_version, ctx) is .None {
+        return .None
+    }
+    if !ctx.halfb_enabled {
+        return .Some(.Disabled)
+    }
+    if opts.source_out_dir is .Some(_) && !ctx.source_out_dir_ok {
+        return .Some(.MissingSourceOutDir)
+    }
+    .Some(.UnsupportedFlag)
+}
+
+/// Returns the fallback `CompileTier` reported when `.Hotish` falls back.
+/// Preserves `.Hotish` when the Half B gate is off (matching legacy behavior),
+/// and reports `.Normal` when Half B was enabled and fell back.
+pub fn halfb_fallback_tier(why: redeye.ap.HalfBFallbackReason) -> CompileTier {
+    if why is .Disabled { .Hotish } else { .Normal }
+}
+
+/// Strips annotation-processing options (`-proc:*`, `-processor`, `-processorpath`,
+/// `--processor-path[=...]`, `--processor-module-path[=...]`, `-s`, `-A*`) from `flags`
+/// for Phase 2 native compilation after Phase 1 (`OP_RUN_AP`) has already succeeded.
+pub fn strip_ap_flags_for_phase2(flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let after_dd = false
+    while i < flags.len() {
+        let a = flags[i].clone()
+        if after_dd {
+            out.push(a)
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            out.push(a)
+            i += 1u64
+            continue
+        }
+        if ap_option_takes_value(a) {
+            i += if i + 1u64 < flags.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        if is_ap_option(a) {
+            i += 1u64
+            continue
+        }
+        if takes_value(a) && i + 1u64 < flags.len() {
+            out.push(a)
+            out.push(flags[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        out.push(a)
+        i += 1u64
+    }
+    out
+}
+
+/// Builds the argument list passed to `redeye.ap.run_ap_via_helper_jvm` for Phase 1.
+/// Preserves `-J`, `-cp`, `--release`/`-source`/`-target`, `-proc:full`, `-processor`,
+/// `-processorpath`, `-s`, `-A*`, `--processor-module-path`, and source files while
+/// stripping Bazel metadata flags via `build_javac_args_for_helper`.
+pub fn build_halfb_ap_cli_args(opts: CompileOpts) -> Vec<str> {
+    build_javac_args_for_helper(opts, "")
+}
+
+/// Constructs Phase 2 `CompileOpts` with annotation processing disabled and staged
+/// generated `.java` source paths appended to `sources`.
+pub fn build_halfb_phase2_opts(opts: CompileOpts, staged_sources: Vec<str>) -> CompileOpts {
+    let out = opts.clone()
+    out.proc_mode = .None
+    out.proc_full = false
+    out.processors = []
+    out.processor_path = []
+    out.source_out_dir = .None
+    out.extra_flags = strip_ap_flags_for_phase2(opts.extra_flags)
+    out.given = strip_ap_flags_for_phase2(opts.given)
+    for sp in staged_sources {
+        out.sources.push(sp.clone())
+    }
+    out
+}
+
+/// Phase 2 only accepts a fully native compile (`by_javac == 0`).
+/// Partial native compiles fall back to the full compiler path for exact parity.
+pub fn halfb_should_accept_phase2(by_javac: u64) -> bool {
+    by_javac == 0u64
+}
+
+/// Convenience wrapper combining `ap_generated_digest` and `ap_cache_key_suffix`.
+pub fn halfb_ap_cache_suffix(
+    opts: CompileOpts,
+    proc_cp_key: u64,
+    proc_cp_complete: bool,
+    generated: Vec<redeye.ap.GeneratedSource>,
+) -> str {
+    ap_cache_key_suffix(opts, opts.proc_full, proc_cp_key, proc_cp_complete, ap_generated_digest(generated))
+}
+
+/// Result of attempting two-phase AP orchestration for a `.Hotish` target.
+pub enum HalfBRunResult {
+    /// Phase 1 (`OP_RUN_AP`) and Phase 2 (native compile, `by_javac == 0`) both succeeded.
+    /// Carries compiled classes, combined AP + native diagnostics, and validated generated
+    /// sources so the caller can commit `-s` only after class/jar outputs are written.
+    Done(Vec<(str, Vec<u8>)>, str, Vec<redeye.ap.GeneratedSource>)
+    /// Caller must fall back to full `OP_RUN_JAVAC_FALLBACK` (`compile_via_helper`).
+    Fallback(redeye.ap.HalfBFallbackReason, str)
+}
+
+/// Populates `ApHalfBGateCtx` from environment gate state, processor discovery, and `-s` checks.
+/// Performs zero filesystem I/O when `halfb_enabled` is `false`.
+pub fn build_halfb_gate_ctx(
+    opts: CompileOpts,
+    jdk_version: u16,
+    dir: str,
+    halfb_enabled: bool,
+) -> ApHalfBGateCtx needs { std.sys.Fs } {
+    if !halfb_enabled {
+        return ApHalfBGateCtx { halfb_enabled: false }
+    }
+    let source_out_dir_ok = match opts.source_out_dir {
+        .None => true
+        .Some(d) => what_is(at_dir(dir, d)) is .Dir
+    }
+    let classpath: Vec<str> = Vec.with_capacity(opts.classpath.len())
+    for c in opts.classpath {
+        classpath.push(at_dir(dir, c))
+    }
+    let proc_path: Vec<str> = Vec.with_capacity(opts.processor_path.len())
+    for p in opts.processor_path {
+        proc_path.push(at_dir(dir, p))
+    }
+    let search = if proc_path.len() > 0u64 { proc_path } else { classpath }
+    let found = processing(search, opts.processors, opts.source_ver ?? opts.release ?? jdk_version)
+    ApHalfBGateCtx {
+        halfb_enabled: true,
+        proc_full: opts.proc_full,
+        found_any: found.found_any,
+        found_lombok: found.lombok,
+        found_claims_len: found.claims.len(),
+        found_why: found.why,
+        source_out_dir_ok: source_out_dir_ok,
+    }
+}
+
+/// Commits validated generated `.java` sources into `-s` (when configured) in canonical
+/// UTF-8 path order. Returns `.Ok(())` immediately when `source_out_dir` is `.None`.
+pub fn commit_halfb_source_out(
+    dir: str,
+    source_out_dir: Option<str>,
+    generated: Vec<redeye.ap.GeneratedSource>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let abs_out: Option<str> = match source_out_dir {
+        .None => .None
+        .Some(d) => .Some(at_dir(dir, d))
+    }
+    let sorted = redeye.ap.halfb_canonical_sort_generated(generated)
+    let plan = redeye.ap.halfb_plan_source_out_writes(abs_out, sorted.clone())
+    let i: u64 = 0u64
+    while i < plan.len() {
+        let target = plan[i].1.clone()
+        let content = std.bytes.of_str(sorted[i].content.clone())
+        write_file_ensuring_parent(target, content)?
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn halfb_resolve_stage_dir(dir: str, tag: str) -> str needs { std.sys.Host } {
+    let raw_base = if dir != "" {
+        std.sys.Fs.resolve(dir) ?? ""
+    } else {
+        ""
+    }
+    let base = if raw_base.starts_with("/") { raw_base } else { "" }
+    let raw_tmp = std.sys.Env.var("TMPDIR") ?? ""
+    let tmpdir = if base == "" && raw_tmp != "" && !raw_tmp.starts_with("/") {
+        std.sys.Fs.resolve(raw_tmp) ?? "/tmp"
+    } else {
+        raw_tmp
+    }
+    let raw_stage = redeye.worker.staging_dir_for_request(base, tmpdir, std.sys.Process.pid().to_u64(), "ap-${tag}")
+    if raw_stage.starts_with("/") {
+        raw_stage
+    } else {
+        std.sys.Fs.resolve(raw_stage) ?? raw_stage
+    }
+}
+
+/// Runs two-phase annotation processing (Phase 1 `OP_RUN_AP` on the warm helper JVM,
+/// Phase 2 native compile with `-proc:none` and staged generated `.java` sources).
+///
+/// Guarantees:
+/// - Immediately returns `.Fallback(.Disabled, ...)` when `REDEYE_AP_HALFB != "1"`.
+/// - Enforces F8 (`-s` must already exist as a directory) and rejects non-empty/unreadable `-s`.
+/// - Cleans up the staging directory on every exit path and never touches `-s`.
+/// - Preserves AP-phase `Messager` notes/warnings at exit code 0 alongside native diagnostics.
+pub fn run_halfb_two_phase(
+    mut keep: TypedKeep,
+    opts: CompileOpts,
+    java_home: str,
+    dir: str,
+    tag: str,
+    digests: Map<str, Vec<u8>> = Map.new(),
+) -> HalfBRunResult needs { std.sys.Host, std.tasks.Tasks } {
+    if !ap_halfb_env_enabled(std.sys.Env.var("REDEYE_AP_HALFB")) {
+        return .Fallback(.Disabled, "two-phase AP disabled")
+    }
+    let release_text = std.sys.Fs.read_text("$java_home/release") ?? {
+        return .Fallback(.UnsupportedFlag, "the JDK has no release file")
+    }
+    let version = jdk_feature_version(release_text) ?? {
+        return .Fallback(.UnsupportedFlag, "the version of the JDK is not known")
+    }
+    let ctx = build_halfb_gate_ctx(opts, version, dir, true)
+    match decide_hotish_dispatch(opts, version, ctx) {
+        .TwoPhase => {}
+        .Fallback(reason) => {
+            let kind = decide_hotish_reason_kind(opts, version, ctx) ?? .UnsupportedFlag
+            return .Fallback(kind, reason)
+        }
+    }
+    // Enforce F8 and non-empty -s fallback before halfb_build_ap_args strips -s.
+    if opts.source_out_dir is .Some(sdir) {
+        let abs_sdir = at_dir(dir, sdir)
+        if !(what_is(abs_sdir) is .Dir) {
+            return .Fallback(.MissingSourceOutDir, "-s names no directory")
+        }
+        let entries = std.sys.Fs.list(abs_sdir) ?? {
+            return .Fallback(.NonEmptySourceOutDir, "-s directory could not be read")
+        }
+        if entries.len() > 0u64 {
+            return .Fallback(.NonEmptySourceOutDir, "-s directory is not empty")
+        }
+    }
+    let cp_paths: Vec<str> = Vec.with_capacity(opts.classpath.len())
+    for c in opts.classpath {
+        cp_paths.push(at_dir(dir, c))
+    }
+    let proc_paths: Vec<str> = Vec.with_capacity(opts.processor_path.len())
+    for p in opts.processor_path {
+        proc_paths.push(at_dir(dir, p))
+    }
+    let plugin = plugins_in(if proc_paths.len() > 0u64 { proc_paths } else { cp_paths })
+    if plugin != "" {
+        return .Fallback(.UnsupportedFlag, plugin)
+    }
+
+    let state = redeye.ap.halfb_state_new(opts.source_out_dir is .Some(_), 0u32)
+    let (s1, _) = redeye.ap.halfb_step(state, .BeginWarm)
+    let cwd = std.sys.Fs.resolve(if dir == "" { "." } else { dir }) ?? "."
+    let ap_cli_args = build_halfb_ap_cli_args(opts)
+    let ap_res = match redeye.ap.run_ap_via_helper_jvm(java_home, ap_cli_args, cwd, opts.sources) {
+        .Ok(r) => r
+        .Fallback(reason, detail) => return .Fallback(reason, detail)
+    }
+
+    let (s2, _) = redeye.ap.halfb_step(s1, .ApReplyOk(ap_res.diagnostics.clone(), ap_res.generated.len()))
+    if redeye.ap.validate_generated_sources(ap_res.generated, opts.sources) is .Err(msg) {
+        let (_, _) = redeye.ap.halfb_step(s2, .OutputsInvalid(msg.clone()))
+        return .Fallback(.InvalidGeneratedPath, msg)
+    }
+    let (s3, _) = redeye.ap.halfb_step(s2, .OutputsValidated)
+
+    let stage_dir = halfb_resolve_stage_dir(dir, tag)
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    std.sys.Fs.make_dir_all(stage_dir) ?? {
+        let (_, _) = redeye.ap.halfb_step(s3, .StagingFailed("could not create staging dir"))
+        return .Fallback(.DaemonError, "could not create AP staging directory")
+    }
+    let sorted = redeye.ap.halfb_canonical_sort_generated(ap_res.generated)
+    let stage_plan = redeye.ap.halfb_plan_stage_paths(stage_dir, sorted.clone())
+    let staged_sources: Vec<str> = Vec.with_capacity(stage_plan.len())
+    let si: u64 = 0u64
+    while si < stage_plan.len() {
+        let staged_path = stage_plan[si].1.clone()
+        let content = std.bytes.of_str(sorted[si].content.clone())
+        if write_file_ensuring_parent(staged_path.clone(), content) is .Err(msg) {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            let (_, _) = redeye.ap.halfb_step(s3, .StagingFailed(msg.clone()))
+            return .Fallback(.DaemonError, msg)
+        }
+        staged_sources.push(staged_path)
+        si += 1u64
+    }
+    let (s4, _) = redeye.ap.halfb_step(s3, .StagingComplete)
+
+    let phase2_opts = build_halfb_phase2_opts(opts, staged_sources)
+    let compiled = compile_request(mut keep, phase2_opts, java_home, dir, tag, digests)
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    match compiled {
+        .Done(classes, by_javac, native_said) => {
+            if !halfb_should_accept_phase2(by_javac) {
+                let (_, _) = redeye.ap.halfb_step(s4, .NativePartly("native phase required javac"))
+                return .Fallback(.NativePartly, "native phase required javac fallback")
+            }
+            let (_, _) = redeye.ap.halfb_step(s4, .NativeSucceeded(native_said.clone()))
+            let combined = redeye.ap.halfb_combined_diagnostics(ap_res.diagnostics, native_said)
+            .Done(classes, combined, sorted)
+        }
+        .Refused(why) => {
+            let (_, _) = redeye.ap.halfb_step(s4, .NativeRefused(why.clone()))
+            .Fallback(.NativeRefused, why)
+        }
+        .Rejected(_) => {
+            let (_, _) = redeye.ap.halfb_step(s4, .NativeRefused("native phase reported diagnostics"))
+            .Fallback(.NativeRefused, "native phase reported diagnostics")
+        }
+        .Failed(_, _) => {
+            let (_, _) = redeye.ap.halfb_step(s4, .NativeRefused("native phase failed"))
+            .Fallback(.NativeRefused, "native phase failed")
+        }
+        .Fatal(text) => {
+            let (_, _) = redeye.ap.halfb_step(s4, .NativeRefused(text.clone()))
+            .Fallback(.NativeRefused, text)
+        }
+    }
+}

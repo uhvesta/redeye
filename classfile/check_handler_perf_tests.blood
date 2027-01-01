@@ -1,0 +1,477 @@
+namespace redeye.classfile
+
+priv struct ChpFixture {
+    cp: ConstPool,
+    m: MethodBuilder,
+    x: u32,
+    owner: u32,
+}
+
+priv fn chp_fixture(desc: str, major: u16) -> ChpFixture {
+    let cp = ConstPool.new()
+    let owner = cp.k_class("T")
+    let name = cp.sym("x")
+    let void_desc = cp.sym("()V")
+    let x = cp.k_method(owner, name, void_desc)
+    let m = MethodBuilder.new()
+    let d = cp.sym(desc)
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: d, major: major })
+    ChpFixture { cp: move cp, m: move m, x: x, owner: owner }
+}
+
+priv fn chp_fault_of(mut f: ChpFixture) -> Option<AsmFault> {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{}) is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+test "overlapping try blocks and valid split gap range" {
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let a = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(a)
+
+    let outer_start = f.m.pc()
+    let outer_state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+
+    let b = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(b)
+    let inner_start = f.m.pc()
+    let inner_state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let inner_end = f.m.pc()
+    let inner_done = f.m.branch(OP_GOTO)
+
+    let inner_h = f.m.entry_handler(inner_state, throwable)
+    f.m.add_catch(mut f.cp, inner_start, inner_end, inner_h, 0u32)
+    f.m.emit(OP_ATHROW)
+
+    f.m.land_here(inner_done)
+    f.m.end_scopes(b)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap = f.m.pc()
+    // Activity in the gap touches a higher slot only; slot 0 stays V_INT.
+    let c = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(c)
+    f.m.end_scopes(c)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let outer_end = f.m.pc()
+    let outer_done = f.m.branch(OP_GOTO)
+
+    let outer_h = f.m.entry_handler(outer_state, throwable)
+    f.m.add_catch(mut f.cp, outer_start, gap, outer_h, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, outer_end, outer_h, 0u32)
+    f.m.emit(OP_ATHROW)
+
+    f.m.land_here(outer_done)
+    f.m.emit(OP_RETURN)
+    assert f.m.catches.len() == 3
+    assert chp_fault_of(mut f) == .None
+}
+
+test "split gap range detects slot overwritten during gap" {
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let s = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s)
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap = f.m.pc()
+    f.m.end_scopes(s)
+    let t = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(t)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    f.m.end_scopes(0u32)
+    let _ = f.m.new_local(V_INT)
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, gap, h, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, end, h, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert chp_fault_of(mut f) == .Some(.HandlerLocals)
+}
+
+test "slot overwrite inside try range fails HandlerLocals" {
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let s = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s)
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.end_scopes(s)
+    let t = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(t)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    f.m.end_scopes(0u32)
+    let _ = f.m.new_local(V_INT)
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, h, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert chp_fault_of(mut f) == .Some(.HandlerLocals)
+}
+
+test "same-pc multi-slot end_scopes group preserves valid and rejects invalid handlers" {
+    // Valid: slots 1..=3 close together at one pc while handler only expects slot 0 = V_INT.
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let s0 = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s0)
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    let s1 = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(s1)
+    let s2 = f.m.new_local(V_FLOAT)
+    f.m.emit(OP_FCONST_0)
+    f.m.store(s2)
+    let s3 = f.m.new_local(V_LONG)
+    f.m.emit(OP_LCONST_0)
+    f.m.store(s3)
+    f.m.end_scopes(s1)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, h, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert chp_fault_of(mut f) == .None
+
+    // Invalid: slots 0 and 1 close together at one pc inside the protected range.
+    let g = chp_fixture("()V", JAVA_21)
+    let g_thr = g.cp.v_class("java/lang/Throwable")
+    let gs0 = g.m.new_local(V_INT)
+    g.m.emit(OP_ICONST_0)
+    g.m.store(gs0)
+    let gs1 = g.m.new_local(V_FLOAT)
+    g.m.emit(OP_FCONST_0)
+    g.m.store(gs1)
+
+    let g_start = g.m.pc()
+    let g_state = g.m.save_state()
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    g.m.end_scopes(0u32)
+    let _ = g.m.new_local(V_INT)
+    let _ = g.m.new_local(V_FLOAT)
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let g_end = g.m.pc()
+    let g_done = g.m.branch(OP_GOTO)
+
+    let gh = g.m.entry_handler(g_state, g_thr)
+    g.m.add_catch(mut g.cp, g_start, g_end, gh, 0u32)
+    g.m.emit(OP_POP)
+    g.m.emit(OP_RETURN)
+
+    g.m.land_here(g_done)
+    g.m.emit(OP_RETURN)
+    assert chp_fault_of(mut g) == .Some(.HandlerLocals)
+}
+
+test "wide types long and double across try and gap ranges" {
+    // Valid: long (slots 0..1), double (slots 2..3), int (slot 4) stay intact across gap.
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let l0 = f.m.new_local(V_LONG)
+    f.m.emit(OP_LCONST_0)
+    f.m.store(l0)
+    let d2 = f.m.new_local(V_DOUBLE)
+    f.m.emit(OP_DCONST_0)
+    f.m.store(d2)
+    let i4 = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(i4)
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap = f.m.pc()
+    let tmp = f.m.new_local(V_LONG)
+    f.m.emit(OP_LCONST_0)
+    f.m.store(tmp)
+    f.m.end_scopes(tmp)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, gap, h, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, end, h, 0u32)
+    f.m.emit(OP_ATHROW)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert chp_fault_of(mut f) == .None
+
+    // Invalid: double in slots 2..3 replaced by int before second split range.
+    let g = chp_fixture("()V", JAVA_21)
+    let g_thr = g.cp.v_class("java/lang/Throwable")
+    let gl0 = g.m.new_local(V_LONG)
+    g.m.emit(OP_LCONST_0)
+    g.m.store(gl0)
+    let gd2 = g.m.new_local(V_DOUBLE)
+    g.m.emit(OP_DCONST_0)
+    g.m.store(gd2)
+
+    let g_start = g.m.pc()
+    let g_state = g.m.save_state()
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let g_gap = g.m.pc()
+    g.m.end_scopes(gd2)
+    let rep = g.m.new_local(V_INT)
+    g.m.emit(OP_ICONST_0)
+    g.m.store(rep)
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let g_gap_end = g.m.pc()
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let g_end = g.m.pc()
+    let g_done = g.m.branch(OP_GOTO)
+
+    g.m.end_scopes(0u32)
+    let _ = g.m.new_local(V_LONG)
+    let _ = g.m.new_local(V_DOUBLE)
+    let gh = g.m.entry_handler(g_state, g_thr)
+    g.m.add_catch(mut g.cp, g_gap_end, g_end, gh, 0u32)
+    g.m.emit(OP_ATHROW)
+
+    g.m.land_here(g_done)
+    g.m.emit(OP_RETURN)
+    assert chp_fault_of(mut g) == .Some(.HandlerLocals)
+
+    // Invalid: long in slots 0..1 replaced by double inside protected range.
+    let p = chp_fixture("()V", JAVA_21)
+    let p_thr = p.cp.v_class("java/lang/Throwable")
+    let pl0 = p.m.new_local(V_LONG)
+    p.m.emit(OP_LCONST_0)
+    p.m.store(pl0)
+
+    let p_start = p.m.pc()
+    let p_state = p.m.save_state()
+    p.m.invoke(mut p.cp, OP_INVOKESTATIC, p.x)
+    p.m.end_scopes(pl0)
+    let pd0 = p.m.new_local(V_DOUBLE)
+    p.m.emit(OP_DCONST_0)
+    p.m.store(pd0)
+    p.m.invoke(mut p.cp, OP_INVOKESTATIC, p.x)
+    let p_end = p.m.pc()
+    let p_done = p.m.branch(OP_GOTO)
+
+    p.m.end_scopes(0u32)
+    let _ = p.m.new_local(V_LONG)
+    let ph = p.m.entry_handler(p_state, p_thr)
+    p.m.add_catch(mut p.cp, p_start, p_end, ph, 0u32)
+    p.m.emit(OP_ATHROW)
+
+    p.m.land_here(p_done)
+    p.m.emit(OP_RETURN)
+    assert chp_fault_of(mut p) == .Some(.HandlerLocals)
+}
+
+test "uninitialized-this transitions across try and gap ranges" {
+    let desc_text = "()V"
+    // Valid: super.<init>() happens after protected range.
+    let f = chp_fixture(desc_text, JAVA_21)
+    let desc = f.cp.sym(desc_text)
+    let init = f.cp.k_method(K_OBJECT, K_INIT, desc)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let shape = MethodShape { is_static: false, is_init: true, owner: f.owner, desc: desc, major: JAVA_21 }
+    f.m.begin(mut f.cp, shape)
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    f.m.load(0u32)
+    f.m.invoke(mut f.cp, OP_INVOKESPECIAL, init)
+    let done = f.m.branch(OP_GOTO)
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, h, 0u32)
+    f.m.emit(OP_ATHROW)
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert chp_fault_of(mut f) == .None
+
+    // Invalid: super.<init>() runs inside protected range.
+    let g = chp_fixture(desc_text, JAVA_21)
+    let g_desc = g.cp.sym(desc_text)
+    let g_init = g.cp.k_method(K_OBJECT, K_INIT, g_desc)
+    let g_thr = g.cp.v_class("java/lang/Throwable")
+    g.m.begin(mut g.cp, MethodShape { is_static: false, is_init: true, owner: g.owner, desc: g_desc, major: JAVA_21 })
+    let g_start = g.m.pc()
+    let g_state = g.m.save_state()
+    g.m.load(0u32)
+    g.m.invoke(mut g.cp, OP_INVOKESPECIAL, g_init)
+    let g_end = g.m.pc()
+    let g_done = g.m.branch(OP_GOTO)
+    let gh = g.m.entry_handler(g_state, g_thr)
+    g.m.add_catch(mut g.cp, g_start, g_end, gh, 0u32)
+    g.m.emit(OP_ATHROW)
+    g.m.land_here(g_done)
+    g.m.emit(OP_RETURN)
+    assert chp_fault_of(mut g) == .Some(.HandlerLocals)
+
+    // Invalid: super.<init>() runs during gap before second split range.
+    let p = chp_fixture(desc_text, JAVA_21)
+    let p_desc = p.cp.sym(desc_text)
+    let p_init = p.cp.k_method(K_OBJECT, K_INIT, p_desc)
+    let p_thr = p.cp.v_class("java/lang/Throwable")
+    p.m.begin(mut p.cp, MethodShape { is_static: false, is_init: true, owner: p.owner, desc: p_desc, major: JAVA_21 })
+    let p_start = p.m.pc()
+    let p_state = p.m.save_state()
+    p.m.invoke(mut p.cp, OP_INVOKESTATIC, p.x)
+    let p_gap = p.m.pc()
+    p.m.load(0u32)
+    p.m.invoke(mut p.cp, OP_INVOKESPECIAL, p_init)
+    let p_gap_end = p.m.pc()
+    p.m.invoke(mut p.cp, OP_INVOKESTATIC, p.x)
+    let p_end = p.m.pc()
+    let p_done = p.m.branch(OP_GOTO)
+    let ph = p.m.entry_handler(p_state, p_thr)
+    p.m.add_catch(mut p.cp, p_start, p_gap, ph, 0u32)
+    p.m.add_catch(mut p.cp, p_gap_end, p_end, ph, 0u32)
+    p.m.emit(OP_ATHROW)
+    p.m.land_here(p_done)
+    p.m.emit(OP_RETURN)
+    assert chp_fault_of(mut p) == .Some(.HandlerLocals)
+}
+
+test "large m.changes count with switch-map handlers and gap-range binary search" {
+    // Mirrors gen/switch.blood's synthetic enum switch-map <clinit>: 300 handlers, 600+ changes.
+    let f = chp_fixture("()V", JAVA_21)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    let keep = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(keep)
+    for _ in 0..300 {
+        let start = f.m.pc()
+        let state = f.m.save_state()
+        f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+        let end = f.m.pc()
+        let out = f.m.branch(OP_GOTO)
+        let h = f.m.entry_handler(state, throwable)
+        f.m.add_catch(mut f.cp, start, end, h, 0u32)
+        let ex = f.m.new_local(throwable)
+        f.m.store(ex)
+        f.m.end_scopes(ex)
+        f.m.land_here(out)
+    }
+    let g_start = f.m.pc()
+    let g_state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let g_gap = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let g_gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let g_end = f.m.pc()
+    let g_done = f.m.branch(OP_GOTO)
+    let g_h = f.m.entry_handler(g_state, throwable)
+    f.m.add_catch(mut f.cp, g_start, g_gap, g_h, 0u32)
+    f.m.add_catch(mut f.cp, g_gap_end, g_end, g_h, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    f.m.land_here(g_done)
+    f.m.emit(OP_RETURN)
+    assert f.m.catches.len() == 302
+    assert chp_fault_of(mut f) == .None
+
+    // 250+ transitions on slot 0 ending with V_FLOAT; gap-range handler expecting V_INT must fail.
+    let g = chp_fixture("()V", JAVA_21)
+    let g_thr = g.cp.v_class("java/lang/Throwable")
+    let s0 = g.m.new_local(V_INT)
+    g.m.emit(OP_ICONST_0)
+    g.m.store(s0)
+    let b_start = g.m.pc()
+    let b_state = g.m.save_state()
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let b_gap = g.m.pc()
+    for _ in 0..125 {
+        g.m.end_scopes(0u32)
+        let r = g.m.new_local(V_INT)
+        g.m.emit(OP_ICONST_0)
+        g.m.store(r)
+    }
+    g.m.end_scopes(0u32)
+    let final_f = g.m.new_local(V_FLOAT)
+    g.m.emit(OP_FCONST_0)
+    g.m.store(final_f)
+    let b_gap_end = g.m.pc()
+    g.m.invoke(mut g.cp, OP_INVOKESTATIC, g.x)
+    let b_end = g.m.pc()
+    let b_done = g.m.branch(OP_GOTO)
+    g.m.end_scopes(0u32)
+    let _ = g.m.new_local(V_INT)
+    let b_h = g.m.entry_handler(b_state, g_thr)
+    g.m.add_catch(mut g.cp, b_start, b_gap, b_h, 0u32)
+    g.m.add_catch(mut g.cp, b_gap_end, b_end, b_h, 0u32)
+    g.m.emit(OP_POP)
+    g.m.emit(OP_RETURN)
+    g.m.land_here(b_done)
+    g.m.emit(OP_RETURN)
+    assert chp_fault_of(mut g) == .Some(.HandlerLocals)
+}
+
+test "split try handler preserves unmodified this and parameters from begin" {
+    let desc_text = "(IJ)V"
+    let f = chp_fixture(desc_text, JAVA_21)
+    let desc = f.cp.sym(desc_text)
+    let throwable = f.cp.v_class("java/lang/Throwable")
+    f.m.begin(mut f.cp, MethodShape { is_static: false, is_init: false, owner: f.owner, desc: desc, major: JAVA_21 })
+
+    let start = f.m.pc()
+    let state = f.m.save_state()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap = f.m.pc()
+    // Activity in the gap touches only a higher local; this (0), int (1), and long (2..3) stay untouched.
+    let tmp = f.m.new_local(V_INT)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(tmp)
+    f.m.end_scopes(tmp)
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let gap_end = f.m.pc()
+    f.m.invoke(mut f.cp, OP_INVOKESTATIC, f.x)
+    let end = f.m.pc()
+    let done = f.m.branch(OP_GOTO)
+
+    let h = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, gap, h, 0u32)
+    f.m.add_catch(mut f.cp, gap_end, end, h, 0u32)
+    f.m.emit(OP_ATHROW)
+
+    f.m.land_here(done)
+    f.m.emit(OP_RETURN)
+    assert f.m.catches.len() == 2
+    assert chp_fault_of(mut f) == .None
+}

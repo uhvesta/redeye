@@ -54,13 +54,17 @@ pub fn lint_ask(opts: CompileOpts) -> Result<LintAsk, str> {
     let i: u64 = 0u64
     while i < opts.extra_flags.len() {
         let f = opts.extra_flags[i].clone()
-        if f == "-deprecation" { keys.push("deprecation") }
-        if f == "-Xmaxwarns" {
+        if f == "-deprecation" {
+            keys.push("deprecation")
+        } else if f == "-Xmaxwarns" {
             if i + 1u64 >= opts.extra_flags.len() { return .Err("-Xmaxwarns") }
             let raw = opts.extra_flags[i + 1u64].clone()
+            if !is_valid_diag_limit(raw) { return .Err("-Xmaxwarns $raw") }
             let v = std.text.parse_u64(raw) ?? return .Err("-Xmaxwarns $raw")
             // 0 means unlimited warnings, matching javac 24 and cli/diag.blood.
             max = v
+            i += 1u64
+        } else if takes_value(f) && i + 1u64 < opts.extra_flags.len() {
             i += 1u64
         }
         i += 1u64
@@ -522,12 +526,8 @@ pub fn module_option_fatal(opts: CompileOpts, p: ModulePlan, jdk_version: u16) -
 /// Returns why module options must fall back to javac, or None if native handling supports them.
 pub fn module_flags_refused(opts: CompileOpts, p: ModulePlan) -> Option<str> {
     let old = (opts.release ?? (opts.source_ver ?? 9u16)) < 9u16
-    if old && (opts.module_path.len() > 0u64 || p.given.contains("--add-modules") || p.given.contains("--add-exports") || p.given.contains("--add-reads") || p.given.contains("--limit-modules") || p.given.contains("--patch-module") || p.given.contains("--module-source-path")) {
+    if old && (opts.module_path.len() > 0u64 || p.given.contains("--add-modules") || p.given.contains("--add-exports") || p.given.contains("--add-reads") || p.given.contains("--limit-modules") || p.given.contains("--patch-module") || p.given.contains("--module-source-path") || p.given.contains("--module-version") || p.module_version is .Some(_)) {
         return .Some("module options before release 9")
-    }
-    if p.module_version is .Some(_) {
-        // Remove once merged with fix/3c3-options gen/module.blood (which emits module_version_index).
-        return .Some("--module-version")
     }
     .None
 }
@@ -671,7 +671,8 @@ pub fn module_check_path_entries(mut m: langserve.ModuleOpts, dir: str) -> Optio
         }
     }
     for i in 0..m.patch_dirs.len() {
-        m.patch_dirs[i] = at_dir(dir, m.patch_dirs[i])
+        let p = at_dir(dir, m.patch_dirs[i])
+        m.patch_dirs[i] = p
     }
     .None
 }

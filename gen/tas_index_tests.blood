@@ -1,0 +1,220 @@
+/// Pure cached unit tests for `g.tas` indexing (`tas_by_key`, `tas_by_end`, `tas_open_ends`),
+/// `Gen.cast_k`, `Gen.clear_ta_ends`, `Gen.put_code_marks` sorting + tie-breaking + local range
+/// indexing, and reset across classes in `gen/anno.blood`.
+namespace redeye.gen
+
+priv fn tas_test_mark(key: u32, group: u32, at: u32, rank: u32, target: Vec<u8>, local: u32, desc: str) -> CodeMark {
+    let found = TypeMarks {
+        vis: [([0u8], redeye.classfile.AnnEntry { type_desc: desc.clone(), pairs: [] })],
+        inv: [],
+    }
+    CodeMark { key, group, at, rank, target: target.clone(), end: langserve.NONE, local, found }
+}
+
+test "gen/tas_index_cast_k_and_open_ends" {
+    let g = Gen.new()
+    g.cls = g.w.begin(65u16, 0x0021u16, "T", "java/lang/Object")
+    let nk = g.w.cp.sym("m")
+    let dk = g.w.cp.sym("()V")
+    g.w.begin_method(0x0009u16, nk, dk)
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16 })
+    let obj = g.w.cp.k_class("java/lang/String")
+
+    // Fast path with no open ends must leave state intact and emit checkcast.
+    let pc0 = g.m.here()
+    g.m.emit(redeye.classfile.OP_ACONST_NULL)
+    g.cast_k(obj)
+    assert g.tas_open_ends == 0u32
+    assert g.m.here() > pc0
+
+    g.m.emit(redeye.classfile.OP_ACONST_NULL)
+    let pc1 = g.m.here()
+    g.push_ta(tas_test_mark(10u32, 0u32, 10u32, langserve.NONE, [TA_CAST, 0u8, 0u8, 2u8], 0u32, "LA;"))
+    g.push_ta(tas_test_mark(11u32, 0u32, 11u32, langserve.NONE, [TA_CAST, 0u8, 0u8, 5u8], 0u32, "LB;"))
+    g.set_ta_end(0, pc1)
+    g.set_ta_end(1, pc1 + 100u32)
+    assert g.tas_open_ends == 2u32
+
+    // Setting the same end is a no-op.
+    g.set_ta_end(0, pc1)
+    assert g.tas_open_ends == 2u32
+
+    // Retargeting mark 1 leaves a stale bucket at pc1 + 100 without inflating tas_open_ends.
+    g.set_ta_end(1, pc1 + 200u32)
+    assert g.tas_open_ends == 2u32
+
+    // cast_k at pc1 retargets only mark 0 to TA_CALL_ARG with type arg index 2.
+    g.cast_k(obj)
+    assert g.tas[0].target.len() == 4
+    assert g.tas[0].target[0] == TA_CALL_ARG
+    assert g.tas[0].target[1] == (pc1 >> 8u32).to_u8()
+    assert g.tas[0].target[2] == (pc1 & 0xFFu32).to_u8()
+    assert g.tas[0].target[3] == 2u8
+    assert g.tas[1].target[0] == TA_CAST
+    assert g.tas[1].target[3] == 5u8
+
+    // Clearing a single end decrements tas_open_ends; clear_ta_ends clears all remaining.
+    g.set_ta_end(0, langserve.NONE)
+    assert g.tas_open_ends == 1u32
+    assert g.tas[0].end == langserve.NONE
+    assert g.tas[1].end == pc1 + 200u32
+    g.clear_ta_ends()
+    assert g.tas_open_ends == 0u32
+    assert g.tas[1].end == langserve.NONE
+}
+
+test "gen/tas_index_multiple_marks_same_key" {
+    let g = Gen.new()
+    // Share token key 20 across local, type, two catch marks, and a second local.
+    g.push_ta(tas_test_mark(20u32, 1u32, 20u32, langserve.NONE, [TA_LOCAL], 100u32, "LL0;"))
+    g.push_ta(tas_test_mark(20u32, 0u32, 20u32, langserve.NONE, [TA_CAST, 0u8, 1u8, 0u8], 0u32, "LT;"))
+    g.push_ta(tas_test_mark(20u32, 1u32, 20u32, langserve.NONE, [TA_CATCH, 0u8, 0u8], 0u32, "LC0;"))
+    g.push_ta(tas_test_mark(20u32, 1u32, 20u32, langserve.NONE, [TA_CATCH, 0u8, 1u8], 0u32, "LC1;"))
+    g.push_ta(tas_test_mark(20u32, 1u32, 20u32, langserve.NONE, [TA_LOCAL], 200u32, "LL1;"))
+
+    // find_ta_any returns the first mark; find_ta_type skips local marks; find_ta_catch_last returns the last catch.
+    assert g.find_ta_any(20u32) == 0
+    assert g.find_ta_type(20u32) == 1
+    assert g.find_ta_catch_last(20u32) == 3
+    assert g.has_ta_local(20u32, 100u32)
+    assert g.has_ta_local(20u32, 200u32)
+    assert !g.has_ta_local(20u32, 300u32)
+
+    // Missing key returns g.tas.len() for index lookups and false for local lookup.
+    assert g.find_ta_any(999u32) == g.tas.len()
+    assert g.find_ta_type(999u32) == g.tas.len()
+    assert g.find_ta_catch_last(999u32) == g.tas.len()
+    assert !g.has_ta_local(999u32, 100u32)
+
+    // Updating the type mark clears any open end cleanly.
+    g.set_ta_end(1, 7u32)
+    assert g.tas_open_ends == 1u32
+    let hit = g.find_ta_type(20u32)
+    assert hit == 1
+    g.tas[hit].target = [TA_CAST, 0u8, 9u8, 0u8]
+    g.set_ta_end(hit, langserve.NONE)
+    assert g.tas_open_ends == 0u32
+    assert g.tas[1].target[2] == 9u8
+    assert g.tas[1].end == langserve.NONE
+}
+
+test "gen/tas_index_put_code_marks_sort_tie_break_and_local_ranges" {
+    let g = Gen.new()
+    g.cls = g.w.begin(65u16, 0x0021u16, "T", "java/lang/Object")
+    let nk = g.w.cp.sym("m")
+    let dk = g.w.cp.sym("()V")
+    g.w.begin_method(0x0009u16, nk, dk)
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16 })
+
+    // Interleaved local variable ranges; only name_id 77 should attach to the local mark.
+    g.m.ranges.push(redeye.classfile.LocalRange { start: 1u32, length: 4u32, slot: 2u32, name: 77u32, desc: 1u32, sig: 0u32 })
+    g.m.ranges.push(redeye.classfile.LocalRange { start: 2u32, length: 3u32, slot: 3u32, name: 88u32, desc: 1u32, sig: 0u32 })
+    g.m.ranges.push(redeye.classfile.LocalRange { start: 9u32, length: 6u32, slot: 5u32, name: 77u32, desc: 1u32, sig: 0u32 })
+
+    // Push marks out of order across (group, at, rank, key), plus a tied pair inserted as (TieA, TieB).
+    g.push_ta(tas_test_mark(5u32, 1u32, 10u32, 2u32, [TA_LOCAL], 77u32, "LTieA;"))
+    g.push_ta(tas_test_mark(5u32, 1u32, 10u32, 2u32, [TA_NEW, 0u8, 1u8], 0u32, "LTieB;"))
+    g.push_ta(tas_test_mark(9u32, 0u32, 20u32, 1u32, [TA_NEW, 0u8, 2u8], 0u32, "LG0At20;"))
+    g.push_ta(tas_test_mark(4u32, 0u32, 10u32, 1u32, [TA_NEW, 0u8, 3u8], 0u32, "LG0At10R1K4;"))
+    g.push_ta(tas_test_mark(3u32, 0u32, 10u32, 1u32, [TA_NEW, 0u8, 4u8], 0u32, "LG0At10R1K3;"))
+    g.push_ta(tas_test_mark(8u32, 0u32, 10u32, 0u32, [TA_NEW, 0u8, 5u8], 0u32, "LG0At10R0;"))
+    // Local mark with no matching range must be skipped.
+    g.push_ta(tas_test_mark(1u32, 2u32, 1u32, 0u32, [TA_LOCAL], 999u32, "LSkip;"))
+
+    // Verify order agrees with CodeMark.before on distinct keys.
+    assert g.tas[5].before(g.tas[4])
+    assert g.tas[4].before(g.tas[3])
+    assert g.tas[3].before(g.tas[2])
+    assert g.tas[2].before(g.tas[0])
+
+    let attr_k = g.w.cp.sym("RuntimeVisibleTypeAnnotations")
+    let d_r0 = g.w.cp.sym("LG0At10R0;")
+    let d_k3 = g.w.cp.sym("LG0At10R1K3;")
+    let d_k4 = g.w.cp.sym("LG0At10R1K4;")
+    let d_a20 = g.w.cp.sym("LG0At20;")
+    let d_ta = g.w.cp.sym("LTieA;")
+    let d_tb = g.w.cp.sym("LTieB;")
+
+    g.put_code_marks()
+    let bs = g.w.methods.bytes.view_of()
+    assert bs.len > 8
+    assert u2_at(bs, 0).to_u32() == attr_k
+    assert u4_at(bs, 2) == bs.len - 6
+    assert u2_at(bs, 6) == 6u16
+
+    let off: u64 = 8
+    // 1. LG0At10R0 (TA_NEW, offset=5, path=[0], type_desc, pairs=0)
+    assert bs[off] == TA_NEW && u2_at(bs, off + 1) == 5u16 && bs[off + 3] == 0u8
+    assert u2_at(bs, off + 4).to_u32() == d_r0 && u2_at(bs, off + 6) == 0u16
+    off += 8
+
+    // 2. LG0At10R1K3
+    assert bs[off] == TA_NEW && u2_at(bs, off + 1) == 4u16 && bs[off + 3] == 0u8
+    assert u2_at(bs, off + 4).to_u32() == d_k3 && u2_at(bs, off + 6) == 0u16
+    off += 8
+
+    // 3. LG0At10R1K4
+    assert bs[off] == TA_NEW && u2_at(bs, off + 1) == 3u16 && bs[off + 3] == 0u8
+    assert u2_at(bs, off + 4).to_u32() == d_k4 && u2_at(bs, off + 6) == 0u16
+    off += 8
+
+    // 4. LG0At20
+    assert bs[off] == TA_NEW && u2_at(bs, off + 1) == 2u16 && bs[off + 3] == 0u8
+    assert u2_at(bs, off + 4).to_u32() == d_a20 && u2_at(bs, off + 6) == 0u16
+    off += 8
+
+    // 5. LTieA (inserted before LTieB; localvar_target with exactly 2 matching ranges)
+    assert bs[off] == TA_LOCAL && u2_at(bs, off + 1) == 2u16
+    assert u2_at(bs, off + 3) == 1u16 && u2_at(bs, off + 5) == 4u16 && u2_at(bs, off + 7) == 2u16
+    assert u2_at(bs, off + 9) == 9u16 && u2_at(bs, off + 11) == 6u16 && u2_at(bs, off + 13) == 5u16
+    assert bs[off + 15] == 0u8
+    assert u2_at(bs, off + 16).to_u32() == d_ta && u2_at(bs, off + 18) == 0u16
+    off += 20
+
+    // 6. LTieB
+    assert bs[off] == TA_NEW && u2_at(bs, off + 1) == 1u16 && bs[off + 3] == 0u8
+    assert u2_at(bs, off + 4).to_u32() == d_tb && u2_at(bs, off + 6) == 0u16
+    off += 8
+    assert off == bs.len
+}
+
+test "gen/tas_index_reset_across_classes" {
+    let g = Gen.new()
+    g.cls = g.w.begin(65u16, 0x0021u16, "First", "java/lang/Object")
+    let nk = g.w.cp.sym("m")
+    let dk = g.w.cp.sym("()V")
+    g.w.begin_method(0x0009u16, nk, dk)
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16 })
+
+    g.push_ta(tas_test_mark(10u32, 0u32, 10u32, langserve.NONE, [TA_CAST, 0u8, 0u8, 1u8], 0u32, "LA;"))
+    g.push_ta(tas_test_mark(12u32, 1u32, 12u32, langserve.NONE, [TA_LOCAL], 50u32, "LB;"))
+    g.set_ta_end(0, g.m.here())
+    assert g.tas.len() == 2
+    assert g.tas_open_ends == 1u32
+    assert g.find_ta_any(10u32) == 0
+    assert g.has_ta_local(12u32, 50u32)
+
+    // Starting a second class resets tas and all index maps/counters.
+    g.clear_tas()
+    g.w = redeye.classfile.ClassWriter.new()
+    g.m = redeye.classfile.MethodBuilder.new()
+    g.cls = g.w.begin(65u16, 0x0021u16, "Second", "java/lang/Object")
+    let nk2 = g.w.cp.sym("n")
+    let dk2 = g.w.cp.sym("()V")
+    g.w.begin_method(0x0009u16, nk2, dk2)
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk2, major: 65u16 })
+
+    assert g.tas.len() == 0
+    assert g.tas_open_ends == 0u32
+    assert g.find_ta_any(10u32) == 0
+    assert g.find_ta_type(10u32) == 0
+    assert g.find_ta_catch_last(10u32) == 0
+    assert !g.has_ta_local(12u32, 50u32)
+
+    // cast_k in class 2 sees no stale open ends from class 1.
+    let obj = g.w.cp.k_class("java/lang/Object")
+    g.m.emit(redeye.classfile.OP_ACONST_NULL)
+    g.cast_k(obj)
+    assert g.tas_open_ends == 0u32
+    assert g.tas.len() == 0
+}

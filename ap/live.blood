@@ -740,3 +740,119 @@ priv fn run_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str, jvm: Vec<st
     // 3. Fallback to one-shot in-process RedeyeHelper invocation.
     run_helper_one_shot(java_home, cache_dir, args, cwd, jvm)
 }
+
+/// Outcome of Phase 1 (`OP_RUN_AP`, `-proc:only`) in two-phase annotation processing.
+pub enum ApPhaseOutcome {
+    /// Phase 1 exited 0 with no non-source outputs and validated generated `.java` sources.
+    /// `diagnostics` preserves any `Messager` notes/warnings emitted at exit code 0.
+    Ok(ApRunResult)
+    /// Phase 1 could not complete cleanly; caller must fall back to full `OP_RUN_JAVAC_FALLBACK`.
+    Fallback(HalfBFallbackReason, str)
+}
+
+/// Pure classifier for a decoded `ApRunResult` payload against `orig_sources`.
+/// Enforces non-source fallback, non-zero exit fallback, and generated-path validation.
+pub fn classify_ap_run_reply(res: ApRunResult, orig_sources: Vec<str>) -> ApPhaseOutcome {
+    if res.has_non_source_outputs {
+        return .Fallback(.HasNonSourceOutputs, res.diagnostics.clone())
+    }
+    if res.exit_code != 0 {
+        return .Fallback(.NonZeroExit, res.diagnostics.clone())
+    }
+    match validate_generated_sources(res.generated, orig_sources) {
+        .Ok(_) => .Ok(res.clone())
+        .Err(msg) => .Fallback(.InvalidGeneratedPath, msg)
+    }
+}
+
+/// Pure decoder + validator for an `OP_RUN_AP` response `ShmFrame`.
+pub fn decode_and_classify_ap_frame(frame: ShmFrame, expected_seq: u32, orig_sources: Vec<str>) -> ApPhaseOutcome {
+    match halfb_validate_response_frame_header(frame, expected_seq) {
+        .Ok(_) => {}
+        .Err(msg) => return .Fallback(.ProtocolError, msg)
+    }
+    match decode_matching_ap_response(frame, expected_seq) {
+        .Ok(res) => classify_ap_run_reply(res, orig_sources)
+        .Err(msg) => .Fallback(.ProtocolError, msg)
+    }
+}
+
+/// Sends an `OP_RUN_AP` (`-proc:only`) request to the warm helper JVM daemon (starting a cold
+/// daemon if needed or if the warm daemon fails with a transport/protocol error).
+/// Never falls back to `--one-shot`; callers fall back to `compile_via_helper_jvm`
+/// (`OP_RUN_JAVAC_FALLBACK`) on any `.Fallback(...)` result.
+pub fn run_ap_via_helper_jvm(
+    java_home: str,
+    given: Vec<str>,
+    cwd: str,
+    orig_sources: Vec<str>,
+) -> ApPhaseOutcome needs { std.sys.Host } {
+    if (std.sys.Env.var("REDEYE_JAVAC") ?? "") == "off" {
+        return .Fallback(.Disabled, "javac is off\n")
+    }
+    let raw_args: Vec<str> = Vec.with_capacity(given.len())
+    let jvm: Vec<str> = []
+    for a in given {
+        if a.starts_with("-J") {
+            if a.len() > 2u64 { jvm.push(a[2..a.len()].clone()) }
+        } else {
+            raw_args.push(a.clone())
+        }
+    }
+    if halfb_has_non_java_positional(raw_args) {
+        return .Fallback(.UnsupportedFlag, "non-.java positional argument")
+    }
+    let ap_args = match halfb_build_ap_args(raw_args) {
+        .Ok(v) => v
+        .Err(msg) => return .Fallback(.UnsupportedFlag, msg)
+    }
+    if ap_args.len() > HALFB_MAX_REQ_ARGS.to_u64() {
+        return .Fallback(.UnsupportedFlag, "OP_RUN_AP argc exceeds limit: ${ap_args.len()}")
+    }
+    let payload = encode_javac_request(cwd, ap_args)
+    if payload.len() > HALFB_MAX_WIRE_PAYLOAD_BYTES {
+        return .Fallback(.ProtocolError, "OP_RUN_AP request payload exceeds wire cap")
+    }
+
+    let (cache_dir, _) = match ensure_helper_compiled(java_home) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Fallback(.DaemonError, msg)
+    }
+    let port_file = helper_port_file(cache_dir, std.sys.Process.pid().to_u64())
+
+    // 1. Try existing warm helper JVM daemon first.
+    let existing_port_text = std.sys.Fs.read_text(port_file) ?? ""
+    if parse_port_file(existing_port_text) is .Some(port) {
+        if send_frame_tcp(port, OP_RUN_AP, HALFB_SEQ_WARM_START, payload.view_of()) is .Ok(resp_frame) {
+            match decode_and_classify_ap_frame(resp_frame, HALFB_SEQ_WARM_START, orig_sources) {
+                .Ok(res) => {
+                    let out_res = res
+                    out_res.diagnostics = paths_as_given(out_res.diagnostics, cwd, given)
+                    return .Ok(out_res)
+                }
+                .Fallback(reason, detail) => {
+                    // Retry once on a cold daemon only for protocol errors (matching halfb_step).
+                    if !(reason is .ProtocolError) {
+                        return .Fallback(reason, paths_as_given(detail, cwd, given))
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Start a fresh warm helper JVM daemon and send the OP_RUN_AP request.
+    if start_warm_helper_daemon(java_home, cache_dir, port_file, jvm) is .Ok(port) {
+        if send_frame_tcp(port, OP_RUN_AP, HALFB_SEQ_COLD_START, payload.view_of()) is .Ok(resp_frame) {
+            return match decode_and_classify_ap_frame(resp_frame, HALFB_SEQ_COLD_START, orig_sources) {
+                .Ok(res) => {
+                    let out_res = res
+                    out_res.diagnostics = paths_as_given(out_res.diagnostics, cwd, given)
+                    .Ok(out_res)
+                }
+                .Fallback(reason, detail) => .Fallback(reason, paths_as_given(detail, cwd, given))
+            }
+        }
+    }
+
+    .Fallback(.DaemonError, "OP_RUN_AP helper daemon unavailable")
+}

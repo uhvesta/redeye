@@ -962,59 +962,100 @@ pub fn LazyJarIndex.lookup_class_fs(lazy: LazyJarIndex, internal_name: str) -> O
     read_class(cls_bytes)
 }
 
+priv fn enqueue_preload_deps(
+    ci: ClassInfo,
+    classes: Map<str, ClassInfo>,
+    mut visited: Set<str>,
+    mut next_wave: Vec<str>,
+) {
+    // `ci` is moved intact into `idx.classes`, so `visited` (exact-name dedup) and
+    // `next_wave` (FIFO discovery order) each require one owned copy per newly discovered type.
+    if ci.super_class != "" && !visited.contains(ci.super_class) && (classes.get_view(ci.super_class) is .None) {
+        visited.insert(ci.super_class.clone())
+        next_wave.push(ci.super_class.clone())
+    }
+    for iface in ci.interfaces {
+        if iface != "" && !visited.contains(iface) && (classes.get_view(iface) is .None) {
+            visited.insert(iface.clone())
+            next_wave.push(iface.clone())
+        }
+    }
+}
+
 /// Preloads a batch of classes (and their transitive superclasses/interfaces) from all
 /// lazy sources (in-memory or file-backed via `read_exact_at`) into `idx.classes` so that
 /// subsequent Pure `lookup_class` / `lookup_method` / `lookup_field` calls resolve them
 /// with zero filesystem I/O. Opens each file-backed archive at most once per BFS wave.
 pub fn ClasspathIndex.preload_classes(mut idx: ClasspathIndex, names: Vec<str>) -> u32 needs { std.sys.Fs } {
+    let n_sources = idx.lazy_sources.len()
+    if n_sources == 0 {
+        return 0u32
+    }
+
     let loaded: u32 = 0u32
     let visited: Set<str> = Set.new()
     let wave: Vec<str> = []
-    for n in names {
+    for n in move names {
         if n != "" && !visited.contains(n) && (idx.classes.get_view(n) is .None) {
             visited.insert(n.clone())
-            wave.push(n.clone())
+            wave.push(n)
         }
     }
 
+    if wave.len() == 0 {
+        return 0u32
+    }
+
+    let buckets: Vec<Vec<str>> = []
+    for _ in 0..n_sources {
+        buckets.push([])
+    }
+
     while wave.len() > 0 {
-        let next_wave: Vec<str> = []
-        let remaining: Vec<str> = wave
-        for src in idx.lazy_sources {
-            if remaining.len() == 0 {
-                break
-            }
-            let matched: Vec<(str, JarEntryMeta)> = []
-            let still_rem: Vec<str> = []
-            for nm in remaining {
-                if src.entries.get_cloned(nm) is .Some(meta) {
-                    matched.push((nm.clone(), meta))
-                } else {
-                    still_rem.push(nm.clone())
+        let cur_wave = std.mem.replace<Vec<str>>(mut wave, [])
+        let any_hit = false
+        for nm in move cur_wave {
+            let hit: Option<u64> = .None
+            let si: u64 = 0
+            for src in idx.lazy_sources {
+                if src.entries.get_view(nm) is .Some(_) {
+                    hit = .Some(si)
+                    break
                 }
+                si += 1
             }
-            remaining = still_rem
-            if matched.len() == 0 {
+            if hit is .Some(src_idx) {
+                buckets[src_idx].push(nm)
+                any_hit = true
+            }
+        }
+        if !any_hit {
+            break
+        }
+
+        let next_wave: Vec<str> = []
+        let si: u64 = 0
+        for src in idx.lazy_sources {
+            if buckets[si].len() == 0 {
+                si += 1
                 continue
             }
+            let matched = std.mem.replace<Vec<str>>(mut buckets[si], [])
+            si += 1
 
             if src.bytes.len() > 0 {
                 if src.zip_offset <= src.bytes.len() {
                     let zip = src.bytes[src.zip_offset..src.bytes.len()]
-                    for pair in matched {
-                        if read_jar_entry_bytes(zip, pair.1) is .Some(cls_bytes) {
+                    for cls_name in move matched {
+                        let cls_bytes_opt: Option<Vec<u8>> = if src.entries.get_view(cls_name) is .Some(meta) {
+                            read_jar_entry_bytes(zip, meta)
+                        } else {
+                            .None
+                        }
+                        if cls_bytes_opt is .Some(cls_bytes) {
                             if read_class(cls_bytes) is .Some(ci) {
-                                if ci.super_class != "" && !visited.contains(ci.super_class) && (idx.classes.get_view(ci.super_class) is .None) {
-                                    visited.insert(ci.super_class.clone())
-                                    next_wave.push(ci.super_class.clone())
-                                }
-                                for iface in ci.interfaces {
-                                    if iface != "" && !visited.contains(iface) && (idx.classes.get_view(iface) is .None) {
-                                        visited.insert(iface.clone())
-                                        next_wave.push(iface.clone())
-                                    }
-                                }
-                                idx.classes.insert(pair.0.clone(), ci)
+                                enqueue_preload_deps(ci, idx.classes, mut visited, mut next_wave)
+                                idx.classes.insert(cls_name, ci)
                                 loaded += 1u32
                             }
                         }
@@ -1022,12 +1063,26 @@ pub fn ClasspathIndex.preload_classes(mut idx: ClasspathIndex, names: Vec<str>) 
                 }
             } else if src.file_path != "" {
                 let fd = std.sys.Fs.open(src.file_path, .Read) ?? continue
-                for pair in matched {
-                    let meta = pair.1
-                    if meta.compressed_size > 16000000u32 || meta.uncompressed_size > 64000000u32 {
+                for cls_name in move matched {
+                    let meta_ok = false
+                    let comp_size: u32 = 0u32
+                    let uncomp_size: u32 = 0u32
+                    let local_hdr_off: u32 = 0u32
+                    let comp_method: u16 = 0u16
+                    if src.entries.get_view(cls_name) is .Some(meta) {
+                        meta_ok = true
+                        comp_size = meta.compressed_size
+                        uncomp_size = meta.uncompressed_size
+                        local_hdr_off = meta.local_header_offset
+                        comp_method = meta.compression_method
+                    }
+                    if !meta_ok {
                         continue
                     }
-                    let local_off = src.zip_offset + meta.local_header_offset.to_u64()
+                    if comp_size > 16000000u32 || uncomp_size > 64000000u32 {
+                        continue
+                    }
+                    let local_off = src.zip_offset + local_hdr_off.to_u64()
                     let lh = std.sys.Fs.read_exact_at(fd, local_off, 30) ?? continue
                     if lh.len() < 30 || zip_u4_le(lh, 0) != ZIP_LOCAL_HEADER_SIG {
                         continue
@@ -1035,25 +1090,16 @@ pub fn ClasspathIndex.preload_classes(mut idx: ClasspathIndex, names: Vec<str>) 
                     let local_name_len = zip_u2_le(lh, 26).to_u64()
                     let local_extra_len = zip_u2_le(lh, 28).to_u64()
                     let data_start = local_off + 30 + local_name_len + local_extra_len
-                    let csize = meta.compressed_size.to_u64()
+                    let csize = comp_size.to_u64()
                     let data = if csize == 0 {
                         []
                     } else {
                         std.sys.Fs.read_exact_at(fd, data_start, csize) ?? continue
                     }
-                    if decompress_zip_entry(data, meta.compression_method, meta.uncompressed_size) is .Some(cls_bytes) {
+                    if decompress_zip_entry(data, comp_method, uncomp_size) is .Some(cls_bytes) {
                         if read_class(cls_bytes) is .Some(ci) {
-                            if ci.super_class != "" && !visited.contains(ci.super_class) && (idx.classes.get_view(ci.super_class) is .None) {
-                                visited.insert(ci.super_class.clone())
-                                next_wave.push(ci.super_class.clone())
-                            }
-                            for iface in ci.interfaces {
-                                if iface != "" && !visited.contains(iface) && (idx.classes.get_view(iface) is .None) {
-                                    visited.insert(iface.clone())
-                                    next_wave.push(iface.clone())
-                                }
-                            }
-                            idx.classes.insert(pair.0.clone(), ci)
+                            enqueue_preload_deps(ci, idx.classes, mut visited, mut next_wave)
+                            idx.classes.insert(cls_name, ci)
                             loaded += 1u32
                         }
                     }
@@ -1124,9 +1170,9 @@ pub fn ClasspathIndex.index_class_bytes(mut idx: ClasspathIndex, bytes: [u8]) {
 /// Parses all `.class` files in a `.jar` archive and inserts them into the classpath index.
 pub fn ClasspathIndex.index_jar_bytes(mut idx: ClasspathIndex, jar_bytes: [u8]) {
     let classes = read_jar_classes(jar_bytes)
-    for ci in classes {
+    for ci in move classes {
         let key = ci.this_class.clone()
-        idx.classes.insert(key, ci.clone())
+        idx.classes.insert(key, ci)
     }
 }
 
@@ -1177,18 +1223,18 @@ pub fn ClasspathIndex.lookup_method(idx: ClasspathIndex, owner: str, name: str, 
     let head: u64 = 0
 
     while head < queue.len() {
-        let cur_name = queue[head].clone()
+        let cur_name = std.mem.replace<str>(mut queue[head], "")
         head += 1
         if cur_name == "" || visited.contains(cur_name) {
             continue
         }
-        visited.insert(cur_name.clone())
 
         if idx.classes.get_view(cur_name) is .Some(cls) {
             collect_matching_methods(cls, name, arg_count, mut seen_descs, mut out, visited, mut queue)
         } else if lookup_lazy_class(idx, cur_name) is .Some(cls) {
             collect_matching_methods(cls, name, arg_count, mut seen_descs, mut out, visited, mut queue)
         }
+        visited.insert(cur_name)
     }
     out
 }
@@ -1223,12 +1269,11 @@ pub fn ClasspathIndex.lookup_field(idx: ClasspathIndex, owner: str, name: str) -
     let head: u64 = 0
 
     while head < queue.len() {
-        let cur_name = queue[head].clone()
+        let cur_name = std.mem.replace<str>(mut queue[head], "")
         head += 1
         if cur_name == "" || visited.contains(cur_name) {
             continue
         }
-        visited.insert(cur_name.clone())
 
         if idx.classes.get_view(cur_name) is .Some(cls) {
             if find_field_or_enqueue(cls, name, visited, mut queue) is .Some(f) {
@@ -1239,6 +1284,7 @@ pub fn ClasspathIndex.lookup_field(idx: ClasspathIndex, owner: str, name: str) -
                 return .Some(f)
             }
         }
+        visited.insert(cur_name)
     }
     .None
 }

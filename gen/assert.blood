@@ -28,10 +28,56 @@ fn Gen.off_field(mut g: Gen) -> u32 {
     g.w.cp.k_field(g.cls, nk, dk)
 }
 
+/// The field that the interfaces in top-level class `top` share, in the synthetic class of `map_ref`.
+/// `by` is the interface with the first `assert`, whose line that class has.
+struct OffHome { top: u32, by: u32, line: u32 }
+
+fn has_off_top(offs: Vec<OffHome>, top: u32) -> bool {
+    for o in offs { if o.top == top { return true } }
+    false
+}
+
+fn is_off_by_sym(offs: Vec<OffHome>, sym: u32) -> bool {
+    for o in offs { if o.by == sym { return true } }
+    false
+}
+
+/// Notes the first non-constant-true `assert` of an interface.
+fn Gen.find_off(mut g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, id: u32, top: u32) {
+    if top == langserve.NONE { return }
+    let at = id
+    while at != langserve.NONE && a.c.tree.node(at).k != langserve.J_CLASS && a.c.tree.node(at).k != langserve.J_BODY {
+        at = g.up[at.to_u64()]
+    }
+    if at == langserve.NONE { return }
+    let n = a.c.tree.node(at)
+    let by = g.declared(cx, if n.k == langserve.J_BODY { n.a } else { n.t })
+    if by.sym == langserve.NONE || q.w.x.sym(by).kind != langserve.K_INTERFACE { return }
+    if has_off_top(g.offs, top) { return }
+    let line = line_at(g.lines, cx.toks[a.c.tree.node(id).a.to_u64()].at)
+    g.offs.push(OffHome { top, by: by.sym, line })
+}
+
+fn Gen.off_shared(mut g: Gen, mut q: langserve.Q) -> u32 needs { langserve.Stop } {
+    let o = g.w.cp.k_class(g.binary(mut q, map_ref(top_of(q, g.c.r))))
+    let nk = g.w.cp.sym(OFF)
+    let dk = g.w.cp.sym("Z")
+    g.w.cp.k_field(o, nk, dk)
+}
+
+/// The first interface looks at the field first of all, and does nothing with it.
+fn Gen.off_probe(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, cls: langserve.JNode) needs { langserve.Stop } {
+    if !is_off_by_sym(g.offs, g.c.r.sym) { return }
+    g.line(cx, cls.a)
+    let f = g.off_shared(mut q)
+    g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
+    let past = g.m.branch(redeye.classfile.OP_IFEQ)
+    g.m.land_here(past)
+}
+
 /// Sets the field, first of all in `<clinit>`. The outermost class decides.
-fn Gen.assert_init(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
-    let top = q.jt.inst(top_of(q, g.c.r), 0, 0)
-    let k = g.w.cp.k_class(g.cname(mut q, top))
+fn Gen.assert_init(mut g: Gen, mut q: langserve.Q, top: langserve.Ref) needs { langserve.Stop } {
+    let k = g.w.cp.k_class(q.jattr_binary(top))
     g.m.ldc(mut g.w.cp, k)
     let m = g.method_const("java/lang/Class", "desiredAssertionStatus", "()Z")
     g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKEVIRTUAL, m)
@@ -42,11 +88,11 @@ fn Gen.assert_init(mut g: Gen, mut q: langserve.Q) needs { langserve.Stop } {
 }
 
 fn Gen.assert_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
-    if g.c.kind == langserve.K_INTERFACE { g.no(cx, n, "assert in an interface"); return }
     let ks = kids(a, n)
     if settled(mut q, cx, mut a, ks[0]) is .Some(v) { if v { for c in g.all { let x = a.c.tree.node(c); if x.a > n.a && x.b <= n.b { g.no(cx, x, "class in an assert that is always true"); return } }; return } }
+    if g.c.kind == langserve.K_INTERFACE && !has_off_top(g.offs, top_of(q, g.c.r).sym) { g.no(cx, n, "assert in an interface"); return }
     g.line(cx, n.a)
-    let f = g.off_field()
+    let f = if g.c.kind == langserve.K_INTERFACE { g.off_shared(mut q) } else { g.off_field() }
     g.m.field(mut g.w.cp, redeye.classfile.OP_GETSTATIC, f)
     let off = g.m.branch(redeye.classfile.OP_IFNE)
     let c = g.cond(mut q, cx, mut a, ks[0])

@@ -1,0 +1,138 @@
+/// The bytes are those that JavaBuilder writes.
+namespace redeye.classfile
+
+priv fn bazel_repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(s)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bazel_make_ascii_path(ch: u8, count: u64) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        buf.push(ch)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+test "lines of a manifest are broken after 72 bytes" {
+    let x = bazel_repeat_str("x", 100u64)
+    let x58 = bazel_repeat_str("x", 58u64)
+    let x42 = bazel_repeat_str("x", 42u64)
+    let l = manifest_line("Target-Label: $x")
+    assert l == "Target-Label: $x58\r\n $x42\r\n"
+    assert manifest_line("A: b") == "A: b\r\n"
+}
+
+test "try_manifest_line rejects CR, LF, and NUL" {
+    assert try_manifest_line("A: b") is .Some(s) && s == "A: b\r\n"
+    assert try_manifest_line("A: b\r\nEvil: 1") is .None
+    assert try_manifest_line("A: b\rEvil") is .None
+    assert try_manifest_line("A: b\nEvil") is .None
+    assert try_manifest_line("A: b\u{0}c") is .None
+}
+
+test "an empty jar" {
+    let .Ok(j) = bazel_jar([], [], []) else {
+        assert false
+        return
+    }
+    assert j.len() == 284u64
+    // `META-INF/` with the mark of a jar, at the start of 2010.
+    let expected: Vec<u8> = [
+        0x50u8, 0x4Bu8, 0x03u8, 0x04u8, 0x0Au8, 0x00u8, 0x00u8, 0x08u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x21u8, 0x3Cu8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x04u8, 0x00u8,
+        0x4Du8, 0x45u8, 0x54u8, 0x41u8, 0x2Du8, 0x49u8, 0x4Eu8, 0x46u8, 0x2Fu8,
+        0xFEu8, 0xCAu8, 0x00u8, 0x00u8,
+    ]
+    assert std.bytes.eq(j[0..43], expected.view_of())
+}
+
+test "entries by path, directories first" {
+    let one: Vec<u8> = [1u8, 2u8]
+    let files: Vec<(str, Vec<u8>)> = [("b/A.class", one.clone()), ("b/A$$B.class", one.clone()), ("C.class", one.clone())]
+    let .Ok(j) = bazel_jar([("Target-Label", "//b")], files, []) else {
+        assert false
+        return
+    }
+    let names: Vec<str> = []
+    for e in list_jar_entries(j.view_of()) {
+        names.push(e.name.clone())
+    }
+    assert names == ["META-INF/", "META-INF/MANIFEST.MF", "C.class", "b/", "b/A$$B.class", "b/A.class"]
+}
+
+test "packed entries come back" {
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str(bazel_repeat_str("abc", 50u64)))
+    let .Ok(j) = bazel_jar([], [("A.class", data.clone())], [std.compress.deflate.deflate(data)]) else {
+        assert false
+        return
+    }
+    let saw_a = false
+    for e in list_jar_entries(j.view_of()) {
+        if e.name == "A.class" {
+            saw_a = true
+            assert e.compression_method == 8u16
+            let .Some(got) = read_jar_entry_bytes(j.view_of(), e) else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(got.view_of(), data.view_of())
+        }
+    }
+    assert saw_a
+}
+
+test "bazel_jar rejects paths exceeding ZIP32 limit" {
+    let too_long = bazel_make_ascii_path(0x61u8, ZIP_MAX_NAME_BYTES + 1u64)
+    let one: Vec<u8> = [1u8]
+    let files: Vec<(str, Vec<u8>)> = [(too_long, one)]
+    assert bazel_jar([], files, []) is .Err(e) && e == .PathTooLong
+}
+
+test "bazel_jar does not duplicate explicit directory entries" {
+    let empty: Vec<u8> = []
+    let one: Vec<u8> = [1u8, 2u8]
+
+    let f1: Vec<(str, Vec<u8>)> = [("a/", empty.clone()), ("a/b.class", one.clone())]
+    let .Ok(j1) = bazel_jar([], f1, []) else {
+        assert false
+        return
+    }
+    let names1: Vec<str> = []
+    for e in list_jar_entries(j1.view_of()) {
+        names1.push(e.name.clone())
+    }
+    assert names1 == ["META-INF/", "META-INF/MANIFEST.MF", "a/", "a/b.class"]
+
+    let f2: Vec<(str, Vec<u8>)> = [("a/b.class", one.clone()), ("a/", empty.clone())]
+    let .Ok(j2) = bazel_jar([], f2, []) else {
+        assert false
+        return
+    }
+    let names2: Vec<str> = []
+    for e in list_jar_entries(j2.view_of()) {
+        names2.push(e.name.clone())
+    }
+    assert names2 == ["META-INF/", "META-INF/MANIFEST.MF", "a/", "a/b.class"]
+
+    let f3: Vec<(str, Vec<u8>)> = [("a/b/", empty.clone()), ("a/b/c.class", one.clone()), ("a/", empty.clone())]
+    let .Ok(j3) = bazel_jar([], f3, []) else {
+        assert false
+        return
+    }
+    let names3: Vec<str> = []
+    for e in list_jar_entries(j3.view_of()) {
+        names3.push(e.name.clone())
+    }
+    assert names3 == ["META-INF/", "META-INF/MANIFEST.MF", "a/", "a/b/", "a/b/c.class"]
+}

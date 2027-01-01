@@ -1,0 +1,317 @@
+/// Pure cached unit tests for the per-file `Gen.imported` static-import cache
+/// (`gen/gen.blood` + `gen/expr.blood`).
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation
+/// and test execution were not run here.
+namespace redeye.gen
+
+/// Reference copy of the pre-cache `Gen.imported` header scan, used to verify identical
+/// semantics across exact imports, wildcards, shadowing, and malformed headers.
+fn orig_imported_ref(mut q: langserve.Q, cx: langserve.Cx, g_c_r: langserve.Ref, n: langserve.JNode, site: langserve.Ty, r: langserve.Ref) -> langserve.Ty needs { langserve.Stop } {
+    if n.k == langserve.J_FIELD || n.f & langserve.JF_RECV != 0u8 || r.sym == langserve.NONE || q.w.x.sym(r).flags & langserve.S_STATIC == 0u16 { return site.clone() }
+    let to = erased(mut q, site)
+    let c = g_c_r
+    while c.sym != langserve.NONE { let t = q.jt.inst(c, 0, 0); if q.java_goes_j(to, t) == 1u8 { return site.clone() }; c = holder(q, c) }
+    let name = cx.toks[n.t.to_u64()].h
+    for star in [false, true] {
+        let i: u64 = 0
+        while i + 3 < cx.toks.len && !is_punct(cx.toks[i], 123u32) {
+            let e = i + 1
+            if cx.toks[i].h != langserve.hash_str("import") || cx.toks[e].h != langserve.hash_str("static") { i = e; continue }
+            while e < cx.toks.len && !is_punct(cx.toks[e], 59u32) { e += 1 }
+            if e >= i + 4 && (if star { is_punct(cx.toks[e - 1], 42u32) } else { cx.toks[e - 1].h == name }) {
+                let path = std.text.from_utf8_lossy(cx.src[cx.toks[i + 2].at.to_u64()..cx.toks[e - 2].at.to_u64()])
+                let k = q.java_class(path, cx.file)
+                if k.sym != langserve.NONE { let t = q.jt.inst(k, 0, 0); if q.java_goes_j(to, t) == 1u8 { return langserve.Ty { k: langserve.TY_INST, r: k } } }
+            }
+            i = e
+        }
+    }
+    site.clone()
+}
+
+fn find_first_call_node(a: langserve.JAttr, name_h: u32, cx: langserve.Cx) -> u32 {
+    for i in 0..a.c.tree.nodes.len() {
+        let n = a.c.tree.nodes[i]
+        if n.k == langserve.J_CALL && cx.toks[n.t.to_u64()].h == name_h { return i.to_u32() }
+    }
+    langserve.NONE
+}
+
+fn find_static_member(q: langserve.Q, owner: langserve.Ref, name_h: u32) -> langserve.Ref {
+    let syms_len = q.w.x.files[owner.file.to_u64()].file.syms.len()
+    for i in 0..syms_len {
+        let y = q.w.x.files[owner.file.to_u64()].file.syms[i]
+        if y.parent == owner.sym && y.h == name_h && y.flags & langserve.S_STATIC != 0u16 {
+            return langserve.Ref { file: owner.file, sym: i.to_u32() }
+        }
+    }
+    NOWHERE
+}
+
+test "gen/imported_cache_repeated_lookups_and_lazy_dedup" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in core_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let extra = [
+            ("p/Base.java", "package p; public class Base { public static int val = 7; public static int fn() { return 1; } }\n"),
+            ("p/Sub.java", "package p; public class Sub extends Base {}\n"),
+            ("p/Unused.java", "package p; public class Unused { public static int never() { return 0; } }\n"),
+        ]
+        for s in extra {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let src_s = std.text.join([
+            "import static p.Sub.fn;",
+            "import static p.Sub.fn;",
+            "import static p.Sub.val;",
+            "import static p.Unused.never;",
+            "class T {",
+            "    static int run() { return fn() + fn() + val; }",
+            "}",
+            "",
+        ], "\n")
+        let src_b = std.bytes.of_str(src_s)
+        let parsed = langserve.parse(.Java, src_b.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/T.java", move parsed, false, .Some(move src_b), 0, 0)
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let src = std.bytes.of_str(src_s)
+        let a = langserve.JAttr.open(fid, src.clone())
+        let d = langserve.Doc.open(fid, .Java, src.clone())
+        let g = Gen.new()
+        assert g.file(mut q, d.cx(), mut a, JAVA_24, "T.java")
+        assert g.static_imports_known
+        assert g.static_imports_file == fid
+        // p.Sub appears 3 times (two `fn`, one `val`) -> deduplicated to a single entry;
+        // p.Unused appears once and stays unresolved because `never()` is never referenced.
+        assert g.static_imports.len() == 2
+        assert g.static_imports[0].path == "p.Sub"
+        assert g.static_imports[0].resolved
+        assert g.static_imports[0].r.sym != langserve.NONE
+        assert g.static_imports[1].path == "p.Unused"
+        assert !g.static_imports[1].resolved
+        assert g.static_import_stars.len() == 0
+        // Repeated lookup via cached `g.imported` matches the original header scan exactly.
+        let fn_h = langserve.hash_str("fn")
+        let call_id = find_first_call_node(a, fn_h, d.cx())
+        assert call_id != langserve.NONE
+        let cn = a.c.tree.node(call_id)
+        let base_r = q.java_class("p.Base", fid)
+        let sub_r = q.java_class("p.Sub", fid)
+        assert base_r.sym != langserve.NONE
+        assert sub_r.sym != langserve.NONE
+        let fn_r = find_static_member(q, base_r, fn_h)
+        assert fn_r.sym != langserve.NONE
+        let base_site = langserve.Ty { k: langserve.TY_INST, r: base_r }
+        let want = orig_imported_ref(mut q, d.cx(), g.c.r, cn, base_site.clone(), fn_r)
+        let got = g.imported(mut q, d.cx(), cn, base_site, fn_r)
+        assert want.k == langserve.TY_INST
+        assert got.k == langserve.TY_INST
+        assert want.r == sub_r
+        assert got.r == want.r
+        assert got.r == g.static_imports[0].r
+        let code = method_code_desc(g.out, "T", "run", "()I")
+        assert code.contains("invokestatic p/Sub.fn:()I")
+        assert code.contains("getstatic p/Sub.val:I")
+        assert !code.contains("p/Base.")
+    }
+}
+
+test "gen/imported_cache_exact_shadows_wildcard" {
+    let cs = gen_compile_stubs(std.text.join([
+        "import static p.Sub.f;",
+        "import static p.Other.*;",
+        "class T {",
+        "    static int run() { return f() + g(); }",
+        "}",
+        "",
+    ], "\n"), [
+        ("p/Base.java", "package p; public class Base { public static int f() { return 1; } }\n"),
+        ("p/Sub.java", "package p; public class Sub extends Base {}\n"),
+        ("p/OtherBase.java", "package p; public class OtherBase { public static int f() { return 2; } public static int g() { return 3; } }\n"),
+        ("p/Other.java", "package p; public class Other extends OtherBase {}\n"),
+    ])
+    let code = method_code_desc(cs, "T", "run", "()I")
+    assert code.contains("invokestatic p/Sub.f:()I")
+    assert code.contains("invokestatic p/Other.g:()I")
+    assert !code.contains("p/Base.f")
+    assert !code.contains("p/OtherBase.g")
+}
+
+test "gen/imported_cache_wildcard_subtype_and_order" {
+    let cs = gen_compile_stubs(std.text.join([
+        "import static p.Sub1.*;",
+        "import static p.Sub2.*;",
+        "class T {",
+        "    static int run() { return f(); }",
+        "}",
+        "",
+    ], "\n"), [
+        ("p/Base.java", "package p; public class Base { public static int f() { return 1; } }\n"),
+        ("p/Sub1.java", "package p; public class Sub1 extends Base {}\n"),
+        ("p/Sub2.java", "package p; public class Sub2 extends Base {}\n"),
+    ])
+    let code = method_code_desc(cs, "T", "run", "()I")
+    assert code.contains("invokestatic p/Sub1.f:()I")
+    assert !code.contains("p/Sub2.f")
+}
+
+test "gen/imported_cache_multiple_exact_same_name" {
+    let cs = gen_compile_stubs(std.text.join([
+        "import static p.A.pick;",
+        "import static p.B.pick;",
+        "class T {",
+        "    static int run() { return pick(1) + pick(\"x\"); }",
+        "}",
+        "",
+    ], "\n"), [
+        ("p/ABase.java", "package p; public class ABase { public static int pick(int x) { return x; } }\n"),
+        ("p/A.java", "package p; public class A extends ABase {}\n"),
+        ("p/BBase.java", "package p; public class BBase { public static int pick(String s) { return 2; } }\n"),
+        ("p/B.java", "package p; public class B extends BBase {}\n"),
+    ])
+    let code = method_code_desc(cs, "T", "run", "()I")
+    assert code.contains("invokestatic p/A.pick:(I)I")
+    assert code.contains("invokestatic p/B.pick:(Ljava/lang/String;)I")
+}
+
+test "gen/imported_cache_enclosing_shadows_static_import" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in core_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let p_src = "package p; public class Sub { public static int f() { return 9; } }\n"
+        let p_b = std.bytes.of_str(p_src)
+        let p_parsed = langserve.parse(.Java, p_b.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/p/Sub.java", move p_parsed, true, .Some(move p_b), 0, 0)
+        let src_s = std.text.join([
+            "import static p.Sub.f;",
+            "class T {",
+            "    static int f() { return 1; }",
+            "    static int run() { return f(); }",
+            "}",
+            "",
+        ], "\n")
+        let src_b = std.bytes.of_str(src_s)
+        let parsed = langserve.parse(.Java, src_b.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/T.java", move parsed, false, .Some(move src_b), 0, 0)
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let src = std.bytes.of_str(src_s)
+        let a = langserve.JAttr.open(fid, src.clone())
+        let d = langserve.Doc.open(fid, .Java, src.clone())
+        let g = Gen.new()
+        assert g.file(mut q, d.cx(), mut a, JAVA_24, "T.java")
+        // Enclosing class `T` satisfies `java_goes_j(to, T) == 1u8`, so the cache is never populated.
+        assert !g.static_imports_known
+        assert g.static_imports.len() == 0
+        assert method_code_desc(g.out, "T", "run", "()I").contains("invokestatic T.f:()I")
+    }
+}
+
+test "gen/imported_cache_resets_across_files" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in core_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let extra = [
+            ("p/Base.java", "package p; public class Base { public static int f() { return 1; } }\n"),
+            ("p/A.java", "package p; public class A extends Base {}\n"),
+            ("p/B.java", "package p; public class B extends Base {}\n"),
+        ]
+        for s in extra {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let sa = "import static p.A.f;\nclass AUse { static int run() { return f(); } }\n"
+        let sb = "import static p.B.f;\nclass BUse { static int run() { return f(); } }\n"
+        let ba = std.bytes.of_str(sa)
+        let bb = std.bytes.of_str(sb)
+        let pa = langserve.parse(.Java, ba.view_of(), false, mut scratch)
+        let pb = langserve.parse(.Java, bb.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/AUse.java", move pa, false, .Some(move ba), 0, 0)
+        let _ = w.x.put("/w/BUse.java", move pb, false, .Some(move bb), 0, 0)
+        let q = langserve.Q.new(w)
+        let fa = q.w.x.find("/w/AUse.java") ?? { assert false; return }
+        let fb = q.w.x.find("/w/BUse.java") ?? { assert false; return }
+        let g = Gen.new()
+        let aa = langserve.JAttr.open(fa, std.bytes.of_str(sa))
+        let da = langserve.Doc.open(fa, .Java, std.bytes.of_str(sa))
+        assert g.file(mut q, da.cx(), mut aa, JAVA_24, "AUse.java")
+        assert g.static_imports_file == fa
+        assert method_code_desc(g.out, "AUse", "run", "()I").contains("invokestatic p/A.f:()I")
+        // Reuse the same `Gen` instance for a different file: cache must reset to `fb`.
+        let ab = langserve.JAttr.open(fb, std.bytes.of_str(sb))
+        let db = langserve.Doc.open(fb, .Java, std.bytes.of_str(sb))
+        assert g.file(mut q, db.cx(), mut ab, JAVA_24, "BUse.java")
+        assert g.static_imports_file == fb
+        assert g.static_imports.len() == 1
+        assert g.static_imports[0].path == "p.B"
+        assert method_code_desc(g.out, "BUse", "run", "()I").contains("invokestatic p/B.f:()I")
+    }
+}
+
+test "gen/imported_cache_header_edge_cases_and_file_switch" {
+    let sa = std.text.join([
+        "import static Foo;",
+        "import static p.A.*;",
+        "import static p.A.*;",
+        "import static p.A.m;",
+        "class T { /* stop before body */ String s = \"import static p.Body.bad;\"; }",
+        "",
+    ], "\n")
+    let sb = "import static p.B.k;\nclass U {}\n"
+    let da = langserve.Doc.open(1u32, .Java, std.bytes.of_str(sa))
+    let db = langserve.Doc.open(2u32, .Java, std.bytes.of_str(sb))
+    let g = Gen.new()
+    g.ensure_static_imports(da.cx())
+    assert g.static_imports_known
+    assert g.static_imports_file == 1u32
+    // `import static Foo;` is skipped; `p.A` is deduplicated across wildcard and exact imports.
+    assert g.static_imports.len() == 1
+    assert g.static_imports[0].path == "p.A"
+    assert g.static_import_stars.len() == 1
+    assert g.static_import_stars[0] == 0u32
+    assert g.static_import_exact.get_view(langserve.hash_str("m")) is .Some(_)
+    assert g.static_import_exact.get_view(langserve.hash_str("bad")) is .None
+    // Calling `ensure_static_imports` directly with a different `cx.file` refreshes the cache.
+    g.ensure_static_imports(db.cx())
+    assert g.static_imports_file == 2u32
+    assert g.static_imports.len() == 1
+    assert g.static_imports[0].path == "p.B"
+    assert g.static_import_stars.len() == 0
+    assert g.static_import_exact.get_view(langserve.hash_str("k")) is .Some(_)
+    assert g.static_import_exact.get_view(langserve.hash_str("m")) is .None
+}

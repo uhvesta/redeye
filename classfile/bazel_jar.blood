@@ -1,0 +1,282 @@
+/// Jars as Bazel's JavaBuilder writes them.
+namespace redeye.classfile
+
+/// `META-INF/` and the manifest first, then what `files` are and the directories around them, by path. Times are those that
+/// Bazel gives: the start of 2010, for classes two seconds more. A file in `packed` is written as it is there, deflated.
+///
+/// Traps if `packed` is non-empty and its length differs from `files.len()`, or if any manifest header line contains
+/// `\r`, `\n`, or `\0`. Returns `Err(JarFault)` if any ZIP32 limit is exceeded.
+pub fn bazel_jar(headers: Vec<(str, str)>, files: Vec<(str, Vec<u8>)>, packed: Vec<Vec<u8>>) -> Result<Vec<u8>, JarFault> {
+    let use_packed = packed.len() > 0
+    if use_packed {
+        assert packed.len() == files.len()
+    }
+    let names: Vec<(str, u64)> = []
+    let dirs: Set<str> = Set.new()
+    let text = "Manifest-Version: 1.0\r\nCreated-By: bazel\r\n"
+    for h in headers {
+        text.push(manifest_line("${h.0}: ${h.1}"))
+    }
+    text.push("\r\n")
+    let manifest_bytes = std.bytes.of_str(text)
+    if check_zip_entry_size(manifest_bytes.len()) is .Err(e) {
+        return .Err(e)
+    }
+    // Reserve the two leading entries emitted unconditionally: `META-INF/` (4-byte extra)
+    // and `META-INF/MANIFEST.MF`.
+    let entry_count: u64 = 2u64
+    let total_local_bytes: u64 = 43u64 + 50u64 + manifest_bytes.len()
+    if total_local_bytes > ZIP_MAX_U32 {
+        return .Err(.ArchiveTooLarge)
+    }
+    let total_cd_bytes: u64 = 59u64 + 66u64
+    let file_count = files.len()
+    for i in 0..file_count {
+        let n = files[i].0
+        if check_zip_name_len(n.len()) is .Err(e) {
+            return .Err(e)
+        }
+        let data_len = files[i].1.len()
+        if check_zip_entry_size(data_len) is .Err(e) {
+            return .Err(e)
+        }
+        let is_deflated = use_packed && packed[i].len() > 0
+        let payload_len: u64 = data_len
+        if is_deflated {
+            let plen = packed[i].len()
+            if check_zip_entry_size(plen) is .Err(e) {
+                return .Err(e)
+            }
+            payload_len = plen
+        }
+        if n != "META-INF/" && !(n.ends_with("/") && dirs.contains(n)) {
+            entry_count += 1u64
+            if check_zip_entry_count(entry_count) is .Err(e) {
+                return .Err(e)
+            }
+            let lfh_overhead: u64 = if is_deflated { 46u64 } else { 30u64 }
+            if n.len() > ZIP_MAX_U32 - lfh_overhead || payload_len > ZIP_MAX_U32 - lfh_overhead - n.len() {
+                return .Err(.ArchiveTooLarge)
+            }
+            let lfh_total = lfh_overhead + n.len() + payload_len
+            if total_local_bytes > ZIP_MAX_U32 - lfh_total {
+                return .Err(.ArchiveTooLarge)
+            }
+            total_local_bytes += lfh_total
+            let cdh_total = 46u64 + n.len()
+            if cdh_total > ZIP_MAX_U32 || total_cd_bytes > ZIP_MAX_U32 - cdh_total {
+                return .Err(.ArchiveTooLarge)
+            }
+            total_cd_bytes += cdh_total
+            names.push((n.clone(), i))
+        }
+        let at = n.len()
+        while at > 0 {
+            at -= 1
+            if n.byte(at) != 47u8 { continue }
+            let dir_name = n[0..at + 1].clone()
+            // What is around a known directory is known.
+            if !dirs.insert(dir_name.clone()) { break }
+            if dir_name == "META-INF/" || dir_name == n { continue }
+            let dir_len = at + 1
+            if check_zip_name_len(dir_len) is .Err(e) {
+                return .Err(e)
+            }
+            entry_count += 1u64
+            if check_zip_entry_count(entry_count) is .Err(e) {
+                return .Err(e)
+            }
+            let dir_lfh = 30u64 + dir_len
+            if dir_lfh > ZIP_MAX_U32 || total_local_bytes > ZIP_MAX_U32 - dir_lfh {
+                return .Err(.ArchiveTooLarge)
+            }
+            total_local_bytes += dir_lfh
+            let dir_cdh = 46u64 + dir_len
+            if dir_cdh > ZIP_MAX_U32 || total_cd_bytes > ZIP_MAX_U32 - dir_cdh {
+                return .Err(.ArchiveTooLarge)
+            }
+            total_cd_bytes += dir_cdh
+            names.push((dir_name, file_count))
+        }
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    let est_size: u64 = total_local_bytes + total_cd_bytes + 22u64
+    let z = JarOut { out: Vec.with_capacity(est_size), dir: Vec.with_capacity(total_cd_bytes), count: 0u64 }
+    let none: Vec<u8> = []
+    // The first entry of a jar says that it is one.
+    if z.entry("META-INF/", none, none, true) is .Err(e) {
+        return .Err(e)
+    }
+    if z.entry("META-INF/MANIFEST.MF", manifest_bytes, none, false) is .Err(e) {
+        return .Err(e)
+    }
+    for n in names {
+        if n.0 == "META-INF/" { continue }
+        if n.1 == file_count {
+            if z.entry(n.0, none, none, false) is .Err(e) {
+                return .Err(e)
+            }
+        } else if use_packed {
+            if z.entry(n.0, files[n.1].1, packed[n.1], false) is .Err(e) {
+                return .Err(e)
+            }
+        } else {
+            if z.entry(n.0, files[n.1].1, none, false) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+    z.finish()
+}
+
+/// A line of a manifest, broken after 72 bytes; those that go on start with a space.
+/// Returns `.None` if `line` contains `\r`, `\n`, or `\0`.
+pub fn try_manifest_line(line: str) -> Option<str> {
+    let b = std.bytes.of_str(line)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + b.len() / 71u64 + 4u64)
+    let room: u64 = 72u64
+    for i in 0..b.len() {
+        let x = b[i]
+        if x == 13u8 || x == 10u8 || x == 0u8 {
+            return .None
+        }
+        if room == 0u64 {
+            out.push(13u8)
+            out.push(10u8)
+            out.push(32u8)
+            room = 71u64
+        }
+        out.push(x)
+        room -= 1u64
+    }
+    out.push(13u8)
+    out.push(10u8)
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// A line of a manifest, broken after 72 bytes; those that go on start with a space.
+/// Traps if `line` contains `\r`, `\n`, or `\0`; use `try_manifest_line` to handle rejection.
+pub fn manifest_line(line: str) -> str {
+    let .Some(out) = try_manifest_line(line) else {
+        assert false
+        return ""
+    }
+    out
+}
+
+struct JarOut { out: Vec<u8>, dir: Vec<u8>, count: u64 }
+
+fn JarOut.entry(mut z: JarOut, name: str, data: Vec<u8>, packed: Vec<u8>, first: bool) -> Result<(), JarFault> {
+    let next_count = z.count + 1u64
+    if check_zip_entry_count(next_count) is .Err(e) {
+        return .Err(e)
+    }
+    let at_u64 = z.out.len()
+    if check_zip_offset(at_u64) is .Err(e) {
+        return .Err(e)
+    }
+    let at = at_u64.to_u32()
+    let nb = std.bytes.of_str(name)
+    if check_zip_name_len(nb.len()) is .Err(e) {
+        return .Err(e)
+    }
+    let data_len = data.len()
+    if check_zip_entry_size(data_len) is .Err(e) {
+        return .Err(e)
+    }
+    let deflated = packed.len() > 0
+    let csize_u64: u64 = data_len
+    if deflated {
+        let plen = packed.len()
+        if check_zip_entry_size(plen) is .Err(e) {
+            return .Err(e)
+        }
+        csize_u64 = plen
+    }
+    let version: u16 = if deflated { 20u16 } else { 10u16 }
+    let flags: u16 = if deflated { 0x0808u16 } else { 0x0800u16 }
+    let method: u16 = if deflated { 8u16 } else { 0u16 }
+    let time: u16 = if name.ends_with(".class") { 1u16 } else { 0u16 }
+    let date: u16 = 15393u16
+    let crc = std.hash.crc32(data)
+    let csize = csize_u64.to_u32()
+    let size = data_len.to_u32()
+    let extra: u16 = if first { 4u16 } else { 0u16 }
+    let lfh_overhead: u64 = (if deflated { 46u64 } else { 30u64 }) + extra.to_u64()
+    if nb.len() > ZIP_MAX_U32 - lfh_overhead || csize_u64 > ZIP_MAX_U32 - lfh_overhead - nb.len() {
+        return .Err(.ArchiveTooLarge)
+    }
+    if at_u64 > ZIP_MAX_U32 - (lfh_overhead + nb.len() + csize_u64) {
+        return .Err(.ArchiveTooLarge)
+    }
+    put_u4_le(mut z.out, ZIP_LOCAL_HEADER_SIG)
+    put_u2_le(mut z.out, version)
+    put_u2_le(mut z.out, flags)
+    put_u2_le(mut z.out, method)
+    put_u2_le(mut z.out, time)
+    put_u2_le(mut z.out, date)
+    // What was deflated is followed by these three.
+    put_u4_le(mut z.out, if deflated { 0u32 } else { crc })
+    put_u4_le(mut z.out, if deflated { 0u32 } else { csize })
+    put_u4_le(mut z.out, if deflated { 0u32 } else { size })
+    put_u2_le(mut z.out, nb.len().to_u16())
+    put_u2_le(mut z.out, extra)
+    z.out.push_bytes(nb)
+    if first { put_u4_le(mut z.out, 0x0000CAFEu32) }
+    if deflated {
+        z.out.push_bytes(packed)
+        put_u4_le(mut z.out, 0x08074B50u32)
+        put_u4_le(mut z.out, crc)
+        put_u4_le(mut z.out, csize)
+        put_u4_le(mut z.out, size)
+    } else {
+        z.out.push_bytes(data)
+    }
+    put_u4_le(mut z.dir, ZIP_CENTRAL_DIR_SIG)
+    put_u2_le(mut z.dir, version)
+    put_u2_le(mut z.dir, version)
+    put_u2_le(mut z.dir, flags)
+    put_u2_le(mut z.dir, method)
+    put_u2_le(mut z.dir, time)
+    put_u2_le(mut z.dir, date)
+    put_u4_le(mut z.dir, crc)
+    put_u4_le(mut z.dir, csize)
+    put_u4_le(mut z.dir, size)
+    put_u2_le(mut z.dir, nb.len().to_u16())
+    put_u2_le(mut z.dir, extra)
+    put_u2_le(mut z.dir, 0u16)
+    put_u2_le(mut z.dir, 0u16)
+    put_u2_le(mut z.dir, 0u16)
+    put_u4_le(mut z.dir, 0u32)
+    put_u4_le(mut z.dir, at)
+    z.dir.push_bytes(nb)
+    if first { put_u4_le(mut z.dir, 0x0000CAFEu32) }
+    z.count = next_count
+    .Ok(())
+}
+
+fn JarOut.finish(move z: JarOut) -> Result<Vec<u8>, JarFault> {
+    let JarOut { out, dir, count } = move z
+    if check_zip_entry_count(count) is .Err(e) {
+        return .Err(e)
+    }
+    let cd_offset_u64 = out.len()
+    if check_zip_offset(cd_offset_u64) is .Err(e) {
+        return .Err(e)
+    }
+    let cd_offset = cd_offset_u64.to_u32()
+    out.push_bytes(dir)
+    let cd_size: u32 = match check_zip_cd_span(cd_offset_u64, out.len()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    put_u4_le(mut out, ZIP_EOCD_SIG)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, 0u16)
+    put_u2_le(mut out, count.to_u16())
+    put_u2_le(mut out, count.to_u16())
+    put_u4_le(mut out, cd_size)
+    put_u4_le(mut out, cd_offset)
+    put_u2_le(mut out, 0u16)
+    .Ok(out)
+}

@@ -1,0 +1,84 @@
+/// Pure cached unit tests for gated `--add-opens` acceptance in `cli/paths.blood`
+/// and `cli/typed.blood`.
+///
+/// NOTE: Pure-authoring file; Blood code and tests are uncompiled/unrun.
+namespace redeye
+
+priv fn ao_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn ao_paths_refused(opts: CompileOpts) -> Option<str> {
+    paths_refused_for_typed(opts, path_opts(filter_javac_extra_flags(opts.extra_flags)))
+}
+
+test "add_opens/helper_requires_value_or_inline_form" {
+    assert is_add_opens_flag("--add-opens", .Some("java.base/java.lang=ALL-UNNAMED"))
+    assert is_add_opens_flag("--add-opens=java.base/java.lang=ALL-UNNAMED", .None)
+    assert is_add_opens_flag("--add-opens=bad", .None)
+    assert !is_add_opens_flag("--add-opens", .None)
+    assert !is_add_opens_flag("--add-exports", .Some("m/p=ALL-UNNAMED"))
+    // Non-AP harmless() must stay closed so ap_halfb_gate.blood is not widened.
+    assert !harmless("--add-opens", .Some("java.base/java.lang=ALL-UNNAMED"))
+    assert !harmless("--add-opens=java.base/java.lang=ALL-UNNAMED", .None)
+}
+
+test "add_opens/unblocked_when_options_lint_off_without_release" {
+    let cases: Vec<Vec<str>> = [
+        ["-Xlint:-options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["-nowarn", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["-Xlint:none", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["-Xlint:-options", "--add-opens=java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["--source", "17", "--target", "17", "--system", "jdk17", "-Xlint:-options", "--add-opens", "m/p=ALL-UNNAMED", "-d", "out", "A.java"],
+    ]
+    for argv in cases {
+        let o = ao_parse(argv)
+        assert add_opens_allowed(o)
+        assert ao_paths_refused(o) is .None
+        assert typed_options_refused(o, 24u16) is .None
+    }
+
+    // Order-sensitive gate allows `-Xlint:options,-options` at the path layer.
+    let re_off = ao_parse(["-Xlint:options,-options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert add_opens_allowed(re_off)
+    assert ao_paths_refused(re_off) is .None
+}
+
+test "add_opens/stays_refused_when_lint_on_or_release_or_pre9_or_bare" {
+    let refused_cases: Vec<Vec<str>> = [
+        ["--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["-Xlint:none", "-Xlint:options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["--release", "17", "-Xlint:-options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["--source", "8", "-Xlint:-options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+        ["--source", "8", "--target", "8", "-Xlint:-options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"],
+    ]
+    for argv in refused_cases {
+        let o = ao_parse(argv)
+        assert !add_opens_allowed(o)
+        assert ao_paths_refused(o) is .Some("option --add-opens")
+        assert typed_options_refused(o, 24u16) is .Some("option --add-opens")
+    }
+
+    // `-Xlint:-options,options` stays refused (path gate rejects `--add-opens`; `lint_ask` also rejects `options`).
+    let re_on = ao_parse(["-Xlint:-options,options", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-d", "out", "A.java"])
+    assert !add_opens_allowed(re_on)
+    assert ao_paths_refused(re_on) is .Some("option --add-opens")
+    assert typed_options_refused(re_on, 24u16) is .Some(_)
+
+    // Direct CompileOpts with target_ver 8 and bare --add-opens without value stay refused.
+    let t8 = default_opts()
+    t8.target_ver = .Some(8u16)
+    t8.nowarn = true
+    assert !add_opens_allowed(t8)
+
+    let bare = default_opts()
+    bare.nowarn = true
+    bare.extra_flags = ["--add-opens"]
+    assert typed_options_refused(bare, 24u16) is .Some("option --add-opens")
+}

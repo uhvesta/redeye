@@ -25,6 +25,10 @@ print(run2.cpath(mod, int(rel)) + ":" + run2.jar(mod, int(rel)))
 PY
 gcj_write_cp_argfile "$o/cp.arg" "$o/cp.txt"
 
+if [ -e "$EXE" ]; then
+    EXE="$(python3 -I -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$EXE")"
+fi
+
 cd "$G"
 while IFS= read -r f; do
     [ -n "$f" ] || continue

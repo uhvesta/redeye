@@ -1,0 +1,339 @@
+/// Pure cached unit tests for §3E hotspot #6 (`gen/expr.blood` `Gen.steady` and `gen/anno.blood` `Gen.once`):
+/// - `Gen.steady`: replaces full-file `a.c.tree.nodes` scan with `g.final_locals: Set<u32>` populated in `Gen.survey`.
+/// - `Gen.once`: replaces full-file `a.c.tree.nodes` lookup scan with lazy `g.once_node_by_t: Map<u32, u32>`
+///   (reset per file in `Gen.survey`).
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test execution were
+/// not run here.
+namespace redeye.gen
+
+priv fn so_anno_stubs() -> Vec<(str, str)> {
+    [
+        ("java/lang/annotation/Annotation.java", r#"package java.lang.annotation;
+public interface Annotation {
+    Class<? extends Annotation> annotationType();
+}
+"#),
+        ("java/lang/annotation/ElementType.java", r#"package java.lang.annotation;
+public enum ElementType {
+    TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE,
+    ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE, MODULE, RECORD_COMPONENT
+}
+"#),
+        ("java/lang/annotation/RetentionPolicy.java", r#"package java.lang.annotation;
+public enum RetentionPolicy {
+    SOURCE, CLASS, RUNTIME
+}
+"#),
+        ("java/lang/annotation/Retention.java", r#"package java.lang.annotation;
+public @interface Retention {
+    RetentionPolicy value();
+}
+"#),
+        ("java/lang/annotation/Target.java", r#"package java.lang.annotation;
+public @interface Target {
+    ElementType[] value();
+}
+"#),
+    ]
+}
+
+priv fn so_world(files: [(str, str)], extra: Vec<(str, str)>) -> langserve.World {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 24
+    let scratch = langserve.Scratch.new()
+    for s in core_stubs() {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    for s in extra {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    for f in files {
+        let bytes = std.bytes.of_str(f.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/${f.0}", move parsed, false, .Some(move bytes), 0, 0)
+    }
+    w
+}
+
+/// Exact reference implementation matching pre-fix `Gen.steady`.
+priv fn so_ref_steady(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_PAREN { return so_ref_steady(mut q, cx, mut a, a.c.tree.kid(n, 0)) }
+    if n.k == langserve.J_THIS || n.k == langserve.J_SUPER || n.k == langserve.J_LIT { return true }
+    if n.k == langserve.J_UN && n.n > 0u32 && a.c.tree.node(a.c.tree.kid(n, 0)).k == langserve.J_LIT { return true }
+    if n.k != langserve.J_NAME { return false }
+    let r = q.jattr_name(cx, mut a, id)
+    if r.k != langserve.JN_LOCAL { return false }
+    let at = cx.locals[r.local.to_u64()].at
+    for i in 0..a.c.tree.nodes.len() {
+        let d = a.c.tree.nodes[i]
+        if d.f & langserve.JF_FINAL == 0u8 { continue }
+        if d.k == langserve.J_PARAM && cx.toks[d.t.to_u64()].at == at { return true }
+        if d.k == langserve.J_LOCAL {
+            for j in 1..d.n.to_u64() {
+                if cx.toks[a.c.tree.node(a.c.tree.kid(d, j)).t.to_u64()].at == at { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Exact reference implementation matching pre-fix `Gen.once`.
+priv fn so_ref_once(g: Gen, cx: langserve.Cx, a: langserve.JAttr, name: u32) -> bool {
+    if name == langserve.NONE { return false }
+    let at = langserve.NONE
+    for i in 0..a.c.tree.nodes.len() { if a.c.tree.nodes[i].t == name { at = i.to_u32() } }
+    if at == langserve.NONE { return false }
+    while g.up[at.to_u64()] != langserve.NONE && a.c.tree.node(at).k != langserve.J_METHOD && a.c.tree.node(at).k != langserve.J_CLASS && a.c.tree.node(at).k != langserve.J_BODY { at = g.up[at.to_u64()] }
+    let n = a.c.tree.node(at)
+    let found: u64 = 0
+    for v in a.c.tree.nodes {
+        if (v.k == langserve.J_VAR || v.k == langserve.J_PARAM || v.k == langserve.J_PAT || v.k == langserve.J_CATCH) && v.t != langserve.NONE && v.t >= n.a && v.t < n.b && cx.toks[v.t.to_u64()].h == cx.toks[name.to_u64()].h { found += 1 }
+    }
+    found == 1
+}
+
+priv fn so_find_bytes(outs: Vec<ClassOut>, name: str) -> Vec<u8> {
+    for o in outs { if o.name == name { return o.bytes.clone() } }
+    assert false
+    []
+}
+
+priv fn so_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "gen/steady_once_parity_across_methods_blocks_nested_and_reuse" { provide { langserve.Never } {
+    let src1 = r#"
+class T1 {
+    static class Box { Integer v; }
+    static int m1(final Box b, Box m, final int idx, int mutIdx, Integer[] arr) {
+        final Box fb = b, fb2 = m;
+        Box mb = m;
+        int sum = 0;
+        {
+            final int inner = idx;
+            sum += arr[inner];
+            sum += arr[idx];
+            sum += arr[mutIdx];
+            fb.v += 1;
+            fb2.v += 2;
+            mb.v += 3;
+            b.v += 4;
+            m.v += 5;
+        }
+        try {
+            int uniqueInM1 = 1;
+            sum += uniqueInM1;
+        } catch (final RuntimeException e) {
+            int e2 = 2;
+            sum += e2;
+        }
+        return sum;
+    }
+    static int m2(int uniqueInM1, Object o) {
+        int dup = 1;
+        {
+            int dup2 = 2;
+            if (o instanceof Integer p) {
+                dup += p.intValue() + dup2;
+            }
+        }
+        {
+            int dup = 3;
+            uniqueInM1 += dup;
+        }
+        return uniqueInM1;
+    }
+    class Inner {
+        int uniqueInM1;
+        void run(final Integer[] a, final int i) {
+            int dup = 1;
+            a[i] += dup;
+            a[(0)] += (-1);
+        }
+    }
+}
+"#
+    let src2 = r#"
+class T2 {
+    static class Box { Integer v; }
+    static void f(Box b, final Integer[] arr, int i) {
+        b.v += 1;
+        arr[i] += 2;
+        int dup = 0;
+        int onlyHere = 1;
+        b.v += dup + onlyHere;
+    }
+}
+"#
+    let w = so_world([("T1.java", src1.clone()), ("T2.java", src2.clone())], box_stubs())
+    let q = langserve.Q.new(w)
+    let g = Gen.new()
+    let files = [("T1.java", src1), ("T2.java", src2)]
+    for f in files {
+        let fid = q.w.x.find("/w/${f.0}") ?? langserve.NONE
+        assert fid != langserve.NONE
+        let bytes = std.bytes.of_str(f.1)
+        let d = langserve.Doc.open(fid, .Java, bytes.clone())
+        let a = langserve.JAttr.open(fid, bytes)
+        g.survey(mut q, d.cx(), a)
+        // Before any Gen.once call, lazy index must not be populated yet.
+        assert !g.once_ready
+        assert !g.once(d.cx(), a, langserve.NONE)
+        assert !g.once_ready
+        let steady_true: u64 = 0
+        let steady_false: u64 = 0
+        let once_true: u64 = 0
+        let once_false: u64 = 0
+        for i in 0..a.c.tree.nodes.len() {
+            let id = i.to_u32()
+            let n = a.c.tree.node(id)
+            if n.k == langserve.J_PAREN || n.k == langserve.J_THIS || n.k == langserve.J_SUPER || n.k == langserve.J_LIT || n.k == langserve.J_UN || n.k == langserve.J_NAME {
+                let got = g.steady(mut q, d.cx(), mut a, id)
+                let want = so_ref_steady(mut q, d.cx(), mut a, id)
+                assert got == want
+                if got { steady_true += 1 } else { steady_false += 1 }
+            }
+            if (n.k == langserve.J_VAR || n.k == langserve.J_PARAM || n.k == langserve.J_PAT || n.k == langserve.J_CATCH) && n.t != langserve.NONE {
+                let got = g.once(d.cx(), a, n.t)
+                let want = so_ref_once(g, d.cx(), a, n.t)
+                assert got == want
+                assert g.once_ready
+                if got { once_true += 1 } else { once_false += 1 }
+            }
+        }
+        assert steady_true > 0
+        assert steady_false > 0
+        assert once_true > 0
+        assert once_false > 0 || f.0 == "T2.java"
+    }
+} }
+
+test "gen/steady_compound_assign_final_vs_mutable" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static class Box { Integer v; }
+    static void finalRecv(final Box b) { b.v += 1; }
+    static void mutableRecv(Box b) { b.v += 1; }
+    static void finalMultiLocal(Integer[] a0, Integer[] b0, int i0) {
+        final Integer[] a = a0, b = b0;
+        final int i = i0;
+        a[i] += 1;
+        b[i] += 2;
+    }
+    static class Nested {
+        static void nestedFinal(final Box b, final Integer[] a, final int i) {
+            b.v += 1;
+            a[i] += 1;
+        }
+        static void nestedMut(Box b, Integer[] a, int i) {
+            b.v += 1;
+            a[i] += 1;
+        }
+    }
+}
+"#, box_stubs())
+    let c_final = method_code(cs.clone(), "T", "finalRecv")
+    assert c_final.contains("aload_0")
+    assert !c_final.contains("astore_1")
+    let c_mut = method_code(cs.clone(), "T", "mutableRecv")
+    assert c_mut.contains("astore_1")
+    assert c_mut.contains("aload_1")
+    let c_multi = method_code(cs.clone(), "T", "finalMultiLocal")
+    assert !c_multi.contains("astore 6")
+    assert !c_multi.contains("istore 6")
+    let c_nf = method_code(cs.clone(), "T$$Nested", "nestedFinal")
+    assert !c_nf.contains("astore_3")
+    assert !c_nf.contains("istore_3")
+    let c_nm = method_code(cs, "T$$Nested", "nestedMut")
+    assert c_nm.contains("astore_3")
+}
+
+test "gen/once_annotated_locals_methods_blocks_and_nested_classes" {
+    let stubs = concat_stubs([enum_stubs(), so_anno_stubs()])
+    // Unique annotated locals per method (same name allowed across sibling methods),
+    // and unique inside a nested class even when outer method shares the name.
+    let ok_src = r#"
+import java.lang.annotation.*;
+class T {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    @interface A {}
+    int m1() {
+        @A int x = 1;
+        return x;
+    }
+    int m2() {
+        @A int x = 2;
+        return x;
+    }
+    int withInner() {
+        int x = 3;
+        class Inner {
+            int f() {
+                @A int x = 4;
+                return x;
+            }
+        }
+        return x + new Inner().f();
+    }
+}
+"#
+    let cs = gen_compile_opts(ok_src, stubs.clone(), JAVA_24, Opts { vars: true })
+    assert so_bytes_contain(so_find_bytes(cs.clone(), "T"), "RuntimeVisibleTypeAnnotations")
+    assert so_bytes_contain(so_find_bytes(cs, "T$$1Inner"), "RuntimeVisibleTypeAnnotations")
+
+    // Duplicate local name in sibling blocks of the same method must be refused under Opts { vars: true }.
+    let dup_block_src = r#"
+import java.lang.annotation.*;
+class T {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    @interface A {}
+    int m() {
+        { @A int x = 1; if (x > 0) return x; }
+        { int x = 2; return x; }
+    }
+}
+"#
+    match gen_compile_full([("T.java", dup_block_src)], stubs.view_of(), JAVA_24, Opts { vars: true }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("type annotations on a variable"),
+    }
+
+    // Outer method's annotated local no longer collides with nested class member of the same name under tightened Gen.once scoping (d65a0a0).
+    let dup_nested_src = r#"
+import java.lang.annotation.*;
+class T {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    @interface A {}
+    int outer() {
+        @A int x = 1;
+        class Inner { int x; }
+        return x + new Inner().x;
+    }
+}
+"#
+    let nested_cs = gen_compile_opts(dup_nested_src, stubs, JAVA_24, Opts { vars: true })
+    assert so_bytes_contain(so_find_bytes(nested_cs, "T"), "RuntimeVisibleTypeAnnotations")
+}

@@ -85,11 +85,83 @@ struct JarEntry {
     seq: u64,
 }
 
+@derive(Copy)
 struct CentralDirRecord {
-    path_bytes: Vec<u8>,
+    idx: i64,
     crc: u32,
     size: u32,
     local_header_offset: u32,
+}
+
+priv fn write_local_entry(mut out: Vec<u8>, path: str, data: [u8]) -> Result<(u32, u32, u32), JarFault> {
+    let local_offset_u64 = out.len()
+    if check_zip_offset(local_offset_u64) is .Err(e) {
+        return .Err(e)
+    }
+    let name_len = path.len()
+    if check_zip_name_len(name_len) is .Err(e) {
+        return .Err(e)
+    }
+    let size_u64 = data.len
+    if check_zip_entry_size(size_u64) is .Err(e) {
+        return .Err(e)
+    }
+    let local_offset = local_offset_u64.to_u32()
+    let crc = std.hash.crc32(data)
+    let size = size_u64.to_u32()
+    // Local file header (30 bytes + filename + data)
+    out.push_u32_le(ZIP_LOCAL_HEADER_SIG)
+    out.push_u16_le(20u16)           // version needed to extract (2.0)
+    out.push_u16_le(0x0800u16)       // UTF-8 filename flag
+    out.push_u16_le(0u16)            // compression method: STORE
+    out.push_u16_le(DOS_TIME_ZERO)
+    out.push_u16_le(DOS_DATE_1980)
+    out.push_u32_le(crc)
+    out.push_u32_le(size)
+    out.push_u32_le(size)
+    out.push_u16_le(name_len.to_u16())
+    out.push_u16_le(0u16)            // extra field length
+    out.push_str(path)
+    out.push_bytes(data)
+    .Ok((local_offset, crc, size))
+}
+
+priv fn write_cd_entry(mut out: Vec<u8>, path: str, crc: u32, size: u32, local_offset: u32) {
+    // Central directory file header (46 bytes + filename)
+    out.push_u32_le(ZIP_CENTRAL_DIR_SIG)
+    out.push_u16_le(20u16)           // version made by
+    out.push_u16_le(20u16)           // version needed
+    out.push_u16_le(0x0800u16)       // UTF-8 filename flag
+    out.push_u16_le(0u16)            // compression method: STORE
+    out.push_u16_le(DOS_TIME_ZERO)
+    out.push_u16_le(DOS_DATE_1980)
+    out.push_u32_le(crc)
+    out.push_u32_le(size)
+    out.push_u32_le(size)
+    out.push_u16_le(path.len().to_u16())
+    out.push_u16_le(0u16)            // extra field length
+    out.push_u16_le(0u16)            // file comment length
+    out.push_u16_le(0u16)            // disk number start
+    out.push_u16_le(0u16)            // internal file attributes
+    out.push_u32_le(0u32)            // external file attributes
+    out.push_u32_le(local_offset)
+    out.push_str(path)
+}
+
+priv fn write_eocd(mut out: Vec<u8>, count: u64, cd_size: u32, cd_offset: u32) -> Result<(), JarFault> {
+    if check_zip_entry_count(count) is .Err(e) {
+        return .Err(e)
+    }
+    // End of Central Directory record (22 bytes)
+    out.push_u32_le(ZIP_EOCD_SIG)
+    out.push_u16_le(0u16)            // disk number
+    out.push_u16_le(0u16)            // disk where central dir starts
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)            // comment length
+    .Ok(())
 }
 
 /// Deterministic, zero-dependency `.jar` / `.ijar` ZIP archive writer.
@@ -106,6 +178,12 @@ pub fn JarBuilder.add_entry(mut jb: JarBuilder, path: str, data: Vec<u8>) {
     jb.entries.push(JarEntry { path: path.clone(), data: data.clone(), seq: seq })
 }
 
+/// Adds an entry taking ownership of `data` without cloning its bytes.
+pub fn JarBuilder.add_entry_owned(mut jb: JarBuilder, path: str, move data: Vec<u8>) {
+    let seq = jb.entries.len()
+    jb.entries.push(JarEntry { path: path.clone(), data: move data, seq: seq })
+}
+
 /// Adds a standard `META-INF/MANIFEST.MF` entry.
 pub fn JarBuilder.set_manifest(mut jb: JarBuilder, main_class: str, extra_headers: Vec<(str, str)>) {
     let text = "Manifest-Version: 1.0\r\nCreated-By: redeye\r\n"
@@ -116,54 +194,97 @@ pub fn JarBuilder.set_manifest(mut jb: JarBuilder, main_class: str, extra_header
         text = "${text}${h.0}: ${h.1}\r\n"
     }
     text = "${text}\r\n"
-    jb.add_entry("META-INF/MANIFEST.MF", std.bytes.of_str(text))
+    jb.add_entry_owned("META-INF/MANIFEST.MF", std.bytes.of_str(text))
 }
 
-/// Serializes all entries into a deterministic ZIP archive (STORE method 0,
-/// deterministic DOS timestamps, `META-INF/MANIFEST.MF` placed first if present).
+/// Builds a deterministic ZIP archive directly from `(path, bytes)` pairs without
+/// cloning entry bytes.
 ///
-/// Duplicate entry paths are deduplicated deterministically (last write wins).
-/// Returns an error if any ZIP32 limit is exceeded (entry count > 65,535,
-/// filename length > 65,535 bytes, entry size > 4 GiB - 1, or local/CD offset
-/// or CD size > 4 GiB - 1).
-pub fn JarBuilder.try_finish(mut jb: JarBuilder) -> Result<Vec<u8>, JarFault> {
+/// Duplicate entry paths are deduplicated deterministically (last write wins),
+/// `META-INF/MANIFEST.MF` is placed first (using the default manifest when
+/// `with_manifest` is true and `classes` does not supply one), and ZIP32 limits
+/// are enforced via `JarFault`.
+pub fn try_build_jar_from_classes(classes: Vec<(str, Vec<u8>)>, with_manifest: bool) -> Result<Vec<u8>, JarFault> {
+    let mf_path = "META-INF/MANIFEST.MF"
+    let n = classes.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let has_mf = false
+    let i: u64 = 0
+    while i < n {
+        order.push(i)
+        if with_manifest && !has_mf && classes[i].0 == mf_path {
+            has_mf = true
+        }
+        i += 1
+    }
     // Sort deterministically: META-INF/MANIFEST.MF first, then lexicographical path,
-    // then ascending insertion sequence so the last write sits at the end of any
-    // duplicate run regardless of sort stability.
-    jb.entries.sort_by { a, b =>
-        let a_mf = a.path == "META-INF/MANIFEST.MF"
-        let b_mf = b.path == "META-INF/MANIFEST.MF"
+    // then ascending input index so the last write sits at the end of any duplicate run.
+    order.sort_by { a, b =>
+        let a_mf = classes[a].0 == mf_path
+        let b_mf = classes[b].0 == mf_path
         if a_mf && !b_mf {
             (-1i64).cmp(0i64)
         } else if !a_mf && b_mf {
             1i64.cmp(0i64)
-        } else if a.path != b.path {
-            a.path.cmp(b.path)
+        } else if classes[a].0 != classes[b].0 {
+            classes[a].0.cmp(classes[b].0)
         } else {
-            a.seq.cmp(b.seq)
+            a.cmp(b)
         }
     }
 
+    let emit_default_mf = with_manifest && !has_mf
+    let mf_data: Vec<u8> = if emit_default_mf {
+        std.bytes.of_str("Manifest-Version: 1.0\r\nCreated-By: redeye\r\n\r\n")
+    } else {
+        []
+    }
+
     // Pre-flight pass over unique (last-write-wins) entries before allocating `out`.
-    let n = jb.entries.len()
     let unique_count: u64 = 0
     let total_local_bytes: u64 = 0
     let total_cd_bytes: u64 = 0
-    let idx: u64 = 0
-    while idx < n {
-        if idx + 1 < n && jb.entries[idx].path == jb.entries[idx + 1].path {
-            idx += 1
-            continue
-        }
+    if emit_default_mf {
         unique_count += 1
         if check_zip_entry_count(unique_count) is .Err(e) {
             return .Err(e)
         }
-        let name_len = jb.entries[idx].path.len()
+        let mf_name_len = mf_path.len()
+        if check_zip_name_len(mf_name_len) is .Err(e) {
+            return .Err(e)
+        }
+        let mf_data_len = mf_data.len()
+        if check_zip_entry_size(mf_data_len) is .Err(e) {
+            return .Err(e)
+        }
+        let lfh_total = 30u64 + mf_name_len + mf_data_len
+        if lfh_total > ZIP_MAX_U32 || total_local_bytes > ZIP_MAX_U32 - lfh_total {
+            return .Err(.ArchiveTooLarge)
+        }
+        total_local_bytes += lfh_total
+        let cdh_total = 46u64 + mf_name_len
+        if cdh_total > ZIP_MAX_U32 || total_cd_bytes > ZIP_MAX_U32 - cdh_total {
+            return .Err(.ArchiveTooLarge)
+        }
+        total_cd_bytes += cdh_total
+    }
+
+    let k: u64 = 0
+    while k < n {
+        if k + 1 < n && classes[order[k]].0 == classes[order[k + 1]].0 {
+            k += 1
+            continue
+        }
+        let entry_idx = order[k]
+        unique_count += 1
+        if check_zip_entry_count(unique_count) is .Err(e) {
+            return .Err(e)
+        }
+        let name_len = classes[entry_idx].0.len()
         if check_zip_name_len(name_len) is .Err(e) {
             return .Err(e)
         }
-        let data_len = jb.entries[idx].data.len()
+        let data_len = classes[entry_idx].1.len()
         if check_zip_entry_size(data_len) is .Err(e) {
             return .Err(e)
         }
@@ -177,57 +298,44 @@ pub fn JarBuilder.try_finish(mut jb: JarBuilder) -> Result<Vec<u8>, JarFault> {
             return .Err(.ArchiveTooLarge)
         }
         total_cd_bytes += cdh_total
-        idx += 1
+        k += 1
     }
 
     let est_size: u64 = total_local_bytes + total_cd_bytes + 22u64
     let out: Vec<u8> = Vec.with_capacity(est_size)
     let records: Vec<CentralDirRecord> = Vec.with_capacity(unique_count)
 
-    idx = 0
-    while idx < n {
-        if idx + 1 < n && jb.entries[idx].path == jb.entries[idx + 1].path {
-            idx += 1
+    if emit_default_mf {
+        let mf_rec = match write_local_entry(mut out, mf_path, mf_data.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        records.push(CentralDirRecord {
+            idx: -1i64,
+            crc: mf_rec.1,
+            size: mf_rec.2,
+            local_header_offset: mf_rec.0,
+        })
+    }
+
+    k = 0
+    while k < n {
+        if k + 1 < n && classes[order[k]].0 == classes[order[k + 1]].0 {
+            k += 1
             continue
         }
-        let local_offset_u64 = out.len()
-        if check_zip_offset(local_offset_u64) is .Err(e) {
-            return .Err(e)
+        let entry_idx = order[k]
+        let rec = match write_local_entry(mut out, classes[entry_idx].0, classes[entry_idx].1.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
         }
-        let local_offset = local_offset_u64.to_u32()
-        let path_bytes = std.bytes.of_str(jb.entries[idx].path)
-        if check_zip_name_len(path_bytes.len()) is .Err(e) {
-            return .Err(e)
-        }
-        let size_u64 = jb.entries[idx].data.len()
-        if check_zip_entry_size(size_u64) is .Err(e) {
-            return .Err(e)
-        }
-        let crc = crc32(jb.entries[idx].data)
-        let size = size_u64.to_u32()
-
-        // Local file header (30 bytes + filename)
-        put_u4_le(mut out, ZIP_LOCAL_HEADER_SIG)
-        put_u2_le(mut out, 20u16)           // version needed to extract (2.0)
-        put_u2_le(mut out, 0x0800u16)       // UTF-8 filename flag
-        put_u2_le(mut out, 0u16)            // compression method: STORE
-        put_u2_le(mut out, DOS_TIME_ZERO)
-        put_u2_le(mut out, DOS_DATE_1980)
-        put_u4_le(mut out, crc)
-        put_u4_le(mut out, size)
-        put_u4_le(mut out, size)
-        put_u2_le(mut out, path_bytes.len().to_u16())
-        put_u2_le(mut out, 0u16)            // extra field length
-        out.append_copy(path_bytes)
-        out.append_copy(jb.entries[idx].data)
-
         records.push(CentralDirRecord {
-            path_bytes: path_bytes,
-            crc: crc,
-            size: size,
-            local_header_offset: local_offset,
+            idx: entry_idx.to_i64(),
+            crc: rec.1,
+            size: rec.2,
+            local_header_offset: rec.0,
         })
-        idx += 1
+        k += 1
     }
 
     let cd_offset_u64 = out.len()
@@ -236,44 +344,141 @@ pub fn JarBuilder.try_finish(mut jb: JarBuilder) -> Result<Vec<u8>, JarFault> {
     }
     let cd_offset = cd_offset_u64.to_u32()
     for rec in records {
-        // Central directory file header (46 bytes + filename)
-        put_u4_le(mut out, ZIP_CENTRAL_DIR_SIG)
-        put_u2_le(mut out, 20u16)           // version made by
-        put_u2_le(mut out, 20u16)           // version needed
-        put_u2_le(mut out, 0x0800u16)       // UTF-8 filename flag
-        put_u2_le(mut out, 0u16)            // compression method: STORE
-        put_u2_le(mut out, DOS_TIME_ZERO)
-        put_u2_le(mut out, DOS_DATE_1980)
-        put_u4_le(mut out, rec.crc)
-        put_u4_le(mut out, rec.size)
-        put_u4_le(mut out, rec.size)
-        put_u2_le(mut out, rec.path_bytes.len().to_u16())
-        put_u2_le(mut out, 0u16)            // extra field length
-        put_u2_le(mut out, 0u16)            // file comment length
-        put_u2_le(mut out, 0u16)            // disk number start
-        put_u2_le(mut out, 0u16)            // internal file attributes
-        put_u4_le(mut out, 0u32)            // external file attributes
-        put_u4_le(mut out, rec.local_header_offset)
-        put_bytes(mut out, rec.path_bytes)
+        if rec.idx < 0i64 {
+            write_cd_entry(mut out, mf_path, rec.crc, rec.size, rec.local_header_offset)
+        } else {
+            write_cd_entry(mut out, classes[rec.idx.to_u64()].0, rec.crc, rec.size, rec.local_header_offset)
+        }
     }
     let cd_size: u32 = match check_zip_cd_span(cd_offset_u64, out.len()) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
-
-    if check_zip_entry_count(records.len()) is .Err(e) {
+    if write_eocd(mut out, records.len(), cd_size, cd_offset) is .Err(e) {
         return .Err(e)
     }
 
-    // End of Central Directory record (22 bytes)
-    put_u4_le(mut out, ZIP_EOCD_SIG)
-    put_u2_le(mut out, 0u16)                // disk number
-    put_u2_le(mut out, 0u16)                // disk where central dir starts
-    put_u2_le(mut out, records.len().to_u16())
-    put_u2_le(mut out, records.len().to_u16())
-    put_u4_le(mut out, cd_size)
-    put_u4_le(mut out, cd_offset)
-    put_u2_le(mut out, 0u16)                // comment length
+    .Ok(out)
+}
+
+/// Builds a deterministic ZIP archive directly from `(path, bytes)` pairs without
+/// cloning entry bytes. Traps if any ZIP32 limit is exceeded; use
+/// `try_build_jar_from_classes` to handle errors.
+pub fn build_jar_from_classes(classes: Vec<(str, Vec<u8>)>, with_manifest: bool) -> Vec<u8> {
+    let .Ok(out) = try_build_jar_from_classes(classes, with_manifest) else {
+        assert false
+        return []
+    }
+    out
+}
+
+/// Serializes all entries into a deterministic ZIP archive (STORE method 0,
+/// deterministic DOS timestamps, `META-INF/MANIFEST.MF` placed first if present).
+///
+/// Duplicate entry paths are deduplicated deterministically (last write wins).
+/// Returns an error if any ZIP32 limit is exceeded (entry count > 65,535,
+/// filename length > 65,535 bytes, entry size > 4 GiB - 1, or local/CD offset
+/// or CD size > 4 GiB - 1).
+pub fn JarBuilder.try_finish(mut jb: JarBuilder) -> Result<Vec<u8>, JarFault> {
+    let n = jb.entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        order.push(i)
+        i += 1
+    }
+    // Sort indices deterministically: META-INF/MANIFEST.MF first, then lexicographical
+    // path, then ascending insertion sequence so the last write sits at the end of any
+    // duplicate run regardless of sort stability, without moving JarEntry structs.
+    order.sort_by { a, b =>
+        let a_mf = jb.entries[a].path == "META-INF/MANIFEST.MF"
+        let b_mf = jb.entries[b].path == "META-INF/MANIFEST.MF"
+        if a_mf && !b_mf {
+            (-1i64).cmp(0i64)
+        } else if !a_mf && b_mf {
+            1i64.cmp(0i64)
+        } else if jb.entries[a].path != jb.entries[b].path {
+            jb.entries[a].path.cmp(jb.entries[b].path)
+        } else {
+            jb.entries[a].seq.cmp(jb.entries[b].seq)
+        }
+    }
+
+    // Pre-flight pass over unique (last-write-wins) entries before allocating `out`.
+    let unique_count: u64 = 0
+    let total_local_bytes: u64 = 0
+    let total_cd_bytes: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        if k + 1 < n && jb.entries[order[k]].path == jb.entries[order[k + 1]].path {
+            k += 1
+            continue
+        }
+        let entry_idx = order[k]
+        unique_count += 1
+        if check_zip_entry_count(unique_count) is .Err(e) {
+            return .Err(e)
+        }
+        let name_len = jb.entries[entry_idx].path.len()
+        if check_zip_name_len(name_len) is .Err(e) {
+            return .Err(e)
+        }
+        let data_len = jb.entries[entry_idx].data.len()
+        if check_zip_entry_size(data_len) is .Err(e) {
+            return .Err(e)
+        }
+        let lfh_total = 30u64 + name_len + data_len
+        if lfh_total > ZIP_MAX_U32 || total_local_bytes > ZIP_MAX_U32 - lfh_total {
+            return .Err(.ArchiveTooLarge)
+        }
+        total_local_bytes += lfh_total
+        let cdh_total = 46u64 + name_len
+        if cdh_total > ZIP_MAX_U32 || total_cd_bytes > ZIP_MAX_U32 - cdh_total {
+            return .Err(.ArchiveTooLarge)
+        }
+        total_cd_bytes += cdh_total
+        k += 1
+    }
+
+    let est_size: u64 = total_local_bytes + total_cd_bytes + 22u64
+    let out: Vec<u8> = Vec.with_capacity(est_size)
+    let records: Vec<CentralDirRecord> = Vec.with_capacity(unique_count)
+
+    k = 0
+    while k < n {
+        if k + 1 < n && jb.entries[order[k]].path == jb.entries[order[k + 1]].path {
+            k += 1
+            continue
+        }
+        let entry_idx = order[k]
+        let rec = match write_local_entry(mut out, jb.entries[entry_idx].path, jb.entries[entry_idx].data.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        records.push(CentralDirRecord {
+            idx: entry_idx.to_i64(),
+            crc: rec.1,
+            size: rec.2,
+            local_header_offset: rec.0,
+        })
+        k += 1
+    }
+
+    let cd_offset_u64 = out.len()
+    if check_zip_offset(cd_offset_u64) is .Err(e) {
+        return .Err(e)
+    }
+    let cd_offset = cd_offset_u64.to_u32()
+    for rec in records {
+        write_cd_entry(mut out, jb.entries[rec.idx.to_u64()].path, rec.crc, rec.size, rec.local_header_offset)
+    }
+    let cd_size: u32 = match check_zip_cd_span(cd_offset_u64, out.len()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if write_eocd(mut out, records.len(), cd_size, cd_offset) is .Err(e) {
+        return .Err(e)
+    }
 
     .Ok(out)
 }

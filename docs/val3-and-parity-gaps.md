@@ -21,7 +21,7 @@ Notes on related-but-distinct repos already in `repos.tsv`:
 | `jooq` | Apache-2.0 | 25 | Extreme generics and F-bounded type inference (`REMAINING.md` §6); `module-info.java`, heavy varargs, enums (build file sets `<release>25</release>`) |
 | `kafka` | Apache-2.0 | 17 | Very large messaging platform (`REMAINING.md` §6); high record density, sealed types, switch expressions, lambdas, enums |
 | `micronaut-core` | Apache-2.0 | 25 | Annotation-processor/DI framework (`REMAINING.md` §6); high record, sealed-type, lambda, and arrow-switch density (`sourceCompatibility = VERSION_25`) |
-| `quarkus` | Apache-2.0 | 17 | Cloud-native framework + annotation processors (`REMAINING.md` §6); records, sealed types, switch expressions, lambdas, varargs, enums |
+| `quarkus` | Apache-2.0 | 21 | Cloud-native framework + annotation processors (`REMAINING.md` §6); records, sealed types, switch expressions, lambdas, varargs, enums |
 | `spring-framework` | Apache-2.0 | 17 | Flagship Gradle repo (`REMAINING.md` §6); generics, varargs, lambdas, records, switch expressions (`DEFAULT_RELEASE_VERSION = 17`) |
 | `trino` | Apache-2.0 | 24 | Very large SQL query engine (`REMAINING.md` §6); `<project.build.targetJdk>24</project.build.targetJdk>`, `module-info.java`, sealed types, records, arrow switches, enums |
 

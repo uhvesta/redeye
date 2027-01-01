@@ -1,0 +1,216 @@
+/// Pure cached unit tests for record-pattern and joined-switch unblocks and safety guards
+/// in `gen/pattern.blood` and `gen/join.blood` (Top Refusal #3 subset).
+namespace redeye.gen
+
+priv const PTJ_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String {
+    public int length() { return 0; }
+}
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public interface AutoCloseable { void close() throws Exception; }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const PTJ_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const PTJ_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn ptj_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn ptj_world(text: str, major: u16) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 67u16 { 23 } else if major >= 65u16 { 21 } else { 17 }
+    ptj_put(mut w, "/jdk/src/java/lang/Lang.java", PTJ_LANG)
+    ptj_put(mut w, "/jdk/src/java/io/Serializable.java", PTJ_IO)
+    ptj_put(mut w, "/jdk/src/java/util/Objects.java", PTJ_UTIL)
+    ptj_put(mut w, "/w/T.java", text)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn ptj_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let (w, fid) = ptj_world(text, major)
+    if fid == langserve.NONE { return .Err("no file") }
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn ptj_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn ptj_expect_ok(r: Result<Vec<ClassOut>, str>, name: str) -> Vec<u8> {
+    match r {
+        .Ok(outs) => {
+            for o in outs { if o.name == name { return o.bytes.clone() } }
+            assert false
+            []
+        }
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn ptj_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn ptj_find_cases(a: langserve.JAttr) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == langserve.J_CASE { out.push(i.to_u32()) }
+    }
+    out
+}
+
+// Unblocked: `gen/pattern.blood:515` — record pattern in outer method beside a local class with its own record pattern.
+test "gen/ptj_record_pattern_beside_local_class_with_pattern" {
+    let src = "class T {\n    record P(String s) { }\n    static int f(Object o) {\n        if (o instanceof P(String a)) {\n            class Local {\n                int g(Object q) {\n                    if (q instanceof P(String b)) { return b.length(); }\n                    return 0;\n                }\n            }\n            return a.length() + new Local().g(o);\n        }\n        return 0;\n    }\n}\n"
+    let r = ptj_compile(src, 65u16, 21u16)
+    let outer: Vec<u8> = []
+    let local: Vec<u8> = []
+    match r {
+        .Ok(outs) => {
+            for o in outs {
+                if o.name == "T" { outer = o.bytes.clone() }
+                if o.name == "T$$1Local" { local = o.bytes.clone() }
+            }
+        }
+        .Err(_) => { assert false },
+    }
+    assert outer.len() > 0
+    assert local.len() > 0
+    assert ptj_bytes_contain(outer, "java/lang/MatchException")
+    assert ptj_bytes_contain(local, "java/lang/MatchException")
+}
+
+// Existing supported case: record pattern directly inside a normal `try` body emits MatchException wrapper.
+test "gen/ptj_record_pattern_in_try_body_ok" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        try {\n            if (o instanceof P(int x)) { return x; }\n            return 0;\n        } catch (RuntimeException e) {\n            return -1;\n        }\n    }\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: `gen/join.blood:133-134` — joined consecutive record-pattern switch arms diverging at (at, nth) split into separate runs.
+test "gen/ptj_runs_splits_divergent_shapes" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    record Box(Object v) { }\n    static int f(Object o) {\n        return switch (o) {\n            case Pair(Box(String s), Box z1) -> s.length();\n            case Pair(Box z2, Box(String s)) -> s.length();\n            default -> 0;\n        };\n    }\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+    assert ptj_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: `gen/join.blood:161` — joined arms with different variable names and non-capturing lambdas compile cleanly.
+test "gen/ptj_share_non_capturing_lambda_ok" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object o) {\n        return switch (o) {\n            case Pair(String first, String x) -> {\n                Runnable r = () -> { };\n                r.run();\n                yield first.length() + x.length();\n            }\n            case Pair(String second, Integer y) -> {\n                Runnable r = () -> { };\n                r.run();\n                yield second.length();\n            }\n            default -> 0;\n        };\n    }\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/runtime/SwitchBootstraps")
+}
+
+// Still refused: `gen/join.blood:161` — joined arms with different variable names where a lambda captures the renamed variable.
+test "gen/ptj_share_capturing_lambda_refused" {
+    let src = "class T {\n    record Pair(Object a, Object b) { }\n    static int f(Object o) {\n        return switch (o) {\n            case Pair(String first, String x) -> {\n                Runnable r = () -> first.length();\n                r.run();\n                yield x.length();\n            }\n            case Pair(String second, Integer y) -> {\n                Runnable r = () -> second.length();\n                r.run();\n                yield 0;\n            }\n            default -> 0;\n        };\n    }\n}\n"
+    ptj_expect_err(ptj_compile(src, 65u16, 21u16), "joined pattern variables of different names")
+}
+
+// Direct unit check of `nested_uses_hash` across outside-lambda, inside-lambda, inside-local-class, and empty cases.
+test "gen/ptj_nested_uses_hash_unit" { provide { langserve.Never } {
+    let src = "class T {\n    static int f(int x) {\n        switch (x) {\n            case 1: { Runnable r = () -> { }; return x; }\n            case 2: { Runnable r = () -> { int y = x; }; return 0; }\n            case 3: { class L { int g() { return x; } } return 0; }\n            default: return 0;\n        }\n    }\n}\n"
+    let (w, fid) = ptj_world(src, 65u16)
+    assert fid != langserve.NONE
+    let _ = w
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let cx = d.cx()
+    let cases = ptj_find_cases(a)
+    assert cases.len() == 4
+    let h_x = langserve.hash_str("x")
+    assert !nested_uses_hash(cx, a, cases[0], h_x, false)
+    assert nested_uses_hash(cx, a, cases[1], h_x, false)
+    assert nested_uses_hash(cx, a, cases[2], h_x, false)
+    assert !nested_uses_hash(cx, a, cases[3], h_x, false)
+} }
+
+// Unblocked by Section 2 (`gen/flow.blood`): record pattern in `finally` emits MatchException wrapper per copy.
+test "gen/ptj_refuses_record_pattern_in_finally" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        int r = 0;\n        try {\n            r = 1;\n        } finally {\n            if (o instanceof P(int x)) { r = x; }\n        }\n        return r;\n    }\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked by Section 2 (`gen/flow.blood`): record pattern in try-with-resources initializer emits MatchException wrapper.
+test "gen/ptj_refuses_record_pattern_in_twr_resource" {
+    let src = "class T {\n    record P(int x) { }\n    static AutoCloseable make(int n) { return () -> { }; }\n    static int f(Object o) throws Exception {\n        try (AutoCloseable c = make(o instanceof P(int x) ? x : 0)) {\n            return 1;\n        }\n    }\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Unblocked: `gen/gen.blood` `Gen.inits` wraps field initializers containing record patterns in open_records/close_records.
+test "gen/ptj_refuses_record_pattern_in_field_initializer" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    int v = O instanceof P(int x) ? x : 0;\n}\n"
+    let bytes = ptj_expect_ok(ptj_compile(src, 65u16, 21u16), "T")
+    assert ptj_bytes_contain(bytes, "java/lang/MatchException")
+}
+
+// Still refused: `gen/pattern.blood:254` — unconditional pattern below Java 21 (< 65u16 level gate).
+test "gen/ptj_refuses_pattern_below_java21" {
+    let src = "class T {\n    static int f(String s) {\n        if (s instanceof Object o) { return 1; }\n        return 0;\n    }\n}\n"
+    ptj_expect_err(ptj_compile(src, 61u16, 17u16), "newer than the source level")
+}
+
+// Still refused: `gen/pattern.blood:375` — primitive type mismatch in record pattern component.
+test "gen/ptj_refuses_primitive_pattern_mismatch" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        if (o instanceof P(long x)) { return 1; }\n        return 0;\n    }\n}\n"
+    ptj_expect_err(ptj_compile(src, 65u16, 21u16), "primitive pattern")
+}

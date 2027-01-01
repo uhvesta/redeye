@@ -300,6 +300,10 @@ def detect_java_bin() -> Optional[str]:
     for pattern in (
         str(home / ".local-jdks" / "jdk24" / "*" / "Contents" / "Home" / "bin" / "java"),
         str(home / ".local-jdks" / "jdk24" / "*" / "bin" / "java"),
+        str(home / ".local-jdks" / "jdk-24*" / "*" / "Contents" / "Home" / "bin" / "java"),
+        str(home / ".local-jdks" / "jdk-24*" / "*" / "bin" / "java"),
+        str(home / ".local-jdks" / "jdk-24*" / "Contents" / "Home" / "bin" / "java"),
+        str(home / ".local-jdks" / "jdk-24*" / "bin" / "java"),
     ):
         matches = sorted(glob.glob(pattern))
         if matches:

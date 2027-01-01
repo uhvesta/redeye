@@ -22,6 +22,18 @@ import time
 
 
 DEFAULT_MAVEN_BASE = "https://maven-central.storage-download.googleapis.com/maven2/"
+# Linux kernel MAX_ARG_STRLEN (PAGE_SIZE * 32) limit per single argv element (incl. NUL).
+LINUX_MAX_ARG_STRLEN = 131072
+
+
+def _parse_java_major(release_text: str) -> int | None:
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', release_text, re.M)
+    if not m:
+        return None
+    parts = re.findall(r"\d+", m.group(1))
+    if not parts:
+        return None
+    return int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
 
 
 def work_dir() -> pathlib.Path:
@@ -55,12 +67,19 @@ def maven_base() -> str:
 
 
 def detect_java_home() -> pathlib.Path:
+    """Return JAVA_HOME if valid; else JDK 24, then newest installed JDK, then javac on PATH.
+
+    Note: when comparing --release 17 against JDK 17's own javac (rather than
+    JDK 24's javac --release 17), set JAVA_HOME explicitly (for example
+    JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 on Linux).
+    """
     env = os.environ.get("JAVA_HOME")
     if env and (pathlib.Path(env) / "bin" / "javac").exists():
         return pathlib.Path(env)
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
+        "~/.local-jdks/*/*",
         "~/.local-jdks/*",
         "/Library/Java/JavaVirtualMachines/*/Contents/Home",
         "/usr/lib/jvm/*",
@@ -72,9 +91,8 @@ def detect_java_home() -> pathlib.Path:
             rel = p / "release"
             if not rel.is_file() or not (p / "bin" / "javac").exists():
                 continue
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-            if m:
-                ver = int(m.group(1))
+            ver = _parse_java_major(rel.read_text(errors="replace"))
+            if ver is not None:
                 if ver == 24:
                     return p
                 found.append((ver, p))
@@ -87,14 +105,30 @@ def detect_java_home() -> pathlib.Path:
     sys.exit("gcj harness: could not locate JDK (set JAVA_HOME)")
 
 
+def check_gp_cp_limit(cp: str, gp: str = "gp-f") -> None:
+    """Fail cleanly on Linux if cp exceeds MAX_ARG_STRLEN for external gp-f.
+
+    The external `gp-f` binary is not checked into this repository and expects
+    `[gp, java_home, cp, rel, out_dir, files...]` positionally. `@argfile`
+    support in `gp-f` is unverified, so `cp` cannot safely be rewritten to an
+    argfile here.
+    """
+    n = len(cp.encode("utf-8"))
+    if sys.platform.startswith("linux") and n >= LINUX_MAX_ARG_STRLEN:
+        raise RuntimeError(
+            f"{gp}: classpath is {n} bytes (>= Linux MAX_ARG_STRLEN {LINUX_MAX_ARG_STRLEN}); "
+            "external gp-f takes cp as a single argv element (no verified @argfile support)"
+        )
+
+
 def write_cp_argfile(path: str | pathlib.Path, cp: str) -> str:
     """Write a javac/redeye @argfile for -cp to avoid Linux MAX_ARG_STRLEN limits."""
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    cp_clean = cp.strip().replace("\n", "")
+    cp_clean = cp.strip().replace("\r", "").replace("\n", "")
     if not cp_clean:
         cp_clean = str(empty_dir())
-    if any(ch in cp_clean for ch in (" ", "\t", '"', "'", "\\")):
+    if cp_clean.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp_clean):
         escaped = cp_clean.replace("\\", "\\\\").replace('"', '\\"')
         body = f'-cp\n"{escaped}"\n'
     else:
@@ -163,6 +197,7 @@ def timed_run(
             wait = (deadline - time.monotonic()) if deadline is not None else None
             if wait is not None and wait <= 0:
                 proc.kill()
+                proc.wait()
                 raise subprocess.TimeoutExpired(cmd, timeout or 0)
             for key, _mask in sel.select(wait):
                 data = os.read(key.fd, 65536)

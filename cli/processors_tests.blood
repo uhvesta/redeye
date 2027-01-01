@@ -162,3 +162,135 @@ test "peek decodes @Repeatable class literal value" {
         } else { assert false }
     }
 }
+
+test "peek and annotation helpers reject malformed or truncated class bytes" {
+    // Truncated valid class at every prefix before the end
+    let valid = make_min_class(0x0021, 0x0001)
+    let cut: u64 = 0
+    while cut < valid.len() {
+        let prefix: Vec<u8> = []
+        let i: u64 = 0
+        while i < cut { prefix.push(valid[i]); i += 1 }
+        assert peek(prefix) is .None
+        cut += 1
+    }
+
+    // cp_count == 0
+    let zero_cp: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8, 0u8, 0u8]
+    while zero_cp.len() < 24 { zero_cp.push(0u8) }
+    assert peek(zero_cp) is .None
+
+    // Invalid constant-pool tag (2)
+    let bad_tag: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8, 0u8, 2u8, 2u8]
+    while bad_tag.len() < 24 { bad_tag.push(0u8) }
+    assert peek(bad_tag) is .None
+
+    // 2-slot Long entry as the final constant-pool slot
+    let bad_long: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8, 0u8, 2u8, 5u8]
+    while bad_long.len() < 24 { bad_long.push(0u8) }
+    assert peek(bad_long) is .None
+
+    // Bad super_class index (non-Class entry 1 and out-of-range 99)
+    let bad_sup: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    push_u2(mut bad_sup, 3)
+    push_cp_utf8(mut bad_sup, "java/lang/Object")
+    bad_sup.push(7u8); push_u2(mut bad_sup, 1)
+    push_u2(mut bad_sup, 0x0021) // flags
+    push_u2(mut bad_sup, 2)      // this_class
+    push_u2(mut bad_sup, 1)      // super_class -> Utf8 (invalid)
+    push_u2(mut bad_sup, 0)      // interfaces
+    push_u2(mut bad_sup, 0)      // fields
+    push_u2(mut bad_sup, 0)      // methods
+    push_u2(mut bad_sup, 0)      // attrs
+    assert peek(bad_sup) is .None
+
+    let oob_sup: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    push_u2(mut oob_sup, 3)
+    push_cp_utf8(mut oob_sup, "java/lang/Object")
+    oob_sup.push(7u8); push_u2(mut oob_sup, 1)
+    push_u2(mut oob_sup, 0x0021)
+    push_u2(mut oob_sup, 2)
+    push_u2(mut oob_sup, 99)     // super_class out of bounds
+    push_u2(mut oob_sup, 0)
+    push_u2(mut oob_sup, 0)
+    push_u2(mut oob_sup, 0)
+    push_u2(mut oob_sup, 0)
+    assert peek(oob_sup) is .None
+
+    // Code attribute shorter than header (len = 4)
+    let short_code: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    push_u2(mut short_code, 6)
+    push_cp_utf8(mut short_code, "java/lang/Object")
+    short_code.push(7u8); push_u2(mut short_code, 1)
+    push_cp_utf8(mut short_code, "<init>")
+    push_cp_utf8(mut short_code, "()V")
+    push_cp_utf8(mut short_code, "Code")
+    push_u2(mut short_code, 0x0021)
+    push_u2(mut short_code, 2)
+    push_u2(mut short_code, 2)
+    push_u2(mut short_code, 0) // interfaces
+    push_u2(mut short_code, 0) // fields
+    push_u2(mut short_code, 1) // methods
+    push_u2(mut short_code, 1)
+    push_u2(mut short_code, 3) // <init>
+    push_u2(mut short_code, 4) // ()V
+    push_u2(mut short_code, 1) // method attrs
+    push_u2(mut short_code, 5) // Code
+    push_u4(mut short_code, 4) // attr len < 8
+    push_u4(mut short_code, 0)
+    push_u2(mut short_code, 0) // class attrs
+    assert peek(short_code) is .None
+
+    // Code attribute whose code_length exceeds attr len - 8
+    let bad_codelen: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    push_u2(mut bad_codelen, 6)
+    push_cp_utf8(mut bad_codelen, "java/lang/Object")
+    bad_codelen.push(7u8); push_u2(mut bad_codelen, 1)
+    push_cp_utf8(mut bad_codelen, "<init>")
+    push_cp_utf8(mut bad_codelen, "()V")
+    push_cp_utf8(mut bad_codelen, "Code")
+    push_u2(mut bad_codelen, 0x0021)
+    push_u2(mut bad_codelen, 2)
+    push_u2(mut bad_codelen, 2)
+    push_u2(mut bad_codelen, 0)
+    push_u2(mut bad_codelen, 0)
+    push_u2(mut bad_codelen, 1)
+    push_u2(mut bad_codelen, 1)
+    push_u2(mut bad_codelen, 3)
+    push_u2(mut bad_codelen, 4)
+    push_u2(mut bad_codelen, 1)
+    push_u2(mut bad_codelen, 5) // Code
+    push_u4(mut bad_codelen, 8) // attr len = 8
+    push_u2(mut bad_codelen, 1) // max_stack
+    push_u2(mut bad_codelen, 1) // max_locals
+    push_u4(mut bad_codelen, 5) // code_length > 8 - 8
+    push_u2(mut bad_codelen, 0)
+    assert peek(bad_codelen) is .None
+
+    // Truncated RuntimeVisibleAnnotations payload: peek succeeds, says returns .None
+    let trunc_anno: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    push_u2(mut trunc_anno, 5)
+    push_cp_utf8(mut trunc_anno, "java/lang/Object")
+    trunc_anno.push(7u8); push_u2(mut trunc_anno, 1)
+    push_cp_utf8(mut trunc_anno, "RuntimeVisibleAnnotations")
+    push_cp_utf8(mut trunc_anno, "Ljava/lang/annotation/Repeatable;")
+    push_u2(mut trunc_anno, 0x2601)
+    push_u2(mut trunc_anno, 2)
+    push_u2(mut trunc_anno, 2)
+    push_u2(mut trunc_anno, 0)
+    push_u2(mut trunc_anno, 0)
+    push_u2(mut trunc_anno, 0)
+    push_u2(mut trunc_anno, 1) // class attrs
+    push_u2(mut trunc_anno, 3) // RuntimeVisibleAnnotations
+    push_u4(mut trunc_anno, 4) // num_annotations=1, type_index=4, missing num_element_value_pairs
+    push_u2(mut trunc_anno, 1)
+    push_u2(mut trunc_anno, 4)
+    if peek(trunc_anno) is .Some(k) {
+        assert k.says("Ljava/lang/annotation/Repeatable;") is .None
+        assert !k.plain_const(0)
+        assert !k.plain_const(999)
+        assert cp_member_ref(k.r, 0) is .None
+        assert cp_member_ref(k.r, 2) is .None
+        assert cp_member_ref(k.r, 999) is .None
+    } else { assert false }
+}

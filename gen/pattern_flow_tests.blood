@@ -1,0 +1,422 @@
+/// Pure cached unit tests for Section 2 (`finally` duplicated exit paths and
+/// try-with-resources resource initializers) in `gen/flow.blood` and `gen/pattern.blood`.
+namespace redeye.gen
+
+priv const PFLOW_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String {
+    public int length() { return 0; }
+}
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public interface AutoCloseable { void close() throws Exception; }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable {
+    public Throwable() { }
+    public String toString() { return ""; }
+    public void addSuppressed(Throwable t) { }
+}
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const PFLOW_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const PFLOW_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+struct PflowCatch { start: u32, end: u32, handler: u32, kind: str }
+
+priv fn pflow_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn pflow_world(text: str, major: u16) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 67u16 { 23 } else if major >= 65u16 { 21 } else { 17 }
+    pflow_put(mut w, "/jdk/src/java/lang/Lang.java", PFLOW_LANG)
+    pflow_put(mut w, "/jdk/src/java/io/Serializable.java", PFLOW_IO)
+    pflow_put(mut w, "/jdk/src/java/util/Objects.java", PFLOW_UTIL)
+    pflow_put(mut w, "/w/T.java", text)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn pflow_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let (w, fid) = pflow_world(text, major)
+    if fid == langserve.NONE { return .Err("no file") }
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn pflow_expect_ok(r: Result<Vec<ClassOut>, str>, cls: str, name: str) -> ParsedMethod {
+    match r {
+        .Ok(outs) => find_method(find_parsed(outs, cls), name, ""),
+        .Err(_) => {
+            assert false
+            ParsedMethod { flags: 0u16, name: "", desc: "", max_stack: 0u16, max_locals: 0u16, code: [], catches: [], lines: [], frames: [] }
+        },
+    }
+}
+
+priv fn pflow_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn pflow_parse_u32(s: str, mut i: u64) -> u32 {
+    let v: u32 = 0u32
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        v = v * 10u32 + (s.byte(i) - 48u8).to_u32()
+        i += 1
+    }
+    v
+}
+
+priv fn pflow_skip_space(s: str, mut i: u64) {
+    while i < s.len() && s.byte(i) == 32u8 { i += 1 }
+}
+
+priv fn pflow_catches(m: ParsedMethod) -> Vec<PflowCatch> {
+    let out: Vec<PflowCatch> = []
+    for row in m.catches {
+        let i: u64 = 0
+        let start = pflow_parse_u32(row, mut i)
+        pflow_skip_space(row, mut i)
+        let end = pflow_parse_u32(row, mut i)
+        pflow_skip_space(row, mut i)
+        let handler = pflow_parse_u32(row, mut i)
+        pflow_skip_space(row, mut i)
+        let kind = row[i..row.len()].clone()
+        out.push(PflowCatch { start, end, handler, kind })
+    }
+    out
+}
+
+priv fn pflow_line_pc(line: str) -> u32 {
+    let i: u64 = 0
+    pflow_parse_u32(line, mut i)
+}
+
+priv fn pflow_has_match_ex_handler(m: ParsedMethod, handler: u32) -> bool {
+    let started = false
+    for line in m.code {
+        let pc = pflow_line_pc(line)
+        if pc == handler { started = true }
+        if started {
+            if line.contains("new java/lang/MatchException") { return true }
+            if line.contains("athrow") { return false }
+        }
+    }
+    false
+}
+
+priv fn pflow_athrow_after(m: ParsedMethod, handler: u32) -> u32 {
+    let started = false
+    for line in m.code {
+        let pc = pflow_line_pc(line)
+        if pc == handler { started = true }
+        if started && line.contains("athrow") { return pc }
+    }
+    langserve.NONE
+}
+
+priv fn pflow_match_rows(m: ParsedMethod, cs: Vec<PflowCatch>) -> Vec<PflowCatch> {
+    let out: Vec<PflowCatch> = []
+    for c in cs {
+        if c.kind == "java/lang/Throwable" && pflow_has_match_ex_handler(m, c.handler) {
+            out.push(PflowCatch { start: c.start, end: c.end, handler: c.handler, kind: c.kind.clone() })
+        }
+    }
+    out
+}
+
+priv fn pflow_assert_match_disjoint_from_any(cs: Vec<PflowCatch>, recs: Vec<PflowCatch>) {
+    for r in recs {
+        for c in cs {
+            if c.kind == "any" {
+                assert r.end <= c.start || c.end <= r.start
+            }
+        }
+    }
+}
+
+// `finally` with `return`: both the return copy (inside gap) and rethrow copy emit MatchException handlers disjoint from `any`.
+test "gen/pflow_finally_return_disjoint_from_any" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o, int v) {\n        try {\n            return v;\n        } finally {\n            if (o instanceof P(int x)) { v = x; }\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() >= 2
+    pflow_assert_match_disjoint_from_any(cs, recs)
+}
+
+// `finally` with `break` and `continue`: every duplicated finally copy has its own MatchException handler outside `any`.
+test "gen/pflow_finally_break_continue_disjoint_from_any" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        int sum = 0;\n        for (int i = 0; i < 3; i++) {\n            try {\n                if (i == 0) continue;\n                if (i == 2) break;\n                sum += i;\n            } finally {\n                if (o instanceof P(int x)) { sum += x; }\n            }\n        }\n        return sum;\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() >= 3
+    pflow_assert_match_disjoint_from_any(cs, recs)
+}
+
+// `finally` with `yield` inside a switch expression.
+test "gen/pflow_finally_yield_ok" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(int k, Object o) {\n        return switch (k) {\n            case 1 -> {\n                try {\n                    yield 10;\n                } finally {\n                    if (o instanceof P(int x)) { k = x; }\n                }\n            }\n            default -> 0;\n        };\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() >= 2
+    pflow_assert_match_disjoint_from_any(cs, recs)
+}
+
+// Empty `try` shortcut (`gen/flow.blood:85`): emits a single guarded finally with no `any` catch rows.
+test "gen/pflow_empty_try_finally_ok" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        int r = 0;\n        try {\n        } finally {\n            if (o instanceof P(int x)) { r = x; }\n        }\n        return r;\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    for c in cs { assert c.kind != "any" }
+}
+
+// Throwing `try` rethrow path (`gen/flow.blood:134`): MatchException row lies at PCs >= every `any` row's end.
+test "gen/pflow_throwing_try_finally_rethrow_boundary" {
+    let src = "class T {\n    record P(int x) { }\n    static void f(Object o) {\n        try {\n            throw new RuntimeException();\n        } finally {\n            if (o instanceof P(int x)) { o = null; }\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() >= 1
+    pflow_assert_match_disjoint_from_any(cs, recs)
+    let any_end: u32 = 0u32
+    for c in cs { if c.kind == "any" && c.end > any_end { any_end = c.end } }
+    for r in recs { assert r.start >= any_end }
+}
+
+// Abruptly completing `finally` emits MatchException handlers cleanly without falling through to dead code.
+test "gen/pflow_abrupt_finally_ok" {
+    let src = "class T {\n    record P(int x) { }\n    static int f(Object o) {\n        try {\n            throw new RuntimeException();\n        } finally {\n            if (o instanceof P(int x)) { return x; }\n            return 0;\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() >= 1
+    pflow_assert_match_disjoint_from_any(cs, recs)
+}
+
+// TWR `J_LOCAL` resource 0 (no catch, no finally): resource 0's auto-close row starts strictly after its init's MatchException athrow.
+test "gen/pflow_twr_local_resource0_not_closed_on_init_match_ex" {
+    let src = "class T {\n    record P(int x) { }\n    static AutoCloseable make(int n) { return () -> { }; }\n    static int f(Object o) throws Exception {\n        try (AutoCloseable c = make(o instanceof P(int x) ? x : 0)) {\n            return 1;\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    let athrow_pc = pflow_athrow_after(m, recs[0].handler)
+    assert athrow_pc != langserve.NONE
+    let close_rows: Vec<PflowCatch> = []
+    for c in cs {
+        if c.kind == "java/lang/Throwable" && !pflow_has_match_ex_handler(m, c.handler) {
+            close_rows.push(PflowCatch { start: c.start, end: c.end, handler: c.handler, kind: c.kind.clone() })
+        }
+    }
+    assert close_rows.len() >= 1
+    for cr in close_rows {
+        assert cr.start > athrow_pc
+        assert cr.start >= recs[0].end
+    }
+}
+
+// TWR expression resource 0: resource 0's auto-close row starts strictly after its init's MatchException athrow.
+test "gen/pflow_twr_expr_resource0_not_closed_on_init_match_ex" {
+    let src = "class T {\n    record P(int x) { }\n    static AutoCloseable make(int n) { return () -> { }; }\n    static int f(Object o) throws Exception {\n        try (make(o instanceof P(int x) ? x : 0)) {\n            return 1;\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    let athrow_pc = pflow_athrow_after(m, recs[0].handler)
+    assert athrow_pc != langserve.NONE
+    for c in cs {
+        if c.kind == "java/lang/Throwable" && !pflow_has_match_ex_handler(m, c.handler) {
+            assert c.start > athrow_pc
+            assert c.start >= recs[0].end
+        }
+    }
+}
+
+// TWR `new R(...)` resource 0 (`sure == true`): accessor call inside constructor arg is wrapped before auto-close starts.
+test "gen/pflow_twr_new_resource0_not_closed_on_init_match_ex" {
+    let src = "class T {\n    record P(int x) { }\n    static class R implements AutoCloseable {\n        R(int n) { }\n        public void close() { }\n    }\n    static int f(Object o) {\n        try (R r = new R(o instanceof P(int x) ? x : 0)) {\n            return 1;\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let recs = pflow_match_rows(m, cs)
+    assert recs.len() == 1
+    let athrow_pc = pflow_athrow_after(m, recs[0].handler)
+    assert athrow_pc != langserve.NONE
+    for c in cs {
+        if c.kind == "java/lang/Throwable" && !pflow_has_match_ex_handler(m, c.handler) {
+            assert c.start > athrow_pc
+            assert c.start >= recs[0].end
+        }
+    }
+}
+
+// Multi-resource TWR inside enclosing try/catch:
+// - resource 1's MatchException row precedes resource 0's close row and enclosing catch row;
+// - resource 0 IS closed on resource 1's init MatchException;
+// - resource 1 is NOT closed on its own init MatchException;
+// - enclosing catch (RuntimeException) covers resource 1's MatchException athrow.
+test "gen/pflow_twr_multi_resource_boundaries" {
+    let src = "class T {\n    record P(int x) { }\n    static class R implements AutoCloseable {\n        R(int n) { }\n        public void close() { }\n    }\n    static int f(Object o) {\n        try (R r0 = new R(0); R r1 = new R(o instanceof P(int x) ? x : 0)) {\n            return 1;\n        } catch (RuntimeException e) {\n            return -1;\n        }\n    }\n}\n"
+    let m = pflow_expect_ok(pflow_compile(src, 65u16, 21u16), "T", "f")
+    let cs = pflow_catches(m)
+    let rec_idx: u64 = 0
+    let rec_found = false
+    let rec = PflowCatch { start: 0u32, end: 0u32, handler: 0u32, kind: "" }
+    let rt_idx: u64 = 0
+    let rt_found = false
+    let rt = PflowCatch { start: 0u32, end: 0u32, handler: 0u32, kind: "" }
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = PflowCatch { start: cs[i].start, end: cs[i].end, handler: cs[i].handler, kind: cs[i].kind.clone() }
+        if c.kind == "java/lang/Throwable" && pflow_has_match_ex_handler(m, c.handler) {
+            rec_idx = i
+            rec_found = true
+            rec = c
+        } else if c.kind == "java/lang/RuntimeException" {
+            rt_idx = i
+            rt_found = true
+            rt = c
+        }
+        i += 1
+    }
+    assert rec_found
+    assert rt_found
+    assert rec_idx < rt_idx
+    let athrow_pc = pflow_athrow_after(m, rec.handler)
+    assert athrow_pc != langserve.NONE
+    assert rt.start <= athrow_pc && athrow_pc < rt.end
+    let closes_r0 = false
+    let r1_after = false
+    i = 0
+    while i < cs.len() {
+        let c = PflowCatch { start: cs[i].start, end: cs[i].end, handler: cs[i].handler, kind: cs[i].kind.clone() }
+        if c.kind == "java/lang/Throwable" && !pflow_has_match_ex_handler(m, c.handler) {
+            if c.start <= athrow_pc && athrow_pc < c.end {
+                closes_r0 = true
+                assert rec_idx < i
+            } else if c.start > athrow_pc && c.start >= rec.end {
+                r1_after = true
+            }
+        }
+        i += 1
+    }
+    assert closes_r0
+    assert r1_after
+}
+
+// Still refused (`gen/pattern.blood:480`): `finally` inside a static initializer block (<clinit>) has g.rec_try == false.
+test "gen/pflow_refuses_finally_in_clinit" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static {\n        try {\n        } finally {\n            if (O instanceof P(int x)) { O = null; }\n        }\n    }\n}\n"
+    pflow_expect_err(pflow_compile(src, 65u16, 21u16), "record pattern outside a method body")
+}
+
+// Still refused (`gen/pattern.blood:480`): TWR initializer inside a static initializer block (<clinit>) has g.rec_try == false.
+test "gen/pflow_refuses_twr_in_clinit" {
+    let src = "class T {\n    record P(int x) { }\n    static Object O = null;\n    static AutoCloseable make(int n) { return () -> { }; }\n    static {\n        try (AutoCloseable c = make(O instanceof P(int x) ? x : 0)) {\n        } catch (Exception e) {\n        }\n    }\n}\n"
+    pflow_expect_err(pflow_compile(src, 65u16, 21u16), "record pattern outside a method body")
+}
+
+// Still refused (`gen/flow.blood:17`): Gen.run_last with e.last != NONE, a J_RECPAT inside e.last, and non-zero operand stack depth.
+test "gen/pflow_refuses_run_last_with_nonzero_stack" { provide { langserve.Never } {
+    let src = "class T {\n    record P(int x) { }\n    static void f(Object o) {\n        try { } finally { if (o instanceof P(int x)) { } }\n    }\n}\n"
+    let (w, fid) = pflow_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src.clone()))
+    let cx = d.cx()
+    let finally_id = langserve.NONE
+    for i in 0..a.c.tree.nodes.len() {
+        let tn = a.c.tree.nodes[i]
+        if tn.k == langserve.J_TRY && tn.f & langserve.JF_BODY != 0u8 {
+            finally_id = a.c.tree.kid(tn, tn.n.to_u64() - 1)
+        }
+    }
+    assert finally_id != langserve.NONE
+    let g = Gen.new()
+    g.file_id = fid
+    g.lines = lines_of(cx.src, [])
+    g.cls = g.w.begin(65u16, 0x0010u16, "T", "java/lang/Object")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16, fat: false })
+    g.has_pats = true
+    g.rec_try = true
+    g.m.push_int(mut g.w.cp, 1i32)
+    assert g.m.stack_depth() > 0u32
+    g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first: 0u32, what: X_LAST, last: finally_id, lock: langserve.NONE, gaps: [] })
+    g.run_last(mut q, cx, mut a, 0)
+    assert g.why == "record pattern in a try"
+    assert g.exits.len() == 1
+} }
+
+// Still refused (`gen/pattern.blood:543`): Gen.close_records refuses instead of indexing cx.toks[NONE] when last_place yields NONE.
+test "gen/pflow_refuses_close_records_line_none" { provide { langserve.Never } {
+    let src = "class T { static void f() { } }\n"
+    let (w, fid) = pflow_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src.clone()))
+    let cx = d.cx()
+    let body_id = langserve.NONE
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == langserve.J_BLOCK { body_id = i.to_u32() }
+    }
+    assert body_id != langserve.NONE
+    let g = Gen.new()
+    g.file_id = fid
+    g.lines = lines_of(cx.src, [])
+    g.cls = g.w.begin(65u16, 0x0010u16, "T", "java/lang/Object")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16, fat: false })
+    g.has_pats = true
+    g.rec_try = true
+    g.rec_calls = [0u32, 1u32]
+    g.close_records(mut q, cx, mut a, body_id, 0u32)
+    assert g.why == "record pattern line not certain"
+} }

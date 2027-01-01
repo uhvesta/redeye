@@ -10,7 +10,27 @@ const L_LOST: u8 = 4u8
 /// Notes the parent of every node, and each class with where it stands.
 fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr) {
     g.up = Vec.filled(a.c.tree.nodes.len(), langserve.NONE)
-    for i in 0..a.c.tree.nodes.len() { let n = a.c.tree.nodes[i]; for j in 0..n.n.to_u64() { g.up[a.c.tree.kid(n, j).to_u64()] = i.to_u32() } }
+    g.final_locals.clear()
+    g.once_ready = false
+    g.once_node_by_t.clear()
+    g.debug_idx_ready = false
+    g.debug_written_at.clear()
+    g.debug_var_value.clear()
+    g.debug_stated_at.clear()
+    for i in 0..a.c.tree.nodes.len() {
+        let n = a.c.tree.nodes[i]
+        for j in 0..n.n.to_u64() { g.up[a.c.tree.kid(n, j).to_u64()] = i.to_u32() }
+        if n.f & langserve.JF_FINAL != 0u8 {
+            if n.k == langserve.J_PARAM && n.t != langserve.NONE {
+                g.final_locals.insert(cx.toks[n.t.to_u64()].at)
+            } else if n.k == langserve.J_LOCAL {
+                for j in 1..n.n.to_u64() {
+                    let t = a.c.tree.node(a.c.tree.kid(n, j)).t
+                    if t != langserve.NONE { g.final_locals.insert(cx.toks[t.to_u64()].at) }
+                }
+            }
+        }
+    }
     g.names.clear()
     g.methods_at.clear()
     let syms = q.w.x.files[cx.file.to_u64()].file.syms.view_of()
@@ -22,6 +42,8 @@ fn Gen.survey(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve.JAt
     g.of_at.clear()
     g.mate.clear()
     g.decl.clear()
+    g.decl_bins.clear()
+    g.decl_bins_ready = false
     g.ends.clear()
     g.spot.clear()
     g.caps.clear()
@@ -98,8 +120,9 @@ fn Gen.is_within(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
 
 /// The class whose instance `r` carries in its `this$N` field.
 fn Gen.outer_holder(g: Gen, q: langserve.Q, r: langserve.Ref) -> langserve.Ref {
+    if r.file == langserve.NONE || r.sym == langserve.NONE { return NOWHERE }
     let h = holder(q, r)
-    if g.spot_of(r) == L_ABOVE { g.outer_holder(q, h) } else { h }
+    if h.file != langserve.NONE && h.sym != langserve.NONE && !same(h, r) && g.spot_of(r) == L_ABOVE { g.outer_holder(q, h) } else { h }
 }
 
 /// The variables that objects of class `r` carry, as entries of `Cx.locals`.
@@ -111,12 +134,29 @@ fn Gen.caps_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
     let v: Vec<u32> = []
     if y.kind == langserve.K_CLASS && y.flags & (langserve.S_RECORD | langserve.S_STATIC) == 0u16 && (g.spot_of(r) != 0u8 || within_local(g, q, r)) {
         match q.jattr_captures(cx, mut a, id) {
-            .Some(c) => { for l in c { v.push(l) } }
+            .Some(c) => {
+                let carried: Vec<u32> = if !g.forward_nested_caps() && g.inner(q, r) { g.outer_caps(mut q, cx, mut a, g.outer_holder(q, r)) } else { [] }
+                for l in c { if !carried.contains(l) { v.push(l) } }
+            }
             .None => g.no(cx, a.c.tree.node(id), "captured variables not certain")
         }
     }
     g.caps.insert(r.sym, v.clone())
     v
+}
+
+/// Variables already captured by `at` or any enclosing class reachable through `this$0`.
+fn Gen.outer_caps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, start: langserve.Ref) -> Vec<u32> needs { langserve.Stop } {
+    let out: Vec<u32> = []
+    let at = start
+    while at.file != langserve.NONE && at.sym != langserve.NONE {
+        for l in g.caps_of(mut q, cx, mut a, at) { if !out.contains(l) { out.push(l) } }
+        if !g.inner(q, at) { break }
+        let next = g.outer_holder(q, at)
+        if same(next, at) { break }
+        at = next
+    }
+    out
 }
 
 /// Whether member class `r` is in a local or anonymous class.
@@ -348,7 +388,7 @@ fn Gen.anon_throws(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     }
     if rs.len() == 0 { return }
     let fails: Vec<u32> = []
-    for r in rs { let k = q.jt.inst(r, 0, 0); let cn = g.cname(mut q, k); fails.push(g.w.cp.k_class(cn)) }
+    for r in rs { let k = q.jt.inst(r, 0, 0); fails.push(g.class_k(mut q, k)) }
     g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of())
 }
 
@@ -428,14 +468,26 @@ fn Gen.non_null_call(mut g: Gen) {
 /// Keeps the variables and the instance around a new object, before anything else runs.
 fn Gen.keep(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr) needs { langserve.Stop } {
     let me = g.c.r
+    // From release 25 on a constructor checks the instance around the new object, kept or not.
+    let checks = g.c.outer != 0u32 && g.w.major_version() >= 69u16
+    if g.outer_before_caps() {
+        if g.c.keeps {
+            g.m.load(0u32)
+            g.m.load(1u32)
+            if checks { g.not_null() }
+            let nk = g.w.cp.sym(g.outer_field(q, me))
+            let dk = g.w.cp.sym(desc(mut q, g.c.outer))
+            let f = g.w.cp.k_field(g.cls, nk, dk)
+            g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
+        } else if checks { g.m.load(1u32); g.not_null(); g.m.emit(redeye.classfile.OP_POP) }
+    }
     for l in g.caps_of(mut q, cx, mut a, me) {
         g.m.load(0u32)
         g.m.load(g.slots.lookup(l) ?? 0u32)
         let f = g.val_field(mut q, cx, mut a, me, l)
         g.m.field(mut g.w.cp, redeye.classfile.OP_PUTFIELD, f)
     }
-    // From release 25 on a constructor checks the instance around the new object, kept or not.
-    let checks = g.c.outer != 0u32 && g.w.major_version() >= 69u16
+    if g.outer_before_caps() { return }
     if !g.c.keeps {
         if checks { g.m.load(1u32); g.not_null(); g.m.emit(redeye.classfile.OP_POP) }
         return
