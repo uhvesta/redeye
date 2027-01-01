@@ -218,6 +218,8 @@ pub struct MethodBuilder {
     priv open_jumps: u32,
     priv frames: Vec<Frame>,
     priv changes: Vec<LocalChange>,
+    /// Local slots initialized by `invokespecial <init>`, recorded at the instruction's start pc.
+    priv init_changes: Vec<LocalChange>,
     /// Per-slot indices into `changes` (strictly increasing), built lazily.
     priv slot_changes: Vec<Vec<u32>>,
     /// Number of leading entries of `changes` already indexed in `slot_changes`.
@@ -270,6 +272,7 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         open_jumps: 0u32,
         frames: Vec.with_capacity(128),
         changes: Vec.with_capacity(128),
+        init_changes: [],
         slot_changes: [],
         slot_changes_built: 0u64,
         slot_changes_hi: 0u64,
@@ -318,6 +321,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.open_jumps = 0u32
     m.frames.clear()
     m.changes.clear()
+    m.init_changes.clear()
     for i in 0..m.slot_changes_hi {
         m.slot_changes[i].clear()
     }
@@ -1291,10 +1295,12 @@ priv fn MethodBuilder.initialize(mut m: MethodBuilder, cp: ConstPool, class: u32
             m.stack[i] = v
         }
     }
+    let call_pc = m.here() - 3u32
     for s in 0..m.locals.len() {
         if m.locals[s] == raw {
             m.locals[s] = v
             m.change_local(s, v)
+            m.init_changes.push(LocalChange { pc: call_pc, slot: s.to_u32(), v: v })
         }
     }
 }
@@ -1923,6 +1929,18 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
     let f = m.snaps[frame.snap.to_u64()]
     if f.n_stack != 1u32 || (m.snap_types[(f.at + f.n_locals).to_u64()] & 15u32) != V_OBJECT {
         m.fail(.HandlerStack)
+    }
+    // JVMS §4.9.2 / §4.10.1.6: an exception handler covering `invokespecial <init>`
+    // cannot rely on any local slot holding the uninitialized or initialized target.
+    for ii in 0..m.init_changes.len() {
+        let ic = m.init_changes[ii]
+        if ic.pc >= start && ic.pc < end && ic.slot < f.n_locals {
+            let want = m.snap_types[(f.at + ic.slot).to_u64()]
+            if want != V_TOP {
+                m.fail(.HandlerLocals)
+                return
+            }
+        }
     }
     // The first change after `start`.
     let n_changes = m.changes.len()
