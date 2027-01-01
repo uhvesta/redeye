@@ -12,7 +12,7 @@ const TRIED: [str; 0] = []
 /// A class file, as far as the rules look.
 struct Peek { r: Anew, super: str, flags: u64, methods: Vec<PeekMethod>, annos: Vec<u8> }
 
-struct PeekMethod { name: str, desc: str, code: Vec<u8> }
+struct PeekMethod { name: str, desc: str, flags: u64, code: Vec<u8> }
 
 fn peek(c: Vec<u8>) -> Option<Peek> {
     if c.len() < 24 || b4(c, 0) != 0xCAFEBABE { return .None }
@@ -28,8 +28,8 @@ fn peek(c: Vec<u8>) -> Option<Peek> {
         let count: u64 = 1
         if part_no < 2 { count = b2(c, p); p += 2 }
         for _ in 0..count {
-            let m = PeekMethod { name: "", desc: "", code: [] }
-            if part_no < 2 { m.name = r.txt(b2(c, p + 2)); m.desc = r.txt(b2(c, p + 4)); p += 6 }
+            let m = PeekMethod { name: "", desc: "", flags: 0, code: [] }
+            if part_no < 2 { m.flags = b2(c, p); m.name = r.txt(b2(c, p + 2)); m.desc = r.txt(b2(c, p + 4)); p += 6 }
             let k = b2(c, p)
             p += 2
             for _ in 0..k {
@@ -56,7 +56,7 @@ fn Peek.value(k: Peek, p: u64, mut out: Vec<str>) -> u64 {
     }
     if t == 64u8 { let none: Vec<str> = []; return k.pairs(p + 3, "", mut none) }
     if t == 101u8 { out.push(k.r.txt(b2(b, p + 3))); return p + 5 }
-    if t == 115u8 { out.push(k.r.txt(b2(b, p + 1))) }
+    if t == 99u8 || t == 115u8 { out.push(k.r.txt(b2(b, p + 1))) }
     p + 3
 }
 
@@ -134,12 +134,22 @@ fn quiet_code(jar: str, k: Peek, code: Vec<u8>, mut seen: Set<str>) -> bool need
 /// Whether entry `i` of the pool is a number or a string, so that loading it runs nothing.
 fn Peek.plain_const(k: Peek, i: u64) -> bool { let t = k.r.c[k.r.at[i]]; t >= 3u8 && t <= 6u8 || t == 8u8 }
 
+/// Whether `k` is a public, non-interface, non-abstract class that `ServiceLoader` can instantiate.
+fn is_public_concrete(k: Peek) -> bool { (k.flags & 0x0001) != 0 && (k.flags & 0x0600) == 0 }
+
+/// Whether `k` declares a public no-arg constructor `<init>()V`.
+fn has_public_ctor(k: Peek) -> bool {
+    for m in k.methods { if m.name == "<init>" && m.desc == "()V" { return (m.flags & 0x0001) != 0 } }
+    false
+}
+
 /// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
 /// source level `source`; otherwise why it is not known.
 fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let at = name.replace(".", "/")
     let got = langserve.zip_read(jar, "$at.class") ?? return .Err("annotation processor $name cannot be read")
     let k = peek(got ?? return .Err("annotation processor $name is not in the jar that names it")) ?? return .Err("annotation processor $name cannot be read")
+    if !is_public_concrete(k) { return .Err("annotation processor $name is not a public concrete class") }
     let tried = false
     if TRIED.len() > 0 {
         let raw = std.sys.Fs.read(jar) ?? return .Err("$jar cannot be read")
@@ -150,7 +160,7 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
     let latest = false
     for m in k.methods {
         if m.name == "getSupportedAnnotationTypes" { return .Err("annotation processor $name computes what it claims") }
-        if m.name == "getSupportedSourceVersion" && m.code.len() == 4 && m.code[0] == 184u8 && m.code[3] == 176u8 {
+        if m.name == "getSupportedSourceVersion" && m.desc == "()Ljavax/lang/model/SourceVersion;" && m.code.len() == 4 && m.code[0] == 184u8 && m.code[3] == 176u8 {
             let c = b2(m.code, 1)
             let n = k.r.txt(k.r.a(k.r.b(c)))
             latest = k.r.txt(k.r.a(k.r.a(c))) == "javax/lang/model/SourceVersion" && (n == "latest" || n == "latestSupported")
@@ -158,6 +168,7 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
         }
         if !tried && (m.name == "init" || m.name == "getSupportedOptions" || m.name == "getSupportedSourceVersion" || m.name == "<clinit>") { return .Err("annotation processor $name has a method ${m.name}") }
     }
+    if !has_public_ctor(k) { return .Err("annotation processor $name has no public no-arg constructor") }
     if tried { return .Ok(claims) }
     // One for older sources makes javac warn.
     if !latest {
@@ -181,6 +192,89 @@ pub fn services(text: str) -> Vec<str> {
     out
 }
 
+/// Whether annotation claim `c` is in a JDK-reserved package namespace.
+fn is_jdk_claim(c: str) -> bool {
+    c.starts_with("java.") || c.starts_with("javax.") || c.starts_with("jdk.") || c.starts_with("sun.") || c.starts_with("com.sun.")
+}
+
+/// Whether `b` contains the raw bytes of `needle`.
+fn has_bytes(b: Vec<u8>, needle: [u8]) -> bool {
+    let m = needle.len()
+    if m == 0 { return true }
+    if b.len() < m { return false }
+    let end = b.len() - m
+    let first = needle[0]
+    let i: u64 = 0
+    while i <= end {
+        if b[i] == first {
+            let ok = true
+            for j in 1..m {
+                if b[i + j] != needle[j] { ok = false; break }
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a `@Repeatable` class descriptor `desc` (e.g. `Lpkg/Container;`) matches claim `claim` (`is_pkg` for `pkg.*`).
+/// Malformed descriptors return `true` so gating falls back to javac conservatively.
+fn repeatable_matches(desc: str, claim: str, is_pkg: bool) -> bool {
+    if !desc.starts_with("L") || !desc.ends_with(";") || desc.len() < 3 { return true }
+    let internal = desc[1..desc.len() - 1].clone()
+    let dot = internal.replace("/", ".")
+    let nested = dot.replace("$$", ".")
+    if is_pkg {
+        return dot.starts_with("$claim.") || nested.starts_with("$claim.")
+    }
+    dot == claim || nested == claim
+}
+
+/// Simple identifier names that source code can use to refer to internal class path `n` (with or without `.class`).
+fn class_names(n: str) -> Vec<str> {
+    let base = if n.ends_with(".class") { n[0..n.len() - 6].clone() } else { n.clone() }
+    let slashes = std.text.split(base, "/")
+    let leaf = slashes[slashes.len() - 1].clone()
+    let out: Vec<str> = [leaf.clone()]
+    let dollars = std.text.split(leaf, "$$")
+    if dollars.len() > 1 {
+        let inner = dollars[dollars.len() - 1].clone()
+        if inner != "" && !out.contains(inner) { out.push(inner) }
+    }
+    out
+}
+
+/// Whether any annotation on `classpath` carries `@Repeatable(Container.class)` targeting a claimed annotation and could be used by `s`.
+fn repeatable_claimed_in(s: java_frontend.JavaSession, exact_claims: Vec<str>, pkg_claims: Vec<str>, classpath: Vec<str>) -> str needs { std.sys.Fs } {
+    if exact_claims.len() == 0 && pkg_claims.len() == 0 { return "" }
+    let needle = std.bytes.of_str("Ljava/lang/annotation/Repeatable;")
+    for jar in classpath {
+        if !(std.sys.Fs.exists(jar) ?? true) { continue }
+        for n in langserve.zip_list(jar, "") ?? return "$jar cannot be read" {
+            if !n.ends_with(".class") { continue }
+            let got = langserve.zip_read(jar, n) ?? return "$jar cannot be read"
+            let b = got ?? return "$jar cannot be read"
+            if !has_bytes(b, needle) { continue }
+            let k = peek(b) ?? return "$n of $jar cannot be read"
+            if k.flags & 0x2000 == 0 { continue }
+            if k.says("Ljava/lang/annotation/Repeatable;") is .Some(vs) {
+                if vs.len() != 1 { return "$n of $jar has malformed @Repeatable" }
+                let target = vs[0].clone()
+                let hits = false
+                for p in pkg_claims { if repeatable_matches(target, p, true) { hits = true; break } }
+                if !hits { for e in exact_claims { if repeatable_matches(target, e, false) { hits = true; break } } }
+                if !hits { continue }
+                if k.says("Ljava/lang/annotation/Inherited;") is .Some(_) { return "$n is inherited" }
+                for word in class_names(n) {
+                    for i in 0..s.units.len() { if s.mentions(i, word) { return "${s.units[i].path} mentions $word" } }
+                }
+            }
+        }
+    }
+    ""
+}
+
 /// Why a unit of `s` may carry an annotation that is claimed, empty when none can.
 fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str>) -> str needs { std.sys.Fs } {
     if claims.len() == 0 { return "" }
@@ -190,16 +284,20 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
         langserve.lex(.Java, std.bytes.of_str(u.source), mut toks)
         for t in toks { if t.kind == langserve.T_IDENT && u.source[t.at.to_u64()..t.end.to_u64()].contains("\\") { return "a name with an escape" } }
     } }
+    let exact_claims: Vec<str> = []
+    let pkg_claims: Vec<str> = []
     for full in claims {
         let c = full.clone()
         let slash = std.text.find(c, "/") ?? c.len()
         if slash < c.len() { c = c[slash + 1..].clone() }
+        if c == "" { return "an empty annotation name is claimed" }
         if c == "*" { return "every annotation is claimed" }
-        let jdk = c.starts_with("java.") || c.starts_with("javax.") || c.starts_with("jdk.")
+        let jdk = is_jdk_claim(c)
         if c.ends_with(".*") {
             let pkg = c[0..c.len() - 2].clone()
-            if jdk { return "$c is claimed" }
+            if jdk || pkg == "" { return "$c is claimed" }
             for u in s.units { let id = s.ws.w.x.find(u.path) ?? return "a file without index"; let f = s.ws.w.x.files[id.to_u64()].file; let p = f.str_of(f.pkg); if p == pkg || p.starts_with("$pkg.") { return "${u.path} is in package $p" } }
+            for i in 0..s.units.len() { if s.mentions(i, "Repeatable") { return "${s.units[i].path} mentions Repeatable" } }
             for jar in classpath {
                 if !(std.sys.Fs.exists(jar) ?? true) { continue }
                 for n in langserve.zip_list(jar, "${pkg.replace(".", "/")}/") ?? return "$jar cannot be read" {
@@ -208,6 +306,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
                     if why != "" { return why }
                 }
             }
+            pkg_claims.push(pkg)
             continue
         }
         let parts = std.text.split(c, ".")
@@ -225,8 +324,9 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
             }
         }
         if jdk && !found { return "$c may be of the JDK" }
+        exact_claims.push(c)
     }
-    ""
+    repeatable_claimed_in(s, exact_claims, pkg_claims, classpath)
 }
 
 /// The same for the class `n` of `jar`, if it is an annotation.
@@ -235,9 +335,9 @@ fn carried(s: java_frontend.JavaSession, jar: str, n: str) -> str needs { std.sy
     let k = peek(got ?? return "$jar cannot be read") ?? return "$n of $jar cannot be read"
     if k.flags & 0x2000 == 0 { return "" }
     if k.says("Ljava/lang/annotation/Inherited;") is .Some(_) { return "$n is inherited" }
-    let parts = std.text.split(n[0..n.len() - 6].replace("$$", "/"), "/")
-    let word = parts[parts.len() - 1].clone()
-    for i in 0..s.units.len() { if s.mentions(i, word) { return "${s.units[i].path} mentions $word" } }
+    for word in class_names(n) {
+        for i in 0..s.units.len() { if s.mentions(i, word) { return "${s.units[i].path} mentions $word" } }
+    }
     ""
 }
 
