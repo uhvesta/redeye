@@ -1,0 +1,365 @@
+/// Pure unit tests covering Maven/Gradle `javac` flag edge cases and `@argfile` tokenization
+/// verified black-box against `javac 24`.
+namespace redeye
+
+priv fn edge_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn edge_tokens(v: Option<Vec<str>>) -> str {
+    let ws = v ?? return "none"
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn edge_join(ws: Vec<str>) -> str {
+    let out = ""
+    for w in ws { out.push("[$w]") }
+    out
+}
+
+priv fn edge_resolver(path: str) -> Option<str> {
+    if path == "mvn.args" {
+        return .Some("# maven-compiler-plugin\r\n--release\r\n21\r\n-encoding\r\nUTF-8\r\n-parameters\r\n@extra.args\r\n\"src/Has Space.java\"\r\n")
+    }
+    if path == "extra.args" {
+        return .Some("-g:lines,vars,source\r\n-implicit:none\r\n-Akey=val\r\n-Xlint:all,-serial\r\n")
+    }
+    if path == "depth.args" {
+        return .Some("@depth.args")
+    }
+    if path == "empty.args" {
+        return .Some("   \t\r\n# comment only")
+    }
+    .None
+}
+
+test "parse_java_version, classfile_major_version, and effective_major_version edge cases" {
+    assert parse_java_version("") is .None
+    assert parse_java_version("   ") is .None
+    assert parse_java_version("0") is .None
+    assert parse_java_version("1.") is .None
+    assert parse_java_version("1.0") is .None
+    assert parse_java_version("1.8") is .Some(8)
+    assert parse_java_version(" 17 ") is .Some(17)
+    assert parse_java_version("24") is .Some(24)
+    assert parse_java_version("25") is .Some(25)
+    assert parse_java_version("99999") is .None
+    assert parse_java_version("600000") is .None
+    assert parse_java_version("-8") is .None
+    assert parse_java_version("+17") is .None
+    assert parse_java_version("17.0") is .None
+
+    assert classfile_major_version(4) is .None
+    assert classfile_major_version(5) is .Some(49)
+    assert classfile_major_version(8) is .Some(52)
+    assert classfile_major_version(11) is .Some(55)
+    assert classfile_major_version(17) is .Some(61)
+    assert classfile_major_version(21) is .Some(65)
+    assert classfile_major_version(24) is .Some(68)
+    assert classfile_major_version(25) is .Some(69)
+    assert classfile_major_version(26) is .None
+
+    // Precedence: --release > -target > -source > default 65 (Java 21)
+    assert effective_major_version(default_opts()) == 65
+    let src_only = edge_parse(["-source", "17", "A.java"])
+    assert effective_major_version(src_only) == 61
+    let src_tgt = edge_parse(["-source", "17", "-target", "24", "A.java"])
+    assert effective_major_version(src_tgt) == 68
+    let rel = edge_parse(["--release", "11", "A.java"])
+    assert effective_major_version(rel) == 55
+}
+
+test "release, source, and target syntax and fault precedence against javac 24" {
+    // Earlier invalid flag must not be overwritten by a deferred --release error.
+    match parse_flags(["--release", "08", "-proc:foo"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == usage_error("invalid flag: -proc:foo")
+    }
+    match parse_flags(["--release", "99", "-proc:foo"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == usage_error("invalid flag: -proc:foo")
+    }
+    // Last --release wins; trailing invalid --release fails.
+    assert parse_flags(["--release", "08", "--release", "21", "A.java"]) is .Ok(_)
+    match parse_flags(["--release", "21", "--release", "08", "A.java"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == usage_error("release version 08 not supported")
+    }
+    // Single-dash options reject `=value`; double-dash options accept `=value`.
+    assert parse_flags(["-source=17", "A.java"]) is .Err(_)
+    assert parse_flags(["-target=17", "A.java"]) is .Err(_)
+    assert parse_flags(["-h=hdr", "A.java"]) is .Err(_)
+    assert parse_flags(["-s=gen", "A.java"]) is .Err(_)
+    assert parse_flags(["-encoding=UTF-8", "A.java"]) is .Err(_)
+    assert parse_flags(["--source=17", "A.java"]) is .Ok(_)
+    assert parse_flags(["--target=17", "A.java"]) is .Ok(_)
+    assert parse_flags(["--source-path=src", "A.java"]) is .Ok(_)
+    // Leading zeros and 1.10/1.11 edge cases.
+    assert parse_flags(["-source", "08", "A.java"]) is .Err(_)
+    assert parse_flags(["-target", "08", "A.java"]) is .Err(_)
+    let s110 = edge_parse(["--source", "1.10", "A.java"])
+    assert s110.source_ver is .Some(10) && s110.unsure == ""
+    let s111 = parse_command(["--source", "1.11", "A.java"])
+    assert s111.fault == "" && s111.unsure != ""
+}
+
+test "version, fullversion, and -J launcher flags" {
+    let v = edge_parse(["-version", "--version"])
+    assert v.steps.len() == 1u64
+    assert v.steps[0].kind is .Show("--version")
+    assert !v.show_version
+
+    // Documented gap: -fullversion/--full-version are not yet in javac_options(), so they delegate to javac.
+    let fv = parse_command(["-fullversion"])
+    assert fv.fault == "" && fv.unsure != ""
+    let ffv = parse_command(["--full-version"])
+    assert ffv.fault == "" && ffv.unsure != ""
+
+    // -J options: -Xmx512m is at the idle lower bound; -Dfoo=bar is non-idle.
+    assert jvm_option_is_idle("-Xmx512m")
+    assert !jvm_option_is_idle("-Xmx511m")
+    assert jvm_option_is_idle("-Xss1m")
+    assert jvm_option_is_idle("-Xss512m")
+    assert !jvm_option_is_idle("-Xss513m")
+    assert !jvm_option_is_idle("-Dfoo=bar")
+    assert jvm_option_is_idle("-ea")
+    assert jvm_option_is_idle("-XX:+UseG1GC")
+    assert without_jvm_options(["-J-Xmx512m", "-J-Dfoo=bar", "-d", "out", "A.java"]) == ["-d", "out", "A.java"]
+
+    // Direct parse_command without launch() treats -J as unsure (delegated to javac).
+    let j1 = parse_command(["-J-Xmx512m", "A.java"])
+    assert j1.fault == "" && j1.unsure != ""
+    let j2 = parse_command(["-J-Dfoo=bar", "A.java"])
+    assert j2.fault == "" && j2.unsure != ""
+}
+
+test "debug info -g variants, -parameters, -proc, -implicit, and -Xmaxerrs/-Xmaxwarns" {
+    let g_all = edge_parse(["-g", "-parameters", "A.java"])
+    assert g_all.debug_info is .All
+    assert g_all.parameters
+
+    let g_none = edge_parse(["-g:none", "A.java"])
+    assert g_none.debug_info is .None
+
+    let g_lvs = edge_parse(["-g:lines,vars,source", "A.java"])
+    assert g_lvs.debug_info is .Custom("lines,vars,source")
+
+    // Custom keys persist over a later -g:none or -g.
+    let g_mix = edge_parse(["-g:vars", "-g:source", "-g:none", "-g", "A.java"])
+    assert g_mix.debug_info is .Custom("vars,source")
+
+    // Trailing and repeated commas accepted; none mixed with keys rejected.
+    assert parse_flags(["-g:lines,", "A.java"]) is .Ok(_)
+    assert parse_flags(["-g:lines,,vars", "A.java"]) is .Ok(_)
+    // Documented gap: javac 24 accepts -g:, and -g:,,,; command_line.blood returns .Unknown (unsure).
+    assert parse_command(["-g:,", "A.java"]).unsure != ""
+    assert parse_command(["-g:,,,", "A.java"]).unsure != ""
+    assert parse_flags(["-g:", "A.java"]) is .Err(_)
+    assert parse_flags(["-g:none,lines", "A.java"]) is .Err(_)
+    assert parse_flags(["-g:lines,none,vars", "A.java"]) is .Err(_)
+    assert parse_flags(["-g:LINES", "A.java"]) is .Err(_)
+
+    // -parameters rejects =value / :value.
+    assert parse_flags(["-parameters=true", "A.java"]) is .Err(_)
+    assert parse_flags(["-parameters:true", "A.java"]) is .Err(_)
+
+    // -proc:none, -proc:only, -proc:full.
+    let pn = edge_parse(["-proc:none", "A.java"])
+    assert pn.proc_mode is .None && !pn.proc_given
+    let po = edge_parse(["-proc:only", "A.java"])
+    assert po.proc_mode is .Only && po.proc_given
+    let pf = edge_parse(["-proc:full", "A.java"])
+    assert pf.proc_mode is .Full && pf.proc_given
+    assert pf.steps.len() == 1u64
+    assert pf.steps[0].kind is .Since(21u16, "-proc:full")
+    let p_override = edge_parse(["-proc:full", "-proc:none", "A.java"])
+    assert p_override.proc_mode is .None && !p_override.proc_given
+
+    // -implicit:none and -implicit:class.
+    assert edge_parse(["-implicit:none", "A.java"]).implicit_mode is .None
+    assert edge_parse(["-implicit:class", "A.java"]).implicit_mode is .Class
+    assert parse_flags(["-implicit:invalid", "A.java"]) is .Err(_)
+
+    // -Xmaxerrs, -Xmaxwarns, and -Xstdout (javac 24 accepts 0, -1, and non-numeric values).
+    assert takes_value("-Xmaxerrs")
+    assert takes_value("-Xmaxwarns")
+    assert takes_value("-Xstdout")
+    let mx = edge_parse(["-Xmaxerrs", "0", "-Xmaxwarns", "-1", "-Xstdout", "build.log", "A.java"])
+    assert mx.log() == "build.log"
+    assert mx.extra_flags.contains("-Xmaxerrs") && mx.extra_flags.contains("0")
+    assert mx.extra_flags.contains("-Xmaxwarns") && mx.extra_flags.contains("-1")
+    let mx_bad_num = edge_parse(["-Xmaxerrs", "x", "A.java"])
+    assert mx_bad_num.fault == "" && mx_bad_num.unsure == ""
+    assert part_flags(["-Xstdout", "build.log", "-Xmaxerrs", "5", "-version"]) == ["-Xmaxerrs", "5"]
+}
+
+test "annotation processor -A options and -Xlint key gaps" {
+    let a_ok = edge_parse(["-Akey=val", "-Aflag", "-Aorg.example.opt=123", "A.java"])
+    assert a_ok.fault == "" && a_ok.unsure == ""
+    assert a_ok.extra_flags.contains("-Akey=val")
+    assert a_ok.extra_flags.contains("-Aflag")
+    assert a_ok.extra_flags.contains("-Aorg.example.opt=123")
+
+    assert parse_flags(["-A", "A.java"]) is .Err(_)
+    assert parse_flags(["-A1", "A.java"]) is .Err(_)
+    assert parse_flags(["-A=x", "A.java"]) is .Err(_)
+    assert parse_flags(["-Aa..b=1", "A.java"]) is .Err(_)
+
+    // Valid in javac 24, currently delegated via `unsure`.
+    assert parse_command(["-Akey=", "A.java"]).unsure != ""
+    assert parse_command(["-Akey==val", "A.java"]).unsure != ""
+    assert parse_command(["-Akey=a b", "A.java"]).unsure != ""
+
+    // Known lint keys vs javac 24 lint keys missing from LINT_KEYS.
+    let xl_ok = edge_parse(["-Xlint:all,-serial,-options", "A.java"])
+    assert xl_ok.unsure == ""
+    assert xl_ok.xlint == ["all", "-serial", "-options"]
+    assert parse_flags(["-Xlint:", "A.java"]) is .Err(_)
+    assert parse_command(["-Xlint:foo", "A.java"]).unsure != ""
+    for missing_key in [
+        "dangling-doc-comments",
+        "incubating",
+        "lossy-conversions",
+        "output-file-clash",
+        "this-escape",
+        "restricted",
+    ] {
+        let o = parse_command(["-Xlint:$missing_key", "A.java"])
+        assert o.fault == "" && o.unsure != ""
+    }
+}
+
+test "module, patch-module, system, source-path, h, s, d, encoding, and preview flags" {
+    assert takes_value("-encoding")
+    assert takes_value("--source-path")
+    assert takes_value("-sourcepath")
+    assert takes_value("-h")
+    assert takes_value("--system")
+    assert takes_value("--patch-module")
+    assert takes_value("--add-exports")
+    assert takes_value("--add-reads")
+    assert takes_value("--add-opens")
+    assert takes_value("--add-modules")
+    assert takes_value("--limit-modules")
+
+    // Empty -d maps to ".".
+    let d_empty = edge_parse(["-d", "", "A.java"])
+    assert d_empty.output_dir is .Some(".")
+    let ds = edge_parse(["-d", "out", "-s", "gen", "-h", "hdr", "--source-path", "src", "-encoding", "UTF-8", "A.java"])
+    assert ds.output_dir is .Some("out")
+    assert ds.source_out_dir is .Some("gen")
+    assert paths_refused(ds, path_opts(ds.extra_flags)) is .None
+    assert ds.fault == "" && ds.unsure == ""
+
+    // --add-exports / --add-reads / --add-opens / --add-modules / --limit-modules / --patch-module.
+    let mod_ok = edge_parse([
+        "--add-exports", "java.base/sun.security.util=ALL-UNNAMED",
+        "--add-reads", "java.base=java.sql",
+        "--add-opens", "java.base/java.lang=ALL-UNNAMED",
+        "--add-modules", "java.sql",
+        "--limit-modules", "java.base",
+        "--patch-module", "java.base=lib",
+        "A.java",
+    ])
+    assert mod_ok.opaque
+    let mp = path_opts(mod_ok.extra_flags)
+    assert mp.error == ""
+    assert mp.add_exports == ["java.base/sun.security.util=ALL-UNNAMED"]
+    assert mp.add_reads == ["java.base=java.sql"]
+    assert mp.add_modules == ["java.sql"]
+    assert mp.limit == .Some(["java.base"])
+    assert mp.patches == ["java.base=lib"]
+
+    assert path_opts(["--add-exports", "bad"]).error != ""
+    assert path_opts(["--add-reads", "bad"]).error != ""
+    assert path_opts(["--add-modules", ""]).error == "error: no value for --add-modules option\n$USAGE_2"
+    assert path_opts(["--add-opens", "bad"]).error == ""
+    // Documented gap: javac 24 rejects `--limit-modules ""` with `no value for --limit-modules option`.
+    assert path_opts(["--limit-modules", ""]).error == ""
+    assert path_opts(["--patch-module", "a=x", "--patch-module", "a=y"]).error == "error: --patch-module specified more than once for module a\n$USAGE_2"
+    assert path_opts(["--patch-module", "a="]).error == "error: bad value for --patch-module option: 'a='\n$USAGE_2"
+
+    // --enable-preview parses cleanly; option diagnostics enforced in launch.blood late_faults.
+    let ep = edge_parse(["--release", "24", "--enable-preview", "A.java"])
+    assert ep.extra_flags.contains("--enable-preview")
+    let helper = build_javac_args_for_helper(ep, "out")
+    assert helper.contains("--enable-preview")
+    assert helper.contains("--release") && helper.contains("24")
+}
+
+test "argfile_words (javac parity) edge cases" {
+    let ff = std.text.from_utf8_lossy([12u8])
+    let vt = std.text.from_utf8_lossy([11u8])
+
+    assert edge_tokens(argfile_words("")) == ""
+    assert edge_tokens(argfile_words(" \t\r\n${ff}")) == ""
+    assert edge_tokens(argfile_words("# comment\n")) == ""
+    assert edge_tokens(argfile_words("# comment no newline")) == ""
+    assert edge_tokens(argfile_words("# cr comment\rA.java")) == "[A.java]"
+    assert edge_tokens(argfile_words("-d\r\nout\r\nA.java\r\n")) == "[-d][out][A.java]"
+    assert edge_tokens(argfile_words("-d${ff}out${ff}A.java")) == "[-d][out][A.java]"
+    assert edge_tokens(argfile_words("-d${vt}out.java")) == "[-d${vt}out.java]"
+    assert edge_tokens(argfile_words("A.java#tag\r\nB.java #comment\r\n\"#notcomment\"")) == "[A.java#tag][B.java][#notcomment]"
+    assert edge_tokens(argfile_words("\"\" '' -d \"\"")) == "[][][-d][]"
+    assert edge_tokens(argfile_words("a\"b c\"d 'e f' \"g'h\" 'i\"j'")) == "[ab cd][e f][g'h][i\"j]"
+    assert edge_tokens(argfile_words("a\\b \"c\\\\d\" 'e\\tf' \"f\\fg\" \"h\\ri\" \"j\\nk\"")) == "[a\\b][c\\d][e\tf][f${ff}g][h\ri][j\nk]"
+    assert edge_tokens(argfile_words("\"a\\\r\n   b.java\" \"c\\\n\td.java\"")) == "[ab.java][cd.java]"
+    assert edge_tokens(argfile_words("\"open\nB.java")) == "[open][B.java]"
+    // Backslash at EOF inside quotes delegates to javac.
+    assert argfile_words("\"a\\") is .None
+    // Outside quotes, backslash is literal in javac 24.
+    assert edge_tokens(argfile_words("a\\b.java c\\ d.java")) == "[a\\b.java][c\\][d.java]"
+    // Empty/whitespace-only quoted token followed by unclosed EOF quote.
+    assert edge_tokens(argfile_words("\"eof")) == "[eof]"
+}
+
+test "tokenize_argfile and expand_argfiles_pure edge cases" {
+    let ff = std.text.from_utf8_lossy([12u8])
+
+    assert edge_join(tokenize_argfile("")) == ""
+    assert edge_join(tokenize_argfile("   \t\r\n${ff}# only comment")) == ""
+    assert edge_join(tokenize_argfile("# cr comment\r-d${ff}out\r\nA.java\r\n")) == "[-d][out][A.java]"
+    assert edge_join(tokenize_argfile("\"\" '' -d \"\"")) == "[][][-d][]"
+    assert edge_join(tokenize_argfile("\"a\\\r\n   b\" \"c\\\n  d\" \"e\\fg\"")) == "[ab][cd][e${ff}g]"
+    assert edge_join(tokenize_argfile("A.java#x\n\"#notcomment\"")) == "[A.java#x][#notcomment]"
+    assert edge_join(tokenize_argfile("src/My\\ File.java")) == "[src/My File.java]"
+
+    // Recursive expansion (used by Bazel worker mode), CRLF, comments, empty argfile, cycle & missing.
+    let exp = match expand_argfiles_pure(["@mvn.args", "@empty.args", "-d", "out"], edge_resolver) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    let opts = edge_parse(exp)
+    assert opts.release is .Some(21)
+    assert opts.parameters
+    assert opts.debug_info is .Custom("lines,vars,source")
+    assert opts.implicit_mode is .None
+    assert opts.xlint == ["all", "-serial"]
+    assert opts.output_dir is .Some("out")
+    assert opts.sources == ["src/Has Space.java"]
+    assert opts.extra_flags.contains("-encoding") && opts.extra_flags.contains("UTF-8")
+    assert opts.extra_flags.contains("-Akey=val")
+
+    assert expand_argfiles_pure(["@depth.args"], edge_resolver) is .Err(_)
+    assert expand_argfiles_pure(["@missing.args"], edge_resolver) is .Err(_)
+    // Bare "@" is not expanded as an argfile.
+    let bare = match expand_argfiles_pure(["@"], edge_resolver) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert bare == ["@"]
+}
