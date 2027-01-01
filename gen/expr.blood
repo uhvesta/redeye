@@ -166,10 +166,7 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
             if r.k == langserve.JN_FIELD {
                 let v = q.jattr_field_const(r.r)
                 if !(v is .None) {
-                    let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
-                    if is_static || g.host(mut q, cx, a, bn, r.r, r.site, .None) is .None {
-                        let _ = g.known_field(mut q, cx, mut a, bid)
-                    }
+                    let _ = g.known_field(mut q, cx, mut a, bid)
                     if !g.push(v, want) { g.no(cx, n, "constant of another type") }
                     return
                 }
@@ -292,7 +289,7 @@ fn Gen.value(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             let and = n.x == langserve.pk("&&")
             if and || n.x == langserve.pk("||") {
                 if settled(mut q, cx, mut a, k0) is .Some(v) {
-                    if g.m.is_alive() { g.own_home(mut q, cx, mut a, k0) }
+                    if g.m.is_alive() { if v == and { g.own_home(mut q, cx, mut a, k0) } else { g.constant_home(mut q, cx, mut a, k0) } }
                     if v == and { g.expr(mut q, cx, mut a, k1, langserve.JT_BOOL) } else { g.m.push_int(mut g.w.cp, if v { 1i32 } else { 0i32 }) }
                     return t
                 }
@@ -451,6 +448,8 @@ fn Gen.head_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
 
 /// The token whose line the operand `id` of `? :` or a loop is on: when it is unboxed or boxed, where it starts.
 fn Gen.whole_spot(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, want: u32) -> u32 needs { langserve.Stop } {
+    let k = a.c.tree.node(bare(a, id))
+    if k.k == langserve.J_COND { if chosen(mut q, cx, mut a, a.c.tree.kid(k, 0)) is .Some(v) { return g.whole_spot(mut q, cx, mut a, a.c.tree.kid(k, if v { 1 } else { 2 }), want) } }
     let ty = q.jattr_ty(cx, mut a, id)
     let t = if ty.is_b("null") { langserve.JT_NULL } else { erased(mut q, ty) }
     if t == langserve.JT_UNK || is_ref(t) == is_ref(want) { spot(cx, a, id) } else { g.head_spot(mut q, cx, mut a, id, want) }
@@ -520,6 +519,7 @@ fn Gen.cond(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         if and || n.x == langserve.pk("||") {
             if settled(mut q, cx, mut a, ks[0]) is .Some(v) {
                 if v == and { return g.cond(mut q, cx, mut a, ks[1]) }
+                if g.m.is_alive() { g.constant_home(mut q, cx, mut a, ks[0]) }
                 return Cond { op: if v { redeye.classfile.OP_GOTO } else { redeye.classfile.DONT_GOTO }, t: 0u32, f: 0u32 }
             }
         }
@@ -742,14 +742,35 @@ fn Gen.interface_method(mut g: Gen, mut q: langserve.Q, id: u32, r: langserve.Re
     if home_of(q, r) == q.java_lang("Object").r { g.w.cp.k_interface_object_method(o, name, d, id) } else { g.w.cp.k_interface_method(o, name, d) }
 }
 
-/// The value of a constant reached through an expression, which is evaluated: an object must be there.
+/// Notes the instances that what is left of the dot in `n` would go through, though it is not evaluated: javac keeps their
+/// fields, which since release 18 it leaves out when nothing uses them.
+fn Gen.passed_over(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode) needs { langserve.Stop } {
+    if g.w.major_version() < 62u16 || !g.inner(q, g.c.r) { return }
+    let k = a.c.tree.kid(n, 0)
+    let rn = a.c.tree.node(k)
+    let to = g.c.r
+    if super_of(mut q, cx, mut a, n) is .Some(x) { to = x }
+    else if rn.k == langserve.J_THIS { if rn.n > 0u32 { to = q.jattr_ty(cx, mut a, k).r } }
+    else if rn.k == langserve.J_TYPE || q.jattr_name(cx, mut a, k).k == langserve.JN_TYPE { return }
+    else { g.no(cx, n, "constant of an object that is not evaluated"); return }
+    let (at, first) = (g.c.r, true)
+    while !same(at, to) && g.inner(q, at) {
+        if !first || !(g.in_ctor && !g.in_init) && g.slots.lookup(CAP_OUTER) is .None { g.outer_used.insert(at.sym, true) }
+        first = false
+        at = g.outer_holder(q, at)
+    }
+}
+
+/// The value of a constant reached through an expression, which is evaluated if the field is in reach: an object must be there.
 fn Gen.known_field(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> langserve.JConst needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k != langserve.J_FIELD { return .None }
     let r = q.jattr_name(cx, mut a, id)
     if r.k != langserve.JN_FIELD { return .None }
     let v = q.jattr_const_of(cx, mut a, r.r)
+    // Of one out of reach javac leaves only the value.
     if v is .None { return v }
+    if g.far(mut q, cx, mut a, id) { g.passed_over(mut q, cx, mut a, n); return v }
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     g.receiver(mut q, cx, mut a, n, r.site, is_static)
     if !is_static { g.non_null_call() }
@@ -778,13 +799,6 @@ fn Gen.load(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let is_static = q.w.x.sym(r.r).flags & langserve.S_STATIC != 0u16
     let loose = g.loose
     g.loose = false
-    if !is_static && n.k == langserve.J_FIELD && !(q.jattr_const_of(cx, mut a, r.r) is .None) && g.host(mut q, cx, a, n, r.r, r.site, .None) is .Some(_) {
-        // Of a constant field out of reach javac leaves only the value.
-        let t = g.type_of(mut q, cx, mut a, id)
-        let cv = q.jattr_const_of(cx, mut a, r.r)
-        if !g.push(cv, t) { g.no(cx, n, "constant of another type") }
-        return t
-    }
     let known = g.known_field(mut q, cx, mut a, id)
     if !(known is .None) {
         let t = g.type_of(mut q, cx, mut a, id)
