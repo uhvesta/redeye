@@ -581,7 +581,7 @@ fn Un.read(u: Un, c: LClass, f: LField, of: str, plain: bool) -> str {
     if !plain && (u.getter_of(c, f) != "none" || has_method(c, getter_names(f), g, 0) == 1u8) { "$of.$g()" } else { "$of.${f.name}" }
 }
 
-fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if acc == "none" { return }
     if acc == "?" { u.vague("access level of a getter"); return }
     let g = getter_name(f)
@@ -591,10 +591,10 @@ fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let marks = u.copies(f)
     let st = f.mods & LM_STATIC != 0u16
     if g == "getClass" { u.vague("a field named class"); return }
-    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$LG$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
+    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$extra$LG$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
 }
 
-fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
+fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if acc == "none" { return }
     if acc == "?" { u.vague("access level of a setter"); return }
     let g = setter_name(f)
@@ -605,7 +605,49 @@ fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let st = f.mods & LM_STATIC != 0u16
     let chain = f.way.chains()
     if chain && st { u.no("a static setter in a chain"); return }
-    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$LG$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$extra$LG$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+}
+
+/// Extra annotations from `onMethod_` (JDK 8+ underscore syntax) on `@Getter` or `@Setter`.
+/// Refuses malformed values, multi-line annotations, duplicates, or nested `lombok.*` annotations with `u.no`.
+fn Un.on_method_marks(mut u: Un, a: LAnno) -> Option<str> {
+    let out = ""
+    let seen = false
+    for x in a.args {
+        if x.0 != "onMethod_" { continue }
+        if seen { u.no("duplicate onMethod_ of ${a.name}"); return .None }
+        seen = true
+        if x.1 >= x.2 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+        if u.is(x.1, "{") {
+            let close = u.past(x.1)
+            if close != x.2 || close <= x.1 + 1 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+            let k = x.1 + 1
+            let stop = close - 1
+            while k < stop {
+                if !u.is(k, "@") || !u.name_at(k + 1) || u.is(k + 1, "interface") { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                let m = u.anno(k)
+                if m.b > stop { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                if m.name.starts_with("lombok.") { u.no("unsupported onMethod_ of ${a.name}"); return .None }
+                if u.line_of(u.toks[m.a].at) != u.line_of(u.toks[m.b - 1].at) { u.no("multi-line onMethod_ of ${a.name}"); return .None }
+                out.push("${u.spaced(m.a, m.b)} ")
+                k = m.b
+                if k < stop {
+                    if !u.is(k, ",") { u.no("malformed onMethod_ of ${a.name}"); return .None }
+                    k += 1
+                }
+            }
+        } else if u.is(x.1, "@") && u.name_at(x.1 + 1) && !u.is(x.1 + 1, "interface") {
+            let m = u.anno(x.1)
+            if m.b != x.2 { u.no("malformed onMethod_ of ${a.name}"); return .None }
+            if m.name.starts_with("lombok.") { u.no("unsupported onMethod_ of ${a.name}"); return .None }
+            if u.line_of(u.toks[m.a].at) != u.line_of(u.toks[m.b - 1].at) { u.no("multi-line onMethod_ of ${a.name}"); return .None }
+            out.push("${u.spaced(m.a, m.b)} ")
+        } else {
+            u.no("malformed onMethod_ of ${a.name}")
+            return .None
+        }
+    }
+    .Some(out)
 }
 
 /// Marks an annotation as dealt with, or its file as not, for arguments beyond `keys`.
@@ -692,8 +734,8 @@ fn Un.members_of(mut u: Un, c: LClass) {
     for a in c.annos {
         match a.name {
             "lombok.Data" => u.data(c, a)
-            "lombok.Getter" => if u.take(a, ["value"]) { u.getters(c, u.access(a, "value")) }
-            "lombok.Setter" => if u.take(a, ["value"]) { u.setters(c, u.access(a, "value"), a.line) }
+            "lombok.Getter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { u.getters(c, u.access(a, "value"), extra) } }
+            "lombok.Setter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { u.setters(c, u.access(a, "value"), a.line, extra) } }
             "lombok.ToString" => u.to_string(c, .Some(a.clone()), a.line)
             "lombok.EqualsAndHashCode" => u.equals(c, .Some(a.clone()), a.line)
             "lombok.NoArgsConstructor" | "lombok.AllArgsConstructor" | "lombok.RequiredArgsConstructor" => u.ctor_for(c, a)
@@ -705,9 +747,9 @@ fn Un.members_of(mut u: Un, c: LClass) {
     for f in c.fields {
         for a in f.annos {
             match a.name {
-                "lombok.Getter" => if u.take(a, ["value", "lazy"]) { if u.flag(a, "lazy") == 1 { u.lazy(c, f, a) } else { u.getter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Getter" => if u.take(a, ["value", "lazy", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { if u.flag(a, "lazy") == 1 { if extra != "" { u.no("onMethod_ on @Getter(lazy = true)") } else { u.lazy(c, f, a) } } else { u.getter(c, f, u.access(a, "value"), a.line, extra) } } }
                 "lombok.With" | "lombok.experimental.Wither" => if u.take(a, ["value"]) { if a.name == "lombok.experimental.Wither" && (find(c.annos, "lombok.With") is .Some(_) || find(c.annos, "lombok.experimental.Wither") is .Some(_)) { u.vague("@Wither on a field of a class with @With or @Wither") } else { u.wither(c, f, u.access(a, "value"), a.line) } }
-                "lombok.Setter" => if u.take(a, ["value"]) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line) } }
+                "lombok.Setter" => if u.take(a, ["value", "onMethod_"]) { if u.on_method_marks(a) is .Some(extra) { if f.mods & LM_FINAL != 0u16 { u.no("@Setter on a final field") } else { u.setter(c, f, u.access(a, "value"), a.line, extra) } } }
                 "lombok.Builder.Default" => if find(c.annos, "lombok.Builder") is .None { u.vague("@Builder.Default without @Builder") } else { let _ = u.done.insert(a.a) }
                 "lombok.NonNull" | "lombok.ToString.Exclude" | "lombok.EqualsAndHashCode.Exclude" => { let _ = u.done.insert(a.a) }
                 _ => {}
@@ -719,14 +761,14 @@ fn Un.members_of(mut u: Un, c: LClass) {
 /// The fields for which the class as a whole asks for accessors.
 fn wants(f: LField, own: str) -> bool { f.mods & LM_STATIC == 0u16 && !f.name.starts_with("$$") && find(f.annos, own) is .None }
 
-fn Un.getters(mut u: Un, c: LClass, acc: str) {
+fn Un.getters(mut u: Un, c: LClass, acc: str, extra: str) {
     if c.kind != "class" && c.kind != "enum" { u.vague("@Getter on ${c.kind}"); return }
-    for f in c.fields { if wants(f, "lombok.Getter") { u.getter(c, f, acc, f.line) } }
+    for f in c.fields { if wants(f, "lombok.Getter") { u.getter(c, f, acc, f.line, extra) } }
 }
 
-fn Un.setters(mut u: Un, c: LClass, acc: str, line: u32) {
+fn Un.setters(mut u: Un, c: LClass, acc: str, line: u32, extra: str) {
     if c.kind != "class" { u.vague("@Setter on ${c.kind}"); return }
-    for f in c.fields { if wants(f, "lombok.Setter") && f.mods & LM_FINAL == 0u16 { u.setter(c, f, acc, line) } }
+    for f in c.fields { if wants(f, "lombok.Setter") && f.mods & LM_FINAL == 0u16 { u.setter(c, f, acc, line, extra) } }
 }
 
 fn asks_ctor(c: LClass) -> bool {
@@ -745,8 +787,8 @@ fn Un.data(mut u: Un, c: LClass, a: LAnno) {
     let st = u.text_arg(a, "staticConstructor")
     if st == "?" { u.vague("static constructor"); return }
     if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, required(c), "public ", st, a.line, false) }
-    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
-    if find(c.annos, "lombok.Setter") is .None { u.setters(c, "public ", a.line) }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ", "") }
+    if find(c.annos, "lombok.Setter") is .None { u.setters(c, "public ", a.line, "") }
     if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
     if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
 }
@@ -780,7 +822,7 @@ fn Un.value(mut u: Un, c: LClass, a: LAnno) {
     let st = u.text_arg(a, "staticConstructor")
     if st == "?" { u.vague("static constructor"); return }
     if c.ctors == 0 && !asks_ctor(c) { u.ctor(c, every(c), "public ", st, a.line, false) }
-    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ") }
+    if find(c.annos, "lombok.Getter") is .None { u.getters(c, "public ", "") }
     if find(c.annos, "lombok.EqualsAndHashCode") is .None { u.equals(c, .None, a.line) }
     if find(c.annos, "lombok.ToString") is .None { u.to_string(c, .None, a.line) }
 }
