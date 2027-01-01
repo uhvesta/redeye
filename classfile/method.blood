@@ -218,6 +218,8 @@ pub struct MethodBuilder {
     priv open_jumps: u32,
     priv frames: Vec<Frame>,
     priv changes: Vec<LocalChange>,
+    /// Per-slot indices into `changes` (strictly increasing).
+    priv slot_changes: Map<u32, Vec<u32>>,
     priv labels: Vec<Label>,
     priv switches: Vec<Switch>,
     priv open_switches: u32,
@@ -264,6 +266,7 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         open_jumps: 0u32,
         frames: Vec.with_capacity(128),
         changes: Vec.with_capacity(128),
+        slot_changes: Map.new(),
         labels: [],
         switches: [],
         open_switches: 0u32,
@@ -309,6 +312,7 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.open_jumps = 0u32
     m.frames.clear()
     m.changes.clear()
+    m.slot_changes.clear()
     m.labels.clear()
     m.switches.clear()
     m.open_switches = 0u32
@@ -609,7 +613,10 @@ priv fn MethodBuilder.change_local(mut m: MethodBuilder, slot: u64, v: u32) {
     let pc = m.here()
     let old = m.seen[slot]
     m.seen[slot] = v
-    m.changes.push(LocalChange { pc: pc, slot: slot.to_u32(), v: v })
+    let idx = m.changes.len().to_u32()
+    let s = slot.to_u32()
+    m.changes.push(LocalChange { pc: pc, slot: s, v: v })
+    m.slot_changes.push_entry(s, idx)
     if old == V_TOP {
         m.vars[slot].since = pc
         m.named_values = m.named_values || m.vars[slot].name != 0u32
@@ -1872,8 +1879,9 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
         m.fail(.HandlerStack)
     }
     // The first change after `start`.
+    let n_changes = m.changes.len()
     let low: u64 = 0
-    let high = m.changes.len()
+    let high = n_changes
     while low < high {
         let mid = (low + high) / 2
         if m.changes[mid].pc <= start {
@@ -1887,37 +1895,82 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
             let want = m.snap_types[f.at.to_u64() + s]
             if want != V_TOP && m.type_before(low, s.to_u32()) != want {
                 m.fail(.HandlerLocals)
+                return
             }
         }
     }
+    let seen: Vec<u32> = []
+    let stamp: u32 = 0u32
     let i = low
-    while i < m.changes.len() && m.changes[i].pc < end {
-        let c = m.changes[i]
-        i = i + 1
-        if c.slot < f.n_locals {
-            let want = m.snap_types[(f.at + c.slot).to_u64()]
-            if want != V_TOP && c.v != want {
-                // A later change at the same pc is the one that counts.
-                let j = i
-                while j < m.changes.len() && m.changes[j].pc == c.pc {
-                    j = j + 1
-                }
-                if m.type_before(j, c.slot) != want {
+    while i < n_changes && m.changes[i].pc < end {
+        let pc = m.changes[i].pc
+        let j = i + 1
+        while j < n_changes && m.changes[j].pc == pc {
+            j = j + 1
+        }
+        if j - i == 1 {
+            let c = m.changes[i]
+            if c.slot < f.n_locals {
+                let want = m.snap_types[(f.at + c.slot).to_u64()]
+                if want != V_TOP && c.v != want {
                     m.fail(.HandlerLocals)
+                    return
+                }
+            }
+        } else if f.n_locals > 0u32 {
+            if seen.len() == 0 {
+                seen = Vec.filled(f.n_locals.to_u64(), 0u32)
+            }
+            if stamp == 0xFFFF_FFFFu32 {
+                for s in 0..seen.len() {
+                    seen[s] = 0u32
+                }
+                stamp = 0u32
+            }
+            stamp = stamp + 1u32
+            // A later change at the same pc is the one that counts.
+            let k = j
+            while k > i {
+                k = k - 1
+                let c = m.changes[k]
+                if c.slot < f.n_locals {
+                    let s = c.slot.to_u64()
+                    if seen[s] != stamp {
+                        seen[s] = stamp
+                        let want = m.snap_types[(f.at + c.slot).to_u64()]
+                        if want != V_TOP && c.v != want {
+                            m.fail(.HandlerLocals)
+                            return
+                        }
+                    }
                 }
             }
         }
+        i = j
     }
 }
 
 /// The type of a slot after the first `n` changes.
 priv fn MethodBuilder.type_before(m: MethodBuilder, n: u64, slot: u32) -> u32 {
-    let i = n
-    while i > 0 {
-        i = i - 1
-        if m.changes[i].slot == slot {
-            return m.changes[i].v
+    if n == 0 {
+        return V_TOP
+    }
+    if m.slot_changes.get_view(slot) is .Some(v) {
+        let low: u64 = 0
+        let high = v.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if v[mid].to_u64() < n {
+                low = mid + 1
+            } else {
+                high = mid
+            }
         }
+        if low == 0 {
+            return V_TOP
+        }
+        let idx = v[low - 1].to_u64()
+        return m.changes[idx].v
     }
     V_TOP
 }
