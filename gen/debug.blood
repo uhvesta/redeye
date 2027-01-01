@@ -59,7 +59,7 @@ fn Gen.show_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let d = desc(mut q, t)
     let ty = q.jattr_local(cx, mut a, l).clone()
     let from = if has_any(ty, true) { var_value(cx, a, cx.locals[l.to_u64()].at) } else { langserve.NONE }
-    if from != langserve.NONE && !captured(q, a, from, mut ty) { if g.why.is_empty() { g.why = "signature of a variable not certain"; g.why_at = cx.locals[l.to_u64()].at }; return }
+    if from != langserve.NONE && !g.captured(mut q, cx, mut a, from, mut ty) { if g.why.is_empty() { g.why = "signature of a variable not certain"; g.why_at = cx.locals[l.to_u64()].at }; return }
     let sig = if bare { 0u32 } else { g.var_sig(mut q, cx, a, ty, cx.locals[l.to_u64()].at) }
     g.show(slot, local_name(cx, l), d, sig)
 }
@@ -92,16 +92,55 @@ fn var_value(cx: langserve.Cx, a: langserve.JAttr, at: u32) -> u32 {
 }
 
 /// Makes `t` what javac says of a `var` with the value `from`: it captures the outermost arguments alone, where `? extends Object`
-/// becomes `?`. False when there is a `?` further in, or in the type of a conditional, which may be `? extends Object` there.
-fn captured(q: langserve.Q, a: langserve.JAttr, from: u32, mut t: langserve.Ty) -> bool {
-    let k = a.c.tree.node(from).k
-    if t.is_b("array") || k == langserve.J_COND || k == langserve.J_SWITCH { return false }
+/// becomes `?`. False when there is a `?` in another place whose own words are not at hand.
+fn Gen.captured(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, from: u32, mut t: langserve.Ty) -> bool needs { langserve.Stop } {
+    let inner = t.is_b("array")
+    for x in t.args { if has_any(x, true) { inner = true } }
+    let n = a.c.tree.node(from)
+    if inner {
+        let w = g.stated(mut q, cx, mut a, from)
+        if n.k == langserve.J_NEWARR {
+            // The dimensions are written apart.
+            while w.is_b("array") { let e = w.arg(0).clone(); w = e }
+            if !w.known() || w.w != 0u8 || !t.is_b("array") { return false }
+            let depth: u64 = 0
+            let e = t.clone()
+            while e.is_b("array") { depth += 1; let x = e.arg(0).clone(); e = x }
+            for _ in 0..depth { let next = langserve.Ty.of("array", [w.clone()]); w = next }
+        }
+        if !w.known() { return false }
+        t = w
+    } else if n.k == langserve.J_COND || n.k == langserve.J_SWITCH { return false }
+    if t.is_b("array") { return true }
     for i in 0..t.args.len() {
         let x = t.args[i].clone()
-        if has_any(x, true) { return false }
         if x.w == langserve.W_EXTENDS && x.args.len() == 0 && q.is_java(x, langserve.JV_OBJECT) { x.ptr = 1u8; t.args[i] = x }
     }
     true
+}
+
+/// The type of `from` as the source states it: of what `new` or a cast names, or of a field of this class or typed variable of this file.
+fn Gen.stated(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, from: u32) -> langserve.Ty needs { langserve.Stop } {
+    let n = a.c.tree.node(from)
+    if (n.k == langserve.J_NEW && n.f & (langserve.JF_BODY | langserve.JF_RECV) == 0u8 || n.k == langserve.J_NEWARR || n.k == langserve.J_CAST && n.x <= 1u32) && n.n > 0u32 {
+        let id = a.c.tree.kid(n, 0)
+        if a.c.tree.node(id).k != langserve.J_TYPE || open_type(cx, a.c.tree.node(id)) { return langserve.Ty {} }
+        return q.jattr_ty(cx, mut a, id)
+    }
+    if n.k != langserve.J_NAME { return langserve.Ty {} }
+    let r = q.jattr_name(cx, mut a, from)
+    // Only fields declared on this class avoid missing superclass type substitution or raw inheritance.
+    if r.k == langserve.JN_FIELD && r.r.file == cx.file && same(holder(q, r.r), g.c.r) { return q.java_sig(r.r) }
+    if r.k != langserve.JN_LOCAL || r.local == langserve.NONE || r.local.to_u64() >= cx.locals.len { return langserve.Ty {} }
+    let at = cx.locals[r.local.to_u64()].at
+    for m in a.c.tree.nodes {
+        if m.k == langserve.J_LOCAL && m.n > 0u32 && cx.toks[a.c.tree.node(a.c.tree.kid(m, 0)).a.to_u64()].h != langserve.hash_str("var") {
+            for k in kids(a, m) { let v = a.c.tree.node(k); if v.k == langserve.J_VAR && v.t != langserve.NONE && cx.toks[v.t.to_u64()].at == at { return q.jattr_local(cx, mut a, r.local) } }
+        } else if m.k == langserve.J_METHOD {
+            for k in kids(a, m) { let v = a.c.tree.node(k); if v.k == langserve.J_PARAM && v.t != langserve.NONE && cx.toks[v.t.to_u64()].at == at { return q.jattr_local(cx, mut a, r.local) } }
+        }
+    }
+    langserve.Ty {}
 }
 
 /// Shows `this`.
