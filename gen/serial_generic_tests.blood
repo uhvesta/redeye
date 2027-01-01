@@ -1,0 +1,169 @@
+/// Pure cached unit tests for `gen/serial.blood` raw superinterface erasure (JLS 4.8),
+/// diamond revisit guards (`callers_seen`), and fail-safe refusal guards.
+///
+/// NOTE: Wildcard receivers in `JR_BOUND` (`gen/serial.blood:174`), generic `outer_holder`
+/// captures in `CAP_OUTER` (`gen/serial.blood:182`), distinct SAM intersections
+/// (`gen/serial.blood:29`), and hash collisions (`gen/serial.blood:234`) intentionally remain
+/// refused until verified black-box against `javac`/`javap -v`.
+namespace redeye.gen
+
+priv fn sg_find_lambda(classes: Vec<ClassOut>, cls: str, prefix: str, suffix: str) -> str {
+    let pc = find_parsed(classes, cls)
+    for m in pc.methods {
+        if m.name.starts_with(prefix) && m.name.ends_with(suffix) { return m.name.clone() }
+    }
+    assert false
+    ""
+}
+
+priv fn sg_expect_refused(src: str, extra: Vec<(str, str)>, want: str) {
+    provide { langserve.Never } {
+        match gen_compile_full([("T.java", src)], extra.view_of(), JAVA_24, Opts {}) {
+            .Err(msg) => { assert msg.contains(want) },
+            .Ok(_) => { assert false },
+        }
+    }
+}
+
+test "gen/serial_generic_raw_superinterface_covariant" {
+    let cs = gen_compile(r#"
+class T {
+    interface A<X> { Object f(X x); }
+    interface B { String f(Object x); }
+    interface C extends A, B {}
+    interface D extends B, A {}
+    static C c() { return x -> "hi"; }
+    static D d() { return x -> "hi"; }
+}
+"#)
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert method_code(cs.clone(), "T", "c") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$C;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs.clone(), "T", "d") == std.text.join([
+        "0: invokedynamic bsm#1:f:()LT$$D;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == std.text.join([
+        "$alt [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.lambda$$c$$0:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;)Ljava/lang/Object;]",
+        "$alt [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.lambda$$d$$0:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 4, 1, (Ljava/lang/Object;)Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/serial_generic_raw_superinterface_bounded_return" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    interface A<X extends Number> { X f(); }
+    interface B { Object f(); }
+    interface C extends A, B {}
+    interface E<X> { X f(); }
+    interface F { Number f(); }
+    interface G extends F, E {}
+    static C c() { return () -> null; }
+    static G g() { return () -> null; }
+}
+"#, box_stubs())
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert class_bsms(cs, "T") == std.text.join([
+        "$alt [()Ljava/lang/Number;, invokeStatic T.lambda$$c$$0:()Ljava/lang/Number;, ()Ljava/lang/Number;, 4, 1, ()Ljava/lang/Object;]",
+        "$alt [()Ljava/lang/Number;, invokeStatic T.lambda$$g$$0:()Ljava/lang/Number;, ()Ljava/lang/Number;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/serial_generic_raw_grandparent_and_serializable" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface Root<X> { Object f(X x); }
+    interface Mid<Y> extends Root<Y> {}
+    interface Other { String f(Object x); }
+    interface Leaf extends Mid, Other {}
+    static Object sl() { return (Leaf & Serializable) x -> "hi"; }
+}
+"#, func_stubs())
+    let l_sl = sg_find_lambda(cs.clone(), "T", "lambda$$sl$$", "$$1")
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert method_code(cs.clone(), "T", "sl") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$Other;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast T$$Leaf",
+        "11: areturn",
+    ], "\n")
+    assert class_bsms(cs.clone(), "T") == "$alt [(Ljava/lang/Object;)Ljava/lang/String;, invokeStatic T.$l_sl:(Ljava/lang/Object;)Ljava/lang/String;, (Ljava/lang/Object;)Ljava/lang/String;, 7, 1, T$$Leaf, 1, (Ljava/lang/Object;)Ljava/lang/Object;]"
+    let deser = method_code(cs, "T", "$$deserializeLambda$$")
+    assert deser.contains("ldc \"T$$Other\"")
+}
+
+test "gen/serial_generic_raw_target_single_sam" {
+    let cs = gen_compile(r#"
+class T {
+    interface F<X> { X f(X x); }
+    static F raw() { return x -> x; }
+}
+"#)
+    assert method_code(cs.clone(), "T", "raw") == std.text.join([
+        "0: invokedynamic bsm#0:f:()LT$$F;",
+        "5: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite; [(Ljava/lang/Object;)Ljava/lang/Object;, invokeStatic T.lambda$$raw$$0:(Ljava/lang/Object;)Ljava/lang/Object;, (Ljava/lang/Object;)Ljava/lang/Object;]"
+}
+
+test "gen/serial_generic_diamond_revisit" {
+    let cs = gen_compile(r#"
+class T {
+    interface Top { Object f(); }
+    interface Left extends Top {}
+    interface Right extends Top {}
+    interface Bottom extends Left, Right {}
+    interface SubLeft extends Top { @Override String f(); }
+    interface DiamondSub extends Right, SubLeft {}
+    interface DiamondRev extends SubLeft, Right {}
+    static Bottom bot() { return () -> "x"; }
+    static DiamondSub dsub() { return () -> "x"; }
+    static DiamondRev drev() { return () -> "x"; }
+}
+"#)
+    let meta = "invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"
+    let alt = "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+    assert class_bsms(cs, "T") == std.text.join([
+        "$meta [()Ljava/lang/Object;, invokeStatic T.lambda$$bot$$0:()Ljava/lang/Object;, ()Ljava/lang/Object;]",
+        "$meta [()Ljava/lang/String;, invokeStatic T.lambda$$dsub$$0:()Ljava/lang/String;, ()Ljava/lang/String;]",
+        "$alt [()Ljava/lang/String;, invokeStatic T.lambda$$drev$$0:()Ljava/lang/String;, ()Ljava/lang/String;, 4, 1, ()Ljava/lang/Object;]",
+    ], "\n")
+}
+
+test "gen/serial_generic_refuses_distinct_sams_intersection" {
+    sg_expect_refused(r#"
+import java.util.function.Supplier;
+class T {
+    static Object two() { return (Runnable & Supplier<String>) () -> {}; }
+}
+"#, func_stubs(), "function type not certain")
+}
+
+test "gen/serial_generic_refuses_wildcard_bound_mref" {
+    sg_expect_refused(r#"
+import java.io.Serializable;
+import java.util.function.Supplier;
+class T {
+    interface Box<X> { String label(); }
+    static Supplier<String> w(Box<?> b) {
+        return (Supplier<String> & Serializable) b::label;
+    }
+}
+"#, func_stubs(), "name of a serializable lambda")
+}
+
+test "gen/serial_generic_refuses_generic_outer_capture" {
+    sg_expect_refused(r#"
+import java.io.Serializable;
+class T<X> {
+    int f;
+    class Base { Base(Runnable r) {} }
+    class In extends Base {
+        In() { super((Runnable & Serializable) () -> { int x = f; }); }
+    }
+}
+"#, func_stubs(), "name of a serializable lambda")
+}
