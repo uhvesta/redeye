@@ -621,6 +621,63 @@ fn Gen.load_elem(mut g: Gen, t: u32) -> u32 {
     t
 }
 
+/// Parses `import static` declarations from the file header at most once per file.
+/// Target class paths are deduplicated in source order, and each class is resolved lazily
+/// by `static_import_class` so unused static imports never trigger extra queries or stops.
+fn Gen.ensure_static_imports(mut g: Gen, cx: langserve.Cx) {
+    if g.static_imports_known && g.static_imports_file == cx.file { return }
+    g.static_imports.clear()
+    g.static_import_exact.clear()
+    g.static_import_stars.clear()
+    g.static_imports_file = cx.file
+    g.static_imports_known = true
+    let import_h = langserve.hash_str("import")
+    let static_h = langserve.hash_str("static")
+    let seen: Map<str, u32> = Map.new()
+    let seen_stars: Set<u32> = Set.new()
+    let i: u64 = 0
+    while i + 3 < cx.toks.len && !is_punct(cx.toks[i], 123u32) {
+        let e = i + 1
+        if cx.toks[i].h != import_h || cx.toks[e].h != static_h { i = e; continue }
+        while e < cx.toks.len && !is_punct(cx.toks[e], 59u32) { e += 1 }
+        if e >= i + 4 {
+            let a_at = cx.toks[i + 2].at.to_u64()
+            let b_at = cx.toks[e - 2].at.to_u64()
+            if a_at <= b_at && b_at <= cx.src.len {
+                let path = std.text.from_utf8_lossy(cx.src[a_at..b_at])
+                let idx: u32 = match seen.lookup(path) {
+                    .Some(prev) => prev,
+                    .None => {
+                        let next = g.static_imports.len().to_u32()
+                        seen.insert(path.clone(), next)
+                        g.static_imports.push(StaticImport { path, r: NOWHERE, resolved: false })
+                        next
+                    },
+                }
+                if is_punct(cx.toks[e - 1], 42u32) {
+                    if !seen_stars.contains(idx) {
+                        seen_stars.insert(idx)
+                        g.static_import_stars.push(idx)
+                    }
+                } else {
+                    g.static_import_exact.push_entry(cx.toks[e - 1].h, idx)
+                }
+            }
+        }
+        i = e
+    }
+}
+
+/// Resolves cached static import entry `idx` at most once per file.
+fn Gen.static_import_class(mut g: Gen, mut q: langserve.Q, file: u32, idx: u64) -> langserve.Ref needs { langserve.Stop } {
+    if g.static_imports[idx].resolved { return g.static_imports[idx].r }
+    let path = g.static_imports[idx].path.clone()
+    let k = q.java_class(path, file)
+    g.static_imports[idx].r = k
+    g.static_imports[idx].resolved = true
+    k
+}
+
 /// The qualifying type of the static member `r` that node `n` names: with a static import the class named there, which may
 /// be below the one that has the member.
 fn Gen.imported(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, site: langserve.Ty, r: langserve.Ref) -> langserve.Ty needs { langserve.Stop } {
@@ -628,19 +685,33 @@ fn Gen.imported(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.J
     let to = erased(mut q, site)
     let c = g.c.r
     while c.sym != langserve.NONE { let t = q.jt.inst(c, 0, 0); if q.java_goes_j(to, t) == 1u8 { return site.clone() }; c = holder(q, c) }
+    g.ensure_static_imports(cx)
     let name = cx.toks[n.t.to_u64()].h
-    for star in [false, true] {
-        let i: u64 = 0
-        while i + 3 < cx.toks.len && !is_punct(cx.toks[i], 123u32) {
-            let e = i + 1
-            if cx.toks[i].h != langserve.hash_str("import") || cx.toks[e].h != langserve.hash_str("static") { i = e; continue }
-            while e < cx.toks.len && !is_punct(cx.toks[e], 59u32) { e += 1 }
-            if (if star { is_punct(cx.toks[e - 1], 42u32) } else { cx.toks[e - 1].h == name }) {
-                let path = std.text.from_utf8_lossy(cx.src[cx.toks[i + 2].at.to_u64()..cx.toks[e - 2].at.to_u64()])
-                let k = q.java_class(path, cx.file)
-                if k.sym != langserve.NONE { let t = q.jt.inst(k, 0, 0); if q.java_goes_j(to, t) == 1u8 { return langserve.Ty { k: langserve.TY_INST, r: k } } }
+    let exact_len: u64 = 0
+    let first_idx: u64 = 0
+    if g.static_import_exact.get_view(name) is .Some(ids) {
+        exact_len = ids.len()
+        if exact_len > 0 { first_idx = ids[0].to_u64() }
+    }
+    for j in 0..exact_len {
+        let idx = if j == 0 { first_idx } else {
+            match g.static_import_exact.get_view(name) {
+                .Some(ids) => ids[j].to_u64(),
+                .None => break,
             }
-            i = e
+        }
+        let k = g.static_import_class(mut q, cx.file, idx)
+        if k.sym != langserve.NONE {
+            let t = q.jt.inst(k, 0, 0)
+            if q.java_goes_j(to, t) == 1u8 { return langserve.Ty { k: langserve.TY_INST, r: k } }
+        }
+    }
+    for j in 0..g.static_import_stars.len() {
+        let idx = g.static_import_stars[j].to_u64()
+        let k = g.static_import_class(mut q, cx.file, idx)
+        if k.sym != langserve.NONE {
+            let t = q.jt.inst(k, 0, 0)
+            if q.java_goes_j(to, t) == 1u8 { return langserve.Ty { k: langserve.TY_INST, r: k } }
         }
     }
     site.clone()
