@@ -1,0 +1,153 @@
+namespace redeye.ap
+
+test "processor_cp_key distinguishes real processor jar versions and order" {
+    let log4j_2171: Vec<(str, u64)> = [
+        ("log4j-core-2.17.1.jar", 0x2017010000000001),
+    ]
+    let log4j_2172: Vec<(str, u64)> = [
+        ("log4j-core-2.17.2.jar", 0x2017020000000001),
+    ]
+    let log4j_2261: Vec<(str, u64)> = [
+        ("log4j-core-2.26.1.jar", 0x2026010000000001),
+    ]
+    let k_2171 = processor_cp_key(log4j_2171.view_of())
+    let k_2172 = processor_cp_key(log4j_2172.view_of())
+    let k_2261 = processor_cp_key(log4j_2261.view_of())
+    assert(k_2171 != k_2172)
+    assert(k_2172 != k_2261)
+    assert(k_2171 != k_2261)
+
+    let lombok_30: Vec<(str, u64)> = [("lombok-1.18.30.jar", 0x14151B47582D570B)]
+    let lombok_48: Vec<(str, u64)> = [("lombok-1.18.48.jar", 0x85477A4655EBB2C0)]
+    assert(processor_cp_key(lombok_30.view_of()) != processor_cp_key(lombok_48.view_of()))
+
+    // Same jars in different classpath order produce distinct keys.
+    let order_a: Vec<(str, u64)> = [
+        ("auto-value-1.10.jar", 0xA010000000000001),
+        ("dagger-compiler-2.51.1.jar", 0xD025110000000001),
+    ]
+    let order_b: Vec<(str, u64)> = [
+        ("dagger-compiler-2.51.1.jar", 0xD025110000000001),
+        ("auto-value-1.10.jar", 0xA010000000000001),
+    ]
+    assert(processor_cp_key(order_a.view_of()) != processor_cp_key(order_b.view_of()))
+
+    // Empty processor classpath yields a stable non-zero seed key.
+    let empty: Vec<(str, u64)> = []
+    assert(processor_cp_key(empty.view_of()) == 0x50524F4343504B59)
+}
+
+test "ap request round-trips multi-processor and dynamic processor jars" {
+    let procs: Vec<str> = [
+        "com.google.auto.value.extension.memoized.processor.MemoizedValidator",
+        "com.google.auto.value.extension.toprettystring.processor.ToPrettyStringValidator",
+        "com.google.auto.value.processor.AutoAnnotationProcessor",
+        "com.google.auto.value.processor.AutoBuilderProcessor",
+        "com.google.auto.value.processor.AutoOneOfProcessor",
+        "com.google.auto.value.processor.AutoValueBuilderProcessor",
+        "com.google.auto.value.processor.AutoValueProcessor",
+        "org.immutables.processor.ProxyProcessor",
+        "io.vavr.match.PatternsProcessor",
+        "org.eclipse.sisu.space.SisuIndexAPT6",
+        "org.jboss.logging.processor.apt.LoggingToolsProcessor",
+        "org.openjdk.jmh.generators.BenchmarkProcessor",
+        "org.springframework.boot.configurationprocessor.ConfigurationMetadataAnnotationProcessor",
+        "org.apache.logging.log4j.core.config.plugins.processor.PluginProcessor",
+        "org.apache.logging.log4j.core.config.plugins.processor.GraalVmProcessor",
+        "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor",
+        "lombok.launch.AnnotationProcessorHider$$ClaimingProcessor",
+    ]
+    let opts: Vec<str> = [
+        "-Aqualifiers=all",
+        "-Adebug=true",
+        "-Alog4j.plugin.processor.minAllowedMessageKind=WARNING",
+    ]
+    let req = ApRequest {
+        processor_cp_key: 0x123456789ABCDEF0,
+        processor_classes: procs,
+        source_paths: ["src/pkg/package-info.java", "src/pkg/Repeated.java"],
+        options: opts,
+        handles: [],
+    }
+    let bytes = encode_ap_request(req)
+    let frame = encode_frame(OP_RUN_AP, 12, bytes.view_of())
+    let dec_frame = decode_frame(frame.view_of()).value()?
+    let dec = decode_ap_request(dec_frame.payload.view_of()).value()?
+
+    assert(dec.processor_classes.len() == 17)
+    assert(dec.processor_classes[0] == "com.google.auto.value.extension.memoized.processor.MemoizedValidator")
+    assert(dec.processor_classes[7] == "org.immutables.processor.ProxyProcessor")
+    assert(dec.processor_classes[15] == "lombok.launch.AnnotationProcessorHider$$AnnotationProcessor")
+    assert(dec.processor_classes[16] == "lombok.launch.AnnotationProcessorHider$$ClaimingProcessor")
+    assert(dec.source_paths.len() == 2)
+    assert(dec.source_paths[0] == "src/pkg/package-info.java")
+    assert(dec.options.len() == 3)
+    assert(dec.options[0] == "-Aqualifiers=all")
+}
+
+test "ap request preserves empty processor list for service discovery" {
+    let req = ApRequest {
+        processor_cp_key: 0xCAFEBABE00000001,
+        processor_classes: [],
+        source_paths: ["src/App.java"],
+        options: [],
+        handles: [],
+    }
+    let bytes = encode_ap_request(req)
+    let dec = decode_ap_request(bytes.view_of()).value()?
+    assert(dec.processor_cp_key == 0xCAFEBABE00000001)
+    assert(dec.processor_classes.len() == 0)
+    assert(dec.source_paths.len() == 1)
+    assert(dec.source_paths[0] == "src/App.java")
+    assert(dec.options.len() == 0)
+    assert(dec.handles.len() == 0)
+}
+
+test "javac fallback request preserves processor gating flags verbatim" {
+    let args: Vec<str> = [
+        "-d", "out",
+        "-s", "gen",
+        "--release", "23",
+        "-proc:full",
+        "-processorpath", "deps/log4j-core-2.26.1.jar:deps/jmh-generator-annprocess-1.37.jar",
+        "-processor", "org.apache.logging.log4j.core.config.plugins.processor.PluginProcessor",
+        "-Alog4j.graalvm.groupId=com.example",
+        "-Xplugin:ErrorProne",
+        "src/pkg/package-info.java",
+    ]
+    let encoded = encode_javac_request("/work/proj", args)
+    let frame = encode_frame(OP_RUN_JAVAC_FALLBACK, 99, encoded.view_of())
+    let dec_frame = decode_frame(frame.view_of()).value()?
+    let (cwd, dec_args) = decode_javac_request(dec_frame.payload.view_of()).value()?
+    assert(cwd == "/work/proj")
+    assert(dec_args.len() == 14)
+    assert(dec_args[6] == "-proc:full")
+    assert(dec_args[7] == "-processorpath")
+    assert(dec_args[9] == "-processor")
+    assert(dec_args[11] == "-Alog4j.graalvm.groupId=com.example")
+    assert(dec_args[12] == "-Xplugin:ErrorProne")
+    assert(dec_args[13] == "src/pkg/package-info.java")
+}
+
+test "javac fallback preserves -proc:only and -proc:none" {
+    let only_in: Vec<str> = ["-proc:only", "src/A.java"]
+    let only_bytes = encode_javac_request("/work/proj", only_in)
+    let (_, only_args) = decode_javac_request(only_bytes.view_of()).value()?
+    assert(only_args.len() == 2)
+    assert(only_args[0] == "-proc:only")
+
+    let none_in: Vec<str> = ["-proc:none", "src/A.java"]
+    let none_bytes = encode_javac_request("/work/proj", none_in)
+    let (_, none_args) = decode_javac_request(none_bytes.view_of()).value()?
+    assert(none_args.len() == 2)
+    assert(none_args[0] == "-proc:none")
+}
+
+test "embedded helper resolves processor path and processor flags" {
+    let src = redeye_helper_java_source()
+    assert(src.contains("\"-processorpath\""))
+    assert(src.contains("\"--processor-path\""))
+    assert(src.contains("\"--processor-path=\""))
+    assert(src.contains("\"-processor\""))
+    assert(src.contains("\"-s\""))
+}
