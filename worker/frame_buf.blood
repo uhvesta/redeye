@@ -8,6 +8,21 @@ namespace redeye.worker
 /// bytes down to index 0.
 pub const DEFAULT_COMPACT_THRESHOLD: u64 = 4096
 
+/// Default maximum length-delimited frame size (64 MiB), matching protobuf's
+/// standard message size limit and `worker/proto.blood`'s `DEFAULT_MAX_FRAME_LEN`.
+pub const FRAME_BUF_MAX_LEN: u64 = 67108864u64
+
+/// Result of attempting to pop one length-delimited frame from a `FrameBuf`.
+/// Distinguishes incomplete streaming input (`NeedMore`, valid while reading
+/// chunks but an error at EOF) from permanently malformed or oversized length
+/// prefixes (`Invalid`). Named `FramePop` to avoid colliding with
+/// `FrameResult` in `worker/proto.blood`.
+pub enum FramePop {
+    Ready(Vec<u8>),
+    NeedMore,
+    Invalid,
+}
+
 /// Cursor-based byte buffer that avoids O(n²) shifting when draining pipelined
 /// length-delimited `WorkRequest` bursts.
 ///
@@ -127,8 +142,10 @@ pub fn FrameBuf.consume(mut fb: FrameBuf, n: u64) {
 }
 
 /// Decodes a protobuf base-128 varint starting at `start` from a byte slice.
-/// Returns `.Some((value, next_pos))`, or `.None` if truncated or wider than
-/// 64 bits.
+/// Returns `.Some((value, next_pos))`, or `.None` if truncated, wider than
+/// 64 bits, or if the 10th byte exceeds `0x01u8` (overflow bits `0x02..=0x7F`
+/// or continuation `>= 0x80`). Non-canonical overlong varints up to 10 bytes
+/// with a valid terminator (e.g. `0x80 0x00`) remain accepted per WB-24.
 pub fn decode_varint_slice(data: [u8], start: u64) -> Option<(u64, u64)> {
     let result: u64 = 0
     let shift: u64 = 0
@@ -136,6 +153,9 @@ pub fn decode_varint_slice(data: [u8], start: u64) -> Option<(u64, u64)> {
     while pos < data.len() {
         let b = data[pos]
         pos += 1
+        if shift == 63u64 && b > 0x01u8 {
+            return .None
+        }
         result = result | (((b & 0x7Fu8).to_u64()) << shift)
         if (b & 0x80u8) == 0u8 {
             return .Some((result, pos))
@@ -148,20 +168,50 @@ pub fn decode_varint_slice(data: [u8], start: u64) -> Option<(u64, u64)> {
     .None
 }
 
+priv fn is_incomplete_varint_slice(data: [u8], start: u64) -> bool {
+    let shift: u64 = 0
+    let pos = start
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if shift == 63u64 {
+            // A 10th byte that failed `decode_varint_slice` is permanently
+            // invalid (overflow bits 0x02..=0x7F or continuation >= 0x80).
+            return false
+        }
+        if (b & 0x80u8) == 0u8 {
+            return false
+        }
+        shift += 7u64
+    }
+    shift <= 63u64
+}
+
 /// Attempts to pop one length-delimited protobuf frame from the front of the
-/// buffer, leaving incomplete frames buffered without copying or shifting.
-pub fn FrameBuf.pop_frame(mut fb: FrameBuf) -> Option<Vec<u8>> {
+/// buffer, rejecting frames whose declared length exceeds `max_len` or whose
+/// varint length prefix is permanently malformed without waiting for more
+/// bytes. Both incomplete and invalid prefixes are left unconsumed in `fb`.
+pub fn FrameBuf.pop_frame_capped(mut fb: FrameBuf, max_len: u64) -> FramePop {
     let avail = fb.len()
     if avail == 0 {
-        return .None
+        return .NeedMore
     }
     let hdr = decode_varint_slice(fb.peek_slice(), 0)
     let (frame_len, payload_off) = match hdr {
         .Some(v) => v,
-        .None => return .None,
+        .None => {
+            if is_incomplete_varint_slice(fb.peek_slice(), 0) {
+                return .NeedMore
+            } else {
+                return .Invalid
+            }
+        },
     }
-    if frame_len > avail - payload_off {
-        return .None
+    if frame_len > max_len {
+        return .Invalid
+    }
+    if payload_off > avail || frame_len > avail - payload_off {
+        return .NeedMore
     }
     let total = payload_off + frame_len
     let out: Vec<u8> = Vec.with_capacity(frame_len)
@@ -172,7 +222,22 @@ pub fn FrameBuf.pop_frame(mut fb: FrameBuf) -> Option<Vec<u8>> {
         i += 1
     }
     fb.consume(total)
-    .Some(out)
+    .Ready(out)
+}
+
+/// Attempts to pop one length-delimited protobuf frame from the front of the
+/// buffer using `FRAME_BUF_MAX_LEN` (64 MiB), leaving incomplete or invalid
+/// frames buffered without copying or shifting.
+///
+/// Preserves `Option<Vec<u8>>` for compatibility with existing callers/tests;
+/// use `pop_frame_capped` to distinguish `FramePop.NeedMore` from
+/// `FramePop.Invalid`.
+pub fn FrameBuf.pop_frame(mut fb: FrameBuf) -> Option<Vec<u8>> {
+    match fb.pop_frame_capped(FRAME_BUF_MAX_LEN) {
+        .Ready(out) => .Some(out),
+        .NeedMore => .None,
+        .Invalid => .None,
+    }
 }
 
 // ---------------------------------------------------------------------------
