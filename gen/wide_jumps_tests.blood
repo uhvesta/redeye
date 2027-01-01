@@ -1,0 +1,124 @@
+/// Unit tests for wide-jump (`fat: true`) lowering of one-armed `if` statements.
+namespace redeye.gen
+
+priv const WJ_LANG: str = r#"package java.lang;
+public class Object { public Object() { } }
+public class Throwable { public Throwable() { } }
+public class Exception extends Throwable { public Exception() { } }
+public class RuntimeException extends Exception { public RuntimeException() { } }
+public class ArithmeticException extends RuntimeException { public ArithmeticException() { } }
+"#
+
+priv fn wj_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn wj_find_method(a: langserve.JAttr) -> u32 {
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == langserve.J_METHOD { return i.to_u32() }
+    }
+    langserve.NONE
+}
+
+/// Lowers the first static method of `class T { ... }` with the given `fat` flag.
+/// Returns `(code_hex, catches)` after `MethodBuilder.finish` validates frames, jumps, and handlers.
+priv fn wj_lower(code: str, desc: str, ret: u32, fat: bool) -> (str, Vec<redeye.classfile.CatchRow>) { provide { langserve.Never } {
+    let text = "class T { $code }"
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    wj_put(mut w, "/jdk/src/java/lang/Lang.java", WJ_LANG)
+    wj_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? langserve.NONE
+    assert fid != langserve.NONE
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let cx = d.cx()
+    let mid = wj_find_method(a)
+    assert mid != langserve.NONE
+    let mn = a.c.tree.node(mid)
+    let g = Gen.new()
+    g.file_id = fid
+    g.lines = lines_of(cx.src, [])
+    g.ret = ret
+    g.cls = g.w.begin(65u16, 0x0020u16, "T", "java/lang/Object")
+    let dk = g.w.cp.sym(desc)
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major: 65u16, fat: fat })
+    let (ps, _) = params_of(a, mn)
+    let slot: u32 = 0u32
+    for p in ps {
+        let pn = a.c.tree.node(p)
+        let l = local_at(cx, pn.t)
+        g.slots.insert(l, slot)
+        slot += redeye.classfile.v_width(g.m.local_type(slot))
+    }
+    let ks = kids(a, mn)
+    let body_id = ks[ks.len() - 1]
+    for s in kids(a, a.c.tree.node(body_id)) {
+        g.stmt(mut q, cx, mut a, s)
+    }
+    assert g.why.is_empty()
+    let out = redeye.classfile.Blob.new()
+    assert g.m.finish(mut g.w.cp, mut out, redeye.classfile.DebugTables { lines: true, vars: false }).is_ok()
+    let hex = std.bytes.Bytes.new()
+    for b in g.m.code { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let catches: Vec<redeye.classfile.CatchRow> = []
+    for c in g.m.catches { catches.push(c) }
+    (std.text.from_utf8_lossy(hex.view_of()), catches)
+} }
+
+test "gen/wide_jumps_one_armed_if_iinc" {
+    // WideJumps pattern: if (s == 0) s += 0;
+    // fat: iload_0; ifne +8; goto_w +13; iinc 0 0; goto_w +5; iload_0; ireturn
+    let (fat_hex, _) = wj_lower("static int f(int s) { if (s == 0) s += 0; return s; }", "(I)I", langserve.JT_INT, true)
+    assert fat_hex == "1a9a0008c80000000d840000c8000000051aac"
+    // non-fat: iload_0; ifne +6; iinc 0 0; iload_0; ireturn
+    let (thin_hex, _) = wj_lower("static int f(int s) { if (s == 0) s += 0; return s; }", "(I)I", langserve.JT_INT, false)
+    assert thin_hex == "1a9a00068400001aac"
+}
+
+test "gen/wide_jumps_one_armed_if_lstore" {
+    // WideJumpsTry pattern: if (s < 0) s = -s;
+    // fat: lload_0; lconst_0; lcmp; ifge +8; goto_w +13; lload_0; lneg; lstore_0; goto_w +5; lload_0; lreturn
+    let (fat_hex, _) = wj_lower("static long f(long s) { if (s < 0) s = -s; return s; }", "(J)J", langserve.JT_LONG, true)
+    assert fat_hex == "1e09949c0008c80000000d1e753fc8000000051ead"
+    // non-fat: lload_0; lconst_0; lcmp; ifge +6; lload_0; lneg; lstore_0; lload_0; lreturn
+    let (thin_hex, _) = wj_lower("static long f(long s) { if (s < 0) s = -s; return s; }", "(J)J", langserve.JT_LONG, false)
+    assert thin_hex == "1e09949c00061e753f1ead"
+}
+
+test "gen/wide_jumps_one_armed_if_edge_cases" {
+    // Constant-true condition (no == 0): must not emit a spurious goto_w.
+    let (true_hex, _) = wj_lower("static int f(int s) { if (true) s += 0; return s; }", "(I)I", langserve.JT_INT, true)
+    assert true_hex == "8400001aac"
+
+    // Nested one-armed ifs: only one goto_w after iinc (outer branch_goto retargets inner's chain).
+    // iload_1; ifeq +8; goto_w +22; iload_2; ifeq +8; goto_w +13; iinc 0 1; goto_w +5; iload_0; ireturn
+    let (nest_hex, _) = wj_lower("static int f(int s, boolean a, boolean b) { if (a) { if (b) s += 1; } return s; }", "(IZZ)I", langserve.JT_INT, true)
+    assert nest_hex == "1b990008c8000000161c990008c80000000d840001c8000000051aac"
+
+    // Empty then body: frame at pc 9 (target of ifne +8) and pc 14 (target of both goto_w).
+    let (empty_hex, _) = wj_lower("static int f(int s) { if (s == 0) {} return s; }", "(I)I", langserve.JT_INT, true)
+    assert empty_hex == "1a9a0008c80000000ac8000000051aac"
+
+    // Non-falling-through then body: no goto_w after ireturn.
+    let (ret_hex, _) = wj_lower("static int f(int s) { if (s < 0) return s; return 0; }", "(I)I", langserve.JT_INT, true)
+    assert ret_hex == "1a9c0008c8000000071aac03ac"
+}
+
+test "gen/wide_jumps_one_armed_if_in_try" {
+    let (hex, catches) = wj_lower("static long f(long s) { try { if (s < 0) s = -s; } catch (ArithmeticException e) { s = 7; } return s; }", "(J)J", langserve.JT_LONG, true)
+    assert hex.starts_with("1e09949c0008c80000000d1e753fc800000005")
+    assert hex.ends_with("1ead")
+    assert catches.len() == 1
+    assert catches[0].start == 0u32
+    assert catches[0].end == 19u32
+    assert catches[0].handler == 24u32
+}
