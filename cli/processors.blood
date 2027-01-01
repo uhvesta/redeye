@@ -343,13 +343,9 @@ fn has_public_ctor(k: Peek) -> bool {
     false
 }
 
-/// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
-/// source level `source`; otherwise why it is not known.
-fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    let mr = match multi_release_entries(jar) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
+/// What processor `name` (`a.b.C`) of `jar` claims using pre-fetched multi-release entries `mr`, when all that javac asks
+/// of an idle processor is known to do nothing at source level `source`; otherwise why it is not known.
+fn claims_of_with_mr(jar: str, name: str, source: u16, mr: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     if has_versioned_class_override(mr) { return .Err("annotation processor $name is in a multi-release jar") }
     let at = name.replace(".", "/")
     let got = langserve.zip_read(jar, "$at.class") ?? return .Err("annotation processor $name cannot be read")
@@ -367,8 +363,8 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
         if m.name == "getSupportedAnnotationTypes" { return .Err("annotation processor $name computes what it claims") }
         if m.name == "getSupportedSourceVersion" && m.desc == "()Ljavax/lang/model/SourceVersion;" && m.code.len() == 4 && m.code[0] == 184u8 && m.code[3] == 176u8 {
             let c = b2(m.code, 1)
-            let n = k.r.txt(k.r.a(k.r.b(c)))
-            latest = k.r.txt(k.r.a(k.r.a(c))) == "javax/lang/model/SourceVersion" && (n == "latest" || n == "latestSupported")
+            let (owner, n, desc) = cp_member_ref(k.r, c) ?? return .Err("annotation processor $name cannot be read")
+            latest = owner == "javax/lang/model/SourceVersion" && (n == "latest" || n == "latestSupported") && desc == "()Ljavax/lang/model/SourceVersion;"
             continue
         }
         if !tried && (m.name == "init" || m.name == "getSupportedOptions" || m.name == "getSupportedSourceVersion" || m.name == "<clinit>") { return .Err("annotation processor $name has a method ${m.name}") }
@@ -385,6 +381,16 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
     let seen: Set<str> = Set.new()
     if !quiet_new(jar, at, mut seen) { return .Err("the constructor of annotation processor $name") }
     .Ok(claims)
+}
+
+/// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
+/// source level `source`; otherwise why it is not known.
+fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let mr = match multi_release_entries(jar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    claims_of_with_mr(jar, name, source, mr)
 }
 
 /// The names in a services file.
@@ -507,6 +513,24 @@ fn multi_release_entries(jar: str) -> Result<Vec<str>, str> needs { std.sys.Fs }
     .Ok(entries)
 }
 
+priv fn clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+/// Cached variant of `multi_release_entries`; only `.Ok(v)` results are stored in `cache`.
+fn multi_release_entries_cached(jar: str, mut cache: Map<str, Vec<str>>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if cache.lookup(jar) is .Some(v) { return .Ok(clone_strs(v)) }
+    match multi_release_entries(jar) {
+        .Ok(v) => {
+            cache.insert(jar.clone(), clone_strs(v))
+            .Ok(v)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
 /// Whether annotation claim `c` is in a JDK-reserved package namespace.
 fn is_jdk_claim(c: str) -> bool {
     c.starts_with("java.") || c.starts_with("javax.") || c.starts_with("jdk.") || c.starts_with("sun.") || c.starts_with("com.sun.")
@@ -601,6 +625,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
     } }
     let exact_claims: Vec<str> = []
     let pkg_claims: Vec<str> = []
+    let mr_cache: Map<str, Vec<str>> = Map.new()
     for full in claims {
         let c = full.clone()
         let slash = std.text.find(c, "/") ?? c.len()
@@ -615,7 +640,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
             for i in 0..s.units.len() { if s.mentions(i, "Repeatable") { return "${s.units[i].path} mentions Repeatable" } }
             for jar in classpath {
                 if !(std.sys.Fs.exists(jar) ?? true) { continue }
-                let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+                let mr = match multi_release_entries_cached(jar, mut mr_cache) { .Ok(v) => v, .Err(e) => return e }
                 let prefix = "${pkg.replace(".", "/")}/"
                 for n in langserve.zip_list(jar, prefix) ?? return "$jar cannot be read" {
                     if !n.ends_with(".class") { continue }
@@ -636,7 +661,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
         let found = false
         for jar in classpath {
             if !(std.sys.Fs.exists(jar) ?? true) { continue }
-            let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+            let mr = match multi_release_entries_cached(jar, mut mr_cache) { .Ok(v) => v, .Err(e) => return e }
             let name = c.replace(".", "/")
             loop {
                 let got = langserve.zip_read(jar, "$name.class") ?? return "$jar cannot be read"
