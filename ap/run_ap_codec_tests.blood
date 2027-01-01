@@ -1,0 +1,457 @@
+namespace redeye.ap
+
+priv fn test_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+priv fn test_push_raw_bytes(mut buf: Vec<u8>, data: [u8]) {
+    test_push_u32_be(mut buf, data.len().to_u32())
+    for b in data {
+        buf.push(b)
+    }
+}
+
+priv fn test_push_str(mut buf: Vec<u8>, s: str) {
+    let data = std.bytes.of_str(s)
+    test_push_u32_be(mut buf, data.len().to_u32())
+    for b in data {
+        buf.push(b)
+    }
+}
+
+priv fn test_make_gen(path: str, content: str) -> GeneratedSource {
+    GeneratedSource { path: path, content: content }
+}
+
+test "ap_run_result round-trip empty, multiple, flags, non-zero exit, and utf8" {
+    assert(AP_FLAG_NON_SOURCE_OUTPUT == 1)
+    assert(AP_MAX_GENERATED_BYTES == 33554432)
+
+    // Empty success result
+    let empty = ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [],
+    }
+    let empty_bytes = encode_ap_run_result(empty)
+    // Exact wire layout: 4 (exit_code) + 1 (flags) + 4 (diag_len=0) + 4 (gen_count=0) = 13 bytes
+    assert(empty_bytes.len() == 13)
+    assert(empty_bytes[0] == 0)
+    assert(empty_bytes[1] == 0)
+    assert(empty_bytes[2] == 0)
+    assert(empty_bytes[3] == 0)
+    assert(empty_bytes[4] == 0)
+    assert(empty_bytes[5] == 0)
+    assert(empty_bytes[6] == 0)
+    assert(empty_bytes[7] == 0)
+    assert(empty_bytes[8] == 0)
+    assert(empty_bytes[9] == 0)
+    assert(empty_bytes[10] == 0)
+    assert(empty_bytes[11] == 0)
+    assert(empty_bytes[12] == 0)
+
+    let dec_empty = decode_ap_run_result(empty_bytes.view_of()).value()?
+    assert(dec_empty.exit_code == 0)
+    assert(!dec_empty.has_non_source_outputs)
+    assert(dec_empty.diagnostics == "")
+    assert(dec_empty.generated.len() == 0)
+
+    // Multiple generated sources + non-zero exit + flag + multi-byte UTF-8
+    let gen: Vec<GeneratedSource> = [
+        test_make_gen("com/example/GenA.java", "package com.example;\n// café 中文 😀\npublic class GenA {}\n"),
+        test_make_gen("com/example/Outer$$Inner.java", "package com.example;\npublic class Outer$$Inner {}\n"),
+    ]
+    let full = ApRunResult {
+        exit_code: 2,
+        has_non_source_outputs: true,
+        diagnostics: "Note: café 中文 😀\n",
+        generated: gen,
+    }
+    let full_bytes = encode_ap_run_result(full)
+    assert(full_bytes[3] == 2)
+    assert(full_bytes[4] == AP_FLAG_NON_SOURCE_OUTPUT)
+
+    let dec_full = decode_ap_run_result(full_bytes.view_of()).value()?
+    assert(dec_full.exit_code == 2)
+    assert(dec_full.has_non_source_outputs)
+    assert(dec_full.diagnostics == "Note: café 中文 😀\n")
+    assert(dec_full.generated.len() == 2)
+    assert(dec_full.generated[0].path == "com/example/GenA.java")
+    assert(dec_full.generated[0].content == "package com.example;\n// café 中文 😀\npublic class GenA {}\n")
+    assert(dec_full.generated[1].path == "com/example/Outer$$Inner.java")
+    assert(dec_full.generated[1].content == "package com.example;\npublic class Outer$$Inner {}\n")
+
+    // Negative exit_code round-trips as signed i32
+    let neg = ApRunResult {
+        exit_code: -1,
+        has_non_source_outputs: false,
+        diagnostics: "fatal",
+        generated: [],
+    }
+    let neg_bytes = encode_ap_run_result(neg)
+    assert(neg_bytes[0] == 0xFF)
+    assert(neg_bytes[1] == 0xFF)
+    assert(neg_bytes[2] == 0xFF)
+    assert(neg_bytes[3] == 0xFF)
+    let dec_neg = decode_ap_run_result(neg_bytes.view_of()).value()?
+    assert(dec_neg.exit_code == -1)
+    assert(!dec_neg.has_non_source_outputs)
+    assert(dec_neg.diagnostics == "fatal")
+}
+
+test "decode_ap_run_result rejects truncated, oversized count, and trailing bytes" {
+    assert(decode_ap_run_result([]).is_err())
+
+    let short8: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert(decode_ap_run_result(short8.view_of()).is_err())
+
+    // Exactly 9 bytes: exit_code=0, flags=0, diag_len=0, missing gen_count u32
+    let missing_gen_count: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(decode_ap_run_result(missing_gen_count.view_of()).is_err())
+
+    // Truncated diagnostics payload (claims 10 bytes, provides 2)
+    let trunc_diag: Vec<u8> = Vec.new()
+    test_push_u32_be(mut trunc_diag, 0)
+    trunc_diag.push(0)
+    test_push_u32_be(mut trunc_diag, 10)
+    trunc_diag.push(65)
+    trunc_diag.push(66)
+    assert(decode_ap_run_result(trunc_diag.view_of()).is_err())
+
+    // Overflowing diagnostics length (0xFFFFFFFF)
+    let overflow_diag: Vec<u8> = Vec.new()
+    test_push_u32_be(mut overflow_diag, 0)
+    overflow_diag.push(0)
+    test_push_u32_be(mut overflow_diag, 0xFFFFFFFF)
+    assert(decode_ap_run_result(overflow_diag.view_of()).is_err())
+
+    // Huge gen_count exceeding remaining bytes
+    let huge_count: Vec<u8> = Vec.new()
+    test_push_u32_be(mut huge_count, 0)
+    huge_count.push(0)
+    test_push_str(mut huge_count, "")
+    test_push_u32_be(mut huge_count, 0xFFFFFFFF)
+    assert(decode_ap_run_result(huge_count.view_of()).is_err())
+
+    // Truncated generated path
+    let trunc_path: Vec<u8> = Vec.new()
+    test_push_u32_be(mut trunc_path, 0)
+    trunc_path.push(0)
+    test_push_str(mut trunc_path, "")
+    test_push_u32_be(mut trunc_path, 1)
+    test_push_u32_be(mut trunc_path, 8)
+    trunc_path.push(65)
+    assert(decode_ap_run_result(trunc_path.view_of()).is_err())
+
+    // Truncated generated content
+    let trunc_content: Vec<u8> = Vec.new()
+    test_push_u32_be(mut trunc_content, 0)
+    trunc_content.push(0)
+    test_push_str(mut trunc_content, "")
+    test_push_u32_be(mut trunc_content, 1)
+    test_push_str(mut trunc_content, "A.java")
+    test_push_u32_be(mut trunc_content, 10)
+    trunc_content.push(65)
+    assert(decode_ap_run_result(trunc_content.view_of()).is_err())
+
+    // Trailing garbage byte
+    let trailing = encode_ap_run_result(ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [],
+    })
+    trailing.push(0x42)
+    assert(decode_ap_run_result(trailing.view_of()).is_err())
+
+    // Reserved flag bits: decode masks to AP_FLAG_NON_SOURCE_OUTPUT
+    let reserved = encode_ap_run_result(ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [],
+    })
+    reserved[4] = 0xFE
+    let dec_res = decode_ap_run_result(reserved.view_of()).value()?
+    assert(!dec_res.has_non_source_outputs)
+    reserved[4] = 0xFF
+    let dec_res2 = decode_ap_run_result(reserved.view_of()).value()?
+    assert(dec_res2.has_non_source_outputs)
+}
+
+priv fn test_assert_bad_utf8(seq: [u8]) {
+    // Invalid UTF-8 in diagnostics
+    let bad_diag: Vec<u8> = Vec.new()
+    test_push_u32_be(mut bad_diag, 0)
+    bad_diag.push(0)
+    test_push_raw_bytes(mut bad_diag, seq)
+    test_push_u32_be(mut bad_diag, 0)
+    assert(decode_ap_run_result(bad_diag.view_of()).is_err())
+
+    // Invalid UTF-8 in generated path
+    let bad_path: Vec<u8> = Vec.new()
+    test_push_u32_be(mut bad_path, 0)
+    bad_path.push(0)
+    test_push_str(mut bad_path, "")
+    test_push_u32_be(mut bad_path, 1)
+    test_push_raw_bytes(mut bad_path, seq)
+    test_push_str(mut bad_path, "class A {}")
+    assert(decode_ap_run_result(bad_path.view_of()).is_err())
+
+    // Invalid UTF-8 in generated content
+    let bad_content: Vec<u8> = Vec.new()
+    test_push_u32_be(mut bad_content, 0)
+    bad_content.push(0)
+    test_push_str(mut bad_content, "")
+    test_push_u32_be(mut bad_content, 1)
+    test_push_str(mut bad_content, "A.java")
+    test_push_raw_bytes(mut bad_content, seq)
+    assert(decode_ap_run_result(bad_content.view_of()).is_err())
+}
+
+test "decode_ap_run_result enforces strict UTF-8" {
+    let lone_cont: Vec<u8> = [0x80]
+    let trunc_2byte: Vec<u8> = [0xC3]
+    let invalid_ff: Vec<u8> = [0xFF]
+    let overlong_slash: Vec<u8> = [0xC0, 0xAF]
+    let surrogate: Vec<u8> = [0xED, 0xA0, 0x80]
+
+    test_assert_bad_utf8(lone_cont.view_of())
+    test_assert_bad_utf8(trunc_2byte.view_of())
+    test_assert_bad_utf8(invalid_ff.view_of())
+    test_assert_bad_utf8(overlong_slash.view_of())
+    test_assert_bad_utf8(surrogate.view_of())
+}
+
+test "ap_run_result enforces generated content byte cap on encode and decode" {
+    let g1 = test_make_gen("com/example/A.java", "123456")
+    let g2 = test_make_gen("com/example/B.java", "7890")
+    let resp_exact = ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "ok",
+        generated: [g1, g2],
+    }
+
+    // Total content length is 10 bytes: exact fit succeeds on both encode and decode
+    let fit_bytes = encode_ap_run_result_with_cap(resp_exact, 10)
+    assert(fit_bytes[4] == 0)
+    let dec_fit = decode_ap_run_result_with_cap(fit_bytes.view_of(), 10).value()?
+    assert(!dec_fit.has_non_source_outputs)
+    assert(dec_fit.generated.len() == 2)
+
+    // Decoding the same 10-byte payload with cap=9 fails
+    assert(decode_ap_run_result_with_cap(fit_bytes.view_of(), 9).is_err())
+
+    // Encoding with cap=9 sets AP_FLAG_NON_SOURCE_OUTPUT and drops generated list
+    let resp_over = ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "note",
+        generated: [
+            test_make_gen("com/example/A.java", "123456"),
+            test_make_gen("com/example/B.java", "7890"),
+        ],
+    }
+    let over_bytes = encode_ap_run_result_with_cap(resp_over, 9)
+    assert(over_bytes[4] == AP_FLAG_NON_SOURCE_OUTPUT)
+    let dec_over = decode_ap_run_result_with_cap(over_bytes.view_of(), 9).value()?
+    assert(dec_over.has_non_source_outputs)
+    assert(dec_over.diagnostics == "note")
+    assert(dec_over.generated.len() == 0)
+
+    // Wire claim exceeding AP_MAX_GENERATED_BYTES is rejected without huge allocation
+    let fake_huge: Vec<u8> = Vec.new()
+    test_push_u32_be(mut fake_huge, 0)
+    fake_huge.push(0)
+    test_push_str(mut fake_huge, "")
+    test_push_u32_be(mut fake_huge, 1)
+    test_push_str(mut fake_huge, "Big.java")
+    test_push_u32_be(mut fake_huge, 33554433)
+    assert(decode_ap_run_result(fake_huge.view_of()).is_err())
+}
+
+test "decode_matching_ap_response and decode_matching_ap_frame verify checksum, opcode, and seq" {
+    let resp = ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "Note: ok\n",
+        generated: [test_make_gen("pkg/Gen.java", "package pkg; class Gen {}")],
+    }
+    let frame_bytes = encode_ap_run_frame(4, resp)
+
+    // Matching frame round-trips cleanly
+    let dec_frame = decode_matching_ap_frame(frame_bytes.view_of(), 4).value()?
+    assert(dec_frame.exit_code == 0)
+    assert(!dec_frame.has_non_source_outputs)
+    assert(dec_frame.diagnostics == "Note: ok\n")
+    assert(dec_frame.generated.len() == 1)
+    assert(dec_frame.generated[0].path == "pkg/Gen.java")
+
+    // Wrong sequence number rejected
+    assert(decode_matching_ap_frame(frame_bytes.view_of(), 5).is_err())
+
+    // Corrupted checksum byte rejected
+    let bad_csum = encode_ap_run_frame(4, ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [],
+    })
+    let last_idx = bad_csum.len() - 1
+    bad_csum[last_idx] = bad_csum[last_idx] ^ 0xFF
+    assert(decode_matching_ap_frame(bad_csum.view_of(), 4).is_err())
+
+    // Corrupted payload byte rejected by FNV-1a checksum
+    let bad_payload = encode_ap_run_frame(4, ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "abc",
+        generated: [],
+    })
+    bad_payload[16] = bad_payload[16] ^ 0x01
+    assert(decode_matching_ap_frame(bad_payload.view_of(), 4).is_err())
+
+    // Wrong opcode frame rejected even with valid checksum and matching seq
+    let raw_payload = encode_ap_run_result(ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [],
+    })
+    let wrong_op_frame = encode_frame(OP_RUN_JAVAC_FALLBACK, 4, raw_payload.view_of())
+    assert(decode_matching_ap_frame(wrong_op_frame.view_of(), 4).is_err())
+
+    // Direct ShmFrame checks for magic, version, opcode, seq
+    let ok_frame = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 7,
+        payload: encode_ap_run_result(ApRunResult {
+            exit_code: 1,
+            has_non_source_outputs: false,
+            diagnostics: "err",
+            generated: [],
+        }),
+    }
+    let ok_res = decode_matching_ap_response(ok_frame, 7).value()?
+    assert(ok_res.exit_code == 1)
+
+    let bad_magic = ShmFrame {
+        magic: 0,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 7,
+        payload: encode_ap_run_result(ApRunResult { exit_code: 0, has_non_source_outputs: false, diagnostics: "", generated: [] }),
+    }
+    assert(decode_matching_ap_response(bad_magic, 7).is_err())
+
+    let bad_ver = ShmFrame {
+        magic: SHM_MAGIC,
+        version: 99,
+        opcode: OP_RUN_AP,
+        seq: 7,
+        payload: encode_ap_run_result(ApRunResult { exit_code: 0, has_non_source_outputs: false, diagnostics: "", generated: [] }),
+    }
+    assert(decode_matching_ap_response(bad_ver, 7).is_err())
+
+    let bad_op = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_PING,
+        seq: 7,
+        payload: encode_ap_run_result(ApRunResult { exit_code: 0, has_non_source_outputs: false, diagnostics: "", generated: [] }),
+    }
+    assert(decode_matching_ap_response(bad_op, 7).is_err())
+
+    let bad_seq = ShmFrame {
+        magic: SHM_MAGIC,
+        version: SHM_VERSION,
+        opcode: OP_RUN_AP,
+        seq: 8,
+        payload: encode_ap_run_result(ApRunResult { exit_code: 0, has_non_source_outputs: false, diagnostics: "", generated: [] }),
+    }
+    assert(decode_matching_ap_response(bad_seq, 7).is_err())
+
+    // Framed decode with custom cap enforces cap even when frame checksum and seq match
+    let cap_frame = encode_ap_run_frame(9, ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [test_make_gen("A.java", "12345")],
+    })
+    assert(decode_matching_ap_frame_with_cap(cap_frame.view_of(), 9, 5).is_ok())
+    assert(decode_matching_ap_frame_with_cap(cap_frame.view_of(), 9, 4).is_err())
+}
+
+test "validate_generated_sources accepts valid relative .java paths" {
+    assert(validate_generated_sources([], ["src/Main.java"]).is_ok())
+
+    let valid: Vec<GeneratedSource> = [
+        test_make_gen("Foo.java", "class Foo {}"),
+        test_make_gen("com/example/DaggerAppComponent.java", "package com.example; class DaggerAppComponent {}"),
+        test_make_gen("com/example/Outer$$Inner.java", "package com.example; class Outer$$Inner {}"),
+        test_make_gen("com/example/foo..bar.java", "package com.example; class X {}"),
+        test_make_gen("com/example/a.b.Baz.java", "package com.example; class Baz {}"),
+    ]
+    assert(validate_generated_sources(valid, ["com/example/Main.java"]).is_ok())
+}
+
+test "validate_generated_sources rejects invalid, duplicate, and colliding paths" {
+    let invalid_paths: Vec<str> = [
+        "",
+        "/com/example/Foo.java",
+        "C:/com/example/Foo.java",
+        "c:Foo.java",
+        "com\\example\\Foo.java",
+        "com/example/Foo.java/",
+        "./com/example/Foo.java",
+        "com/./Foo.java",
+        ".",
+        "../Foo.java",
+        "com/../Foo.java",
+        "com/example/..",
+        "com//example/Foo.java",
+        "com/example/Foo.txt",
+        "com/example/Foo.JAVA",
+        "com/example/.java",
+        ".java",
+    ]
+    for p in invalid_paths {
+        assert(validate_generated_sources([test_make_gen(p, "class X {}")], []).is_err())
+    }
+
+    // Reject embedded NUL byte
+    let nul_bytes: Vec<u8> = [97, 0, 46, 106, 97, 118, 97]
+    let nul_path = ""
+    try {
+        nul_path = std.bytes.to_str(nul_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            assert(false)
+        }
+    }
+    assert(validate_generated_sources([test_make_gen(nul_path, "class X {}")], []).is_err())
+
+    // Reject duplicate generated paths
+    let dups: Vec<GeneratedSource> = [
+        test_make_gen("com/example/Dup.java", "class Dup {}"),
+        test_make_gen("com/example/Dup.java", "class Dup {}"),
+    ]
+    assert(validate_generated_sources(dups, []).is_err())
+
+    // Reject collision with original source (exact and ./-prefixed)
+    assert(validate_generated_sources(
+        [test_make_gen("com/example/Main.java", "class Main {}")],
+        ["com/example/Main.java"],
+    ).is_err())
+    assert(validate_generated_sources(
+        [test_make_gen("com/example/Main.java", "class Main {}")],
+        ["./com/example/Main.java"],
+    ).is_err())
+}

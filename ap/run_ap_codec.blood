@@ -1,0 +1,307 @@
+namespace redeye.ap
+
+/// Flag bit in `ApRunResult` indicating the AP round produced non-source outputs
+/// (such as CLASS_OUTPUT files, non-.java SOURCE_OUTPUT resources, oversized output,
+/// or undecodable UTF-8) requiring fallback to the full compiler path.
+pub const AP_FLAG_NON_SOURCE_OUTPUT: u8 = 1
+
+/// Maximum total generated `.java` content bytes allowed in one `OP_RUN_AP` response (32 MiB),
+/// comfortably below the 64 MiB frame limit.
+pub const AP_MAX_GENERATED_BYTES: u64 = 33554432
+
+/// Wire-level result of an `OP_RUN_AP` (`-proc:only`) round:
+/// `[exit_code: i32 BE][flags: u8][diagnostics: len+utf8][gen_count: u32 BE]([path: len+utf8][content: len+utf8])*`
+pub struct ApRunResult {
+    pub exit_code: i32,
+    pub has_non_source_outputs: bool,
+    pub diagnostics: str,
+    pub generated: Vec<GeneratedSource>,
+}
+
+priv fn codec_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+priv fn codec_push_str(mut buf: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    codec_push_u32_be(mut buf, bytes.len().to_u32())
+    for b in bytes {
+        buf.push(b)
+    }
+}
+
+priv fn codec_read_u32_be(bytes: [u8], pos: u64) -> Result<u32, str> {
+    if pos > bytes.len() || bytes.len() - pos < 4 {
+        return .Err("truncated u32")
+    }
+    let b0 = bytes[pos].to_u32() << 24
+    let b1 = bytes[pos + 1].to_u32() << 16
+    let b2 = bytes[pos + 2].to_u32() << 8
+    let b3 = bytes[pos + 3].to_u32()
+    .Ok(b0 | b1 | b2 | b3)
+}
+
+priv fn codec_read_str(bytes: [u8], pos: u64) -> Result<(str, u64), str> {
+    let len = codec_read_u32_be(bytes, pos)?.to_u64()
+    let start = pos + 4
+    if start > bytes.len() || len > bytes.len() - start {
+        return .Err("truncated string")
+    }
+    let end = start + len
+    let out: Vec<u8> = Vec.new()
+    let i = start
+    while i < end {
+        out.push(bytes[i])
+        i += 1
+    }
+    try {
+        let s = std.bytes.to_str(out.view_of())?
+        .Ok((s, end))
+    } catch {
+        std.Malformed { .. } => .Err("invalid utf8 string")
+    }
+}
+
+/// Encodes an `ApRunResult` payload with an explicit byte cap on total generated `.java` content.
+/// If total generated content bytes exceed `max_gen_bytes`, sets `AP_FLAG_NON_SOURCE_OUTPUT`
+/// and encodes an empty `generated` list so callers fall back cleanly.
+pub fn encode_ap_run_result_with_cap(resp: ApRunResult, max_gen_bytes: u64) -> Vec<u8> {
+    let flags: u8 = if resp.has_non_source_outputs { AP_FLAG_NON_SOURCE_OUTPUT } else { 0 }
+    let total_gen_bytes: u64 = 0
+    let overflow = false
+    let i: u64 = 0
+    while i < resp.generated.len() {
+        let cb = std.bytes.of_str(resp.generated[i].content.clone())
+        let clen = cb.len()
+        if clen > max_gen_bytes || total_gen_bytes > max_gen_bytes - clen {
+            overflow = true
+            break
+        }
+        total_gen_bytes += clen
+        i += 1
+    }
+    if overflow {
+        flags = flags | AP_FLAG_NON_SOURCE_OUTPUT
+    }
+
+    let buf: Vec<u8> = Vec.new()
+    codec_push_u32_be(mut buf, resp.exit_code.to_u32())
+    buf.push(flags)
+    codec_push_str(mut buf, resp.diagnostics.clone())
+
+    if overflow {
+        codec_push_u32_be(mut buf, 0)
+    } else {
+        codec_push_u32_be(mut buf, resp.generated.len().to_u32())
+        let j: u64 = 0
+        while j < resp.generated.len() {
+            codec_push_str(mut buf, resp.generated[j].path.clone())
+            codec_push_str(mut buf, resp.generated[j].content.clone())
+            j += 1
+        }
+    }
+    buf
+}
+
+/// Encodes an `ApRunResult` payload enforcing the 32 MiB generated content cap.
+pub fn encode_ap_run_result(resp: ApRunResult) -> Vec<u8> {
+    encode_ap_run_result_with_cap(resp, AP_MAX_GENERATED_BYTES)
+}
+
+/// Decodes and validates an `ApRunResult` payload with an explicit cap on total generated content bytes.
+/// Checks minimum length (`>= 9`), strict UTF-8 on all strings, overflow-safe bounds,
+/// exact trailing-byte consumption, and `max_gen_bytes`.
+pub fn decode_ap_run_result_with_cap(bytes: [u8], max_gen_bytes: u64) -> Result<ApRunResult, str> {
+    if bytes.len() < 9 {
+        return .Err("ap run result too short")
+    }
+    let exit_code = codec_read_u32_be(bytes, 0)?.to_i32()
+    let flags = bytes[4]
+    let has_non_source = (flags & AP_FLAG_NON_SOURCE_OUTPUT) != 0
+    let (diagnostics, pos) = codec_read_str(bytes, 5)?
+
+    let gen_count = codec_read_u32_be(bytes, pos)?.to_u64()
+    pos += 4
+
+    // Each generated entry requires at least 8 bytes (path len u32 + content len u32).
+    let remaining = bytes.len() - pos
+    if gen_count > remaining / 8 {
+        return .Err("generated count exceeds remaining bytes")
+    }
+
+    let generated: Vec<GeneratedSource> = Vec.new()
+    let total_gen_bytes: u64 = 0
+    let i: u64 = 0
+    while i < gen_count {
+        let (path, p1) = codec_read_str(bytes, pos)?
+        let content_len = codec_read_u32_be(bytes, p1)?.to_u64()
+        if content_len > max_gen_bytes || total_gen_bytes > max_gen_bytes - content_len {
+            if max_gen_bytes == AP_MAX_GENERATED_BYTES {
+                return .Err("generated payload exceeds 32 MiB cap")
+            }
+            return .Err("generated payload exceeds ${max_gen_bytes} byte cap")
+        }
+        let (content, p2) = codec_read_str(bytes, p1)?
+        total_gen_bytes += content_len
+        generated.push(GeneratedSource { path: path, content: content })
+        pos = p2
+        i += 1
+    }
+
+    if pos != bytes.len() {
+        return .Err("trailing bytes in ap run result")
+    }
+
+    .Ok(ApRunResult {
+        exit_code: exit_code,
+        has_non_source_outputs: has_non_source,
+        diagnostics: diagnostics,
+        generated: generated,
+    })
+}
+
+/// Decodes and validates an `ApRunResult` payload enforcing the 32 MiB generated content cap.
+pub fn decode_ap_run_result(bytes: [u8]) -> Result<ApRunResult, str> {
+    decode_ap_run_result_with_cap(bytes, AP_MAX_GENERATED_BYTES)
+}
+
+/// Encodes an `ApRunResult` inside a checksummed `OP_RUN_AP` `ShmFrame` using `ap/shm.blood` framing.
+pub fn encode_ap_run_frame(seq: u32, resp: ApRunResult) -> Vec<u8> {
+    let payload = encode_ap_run_result(resp)
+    encode_frame(OP_RUN_AP, seq, payload.view_of())
+}
+
+/// Decodes an `OP_RUN_AP` response `ShmFrame` after verifying magic, version, opcode, sequence number,
+/// and payload with an explicit byte cap on total generated `.java` content.
+pub fn decode_matching_ap_response_with_cap(resp_frame: ShmFrame, expected_seq: u32, max_gen_bytes: u64) -> Result<ApRunResult, str> {
+    if resp_frame.magic != SHM_MAGIC {
+        return .Err("invalid SHM_MAGIC")
+    }
+    if resp_frame.version != SHM_VERSION {
+        return .Err("unsupported SHM_VERSION")
+    }
+    if resp_frame.opcode != OP_RUN_AP {
+        let got = resp_frame.opcode
+        return .Err("unexpected response opcode: ${got}")
+    }
+    if resp_frame.seq != expected_seq {
+        let got = resp_frame.seq
+        return .Err("unexpected response seq: ${got}")
+    }
+    decode_ap_run_result_with_cap(resp_frame.payload.view_of(), max_gen_bytes)
+}
+
+/// Decodes an `OP_RUN_AP` response `ShmFrame` after verifying magic, version, opcode, sequence number,
+/// strict UTF-8, bounds, and the 32 MiB generated content cap.
+pub fn decode_matching_ap_response(resp_frame: ShmFrame, expected_seq: u32) -> Result<ApRunResult, str> {
+    decode_matching_ap_response_with_cap(resp_frame, expected_seq, AP_MAX_GENERATED_BYTES)
+}
+
+/// Decodes raw framed bytes into an `ApRunResult`, verifying frame magic/version/length/FNV-1a checksum,
+/// `OP_RUN_AP` opcode, sequence number, strict UTF-8, bounds, and an explicit generated-content cap.
+pub fn decode_matching_ap_frame_with_cap(frame_bytes: [u8], expected_seq: u32, max_gen_bytes: u64) -> Result<ApRunResult, str> {
+    let frame = decode_frame(frame_bytes)?
+    decode_matching_ap_response_with_cap(frame, expected_seq, max_gen_bytes)
+}
+
+/// Decodes raw framed bytes into an `ApRunResult`, verifying frame magic/version/length/FNV-1a checksum,
+/// `OP_RUN_AP` opcode, sequence number, strict UTF-8, bounds, and the 32 MiB generated content cap.
+pub fn decode_matching_ap_frame(frame_bytes: [u8], expected_seq: u32) -> Result<ApRunResult, str> {
+    decode_matching_ap_frame_with_cap(frame_bytes, expected_seq, AP_MAX_GENERATED_BYTES)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn normalize_orig_path(p: str) -> str {
+    let s = p.clone()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+priv fn validate_generated_path(path: str) -> Result<(), str> {
+    if path.len() == 0 {
+        return .Err("generated source path is empty")
+    }
+    if path.starts_with("/") {
+        return .Err("generated source path must be relative: ${path}")
+    }
+    if path.ends_with("/") {
+        return .Err("generated source path must not end with '/': ${path}")
+    }
+    let bs = std.bytes.of_str(path.clone())
+    if bs.len() >= 2 && is_ascii_alpha(bs[0]) && bs[1] == 58 {
+        return .Err("generated source path must be relative: ${path}")
+    }
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 0 {
+            return .Err("generated source path contains NUL byte: ${path}")
+        }
+        if b == 92 {
+            return .Err("generated source path contains backslash: ${path}")
+        }
+        i += 1
+    }
+    let parts = path.split("/")
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let seg = parts[pi].clone()
+        if seg.len() == 0 {
+            return .Err("generated source path contains empty segment: ${path}")
+        }
+        if seg == "." {
+            return .Err("generated source path contains '.' segment: ${path}")
+        }
+        if seg == ".." {
+            return .Err("generated source path contains '..' segment: ${path}")
+        }
+        pi += 1
+    }
+    let last = parts[parts.len() - 1].clone()
+    if !last.ends_with(".java") {
+        return .Err("generated source path must end with .java: ${path}")
+    }
+    if last.len() <= 5 {
+        return .Err("generated source path has empty basename: ${path}")
+    }
+    .Ok(())
+}
+
+/// Validates generated `.java` source paths before staging or compilation.
+/// Rejects empty paths, absolute paths, drive prefixes, backslashes, NUL bytes, trailing slashes,
+/// empty/`.``/`..` segments, non-`.java` extensions, empty basenames, duplicate generated paths,
+/// and collisions with `orig_sources`.
+pub fn validate_generated_sources(generated: Vec<GeneratedSource>, orig_sources: Vec<str>) -> Result<(), str> {
+    let orig_set: Set<str> = Set.new()
+    let oi: u64 = 0
+    while oi < orig_sources.len() {
+        let raw = orig_sources[oi].clone()
+        let norm = normalize_orig_path(raw.clone())
+        orig_set.insert(raw)
+        orig_set.insert(norm)
+        oi += 1
+    }
+
+    let seen_gen: Set<str> = Set.new()
+    let gi: u64 = 0
+    while gi < generated.len() {
+        let p = generated[gi].path.clone()
+        validate_generated_path(p.clone())?
+        if !seen_gen.insert(p.clone()) {
+            return .Err("duplicate generated source path: ${p}")
+        }
+        if orig_set.contains(p) {
+            return .Err("generated source collides with original source: ${p}")
+        }
+        gi += 1
+    }
+    .Ok(())
+}
