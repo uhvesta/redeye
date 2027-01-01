@@ -1,0 +1,191 @@
+/// Pure unit tests for `cli/lombok_val_rewrite.blood`.
+namespace redeye
+
+priv fn count_lf(s: str) -> u64 {
+    let n: u64 = 0u64
+    for b in std.bytes.of_str(s) {
+        if b == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn make_val_site(type_at: u32, type_end: u32, name_at: u32, kind: u8, has_final: bool) -> ValSite {
+    ValSite { type_at, type_end, name_at, kind, has_final }
+}
+
+test "rewrite_val_sites returns identical copy when replacements are empty" {
+    let src = "class A { void f() { int x = 1; } }"
+    assert rewrite_val_sites(src, []) is .Some("class A { void f() { int x = 1; } }")
+}
+
+test "rewrite_val_sites replaces a single val site" {
+    // "class A { void f() { val x = 1; } }"
+    //  0         1         2         3
+    //  01234567890123456789012345678901234
+    //                       ^^^ [21, 24)
+    let src = "class A { void f() { val x = 1; } }"
+    let site = make_val_site(21u32, 24u32, 25u32, VAL_LOCAL, false)
+    let reps = [build_val_replacement(site, "int")]
+    assert rewrite_val_sites(src, reps) is .Some("class A { void f() { final int x = 1; } }")
+}
+
+test "rewrite_val_sites replaces multiple val sites including foreach and try-with-resources" {
+    // "val a = 1; for (val b : xs) {} try (val c = open()) {}"
+    //  ^^^ [0, 3)      ^^^ [16, 19)        ^^^ [36, 39)
+    let src = "val a = 1; for (val b : xs) {} try (val c = open()) {}"
+    let s1 = make_val_site(0u32, 3u32, 4u32, VAL_LOCAL, false)
+    let s2 = make_val_site(16u32, 19u32, 20u32, VAL_FOREACH, false)
+    let s3 = make_val_site(36u32, 39u32, 40u32, VAL_TRY_RES, false)
+    let reps = [
+        build_val_replacement(s1, "int"),
+        build_val_replacement(s2, "java.lang.String"),
+        build_val_replacement(s3, "java.io.InputStream"),
+    ]
+    let got = rewrite_val_sites(src, reps)
+    assert got is .Some("final int a = 1; for (final java.lang.String b : xs) {} try (final java.io.InputStream c = open()) {}")
+}
+
+test "rewrite_val_sites allows adjacent touching spans" {
+    // "valval!"
+    //  [0, 3) and [3, 6) touch with start == prev_end
+    let src = "valval!"
+    let reps = [(0u32, 3u32, "final int "), (3u32, 6u32, "final long")]
+    assert rewrite_val_sites(src, reps) is .Some("final int final long!")
+
+    // Adjacent spans at start/end boundaries and zero-length insertion
+    assert rewrite_val_sites("abc", [(0u32, 0u32, "{"), (0u32, 3u32, "XYZ"), (3u32, 3u32, "}")]) is .Some("{XYZ}")
+}
+
+test "rewrite_val_sites preserves line numbers on nested indented lines" {
+    let src = "class A {\n    void f() {\n        if (true) {\n            val x = \"hi\";\n            val y = x.length();\n        }\n    }\n}\n"
+    // Line 1: "class A {\n" (10 bytes, [0, 10))
+    // Line 2: "    void f() {\n" (15 bytes, [10, 25))
+    // Line 3: "        if (true) {\n" (20 bytes, [25, 45))
+    // Line 4: "            val x = \"hi\";\n" -> "val" at [57, 60), line length 26 ([45, 71))
+    // Line 5: "            val y = x.length();\n" -> "val" at [83, 86)
+    let reps = [
+        (57u32, 60u32, "final java.lang.String"),
+        (83u32, 86u32, "final int"),
+    ]
+    let expected = "class A {\n    void f() {\n        if (true) {\n            final java.lang.String x = \"hi\";\n            final int y = x.length();\n        }\n    }\n}\n"
+    match rewrite_val_sites(src, reps) {
+        .Some(out) => {
+            assert out == expected
+            assert count_lf(out) == count_lf(src)
+        }
+        .None => { assert false }
+    }
+}
+
+test "preserve_span_newlines keeps line count parity for multiline lombok.val" {
+    // "lombok.\nval x = 1;\nint y = 2;" -> "lombok.\nval" is [0, 11)
+    let src = "lombok.\nval x = 1;\nint y = 2;"
+    let rep_text = preserve_span_newlines(src, 0u32, 11u32, "final int")
+    assert rep_text is .Some("final int\n")
+    match rep_text {
+        .Some(text) => {
+            match rewrite_val_sites(src, [(0u32, 11u32, text)]) {
+                .Some(out) => {
+                    assert out == "final int\n x = 1;\nint y = 2;"
+                    assert count_lf(out) == count_lf(src)
+                }
+                .None => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+
+    // CRLF preservation
+    let crlf_src = "lombok.\r\nval x = 1;\r\n"
+    assert preserve_span_newlines(crlf_src, 0u32, 12u32, "final int") is .Some("final int\r\n")
+    // Already has enough newlines: do not append extra
+    assert preserve_span_newlines(src, 0u32, 11u32, "final\nint") is .Some("final\nint")
+    // Invalid spans refused
+    assert preserve_span_newlines(src, 12u32, 11u32, "final int") is .None
+    assert preserve_span_newlines(src, 0u32, 99u32, "final int") is .None
+}
+
+test "final preservation avoids emitting duplicate final keyword" {
+    assert val_replacement_text(false, "java.lang.String") == "final java.lang.String"
+    assert val_replacement_text(true, "java.lang.String") == "java.lang.String"
+
+    // "final val a = 1; val b = 2;"
+    //  012345678901234567890123456
+    //        ^^^ [6, 9) ^^^ [17, 20)
+    let src = "final val a = 1; val b = 2;"
+    let with_final = make_val_site(6u32, 9u32, 10u32, VAL_LOCAL, true)
+    let without_final = make_val_site(17u32, 20u32, 21u32, VAL_LOCAL, false)
+    let reps = [
+        build_val_replacement(with_final, "int"),
+        build_val_replacement(without_final, "int"),
+    ]
+    assert rewrite_val_sites(src, reps) is .Some("final int a = 1; final int b = 2;")
+}
+
+test "rewrite_val_sites handles UTF-8 multibyte chars and refuses mid-codepoint spans" {
+    // "/* café 😀 */ val x = \"€\";"
+    // "/* " (3) + "caf" (3) + "é" (2: C3 A9) + " " (1) + "😀" (4: F0 9F 98 80) + " */ " (4) = 17 bytes
+    // "val" is [17, 20)
+    let src = "/* café 😀 */ val x = \"€\";"
+    assert rewrite_val_sites(src, [(17u32, 20u32, "final java.lang.String")]) is .Some("/* café 😀 */ final java.lang.String x = \"€\";")
+
+    // Mid-codepoint on 'é' (byte 7 is continuation 0xA9)
+    assert rewrite_val_sites(src, [(7u32, 8u32, "x")]) is .None
+    assert rewrite_val_sites(src, [(6u32, 7u32, "x")]) is .None
+
+    // Mid-codepoint on 4-byte emoji '😀' (bytes 10, 11, 12 are continuation bytes)
+    assert rewrite_val_sites(src, [(10u32, 13u32, "x")]) is .None
+    assert rewrite_val_sites(src, [(9u32, 11u32, "x")]) is .None
+
+    // preserve_span_newlines also refuses mid-codepoint spans
+    assert preserve_span_newlines(src, 7u32, 8u32, "x") is .None
+}
+
+test "rewrite_val_sites safely refuses overlapping, unsorted, inverted, and out-of-bounds spans" {
+    let src = "val a = 1; val b = 2;"
+    let src_len = std.bytes.of_str(src).len().to_u32()
+
+    // Overlapping spans
+    assert rewrite_val_sites(src, [(0u32, 5u32, "x"), (4u32, 7u32, "y")]) is .None
+    // Duplicate identical non-empty span
+    assert rewrite_val_sites(src, [(0u32, 3u32, "final int"), (0u32, 3u32, "final long")]) is .None
+    // Contained span
+    assert rewrite_val_sites(src, [(0u32, 10u32, "x"), (2u32, 5u32, "y")]) is .None
+    // Unsorted spans
+    assert rewrite_val_sites(src, [(11u32, 14u32, "final int"), (0u32, 3u32, "final int")]) is .None
+    // Inverted span (start > end)
+    assert rewrite_val_sites(src, [(5u32, 2u32, "x")]) is .None
+    // Out-of-bounds end
+    assert rewrite_val_sites(src, [(0u32, src_len + 1u32, "x")]) is .None
+    // Out-of-bounds start and end
+    assert rewrite_val_sites(src, [(src_len + 1u32, src_len + 4u32, "x")]) is .None
+}
+
+test "ValSite and PendingDelegate preserve contract fields" {
+    let site = make_val_site(10u32, 13u32, 14u32, VAL_TRY_RES, true)
+    assert site.type_at == 10u32
+    assert site.type_end == 13u32
+    assert site.name_at == 14u32
+    assert site.kind == VAL_TRY_RES
+    assert site.has_final
+    assert VAL_LOCAL == 1u8
+    assert VAL_FOREACH == 2u8
+    assert VAL_TRY_RES == 3u8
+
+    let pending = PendingDelegate {
+        host_class: "org/example/Outer$$Inner",
+        field_name: "delegate",
+        type_spans: [(20u32, 28u32)],
+        exclude_spans: [(40u32, 48u32)],
+        ann_at: 5u32,
+        ann_line: 3u32,
+        insert_at: 80u32,
+    }
+    assert pending.host_class == "org/example/Outer$$Inner"
+    assert pending.field_name == "delegate"
+    assert pending.type_spans.len() == 1u64
+    assert pending.exclude_spans.len() == 1u64
+    assert pending.ann_at == 5u32
+    assert pending.ann_line == 3u32
+    assert pending.insert_at == 80u32
+}

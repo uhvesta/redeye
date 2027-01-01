@@ -1,0 +1,181 @@
+/// Standalone phase-2 preparation helpers for `lombok.val` and `@Delegate`.
+///
+/// Mirrors the data contracts in `langserve` `78e4c21b:docs/3b-lombok-val-delegate-api.md`
+/// sections 3-5 (`java_frontend.ValSite`, `PendingDelegate`, and phase-2 rewrite rules).
+///
+/// Intentionally decoupled from `langserve` and not yet wired into `cli/typed.blood`
+/// or `cli/lombok.blood`, so these types and pure span-replacement helpers remain
+/// zero-risk while the corresponding `langserve` query APIs land.
+namespace redeye
+
+/// Kind of `lombok.val` declaration site (`val x = expr;`).
+/// Mirrors `java_frontend.VAL_LOCAL`.
+pub const VAL_LOCAL: u8 = 1u8
+
+/// Kind of `lombok.val` declaration site (`for (val x : expr)`).
+/// Mirrors `java_frontend.VAL_FOREACH`.
+pub const VAL_FOREACH: u8 = 2u8
+
+/// Kind of `lombok.val` declaration site (`try (val r = expr)`).
+/// Mirrors `java_frontend.VAL_TRY_RES`.
+pub const VAL_TRY_RES: u8 = 3u8
+
+/// One `lombok.val` occurrence discovered in a compilation unit during pass 1.
+/// Mirrors `java_frontend.ValSite` (`docs/3b-lombok-val-delegate-api.md` section 3.1).
+/// All offsets are 0-based byte offsets into the compilation unit source.
+pub struct ValSite {
+    /// Start byte offset of the `val` (or `lombok.val`) type token span.
+    pub type_at: u32
+    /// End byte offset (exclusive) of the `val` (or `lombok.val`) type token span.
+    pub type_end: u32
+    /// Start byte offset of the declared variable name identifier.
+    pub name_at: u32
+    /// `VAL_LOCAL`, `VAL_FOREACH`, or `VAL_TRY_RES`.
+    pub kind: u8
+    /// `true` if `final` was already written before `val` (avoid emitting `final final`).
+    pub has_final: bool
+}
+
+/// One `@Delegate` field occurrence queued in pass 1 for phase-2 resolution.
+/// Mirrors `DelegateSite` / `PendingDelegate` (`docs/3b-lombok-val-delegate-api.md`
+/// sections 3.2 and 5). Raw token spans are kept for `types = { ... }` and
+/// `excludes = { ... }` so phase 2 can resolve them after `JavaSession.check(jdk)`.
+pub struct PendingDelegate {
+    /// JVM binary name of the declaring class (for example `org/example/Foo` or `org/example/Outer$Inner`).
+    pub host_class: str
+    /// Declared name of the `@Delegate` field.
+    pub field_name: str
+    /// Source byte spans `(tok_at, tok_end)` from `types = { A.class, ... }` without `.class`.
+    pub type_spans: Vec<(u32, u32)>
+    /// Source byte spans `(tok_at, tok_end)` from `excludes = { C.class, ... }` without `.class`.
+    pub exclude_spans: Vec<(u32, u32)>
+    /// Source byte offset of the `@Delegate` annotation (for diagnostics and refusal context).
+    pub ann_at: u32
+    /// 1-based line number of the `@Delegate` annotation for line-number parity on generated stubs.
+    pub ann_line: u32
+    /// Byte offset inside the enclosing class body where generated stubs should be inserted.
+    pub insert_at: u32
+}
+
+/// Formats the replacement text for a `lombok.val` site, preserving an existing `final`
+/// modifier instead of emitting `final final`.
+/// Matches `docs/3b-lombok-val-delegate-api.md` section 5.
+pub fn val_replacement_text(has_final: bool, ty: str) -> str {
+    if has_final {
+        ty.clone()
+    } else {
+        "final $ty"
+    }
+}
+
+/// Builds a `(type_at, type_end, replacement)` entry ready for `rewrite_val_sites`.
+pub fn build_val_replacement(site: ValSite, ty: str) -> (u32, u32, str) {
+    (site.type_at, site.type_end, val_replacement_text(site.has_final, ty))
+}
+
+/// Counts LF, CRLF, and bare-CR line breaks inside `bs[from..to]`.
+priv fn count_line_breaks(bs: Vec<u8>, from: u64, to: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let b = bs[i]
+        if b == 13u8 {
+            if i + 1u64 < to && bs[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            count += 1u64
+        } else if b == 10u8 {
+            i += 1u64
+            count += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+/// Appends the trailing line breaks from `bs[from..to]` after skipping the first `skip` breaks.
+priv fn missing_line_breaks(bs: Vec<u8>, from: u64, to: u64, skip: u64) -> str {
+    let out = ""
+    let seen: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let b = bs[i]
+        if b == 13u8 {
+            if i + 1u64 < to && bs[i + 1u64] == 10u8 {
+                if seen >= skip { out.push("\r\n") }
+                i += 2u64
+            } else {
+                if seen >= skip { out.push("\r") }
+                i += 1u64
+            }
+            seen += 1u64
+        } else if b == 10u8 {
+            if seen >= skip { out.push("\n") }
+            i += 1u64
+            seen += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Preserves the line-break count of `src[start..end]` when a qualified `lombok.\nval`
+/// span crosses one or more lines. Returns `.None` if `[start, end)` is out of bounds,
+/// inverted, or splits a multi-byte UTF-8 character.
+pub fn preserve_span_newlines(src: str, start: u32, end: u32, replacement: str) -> Option<str> {
+    let bs = std.bytes.of_str(src)
+    let src_len = bs.len()
+    let s = start.to_u64()
+    let e = end.to_u64()
+    if e > src_len || s > e { return .None }
+    let s_ok = s == 0u64 || s == src_len || (bs[s] & 0xC0u8) != 0x80u8
+    let e_ok = e == 0u64 || e == src_len || (bs[e] & 0xC0u8) != 0x80u8
+    if !s_ok || !e_ok { return .None }
+    let rep_bs = std.bytes.of_str(replacement)
+    let rep_breaks = count_line_breaks(rep_bs, 0u64, rep_bs.len())
+    let tail = missing_line_breaks(bs, s, e, rep_breaks)
+    if tail == "" { return .Some(replacement.clone()) }
+    let out = replacement.clone()
+    out.push(tail)
+    .Some(out)
+}
+
+/// Applies exact byte-span replacements `(start, end, text)` to `src`.
+///
+/// Validates that every span is:
+/// - within `0..=src.len()` (no out-of-bounds offsets),
+/// - non-inverted (`start <= end`),
+/// - sorted and non-overlapping (`start >= prev_end`; adjacent `start == prev_end` is allowed),
+/// - aligned on valid UTF-8 character boundaries (never splitting a multi-byte codepoint).
+///
+/// Copies all bytes outside replaced spans verbatim, preserving line numbers, indentation,
+/// line endings, and offsets of untouched code. Returns `.None` on any invalid span without
+/// producing partial output.
+pub fn rewrite_val_sites(src: str, replacements: Vec<(u32, u32, str)>) -> Option<str> {
+    if replacements.len() == 0u64 { return .Some(src.clone()) }
+    let bs = std.bytes.of_str(src)
+    let src_len = bs.len()
+    let out = ""
+    let prev_end: u64 = 0u64
+    for rep in replacements {
+        let start = rep.0.to_u64()
+        let end = rep.1.to_u64()
+        if end > src_len || start > end || start < prev_end {
+            return .None
+        }
+        let start_ok = start == 0u64 || start == src_len || (bs[start] & 0xC0u8) != 0x80u8
+        let end_ok = end == 0u64 || end == src_len || (bs[end] & 0xC0u8) != 0x80u8
+        if !start_ok || !end_ok {
+            return .None
+        }
+        out.push(src[prev_end..start])
+        out.push(rep.2)
+        prev_end = end
+    }
+    out.push(src[prev_end..src_len])
+    .Some(out)
+}
