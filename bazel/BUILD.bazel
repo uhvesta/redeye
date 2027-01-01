@@ -1,6 +1,6 @@
 load(":redeye_rules.bzl", "redeye_java_library", "redeye_java_test", "redeye_java_toolchain")
 
-# Wrapper that locates the built redeye binary via REDEYE_BIN or repo-relative ../build/redeye
+# Wrapper that locates the redeye binary via REDEYE_BIN, runfiles (dir or manifest), or PATH
 genrule(
     name = "redeye_compiler",
     outs = ["redeye_bin.sh"],
@@ -8,19 +8,110 @@ genrule(
     cmd = """cat << 'EOF' > $@
 #!/usr/bin/env bash
 set -euo pipefail
-if [ -n "$${REDEYE_BIN:-}" ] && [ -x "$${REDEYE_BIN}" ]; then
-    exec "$${REDEYE_BIN}" "$$@"
-fi
-SCRIPT_DIR="$$(cd "$$(dirname "$$0")" && pwd)"
-for cand in \
-    "$${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
-    "$${SCRIPT_DIR}/../build/redeye" \
-    "./build/redeye"; do
-    if [ -x "$$cand" ]; then
-        exec "$$cand" "$$@"
+
+_manifest_unescape() {
+    local s="$$1"
+    local out=""
+    local i=0
+    local len="$${#s}"
+    while [ "$$i" -lt "$$len" ]; do
+        local ch="$${s:$$i:1}"
+        if [ "$$ch" = '\\' ] && [ $$((i + 1)) -lt "$$len" ]; then
+            local nxt="$${s:$$((i + 1)):1}"
+            case "$$nxt" in
+                s) out="$${out} " ;;
+                n) out="$${out}"$$'\\n' ;;
+                b) out="$${out}\\\\" ;;
+                *) out="$${out}\\\\$${nxt}" ;;
+            esac
+            i=$$((i + 2))
+        else
+            out="$${out}$${ch}"
+            i=$$((i + 1))
+        fi
+    done
+    printf '%s' "$$out"
+}
+
+_manifest_lookup() {
+    local rloc="$$1"
+    local manifest="$${RUNFILES_MANIFEST_FILE:-}"
+    if [ -z "$$manifest" ] || [ ! -f "$$manifest" ]; then
+        return 1
     fi
-done
-echo "redeye binary not found; set REDEYE_BIN or build ./build/redeye" >&2
+    local line k v rest
+    while IFS= read -r line || [ -n "$$line" ]; do
+        line="$${line%$$'\\r'}"
+        if [ "$${line# }" != "$$line" ]; then
+            rest="$${line# }"
+            k="$${rest%% *}"
+            if [ "$$k" = "$$rest" ]; then
+                continue
+            fi
+            v="$${rest#* }"
+            k="$$(_manifest_unescape "$$k")"
+            if [ "$$k" = "$$rloc" ]; then
+                v="$$(_manifest_unescape "$$v")"
+                if [ -f "$$v" ] && [ -x "$$v" ]; then
+                    printf '%s' "$$v"
+                    return 0
+                fi
+                return 1
+            fi
+        else
+            k="$${line%% *}"
+            if [ "$$k" = "$$line" ]; then
+                continue
+            fi
+            v="$${line#* }"
+            if [ "$$k" = "$$rloc" ]; then
+                if [ -f "$$v" ] && [ -x "$$v" ]; then
+                    printf '%s' "$$v"
+                    return 0
+                fi
+                return 1
+            fi
+        fi
+    done < "$$manifest"
+    return 1
+}
+
+_find_in_runfiles() {
+    local runfiles="$${RUNFILES_DIR:-$${JAVA_RUNFILES:-$$0.runfiles}}"
+    local cand resolved
+    if [ -n "$$runfiles" ] && [ -d "$$runfiles" ]; then
+        for cand in "$$@"; do
+            if [ -f "$${runfiles}/$${cand}" ] && [ -x "$${runfiles}/$${cand}" ]; then
+                printf '%s' "$${runfiles}/$${cand}"
+                return 0
+            fi
+        done
+    fi
+    if [ -n "$${RUNFILES_MANIFEST_FILE:-}" ] && [ -f "$${RUNFILES_MANIFEST_FILE}" ]; then
+        for cand in "$$@"; do
+            if resolved="$$(_manifest_lookup "$$cand")"; then
+                printf '%s' "$$resolved"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+if [ -n "$${REDEYE_BIN:-}" ]; then
+    if [ -f "$${REDEYE_BIN}" ] && [ -x "$${REDEYE_BIN}" ]; then
+        exec "$${REDEYE_BIN}" "$$@"
+    fi
+    echo "redeye_bin: REDEYE_BIN='$${REDEYE_BIN}' is not an executable file" >&2
+    exit 1
+fi
+if REDEYE_RUNFILE="$$(_find_in_runfiles _main/bazel/redeye _main/redeye redeye/redeye)"; then
+    exec "$$REDEYE_RUNFILE" "$$@"
+fi
+if REDEYE_PATH="$$(command -v redeye 2>/dev/null)" && [ -f "$$REDEYE_PATH" ] && [ -x "$$REDEYE_PATH" ]; then
+    exec "$$REDEYE_PATH" "$$@"
+fi
+echo "redeye_bin: redeye binary not found; set REDEYE_BIN, provide it in runfiles, or add 'redeye' to PATH" >&2
 exit 1
 EOF
 chmod +x $@
@@ -30,10 +121,12 @@ chmod +x $@
 # Drop-in JavaBuilder adapter script for standard Bazel `java_toolchain(javabuilder = ...)`
 # Usage with rules_java:
 #   bazel test //... --extra_toolchains=//bazel:redeye_java_toolchain
+# Note: genrule.tools only stages build-time tools and does not propagate runfiles to
+# downstream actions, so this wrapper resolves redeye directly (via REDEYE_BIN, runfiles
+# dir/manifest, or PATH) rather than depending on :redeye_compiler at runtime.
 genrule(
     name = "redeye_javabuilder",
     outs = ["redeye_javabuilder.sh"],
-    tools = [":redeye_compiler"],
     executable = True,
     cmd = """cat << 'EOF' > $@
 #!/usr/bin/env bash
@@ -41,47 +134,266 @@ set -euo pipefail
 # Translates Bazel JavaBuilder CLI flags (--sources, --classpath, --javacopts,
 # --output, --output_header, --output_deps_proto, --target_label, --persistent_worker)
 # into redeye flags and execs redeye.
-REDEYE_EXEC="$${REDEYE_BIN:-}"
-if [ -z "$$REDEYE_EXEC" ]; then
-    SCRIPT_DIR="$$(cd "$$(dirname "$$0")" && pwd)"
-    for cand in \
-        "$${SCRIPT_DIR}/redeye_bin.sh" \
-        "$${BUILD_WORKSPACE_DIRECTORY:-}/../build/redeye" \
-        "./build/redeye"; do
-        if [ -x "$$cand" ]; then
-            REDEYE_EXEC="$$cand"
-            break
+
+_manifest_unescape() {
+    local s="$$1"
+    local out=""
+    local i=0
+    local len="$${#s}"
+    while [ "$$i" -lt "$$len" ]; do
+        local ch="$${s:$$i:1}"
+        if [ "$$ch" = '\\' ] && [ $$((i + 1)) -lt "$$len" ]; then
+            local nxt="$${s:$$((i + 1)):1}"
+            case "$$nxt" in
+                s) out="$${out} " ;;
+                n) out="$${out}"$$'\\n' ;;
+                b) out="$${out}\\\\" ;;
+                *) out="$${out}\\\\$${nxt}" ;;
+            esac
+            i=$$((i + 2))
+        else
+            out="$${out}$${ch}"
+            i=$$((i + 1))
         fi
     done
+    printf '%s' "$$out"
+}
+
+_manifest_lookup() {
+    local rloc="$$1"
+    local manifest="$${RUNFILES_MANIFEST_FILE:-}"
+    if [ -z "$$manifest" ] || [ ! -f "$$manifest" ]; then
+        return 1
+    fi
+    local line k v rest
+    while IFS= read -r line || [ -n "$$line" ]; do
+        line="$${line%$$'\\r'}"
+        if [ "$${line# }" != "$$line" ]; then
+            rest="$${line# }"
+            k="$${rest%% *}"
+            if [ "$$k" = "$$rest" ]; then
+                continue
+            fi
+            v="$${rest#* }"
+            k="$$(_manifest_unescape "$$k")"
+            if [ "$$k" = "$$rloc" ]; then
+                v="$$(_manifest_unescape "$$v")"
+                if [ -f "$$v" ] && [ -x "$$v" ]; then
+                    printf '%s' "$$v"
+                    return 0
+                fi
+                return 1
+            fi
+        else
+            k="$${line%% *}"
+            if [ "$$k" = "$$line" ]; then
+                continue
+            fi
+            v="$${line#* }"
+            if [ "$$k" = "$$rloc" ]; then
+                if [ -f "$$v" ] && [ -x "$$v" ]; then
+                    printf '%s' "$$v"
+                    return 0
+                fi
+                return 1
+            fi
+        fi
+    done < "$$manifest"
+    return 1
+}
+
+_find_in_runfiles() {
+    local runfiles="$${RUNFILES_DIR:-$${JAVA_RUNFILES:-$$0.runfiles}}"
+    local cand resolved
+    if [ -n "$$runfiles" ] && [ -d "$$runfiles" ]; then
+        for cand in "$$@"; do
+            if [ -f "$${runfiles}/$${cand}" ] && [ -x "$${runfiles}/$${cand}" ]; then
+                printf '%s' "$${runfiles}/$${cand}"
+                return 0
+            fi
+        done
+    fi
+    if [ -n "$${RUNFILES_MANIFEST_FILE:-}" ] && [ -f "$${RUNFILES_MANIFEST_FILE}" ]; then
+        for cand in "$$@"; do
+            if resolved="$$(_manifest_lookup "$$cand")"; then
+                printf '%s' "$$resolved"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+_is_jb_flag() {
+    case "$$1" in
+        --sources|--source_jars|--classpath|--javacopts|--output|--output=*|--output_header|--output_header=*|--output_deps_proto|--output_deps_proto=*|--output_manifest_proto|--native_header_output|--generated_sources_output|--target_label|--target_label=*|--rule_label|--rule_label=*|--rule_kind|--rule_kind=*|--injecting_rule_kind|--strict_java_deps|--strict_java_deps=*|--reduce_classpath_mode|--reduce_classpath_mode=*|--persistent_worker|--compress_jar|--direct_dependencies|--indirect_dependencies|--processorpath|--processors|--bootclasspath|--system|--post_processor|--source_path|--deps_artifacts|--strict_deps_exempt|--javac_fallback|--nofallback)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+_is_bazel_paramfile() {
+    local pf="$$1"
+    local line
+    while IFS= read -r line || [ -n "$$line" ]; do
+        line="$${line%$$'\\r'}"
+        case "$$line" in
+            --sources|--classpath|--javacopts|--output|--output_header|--output_deps_proto|--target_label|--rule_label|--rule_kind|--strict_java_deps|--persistent_worker)
+                return 0
+                ;;
+        esac
+    done < "$$pf"
+    return 1
+}
+
+IN_ARGS=()
+_expand_multiline_paramfile() {
+    local pf="$$1"
+    local depth="$$2"
+    if [ "$$depth" -gt 16 ]; then
+        echo "redeye_javabuilder: paramfile expansion exceeded maximum nesting depth (16)" >&2
+        exit 1
+    fi
+    local line nested
+    while IFS= read -r line || [ -n "$$line" ]; do
+        line="$${line%$$'\\r'}"
+        case "$$line" in
+            @@*)
+                IN_ARGS+=("$${line#@}")
+                ;;
+            @?*)
+                nested="$${line#@}"
+                if [ -f "$$nested" ]; then
+                    _expand_multiline_paramfile "$$nested" $$((depth + 1))
+                else
+                    IN_ARGS+=("$$line")
+                fi
+                ;;
+            *)
+                IN_ARGS+=("$$line")
+                ;;
+        esac
+    done < "$$pf"
+}
+
+REDEYE_EXEC=""
+if [ -n "$${REDEYE_BIN:-}" ]; then
+    if [ -f "$${REDEYE_BIN}" ] && [ -x "$${REDEYE_BIN}" ]; then
+        REDEYE_EXEC="$${REDEYE_BIN}"
+    else
+        echo "redeye_javabuilder: REDEYE_BIN='$${REDEYE_BIN}' is not an executable file" >&2
+        exit 1
+    fi
 fi
 if [ -z "$$REDEYE_EXEC" ]; then
-    echo "redeye_javabuilder: redeye binary not found; set REDEYE_BIN" >&2
+    if REDEYE_RUNFILE="$$(_find_in_runfiles _main/bazel/redeye _main/bazel/redeye_bin.sh _main/redeye redeye/redeye)"; then
+        REDEYE_EXEC="$$REDEYE_RUNFILE"
+    fi
+fi
+if [ -z "$$REDEYE_EXEC" ]; then
+    if REDEYE_PATH="$$(command -v redeye 2>/dev/null)" && [ -f "$$REDEYE_PATH" ] && [ -x "$$REDEYE_PATH" ]; then
+        REDEYE_EXEC="$$REDEYE_PATH"
+    fi
+fi
+if [ -z "$$REDEYE_EXEC" ]; then
+    echo "redeye_javabuilder: redeye binary not found; set REDEYE_BIN, provide it in runfiles, or add 'redeye' to PATH" >&2
     exit 1
 fi
 
-ARGS=()
-while [ $$# -gt 0 ]; do
-    case "$$1" in
-        --persistent_worker)
-            exec "$$REDEYE_EXEC" --persistent_worker
+for arg in "$$@"; do
+    case "$$arg" in
+        @@*)
+            IN_ARGS+=("$$arg")
             ;;
-        --sources|--javacopts)
-            shift
-            ;;
-        --classpath)
-            shift
-            if [ $$# -gt 0 ]; then
-                ARGS+=("-cp" "$$1")
-                shift
+        @?*)
+            pf="$${arg#@}"
+            if [ -f "$$pf" ] && _is_bazel_paramfile "$$pf"; then
+                _expand_multiline_paramfile "$$pf" 0
+            else
+                IN_ARGS+=("$$arg")
             fi
             ;;
         *)
-            ARGS+=("$$1")
-            shift
+            IN_ARGS+=("$$arg")
             ;;
     esac
 done
-exec "$$REDEYE_EXEC" "$${ARGS[@]}"
+
+ARGS=()
+in_count="$${#IN_ARGS[@]}"
+i=0
+while [ "$$i" -lt "$$in_count" ]; do
+    tok="$${IN_ARGS[$$i]}"
+    i=$$((i + 1))
+    case "$$tok" in
+        --persistent_worker)
+            ARGS+=("$$tok")
+            ;;
+        --javacopts)
+            while [ "$$i" -lt "$$in_count" ]; do
+                tok="$${IN_ARGS[$$i]}"
+                i=$$((i + 1))
+                if [ "$$tok" = "--" ]; then
+                    break
+                fi
+                ARGS+=("$$tok")
+            done
+            ;;
+        --sources)
+            while [ "$$i" -lt "$$in_count" ]; do
+                tok="$${IN_ARGS[$$i]}"
+                if [ "$$tok" = "--" ]; then
+                    i=$$((i + 1))
+                    break
+                fi
+                if _is_jb_flag "$$tok"; then
+                    break
+                fi
+                ARGS+=("$$tok")
+                i=$$((i + 1))
+            done
+            ;;
+        --classpath)
+            CP_ENTRIES=()
+            while [ "$$i" -lt "$$in_count" ]; do
+                tok="$${IN_ARGS[$$i]}"
+                if [ "$$tok" = "--" ]; then
+                    i=$$((i + 1))
+                    break
+                fi
+                if _is_jb_flag "$$tok"; then
+                    break
+                fi
+                CP_ENTRIES+=("$$tok")
+                i=$$((i + 1))
+            done
+            if [ $${#CP_ENTRIES[@]} -gt 0 ]; then
+                CP_JOINED=""
+                FIRST=1
+                for entry in "$${CP_ENTRIES[@]}"; do
+                    if [ "$$FIRST" -eq 1 ]; then
+                        CP_JOINED="$$entry"
+                        FIRST=0
+                    else
+                        CP_JOINED="$${CP_JOINED}:$${entry}"
+                    fi
+                done
+                ARGS+=("-cp" "$$CP_JOINED")
+            fi
+            ;;
+        *)
+            ARGS+=("$$tok")
+            ;;
+    esac
+done
+if [ $${#ARGS[@]} -gt 0 ]; then
+    exec "$$REDEYE_EXEC" "$${ARGS[@]}"
+else
+    exec "$$REDEYE_EXEC"
+fi
 EOF
 chmod +x $@
 """,
