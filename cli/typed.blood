@@ -168,8 +168,20 @@ pub struct Processing {
     pub lombok: bool = false
     /// The annotations that the others claim, which do nothing where none of these is.
     pub claims: Vec<str> = []
+    /// Whether any annotation processor was discovered, even if it claims zero annotation types.
+    pub found_any: bool = false
     /// Why javac has to run, when a processor is not known or a jar cannot be read.
     pub why: str = ""
+}
+
+/// Whether JDK < 23 implicit-processor discovery must refuse native compilation because a processor
+/// was discovered without an explicit option (including JDK 21/22 processors claiming zero annotation types).
+pub fn implicit_processors_refused(found: Processing, opts: CompileOpts, version: u16) -> bool {
+    (found.found_any || found.lombok || found.claims.len() > 0)
+        && version < 23u16
+        && !opts.proc_full
+        && opts.processors.len() == 0
+        && opts.processor_path.len() == 0
 }
 
 /// What runs with the processor path `path` and `-processor` names `named`, for sources of level `source`. `lombok` is told by
@@ -179,16 +191,30 @@ pub fn processing(path: Vec<str>, named: Vec<str>, source: u16) -> Processing ne
     let met: Set<str> = Set.new()
     for p in path {
         if !(std.sys.Fs.exists(p) ?? true) { continue }
+        let mr = match multi_release_entries(p) {
+            .Ok(v) => v,
+            .Err(e) => { out.why = e.clone(); return out },
+        }
+        if has_versioned_entry(mr, PROCESSORS) {
+            out.why = "$p is a multi-release jar with versioned processors"
+            return out
+        }
         let holds = langserve.zip_read(p, PROCESSORS) ?? { out.why = "$p cannot be read"; return out }
         let names: Vec<str> = if holds is .Some(b) { services(std.text.from_utf8_lossy(b)) } else { [] }
         if named.len() > 0 {
             names = []
-            for n in named { if !met.contains(n) && (langserve.zip_holds(p, "${n.replace(".", "/")}.class") ?? false) { names.push(n.clone()) } }
+            for n in named {
+                if !met.contains(n) {
+                    let cls = "${n.replace(".", "/")}.class"
+                    if (langserve.zip_holds(p, cls) ?? false) || has_versioned_entry(mr, cls) { names.push(n.clone()) }
+                }
+            }
         }
         let ours = false
         for n in names {
             if met.contains(n) { continue }
             met.insert(n.clone())
+            out.found_any = true
             if n.starts_with("lombok.launch.AnnotationProcessorHider$$") {
                 if !ours {
                     let raw = std.sys.Fs.read(p) ?? { out.why = "$p cannot be read"; return out }
@@ -908,8 +934,8 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     if processors_run(opts, version) {
         let found = processing(if path.len() > 0 { path } else { classpath }, opts.processors, opts.source_ver ?? opts.release ?? version)
         if found.why != "" { return .Refused(found.why) }
-        // javac 21 and 22 say so when they find processors that nobody asked for.
-        if (found.lombok || found.claims.len() > 0) && version < 23u16 && !opts.proc_full && opts.processors.len() == 0 && opts.processor_path.len() == 0 { return .Refused("processors on the class path without an option") }
+        // JDK 21 and 22 report implicitly discovered processors even with zero claims.
+        if implicit_processors_refused(found, opts, version) { return .Refused("processors on the class path without an option") }
         lombok = found.lombok
         claims = found.claims
         // javac asks for the directory of `-s` when processors run.

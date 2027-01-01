@@ -1,0 +1,317 @@
+namespace redeye
+
+priv fn ap356_u2(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn ap356_utf8(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push(1u8)
+    ap356_u2(mut out, b.len())
+    for x in b { out.push(x) }
+}
+
+priv fn ap356_class_with_ifaces(class_flags: u64, super_name: str, ifaces: Vec<str>, m_flags: u64, m_name: str, m_desc: str, has_method: bool) -> Vec<u8> {
+    let c: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    // CP: 1=Utf8 super_name, 2=Class 1, 3=Utf8 pkg/T, 4=Class 3
+    let extra_cp: u64 = if has_method { 2 } else { 0 }
+    let cp_count: u64 = 5 + 2 * ifaces.len() + extra_cp
+    ap356_u2(mut c, cp_count)
+    ap356_utf8(mut c, super_name)
+    c.push(7u8); ap356_u2(mut c, 1)
+    ap356_utf8(mut c, "pkg/T")
+    c.push(7u8); ap356_u2(mut c, 3)
+    let iface_cp: Vec<u64> = []
+    let next_idx: u64 = 5
+    for iface in ifaces {
+        let u_idx = next_idx
+        let c_idx = next_idx + 1
+        ap356_utf8(mut c, iface)
+        c.push(7u8); ap356_u2(mut c, u_idx)
+        iface_cp.push(c_idx)
+        next_idx += 2
+    }
+    let m_name_idx = next_idx
+    let m_desc_idx = next_idx + 1
+    if has_method {
+        ap356_utf8(mut c, m_name)
+        ap356_utf8(mut c, m_desc)
+    }
+    ap356_u2(mut c, class_flags)
+    ap356_u2(mut c, 4) // this_class
+    ap356_u2(mut c, 2) // super_class
+    ap356_u2(mut c, iface_cp.len())
+    for idx in iface_cp { ap356_u2(mut c, idx) }
+    ap356_u2(mut c, 0) // fields_count
+    if has_method {
+        ap356_u2(mut c, 1) // methods_count
+        ap356_u2(mut c, m_flags)
+        ap356_u2(mut c, m_name_idx)
+        ap356_u2(mut c, m_desc_idx)
+        ap356_u2(mut c, 0) // method attrs
+    } else {
+        ap356_u2(mut c, 0) // methods_count
+    }
+    ap356_u2(mut c, 0) // class attrs
+    c
+}
+
+// ---- F3: multi-release JAR manifest & META-INF/versions/ helpers
+
+test "F3 manifest_is_multi_release handles endings, case, continuations, and sections" {
+    assert manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: true\r\n")
+    assert manifest_is_multi_release("Manifest-Version: 1.0\nMulti-Release: true\n")
+    assert manifest_is_multi_release("Manifest-Version: 1.0\rMulti-Release: true\r")
+    assert manifest_is_multi_release("multi-release: TRUE\n")
+    assert manifest_is_multi_release("MULTI-RELEASE:  True  \n")
+    assert manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: tr\r\n ue\r\n")
+    assert manifest_is_multi_release("Manifest-Version: 1.0\nMulti-Re\n lease: true\n")
+    assert manifest_is_multi_release("Multi-Release: true\r\n\r\n")
+    assert manifest_is_multi_release("Multi-Release: true\n \n")
+    assert manifest_is_multi_release("Multi-Release: false\nMulti-Release: true\n")
+    assert !manifest_is_multi_release("")
+    assert !manifest_is_multi_release("Manifest-Version: 1.0\r\n")
+    assert !manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: false\r\n")
+    assert !manifest_is_multi_release("Manifest-Version: 1.0\r\nMulti-Release: true1\r\n")
+    assert !manifest_is_multi_release("X-Multi-Release: true\n")
+    assert !manifest_is_multi_release("Multi-Release true\n")
+    assert !manifest_is_multi_release("Manifest-Version: 1.0\r\n\r\nName: a.class\r\nMulti-Release: true\r\n")
+    assert !manifest_is_multi_release("\nMulti-Release: true\n")
+}
+
+test "F3 versioned_entry_tail validates META-INF/versions/<N>/ paths" {
+    assert versioned_entry_tail("META-INF/versions/9/pkg/Foo.class") == "pkg/Foo.class"
+    assert versioned_entry_tail("META-INF/versions/21/META-INF/services/javax.annotation.processing.Processor") == "META-INF/services/javax.annotation.processing.Processor"
+    assert versioned_entry_tail("META-INF/versions/17/module-info.class") == "module-info.class"
+    assert versioned_entry_tail("META-INF/versions/9/pkg/Outer$$Inner.class") == "pkg/Outer$$Inner.class"
+    assert versioned_entry_tail("META-INF/versions/9/") == ""
+    assert versioned_entry_tail("META-INF/versions/abc/pkg/Foo.class") == ""
+    assert versioned_entry_tail("META-INF/versions//pkg/Foo.class") == ""
+    assert versioned_entry_tail("META-INF/versions/9") == ""
+    assert versioned_entry_tail("pkg/Foo.class") == ""
+}
+
+test "F3 has_versioned_entry and has_versioned_class_override" {
+    let mod_only: Vec<str> = ["META-INF/versions/9/module-info.class", "META-INF/versions/11/META-INF/NOTICE"]
+    assert !has_versioned_class_override(mod_only)
+    assert !has_versioned_entry(mod_only, "META-INF/services/javax.annotation.processing.Processor")
+
+    let with_proc: Vec<str> = [
+        "META-INF/versions/9/module-info.class",
+        "META-INF/versions/17/META-INF/services/javax.annotation.processing.Processor",
+    ]
+    assert has_versioned_entry(with_proc, "META-INF/services/javax.annotation.processing.Processor")
+    assert !has_versioned_entry(with_proc, "META-INF/services/com.sun.source.util.Plugin")
+    assert !has_versioned_class_override(with_proc)
+
+    let with_plugin: Vec<str> = ["META-INF/versions/11/META-INF/services/com.sun.source.util.Plugin"]
+    assert has_versioned_entry(with_plugin, "META-INF/services/com.sun.source.util.Plugin")
+
+    let with_override: Vec<str> = ["META-INF/versions/11/pkg/Helper.class"]
+    assert has_versioned_class_override(with_override)
+
+    let nested_mod: Vec<str> = ["META-INF/versions/9/pkg/sub/module-info.class"]
+    assert has_versioned_class_override(nested_mod)
+}
+
+test "F3 versioned_pkg_classes and versioned_named_classes filter accurately" {
+    let entries: Vec<str> = [
+        "META-INF/versions/9/module-info.class",
+        "META-INF/versions/9/pkg/A.class",
+        "META-INF/versions/17/pkg/sub/B.class",
+        "META-INF/versions/17/pkg2/C.class",
+        "META-INF/versions/17/pkg/info.txt",
+        "META-INF/versions/9/pkg/Outer$$Inner.class",
+        "META-INF/versions/21/pkg/Outer$$Inner.class",
+        "META-INF/versions/21/pkg/Outer.class",
+        "META-INF/versions/bad/pkg/Ignore.class",
+    ]
+    assert versioned_pkg_classes(entries, "pkg/") == [
+        "META-INF/versions/9/pkg/A.class",
+        "META-INF/versions/17/pkg/sub/B.class",
+        "META-INF/versions/9/pkg/Outer$$Inner.class",
+        "META-INF/versions/21/pkg/Outer$$Inner.class",
+        "META-INF/versions/21/pkg/Outer.class",
+    ]
+    assert versioned_named_classes(entries, "pkg/Outer$$Inner") == [
+        "META-INF/versions/9/pkg/Outer$$Inner.class",
+        "META-INF/versions/21/pkg/Outer$$Inner.class",
+    ]
+    assert versioned_named_classes(entries, "pkg/Missing").len() == 0
+}
+
+// ---- F5: superinterface <clinit> and default methods (JVMS §5.5)
+
+test "F5 peek parses superinterfaces and rejects malformed interface tables" {
+    let empty_ifaces: Vec<str> = []
+    if peek(ap356_class_with_ifaces(0x0021, "java/lang/Object", empty_ifaces, 0, "", "", false)) is .Some(k) {
+        assert k.ifaces.len() == 0
+    } else { assert false }
+
+    let two_ifaces: Vec<str> = ["javax/annotation/processing/Processor", "pkg/WithDefault"]
+    if peek(ap356_class_with_ifaces(0x0021, "java/lang/Object", two_ifaces, 0, "", "", false)) is .Some(k) {
+        assert k.ifaces == ["javax/annotation/processing/Processor", "pkg/WithDefault"]
+    } else { assert false }
+
+    // Truncated interfaces table
+    let trunc: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    ap356_u2(mut trunc, 5)
+    ap356_utf8(mut trunc, "java/lang/Object")
+    trunc.push(7u8); ap356_u2(mut trunc, 1)
+    ap356_utf8(mut trunc, "pkg/T")
+    trunc.push(7u8); ap356_u2(mut trunc, 3)
+    ap356_u2(mut trunc, 0x0021)
+    ap356_u2(mut trunc, 4)
+    ap356_u2(mut trunc, 2)
+    ap356_u2(mut trunc, 2) // claims 2 interfaces, none follow
+    ap356_u2(mut trunc, 0)
+    ap356_u2(mut trunc, 0)
+    ap356_u2(mut trunc, 0)
+    ap356_u2(mut trunc, 0)
+    assert peek(trunc) is .None
+
+    // Interface index 0
+    let zero_idx: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    ap356_u2(mut zero_idx, 5)
+    ap356_utf8(mut zero_idx, "java/lang/Object")
+    zero_idx.push(7u8); ap356_u2(mut zero_idx, 1)
+    ap356_utf8(mut zero_idx, "pkg/T")
+    zero_idx.push(7u8); ap356_u2(mut zero_idx, 3)
+    ap356_u2(mut zero_idx, 0x0021)
+    ap356_u2(mut zero_idx, 4)
+    ap356_u2(mut zero_idx, 2)
+    ap356_u2(mut zero_idx, 1)
+    ap356_u2(mut zero_idx, 0) // invalid CP index 0
+    ap356_u2(mut zero_idx, 0)
+    ap356_u2(mut zero_idx, 0)
+    ap356_u2(mut zero_idx, 0)
+    assert peek(zero_idx) is .None
+
+    // Interface index out of bounds
+    let oob_idx: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    ap356_u2(mut oob_idx, 5)
+    ap356_utf8(mut oob_idx, "java/lang/Object")
+    oob_idx.push(7u8); ap356_u2(mut oob_idx, 1)
+    ap356_utf8(mut oob_idx, "pkg/T")
+    oob_idx.push(7u8); ap356_u2(mut oob_idx, 3)
+    ap356_u2(mut oob_idx, 0x0021)
+    ap356_u2(mut oob_idx, 4)
+    ap356_u2(mut oob_idx, 2)
+    ap356_u2(mut oob_idx, 1)
+    ap356_u2(mut oob_idx, 99) // out of CP range
+    ap356_u2(mut oob_idx, 0)
+    ap356_u2(mut oob_idx, 0)
+    ap356_u2(mut oob_idx, 0)
+    assert peek(oob_idx) is .None
+
+    // Interface index points to CONSTANT_Utf8 instead of CONSTANT_Class
+    let bad_tag: Vec<u8> = [202u8, 254u8, 186u8, 190u8, 0u8, 0u8, 0u8, 52u8]
+    ap356_u2(mut bad_tag, 5)
+    ap356_utf8(mut bad_tag, "java/lang/Object")
+    bad_tag.push(7u8); ap356_u2(mut bad_tag, 1)
+    ap356_utf8(mut bad_tag, "pkg/T")
+    bad_tag.push(7u8); ap356_u2(mut bad_tag, 3)
+    ap356_u2(mut bad_tag, 0x0021)
+    ap356_u2(mut bad_tag, 4)
+    ap356_u2(mut bad_tag, 2)
+    ap356_u2(mut bad_tag, 1)
+    ap356_u2(mut bad_tag, 3) // Utf8, not Class
+    ap356_u2(mut bad_tag, 0)
+    ap356_u2(mut bad_tag, 0)
+    ap356_u2(mut bad_tag, 0)
+    assert peek(bad_tag) is .None
+}
+
+test "F5 has_clinit, has_default_method, and is_quiet_header enforce JVMS §5.5" {
+    let none: Vec<str> = []
+
+    // Interface with only abstract method
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x0401, "foo", "()V", true)) is .Some(k) {
+        assert !has_clinit(k) && !has_default_method(k) && is_quiet_header(k, true)
+    } else { assert false }
+
+    // Interface with static method and no <clinit>
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x0009, "helper", "()V", true)) is .Some(k) {
+        assert !has_clinit(k) && !has_default_method(k) && is_quiet_header(k, true)
+    } else { assert false }
+
+    // Interface with private static method (Java 9+) and no <clinit>
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x000A, "privHelper", "()V", true)) is .Some(k) {
+        assert !has_clinit(k) && !has_default_method(k) && is_quiet_header(k, true)
+    } else { assert false }
+
+    // Interface with default method (ACC_PUBLIC, neither ACC_ABSTRACT nor ACC_STATIC)
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x0001, "def", "()V", true)) is .Some(k) {
+        assert !has_clinit(k) && has_default_method(k) && !is_quiet_header(k, true)
+    } else { assert false }
+
+    // Interface with private instance method (Java 9+, neither ACC_ABSTRACT nor ACC_STATIC)
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x0002, "privDef", "()V", true)) is .Some(k) {
+        assert !has_clinit(k) && has_default_method(k) && !is_quiet_header(k, true)
+    } else { assert false }
+
+    // Interface with <clinit>
+    if peek(ap356_class_with_ifaces(0x0601, "java/lang/Object", none, 0x0008, "<clinit>", "()V", true)) is .Some(k) {
+        assert has_clinit(k) && !is_quiet_header(k, true)
+    } else { assert false }
+
+    // Non-interface rejected when is_iface=true; interface with bad super rejected
+    if peek(ap356_class_with_ifaces(0x0021, "java/lang/Object", none, 0x0001, "<init>", "()V", true)) is .Some(k) {
+        assert !is_quiet_header(k, true) && is_quiet_header(k, false)
+    } else { assert false }
+    if peek(ap356_class_with_ifaces(0x0601, "pkg/NotObject", none, 0x0401, "foo", "()V", true)) is .Some(k) {
+        assert !is_quiet_header(k, true)
+    } else { assert false }
+
+    // Class with <clinit> rejected when is_iface=false
+    if peek(ap356_class_with_ifaces(0x0021, "java/lang/Object", none, 0x0008, "<clinit>", "()V", true)) is .Some(k) {
+        assert has_clinit(k) && !is_quiet_header(k, false)
+    } else { assert false }
+
+    // PLAIN_IFACES allowlist boundaries
+    assert PLAIN_IFACES.contains(" javax/annotation/processing/Processor ")
+    assert PLAIN_IFACES.contains(" java/io/Serializable ")
+    assert PLAIN_IFACES.contains(" java/lang/Cloneable ")
+    assert PLAIN_IFACES.contains(" java/lang/Comparable ")
+    assert !PLAIN_IFACES.contains(" java/util/Comparator ")
+    assert !PLAIN_IFACES.contains("  ")
+}
+
+// ---- F6: found_any for JDK 21/22 implicit discovery with zero claims
+
+test "F6 implicit_processors_refused triggers on found_any with zero claims for JDK < 23" {
+    let base = default_opts()
+    let zero_claim = Processing { lombok: false, claims: [], found_any: true, why: "" }
+    assert implicit_processors_refused(zero_claim, base, 17u16)
+    assert implicit_processors_refused(zero_claim, base, 21u16)
+    assert implicit_processors_refused(zero_claim, base, 22u16)
+    assert !implicit_processors_refused(zero_claim, base, 23u16)
+    assert !implicit_processors_refused(zero_claim, base, 24u16)
+    assert !implicit_processors_refused(zero_claim, base, 25u16)
+
+    let with_full = default_opts()
+    with_full.proc_full = true
+    assert !implicit_processors_refused(zero_claim, with_full, 22u16)
+
+    let with_named = default_opts()
+    with_named.processors = ["pkg.ZeroClaimProcessor"]
+    assert !implicit_processors_refused(zero_claim, with_named, 22u16)
+
+    let with_pp = default_opts()
+    with_pp.processor_path = ["proc.jar"]
+    assert !implicit_processors_refused(zero_claim, with_pp, 22u16)
+
+    let empty = Processing {}
+    assert !implicit_processors_refused(empty, base, 21u16)
+    assert !implicit_processors_refused(empty, base, 22u16)
+    assert !implicit_processors_refused(empty, base, 23u16)
+
+    let lombok_only = Processing { lombok: true, claims: [], found_any: false, why: "" }
+    assert implicit_processors_refused(lombok_only, base, 22u16)
+    assert !implicit_processors_refused(lombok_only, base, 23u16)
+
+    let claims_only = Processing { lombok: false, claims: ["pkg.Anno"], found_any: false, why: "" }
+    assert implicit_processors_refused(claims_only, base, 22u16)
+    assert !implicit_processors_refused(claims_only, base, 23u16)
+}

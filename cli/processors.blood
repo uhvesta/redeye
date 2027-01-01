@@ -10,7 +10,7 @@ const ABSTRACT: str = "javax/annotation/processing/AbstractProcessor"
 const TRIED: [str; 0] = []
 
 /// A class file, as far as the rules look.
-struct Peek { r: Anew, super: str, flags: u64, methods: Vec<PeekMethod>, annos: Vec<u8> }
+struct Peek { r: Anew, super: str, flags: u64, ifaces: Vec<str>, methods: Vec<PeekMethod>, annos: Vec<u8> }
 
 struct PeekMethod { name: str, desc: str, flags: u64, code: Vec<u8> }
 
@@ -19,9 +19,21 @@ fn peek(c: Vec<u8>) -> Option<Peek> {
     let r = Anew { c: c.clone(), at: [0], end: 10, pool: [], n: 1, has: Map.new(), boots: [], old: [], new: [], why: "" }
     r.read_pool()
     let p = r.end
+    if p + 8 > c.len() { return .None }
     let flags = b2(c, p)
     let sup = if b2(c, p + 4) == 0 { "" } else { r.txt(r.a(b2(c, p + 4))) }
-    p += 8 + 2 * b2(c, p + 6)
+    let icount = b2(c, p + 6)
+    p += 8
+    if p + 2 * icount > c.len() { return .None }
+    let ifaces: Vec<str> = []
+    for _ in 0..icount {
+        let idx = b2(c, p)
+        if idx == 0 || idx >= r.at.len() || r.c[r.at[idx]] != 7u8 { return .None }
+        let name_idx = r.a(idx)
+        if name_idx == 0 || name_idx >= r.at.len() || r.c[r.at[name_idx]] != 1u8 { return .None }
+        ifaces.push(r.txt(name_idx))
+        p += 2
+    }
     let methods: Vec<PeekMethod> = []
     let annos: Vec<u8> = []
     for part_no in 0..3 {
@@ -42,7 +54,7 @@ fn peek(c: Vec<u8>) -> Option<Peek> {
             if part_no == 1 { methods.push(m) }
         }
     }
-    .Some(Peek { r, super: sup, flags, methods, annos })
+    .Some(Peek { r, super: sup, flags, ifaces, methods, annos })
 }
 
 /// The end of the element value at `p`; the strings in it go to `out`.
@@ -89,6 +101,45 @@ fn Peek.says(k: Peek, ty: str) -> Option<Vec<str>> {
 /// Classes of the JDK whose constructors without arguments only make an object.
 const PLAIN: str = " java/lang/Object java/util/ArrayList java/util/HashMap java/util/HashSet java/util/LinkedHashMap java/util/LinkedHashSet java/util/LinkedList java/util/TreeMap java/util/TreeSet java/util/concurrent/ConcurrentHashMap java/util/concurrent/ConcurrentSkipListSet java/util/ArrayDeque java/lang/StringBuilder java/util/IdentityHashMap java/util/Properties javax/annotation/processing/AbstractProcessor "
 
+/// Interfaces known to have no `<clinit>`, no default methods, and no superinterfaces that do.
+const PLAIN_IFACES: str = " javax/annotation/processing/Processor java/io/Serializable java/lang/Cloneable java/lang/Comparable "
+
+/// Whether `k` declares a static initializer `<clinit>`.
+fn has_clinit(k: Peek) -> bool {
+    for m in k.methods { if m.name == "<clinit>" { return true } }
+    false
+}
+
+/// Whether interface `k` declares a non-abstract, non-static method (default or private instance method, JVMS §5.5).
+fn has_default_method(k: Peek) -> bool {
+    for m in k.methods { if (m.flags & 0x0408) == 0 { return true } }
+    false
+}
+
+/// Whether `k` itself has no `<clinit>`, and (for an interface) is a well-formed interface without default methods.
+fn is_quiet_header(k: Peek, is_iface: bool) -> bool {
+    if has_clinit(k) { return false }
+    if is_iface {
+        if (k.flags & 0x0200) == 0 { return false }
+        if k.super != "java/lang/Object" { return false }
+        if has_default_method(k) { return false }
+    }
+    true
+}
+
+/// Whether superinterface `name` of `jar` (and its superinterfaces) cannot run `<clinit>` during class initialization (JVMS §5.5).
+fn quiet_iface(jar: str, name: str, mut seen: Set<str>) -> bool needs { std.sys.Fs } {
+    if PLAIN_IFACES.contains(" $name ") { return true }
+    if seen.contains(name) { return true }
+    if seen.len() > 32 { return false }
+    seen.insert(name.clone())
+    let got = langserve.zip_read(jar, "$name.class") ?? return false
+    let k = peek(got ?? return false) ?? return false
+    if !is_quiet_header(k, true) { return false }
+    for iface in k.ifaces { if !quiet_iface(jar, iface, mut seen) { return false } }
+    true
+}
+
 /// Whether making a `name` of `jar` does nothing but fill fields of new objects.
 fn quiet_new(jar: str, name: str, mut seen: Set<str>) -> bool needs { std.sys.Fs } {
     if PLAIN.contains(" $name ") { return true }
@@ -97,8 +148,9 @@ fn quiet_new(jar: str, name: str, mut seen: Set<str>) -> bool needs { std.sys.Fs
     seen.insert(name.clone())
     let got = langserve.zip_read(jar, "$name.class") ?? return false
     let k = peek(got ?? return false) ?? return false
-    // The class is initialised, and those above it.
-    for m in k.methods { if m.name == "<clinit>" { return false } }
+    // The class is initialised, its superinterfaces (JVMS §5.5), and those above it.
+    if !is_quiet_header(k, false) { return false }
+    for iface in k.ifaces { if !quiet_iface(jar, iface, mut seen) { return false } }
     if k.super != "java/lang/Object" && k.super != ABSTRACT { if !quiet_new(jar, k.super, mut seen) { return false } }
     for m in k.methods { if m.name == "<init>" && m.desc == "()V" { return quiet_code(jar, k, m.code, mut seen) } }
     false
@@ -146,6 +198,11 @@ fn has_public_ctor(k: Peek) -> bool {
 /// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
 /// source level `source`; otherwise why it is not known.
 fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let mr = match multi_release_entries(jar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if has_versioned_class_override(mr) { return .Err("annotation processor $name is in a multi-release jar") }
     let at = name.replace(".", "/")
     let got = langserve.zip_read(jar, "$at.class") ?? return .Err("annotation processor $name cannot be read")
     let k = peek(got ?? return .Err("annotation processor $name is not in the jar that names it")) ?? return .Err("annotation processor $name cannot be read")
@@ -190,6 +247,116 @@ pub fn services(text: str) -> Vec<str> {
         if n != "" && !out.contains(n) { out.push(n.clone()) }
     }
     out
+}
+
+/// Whether a single unfolded manifest header line declares `Multi-Release: true` (ASCII case-insensitive).
+fn is_multi_release_header(h: str) -> bool {
+    let colon = std.text.find(h, ":") ?? return false
+    let key = std.text.trim(h[0..colon])
+    if key.lower() != "multi-release" { return false }
+    let val = std.text.trim(h[colon + 1..])
+    val.lower() == "true"
+}
+
+/// Whether the main section of a JAR `META-INF/MANIFEST.MF` declares `Multi-Release: true`.
+/// Handles CRLF/LF/CR line endings, 72-byte continuation lines, and stops at the first blank line.
+fn manifest_is_multi_release(text: str) -> bool {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let cur = ""
+    for line in std.text.split(norm, "\n") {
+        if line == "" { return cur != "" && is_multi_release_header(cur) }
+        if line.starts_with(" ") {
+            if cur != "" { cur.push(line[1..]) }
+            continue
+        }
+        if cur != "" && is_multi_release_header(cur) { return true }
+        cur = line.clone()
+    }
+    cur != "" && is_multi_release_header(cur)
+}
+
+/// The inner path after `META-INF/versions/<N>/` for a versioned JAR entry, or `""` if not a valid versioned entry.
+fn versioned_entry_tail(entry: str) -> str {
+    if !entry.starts_with("META-INF/versions/") { return "" }
+    let rest = entry[18..].clone()
+    let slash = std.text.find(rest, "/") ?? return ""
+    if slash == 0 { return "" }
+    let ver = rest[0..slash].clone()
+    for i in 0..ver.len() {
+        let ch = ver.byte(i)
+        if ch < 48u8 || ch > 57u8 { return "" }
+    }
+    let tail = rest[slash + 1..].clone()
+    if tail == "" { return "" }
+    tail
+}
+
+/// Whether any versioned entry in `entries` maps to `target` under `META-INF/versions/<N>/`.
+fn has_versioned_entry(entries: Vec<str>, target: str) -> bool {
+    for e in entries {
+        if versioned_entry_tail(e) == target { return true }
+    }
+    false
+}
+
+/// Whether any versioned entry in `entries` overrides a `.class` file other than root `module-info.class`.
+fn has_versioned_class_override(entries: Vec<str>) -> bool {
+    for e in entries {
+        let tail = versioned_entry_tail(e)
+        if tail.ends_with(".class") && tail != "module-info.class" { return true }
+    }
+    false
+}
+
+/// Versioned `.class` entries in `entries` whose inner path starts with `pkg_prefix` (ending in `/`).
+fn versioned_pkg_classes(entries: Vec<str>, pkg_prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        let tail = versioned_entry_tail(e)
+        if tail.starts_with(pkg_prefix) && tail.ends_with(".class") { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Versioned `.class` entries in `entries` whose inner path equals `$name.class`.
+fn versioned_named_classes(entries: Vec<str>, name: str) -> Vec<str> {
+    let target = "$name.class"
+    let out: Vec<str> = []
+    for e in entries {
+        if versioned_entry_tail(e) == target { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Whether `jar` declares `Multi-Release: true` in `META-INF/MANIFEST.MF` (case-insensitive entry name lookup).
+/// Returns `.Err(reason)` if the JAR or manifest cannot be read so callers fail closed.
+fn is_multi_release_jar(jar: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let got = langserve.zip_read(jar, "META-INF/MANIFEST.MF") ?? return .Err("$jar cannot be read")
+    if got is .Some(b) {
+        return .Ok(manifest_is_multi_release(std.text.from_utf8_lossy(b)))
+    }
+    let meta = langserve.zip_list(jar, "META-INF/") ?? return .Err("$jar cannot be read")
+    for e in meta {
+        if e.lower() == "meta-inf/manifest.mf" {
+            let mgot = langserve.zip_read(jar, e) ?? return .Err("$jar cannot be read")
+            if mgot is .Some(mb) {
+                if manifest_is_multi_release(std.text.from_utf8_lossy(mb)) { return .Ok(true) }
+            }
+        }
+    }
+    .Ok(false)
+}
+
+/// All entries under `META-INF/versions/` when `jar` is a multi-release JAR, empty otherwise.
+/// Returns `.Err(reason)` if the manifest or directory cannot be read.
+fn multi_release_entries(jar: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    match is_multi_release_jar(jar) {
+        .Err(e) => return .Err(e),
+        .Ok(false) => return .Ok([]),
+        .Ok(true) => {},
+    }
+    let entries = langserve.zip_list(jar, "META-INF/versions/") ?? return .Err("$jar cannot be read")
+    .Ok(entries)
 }
 
 /// Whether annotation claim `c` is in a JDK-reserved package namespace.
@@ -300,8 +467,14 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
             for i in 0..s.units.len() { if s.mentions(i, "Repeatable") { return "${s.units[i].path} mentions Repeatable" } }
             for jar in classpath {
                 if !(std.sys.Fs.exists(jar) ?? true) { continue }
-                for n in langserve.zip_list(jar, "${pkg.replace(".", "/")}/") ?? return "$jar cannot be read" {
+                let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+                let prefix = "${pkg.replace(".", "/")}/"
+                for n in langserve.zip_list(jar, prefix) ?? return "$jar cannot be read" {
                     if !n.ends_with(".class") { continue }
+                    let why = carried(s, jar, n)
+                    if why != "" { return why }
+                }
+                for n in versioned_pkg_classes(mr, prefix) {
                     let why = carried(s, jar, n)
                     if why != "" { return why }
                 }
@@ -315,10 +488,18 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
         let found = false
         for jar in classpath {
             if !(std.sys.Fs.exists(jar) ?? true) { continue }
+            let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
             let name = c.replace(".", "/")
             loop {
                 let got = langserve.zip_read(jar, "$name.class") ?? return "$jar cannot be read"
                 if got is .Some(b) { found = true; let k = peek(b) ?? return "$c cannot be read"; if k.says("Ljava/lang/annotation/Inherited;") is .Some(_) { return "$c is inherited" } }
+                for vn in versioned_named_classes(mr, name) {
+                    let vgot = langserve.zip_read(jar, vn) ?? return "$jar cannot be read"
+                    let vb = vgot ?? return "$jar cannot be read"
+                    found = true
+                    let vk = peek(vb) ?? return "$c cannot be read"
+                    if vk.says("Ljava/lang/annotation/Inherited;") is .Some(_) { return "$c is inherited" }
+                }
                 let cut = std.text.rfind(name, "/") ?? break
                 name = "${name[0..cut]}$$${name[cut + 1..]}"
             }
@@ -345,8 +526,12 @@ fn carried(s: java_frontend.JavaSession, jar: str, n: str) -> str needs { std.sy
 /// `-Xplugin`, and with `-proc:none`.
 fn plugin_in(jar: str) -> str needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(jar) ?? true) { return "" }
+    let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+    if has_versioned_entry(mr, "META-INF/services/com.sun.source.util.Plugin") { return "$jar is a multi-release jar with versioned plugins" }
     let holds = langserve.zip_read(jar, "META-INF/services/com.sun.source.util.Plugin") ?? return "$jar cannot be read"
-    for n in services(std.text.from_utf8_lossy(holds ?? return "")) {
+    let found = services(std.text.from_utf8_lossy(holds ?? return ""))
+    if found.len() > 0 && has_versioned_class_override(mr) { return "$jar is a multi-release jar with plugins" }
+    for n in found {
         let at = n.replace(".", "/")
         for _ in 0..16 {
             if at == "java/lang/Object" { break }
