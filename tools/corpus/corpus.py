@@ -149,9 +149,21 @@ def sources(p: pathlib.Path) -> list[str]:
     return sorted(out)
 
 
-def write_cp_argfile(path: pathlib.Path, cp: str) -> pathlib.Path:
+def write_cp_argfile(path: pathlib.Path, cp: str, empty_dir: pathlib.Path | None = None) -> pathlib.Path:
     """Pass -cp via @argfile to stay under Linux MAX_ARG_STRLEN (128 KiB per argv entry)."""
-    path.write_text("-cp\n" + cp + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cp_clean = cp.strip().replace("\r", "").replace("\n", "")
+    if not cp_clean:
+        if empty_dir is None:
+            path.write_text('-cp\n""\n', encoding="utf-8")
+            return path
+        cp_clean = str(empty_dir)
+    if cp_clean.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp_clean):
+        escaped = cp_clean.replace("\\", "\\\\").replace('"', '\\"')
+        body = f'-cp\n"{escaped}"\n'
+    else:
+        body = f"-cp\n{cp_clean}\n"
+    path.write_text(body, encoding="utf-8")
     return path
 
 
@@ -172,7 +184,7 @@ def make_ref(
     rounds = 0
     t0 = time.time()
     javac = str(java_home / "bin" / "javac")
-    cp_arg = write_cp_argfile(o / "cp.arg", cp)
+    cp_arg = write_cp_argfile(o / "cp.arg", cp, empty_dir=empty_dir)
     while fs and rounds < 60 and time.time() - t0 < 900:
         rounds += 1
         (o / "files").write_text("\n".join(fs) + "\n")
@@ -231,7 +243,10 @@ def tree_sha1(d: pathlib.Path) -> dict[str, bytes]:
     return r
 
 
-def run_rd_one(name: str, out_dir: pathlib.Path, java_home: pathlib.Path, exe: str, cp: str) -> dict | None:
+def run_rd_one(
+    name: str, out_dir: pathlib.Path, java_home: pathlib.Path, exe: str, cp: str,
+    empty_dir: pathlib.Path | None = None,
+) -> dict | None:
     o = out_dir / name
     ref_json = o / "ref.json"
     if not ref_json.exists():
@@ -241,7 +256,9 @@ def run_rd_one(name: str, out_dir: pathlib.Path, java_home: pathlib.Path, exe: s
         return None
     d = o / "rd"
     shutil.rmtree(d, ignore_errors=True)
-    cp_arg = write_cp_argfile(o / "cp.arg", cp)
+    if empty_dir is not None:
+        empty_dir.mkdir(parents=True, exist_ok=True)
+    cp_arg = write_cp_argfile(o / "cp.arg", cp, empty_dir=empty_dir)
     env = dict(os.environ, JAVA_HOME=str(java_home), REDEYE_TRACE="1")
     t0 = time.time()
     try:
@@ -363,7 +380,7 @@ def main() -> None:
     t0 = time.time()
     results = []
     with cf.ThreadPoolExecutor(a.j) as ex:
-        futs = [ex.submit(run_rd_one, name, out_dir, java_home, exe, cp) for name, _, _, _, _ in rows]
+        futs = [ex.submit(run_rd_one, name, out_dir, java_home, exe, cp, empty_dir) for name, _, _, _, _ in rows]
         for f in cf.as_completed(futs):
             r = f.result()
             if r is not None:

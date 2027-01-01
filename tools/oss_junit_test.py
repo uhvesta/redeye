@@ -136,8 +136,13 @@ def _jdk_major(jdk: Path) -> Optional[int]:
     rel = jdk / "release"
     if not rel.is_file():
         return None
-    m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-    return int(m.group(1)) if m else None
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
+    if not m:
+        return None
+    parts = re.findall(r"\d+", m.group(1))
+    if not parts:
+        return None
+    return int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
 
 
 def detect_jdk() -> Path:
