@@ -155,8 +155,12 @@ for a in ['-proc:none -proc:only A.java', '-proc:only -proc:none -d out A.java',
 ENV_DROPPED = ['CLASSPATH', 'JDK_JAVAC_OPTIONS', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS']
 
 def version_of(home):
-    for line in open(home + '/release'):
-        if line.startswith('JAVA_VERSION='): return int(line.split('"')[1].split('.')[0])
+    with open(home + '/release', errors='replace') as f:
+        m = re.search(r'^JAVA_VERSION="([^"]+)"', f.read(), re.M)
+    if not m: return None
+    parts = re.findall(r'\d+', m.group(1))
+    if not parts: return None
+    return int(parts[1]) if parts[0] == '1' and len(parts) > 1 else int(parts[0])
 
 def make_jars(work, home):
     d = work + '/jars'

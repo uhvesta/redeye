@@ -1,0 +1,261 @@
+namespace redeye
+
+priv fn want_edge_two_digit(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+priv fn want_edge_numbered_entries_desc(round: u32, count: u64) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = Vec.with_capacity(count)
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        let tag = want_edge_two_digit(i)
+        out.push((round, "p/C$tag"))
+    }
+    out
+}
+
+priv fn want_edge_cap_group() -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = [
+        (2u32, "p/D"),
+        (2u32, "p/A"),
+        (2u32, "p/C"),
+        (2u32, "p/B"),
+        (2u32, "p/C"),
+        (2u32, "p/D"),
+        (2u32, "p/A"),
+        (2u32, "p/C"),
+    ]
+    out
+}
+
+priv fn want_edge_expected_preload(total: u64, shown: u64, suppressed: u64) -> str {
+    let out = "[redeye:wants] target=def total=$total preload=$total retry=0 rounds=1\n  round=1 (preload) count=$total"
+    let i: u64 = 0u64
+    while i < shown {
+        let tag = want_edge_two_digit(i)
+        out.push("\n    p/C$tag")
+        i += 1u64
+    }
+    if suppressed > 0u64 {
+        out.push("\n    ... (+$suppressed more)")
+    }
+    out
+}
+
+test "want_trace_parse handles mixed whitespace and rejects near-matches" {
+    assert want_trace_parse(.Some("   1"))
+    assert want_trace_parse(.Some("1   "))
+    assert want_trace_parse(.Some("\t1"))
+    assert want_trace_parse(.Some("\n1"))
+    assert want_trace_parse(.Some("1\r"))
+    assert want_trace_parse(.Some("\r\n\t 1 \t\r\n"))
+
+    assert !want_trace_parse(.Some("\n\t\r "))
+    assert !want_trace_parse(.Some(" 0 "))
+    assert !want_trace_parse(.Some("+1"))
+    assert !want_trace_parse(.Some("-1"))
+    assert !want_trace_parse(.Some("01"))
+    assert !want_trace_parse(.Some("11"))
+    assert !want_trace_parse(.Some("1.0"))
+    assert !want_trace_parse(.Some("1 1"))
+    assert !want_trace_parse(.Some("1\n1"))
+    assert !want_trace_parse(.Some(" 1a"))
+    assert !want_trace_parse(.Some("a1 "))
+    assert !want_trace_parse(.Some("TRUE"))
+    assert !want_trace_parse(.Some("on"))
+    assert !want_trace_parse(.Some("false"))
+    assert !want_trace_parse(.Some("\"1\""))
+    assert !want_trace_parse(.Some("$$1"))
+}
+
+test "format_want_report returns empty string across caps and special labels" {
+    let e0: Vec<(u32, str)> = []
+    assert format_want_report("app.jar", e0, 0u64) == ""
+    let e1: Vec<(u32, str)> = []
+    assert format_want_report("app.jar", e1, 1u64) == ""
+    let e2: Vec<(u32, str)> = []
+    assert format_want_report("", e2, 0u64) == ""
+    let e3: Vec<(u32, str)> = []
+    assert format_want_report("//pkg:lib$$inner", e3, 100u64) == ""
+}
+
+test "format_want_report sorts rounds numerically and handles sparse and max rounds" {
+    let entries: Vec<(u32, str)> = [
+        (10u32, "p/Ten"),
+        (4294967295u32, "p/Max"),
+        (2u32, "p/Two"),
+        (5u32, "p/Five"),
+        (1u32, "p/One"),
+        (0u32, "p/Zero"),
+    ]
+    let got = format_want_report("sparse", entries)
+    let want = "[redeye:wants] target=sparse total=6 preload=1 retry=4 rounds=4294967295\n  round=0 (unknown) count=1\n    p/Zero\n  round=1 (preload) count=1\n    p/One\n  round=2 (retry) count=1\n    p/Two\n  round=5 (retry) count=1\n    p/Five\n  round=10 (retry) count=1\n    p/Ten\n  round=4294967295 (retry) count=1\n    p/Max"
+    assert got == want
+}
+
+test "format_want_report handles single-round-only inputs" {
+    let r0: Vec<(u32, str)> = [
+        (0u32, "p/Z"),
+        (0u32, "p/Z"),
+    ]
+    let want_r0 = "[redeye:wants] target=z total=2 preload=0 retry=0 rounds=0\n  round=0 (unknown) count=2\n    p/Z (x2)"
+    assert format_want_report("z", r0) == want_r0
+
+    let r1: Vec<(u32, str)> = [
+        (1u32, "p/B"),
+        (1u32, "p/A"),
+    ]
+    let want_r1 = "[redeye:wants] target=p total=2 preload=2 retry=0 rounds=1\n  round=1 (preload) count=2\n    p/A\n    p/B"
+    assert format_want_report("p", r1) == want_r1
+
+    let r4: Vec<(u32, str)> = [
+        (4u32, "p/B"),
+        (4u32, "p/A"),
+    ]
+    let want_r4 = "[redeye:wants] target=r total=2 preload=0 retry=2 rounds=4\n  round=4 (retry) count=2\n    p/A\n    p/B"
+    assert format_want_report("r", r4) == want_r4
+}
+
+test "format_want_report keeps duplicate counts separate per round" {
+    let entries: Vec<(u32, str)> = [
+        (3u32, "p/Same"),
+        (1u32, "p/Same"),
+        (2u32, "p/Same"),
+        (3u32, "p/Same"),
+        (1u32, "p/Same"),
+        (3u32, "p/Same"),
+    ]
+    let got = format_want_report("dup", entries)
+    let want = "[redeye:wants] target=dup total=6 preload=2 retry=4 rounds=3\n  round=1 (preload) count=2\n    p/Same (x2)\n  round=2 (retry) count=1\n    p/Same\n  round=3 (retry) count=3\n    p/Same (x3)"
+    assert got == want
+}
+
+test "format_want_report normalizes empty names before sorting and collapsing" {
+    let entries: Vec<(u32, str)> = [
+        (1u32, "a/Low"),
+        (1u32, ""),
+        (1u32, "A/Top"),
+        (1u32, "<unknown>"),
+        (1u32, "0pkg/B"),
+        (1u32, ""),
+        (1u32, "$$gen/A"),
+    ]
+    let got = format_want_report("norm", entries)
+    let want = "[redeye:wants] target=norm total=7 preload=7 retry=0 rounds=1\n  round=1 (preload) count=7\n    $$gen/A\n    0pkg/B\n    <unknown> (x3)\n    A/Top\n    a/Low"
+    assert got == want
+}
+
+test "format_want_report preserves whitespace-only class names without trimming" {
+    let entries: Vec<(u32, str)> = [
+        (1u32, "a/B"),
+        (1u32, ""),
+        (1u32, " "),
+    ]
+    let got = format_want_report("ws", entries)
+    let want = "[redeye:wants] target=ws total=3 preload=3 retry=0 rounds=1\n  round=1 (preload) count=3\n     \n    <unknown>\n    a/B"
+    assert got == want
+}
+
+test "format_want_report preserves inner class dollar names and special labels" {
+    let entries: Vec<(u32, str)> = [
+        (2u32, "com/example/Outer/Sub"),
+        (2u32, "com/example/Outer$$Inner"),
+        (2u32, "com/example/Outer"),
+        (2u32, "com/example/Outer$$1"),
+        (2u32, "com/example/Outer$$Inner"),
+    ]
+    let got = format_want_report("//app/src:target (v1) $$ok", entries)
+    let want = "[redeye:wants] target=//app/src:target (v1) $$ok total=5 preload=0 retry=5 rounds=2\n  round=2 (retry) count=5\n    com/example/Outer\n    com/example/Outer$$1\n    com/example/Outer$$Inner (x2)\n    com/example/Outer/Sub"
+    assert got == want
+}
+
+test "format_want_report is deterministic across input permutations" {
+    let a: Vec<(u32, str)> = [
+        (2u32, "p/C"),
+        (1u32, ""),
+        (2u32, "p/A"),
+        (1u32, "p/B"),
+        (2u32, "p/C"),
+        (0u32, "p/X"),
+        (1u32, ""),
+    ]
+    let b: Vec<(u32, str)> = [
+        (1u32, ""),
+        (0u32, "p/X"),
+        (2u32, "p/C"),
+        (1u32, "p/B"),
+        (2u32, "p/C"),
+        (1u32, ""),
+        (2u32, "p/A"),
+    ]
+    assert format_want_report("det", a) == format_want_report("det", b)
+}
+
+test "format_want_report cap counts distinct names and sums suppressed duplicates" {
+    let want1 = "[redeye:wants] target=c total=8 preload=0 retry=8 rounds=2\n  round=2 (retry) count=8\n    p/A (x2)\n    ... (+6 more)"
+    assert format_want_report("c", want_edge_cap_group(), 1u64) == want1
+
+    let want2 = "[redeye:wants] target=c total=8 preload=0 retry=8 rounds=2\n  round=2 (retry) count=8\n    p/A (x2)\n    p/B\n    ... (+5 more)"
+    assert format_want_report("c", want_edge_cap_group(), 2u64) == want2
+
+    let want3 = "[redeye:wants] target=c total=8 preload=0 retry=8 rounds=2\n  round=2 (retry) count=8\n    p/A (x2)\n    p/B\n    p/C (x3)\n    ... (+2 more)"
+    assert format_want_report("c", want_edge_cap_group(), 3u64) == want3
+
+    let want_all = "[redeye:wants] target=c total=8 preload=0 retry=8 rounds=2\n  round=2 (retry) count=8\n    p/A (x2)\n    p/B\n    p/C (x3)\n    p/D (x2)"
+    assert format_want_report("c", want_edge_cap_group(), 4u64) == want_all
+    assert format_want_report("c", want_edge_cap_group(), 99u64) == want_all
+}
+
+test "format_want_report applies max_per_round independently per round" {
+    let entries: Vec<(u32, str)> = [
+        (1u32, "p/One"),
+        (1u32, "p/One"),
+        (2u32, "p/B"),
+        (2u32, "p/A"),
+        (3u32, "p/D"),
+        (3u32, "p/A"),
+        (3u32, "p/B"),
+        (3u32, "p/C"),
+        (3u32, "p/D"),
+    ]
+    let got = format_want_report("indep", entries, 2u64)
+    let want = "[redeye:wants] target=indep total=9 preload=2 retry=7 rounds=3\n  round=1 (preload) count=2\n    p/One (x2)\n  round=2 (retry) count=2\n    p/A\n    p/B\n  round=3 (retry) count=5\n    p/A\n    p/B\n    ... (+3 more)"
+    assert got == want
+}
+
+test "format_want_report handles all-duplicate round with cap 1 and unknown-only truncation" {
+    let all_dup: Vec<(u32, str)> = [
+        (1u32, "java/lang/Object"),
+        (1u32, "java/lang/Object"),
+        (1u32, "java/lang/Object"),
+        (1u32, "java/lang/Object"),
+    ]
+    let want_dup = "[redeye:wants] target=d total=4 preload=4 retry=0 rounds=1\n  round=1 (preload) count=4\n    java/lang/Object (x4)"
+    assert format_want_report("d", all_dup, 1u64) == want_dup
+
+    let unk: Vec<(u32, str)> = [
+        (0u32, "z/Last"),
+        (0u32, ""),
+        (0u32, "z/Last"),
+        (0u32, ""),
+        (0u32, "z/Last"),
+    ]
+    let want_unk = "[redeye:wants] target=u total=5 preload=0 retry=0 rounds=0\n  round=0 (unknown) count=5\n    <unknown> (x2)\n    ... (+3 more)"
+    assert format_want_report("u", unk, 1u64) == want_unk
+}
+
+test "format_want_report default cap is 32 distinct names per round" {
+    let exact = want_edge_numbered_entries_desc(1u32, 32u64)
+    assert format_want_report("def", exact) == want_edge_expected_preload(32u64, 32u64, 0u64)
+
+    let over = want_edge_numbered_entries_desc(1u32, 33u64)
+    assert format_want_report("def", over) == want_edge_expected_preload(33u64, 32u64, 1u64)
+
+    let over_dup = want_edge_numbered_entries_desc(1u32, 33u64)
+    over_dup.push((1u32, "p/C32"))
+    assert format_want_report("def", over_dup) == want_edge_expected_preload(34u64, 32u64, 2u64)
+
+    let unlimited = want_edge_numbered_entries_desc(1u32, 34u64)
+    assert format_want_report("def", unlimited, 0u64) == want_edge_expected_preload(34u64, 34u64, 0u64)
+}

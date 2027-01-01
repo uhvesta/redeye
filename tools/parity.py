@@ -533,7 +533,8 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
         elif c.group == "neg_release":
             complain(c, [RELEASES[-1]] if not g[RELEASES[-1]]["ok"] else [], "expected javac to accept")
             complain(c, real if all(g[r]["ok"] for r in real) else [], "expected javac to reject at some release")
-        elif c.group == "jdk_versions": pass
+        elif c.group in ("extremes", "jdk_versions"):
+            pass
         else:
             # not at every release: `_` was a name once
             complain(c, [r for r in real[-1:] if g[r]["ok"]], "expected javac to reject")
@@ -543,18 +544,21 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
     return bad
 
 
-def cross_check(cases, refs: References, jdks, pool) -> list[str]:
-    """Compares `javac 24 --release N` with JDK N's own javac: accept/reject and line of the first error."""
-    out = []
+def cross_check(cases, refs: References, jdks, pool, out=None) -> list[str]:
+    """Compares `javac <newest> --release N` with JDK N's own javac: accept/reject and line of the first error."""
+    diffs = []
     jobs = [(c, n) for n in jdks if 8 <= n < refs.newest for c in cases]
 
     def one(job):
         c, n = job
-        key = hashlib.sha256((c.digest + str(jdks[n]) + (jdks[n] / "release").read_text()).encode()).hexdigest()[:32]
+        key = hashlib.sha256((c.digest + str(jdks[n]) + (jdks[n] / "release").read_text() + "utf8").encode()).hexdigest()[:32]
         f = refs.dir / f"{key}.own"
         if not f.exists():
             with tempfile.TemporaryDirectory(dir=CACHE) as d:
-                p = subprocess.run([str(jdks[n] / "bin/javac"), "-J-Duser.language=en", "-J-XX:TieredStopAtLevel=1", "-d", d, *map(str, c.files)], capture_output=True, text=True)
+                p = subprocess.run(
+                    [str(jdks[n] / "bin/javac"), "-J-Duser.language=en", "-J-XX:TieredStopAtLevel=1", "-encoding", "UTF-8", "-d", d, *map(str, c.files)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
             m = ERR_LINE.search(p.stderr)
             f.write_text(f"{p.returncode} {os.path.basename(m[1]) if m else ''} {m[2] if m else 0}")
         own, r = f.read_text().split(" "), refs.get(c, n)
@@ -564,9 +568,9 @@ def cross_check(cases, refs: References, jdks, pool) -> list[str]:
             return f"{c.id}@{n}: first error: JDK {n} {own[1]}:{own[2]}, --release {n} {r['errors'][0][:2]}"
     for x in pool.map(one, jobs):
         if x:
-            out.append(x)
-    print(f"cross-check with the javac of JDK {', '.join(str(n) for n in jdks if 8 <= n < refs.newest)}: {len(jobs)} compiles, {len(out)} differences")
-    return out
+            diffs.append(x)
+    print(f"cross-check with the javac of JDK {', '.join(str(n) for n in jdks if 8 <= n < refs.newest)}: {len(jobs)} compiles, {len(diffs)} differences", file=out or sys.stdout)
+    return diffs
 
 
 # ---------------------------------------------------------------- report
@@ -750,13 +754,16 @@ def main() -> int:
             broken = check_corpus(cases, refs, pool)
             for b in broken:
                 print(f"CORPUS {b}", file=out)
+            cross_diffs = []
             if a.cross_check:
-                for x in cross_check(cases, refs, jdks, pool):
+                cross_diffs = cross_check(cases, refs, jdks, pool, out=out)
+                for x in cross_diffs:
                     print(f"  {x}", file=out)
             t1 = time.perf_counter()
-            print(f"corpus: {'BROKEN' if broken else 'as declared'}, {refs.computed} references computed, {t1 - t0:.1f}s", file=out)
+            cross_note = f", {len(cross_diffs)} cross-check diff{'s' if len(cross_diffs) != 1 else ''}" if a.cross_check else ""
+            print(f"corpus: {'BROKEN' if broken or cross_diffs else 'as declared'}, {refs.computed} references computed{cross_note}, {t1 - t0:.1f}s", file=out)
             if a.check_corpus:
-                return 2 if broken else 0
+                return 2 if broken or cross_diffs else 0
 
             if not a.exe.exists():
                 die(f"{a.exe} does not exist")
@@ -800,7 +807,13 @@ def main() -> int:
         shutil.rmtree(tmp, ignore_errors=True)
 
     if a.json:
-        blob = json.dumps({"reference": newest, "unverified": [r for r in rels if r > newest], "corpus_errors": broken, "results": results}, indent=1)
+        blob = json.dumps({
+            "reference": newest,
+            "unverified": [r for r in rels if r > newest],
+            "corpus_errors": broken,
+            "cross_check_errors": cross_diffs,
+            "results": results,
+        }, indent=1)
         print(blob) if str(a.json) == "-" else a.json.write_text(blob)
     if str(a.json) != "-":
         report(results, a)
@@ -809,7 +822,7 @@ def main() -> int:
     n = sum(not r["unverified"] for r in results)
     print(f"\n{len(failed)} mismatches in {n} results ({sum(r['verdict'] == 'fallback' for r in results if not r['unverified'])} fallbacks, "
           f"{sum(r['unverified'] for r in results)} unverified){f', worker restarted {worker.restarts} times' if worker and worker.restarts else ''}; {time.perf_counter() - t0:.1f}s", file=out)
-    return 2 if broken else 1 if failed else 0
+    return 2 if broken or cross_diffs else 1 if failed else 0
 
 
 if __name__ == "__main__":
