@@ -117,11 +117,19 @@ test "version, fullversion, and -J launcher flags" {
     assert v.steps[0].kind is .Show("--version")
     assert !v.show_version
 
-    // Documented gap: -fullversion/--full-version are not yet in javac_options(), so they delegate to javac.
-    let fv = parse_command(["-fullversion"])
-    assert fv.fault == "" && fv.unsure != ""
-    let ffv = parse_command(["--full-version"])
-    assert ffv.fault == "" && ffv.unsure != ""
+    let fv = edge_parse(["-fullversion", "--full-version"])
+    assert fv.fault == "" && fv.unsure == ""
+    assert fv.steps.len() == 1u64
+    assert fv.steps[0].kind is .Show("--full-version")
+    let vf = edge_parse(["-version", "-fullversion"])
+    assert vf.steps.len() == 2u64
+    assert vf.steps[0].kind is .Show("--version")
+    assert vf.steps[1].kind is .Show("--full-version")
+    assert parse_flags(["-fullversion=1"]) is .Err(_)
+    assert parse_flags(["--full-version=1"]) is .Err(_)
+    assert parse_flags(["-fullversion:1"]) is .Err(_)
+    assert parse_flags(["--full-version:1"]) is .Err(_)
+    assert part_flags(["-fullversion", "--full-version", "-d", "out"]) == ["-d", "out"]
 
     // -J options: -Xmx512m is at the idle lower bound; -Dfoo=bar is non-idle.
     assert jvm_option_is_idle("-Xmx512m")
@@ -218,13 +226,13 @@ test "annotation processor -A options and -Xlint key gaps" {
     assert parse_command(["-Akey==val", "A.java"]).unsure != ""
     assert parse_command(["-Akey=a b", "A.java"]).unsure != ""
 
-    // Known lint keys vs javac 24 lint keys missing from LINT_KEYS.
+    // Known lint keys including the 6 JDK 24 lint keys added to LINT_KEYS.
     let xl_ok = edge_parse(["-Xlint:all,-serial,-options", "A.java"])
     assert xl_ok.unsure == ""
     assert xl_ok.xlint == ["all", "-serial", "-options"]
     assert parse_flags(["-Xlint:", "A.java"]) is .Err(_)
     assert parse_command(["-Xlint:foo", "A.java"]).unsure != ""
-    for missing_key in [
+    for jdk24_key in [
         "dangling-doc-comments",
         "incubating",
         "lossy-conversions",
@@ -232,8 +240,13 @@ test "annotation processor -A options and -Xlint key gaps" {
         "this-escape",
         "restricted",
     ] {
-        let o = parse_command(["-Xlint:$missing_key", "A.java"])
-        assert o.fault == "" && o.unsure != ""
+        let o = parse_command(["-Xlint:$jdk24_key", "A.java"])
+        assert o.fault == "" && o.unsure == ""
+        assert o.xlint == [jdk24_key.clone()]
+        assert typed_options_refused(o, 24u16) is .Some(_)
+        let o_off = parse_command(["-Xlint:-$jdk24_key", "A.java"])
+        assert o_off.fault == "" && o_off.unsure == ""
+        assert o_off.xlint == ["-$jdk24_key"]
     }
 }
 
@@ -282,8 +295,10 @@ test "module, patch-module, system, source-path, h, s, d, encoding, and preview 
     assert path_opts(["--add-reads", "bad"]).error != ""
     assert path_opts(["--add-modules", ""]).error == "error: no value for --add-modules option\n$USAGE_2"
     assert path_opts(["--add-opens", "bad"]).error == ""
-    // Documented gap: javac 24 rejects `--limit-modules ""` with `no value for --limit-modules option`.
-    assert path_opts(["--limit-modules", ""]).error == ""
+    let empty_lm = path_opts(["--limit-modules", ""])
+    assert empty_lm.error == "error: no value for --limit-modules option\n$USAGE_2"
+    assert empty_lm.limit is .None
+    assert path_opts(["--limit-modules", ","]).error == "error: no value for --limit-modules option\n$USAGE_2"
     assert path_opts(["--patch-module", "a=x", "--patch-module", "a=y"]).error == "error: --patch-module specified more than once for module a\n$USAGE_2"
     assert path_opts(["--patch-module", "a="]).error == "error: bad value for --patch-module option: 'a='\n$USAGE_2"
 

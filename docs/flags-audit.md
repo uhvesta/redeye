@@ -16,7 +16,7 @@ Black-box audit of `cli/flags.blood`, `cli/command_line.blood`, `cli/launch.bloo
 | Flag | Status | Behavior & Remaining Gaps vs. `javac 24` |
 |---|---|---|
 | `-version` / `--version` | Supported | Mapped to `StepKind.Show("--version")`, deduplicated, redirected by `-Xstdout`. Distinct from `--redeye-version`. |
-| `-fullversion` / `--full-version` | **Gap (fallback)** | Not listed in `javac_options()` (`cli/command_line.blood`), so `parse_command` marks `unsure` and delegates to `javac`. `javac 24` prints `javac full version "<ver>"` to stdout (or `-Xstdout`), exit 0; rejects `-fullversion=1` / `--full-version=1` (exit 2). |
+| `-fullversion` / `--full-version` | Supported | Mapped to `StepKind.Show("--full-version")`, deduplicated, dropped by `part_flags()`, redirected by `-Xstdout`. Rejects `-fullversion=1` / `--full-version=1` and `:value` (exit 2). `javac` prints `javac full version "<ver>"` to stdout, exit 0. |
 | `-J-Xmx512m` | Supported (launcher) | `launch()` strips `-J*` into `opts.jvm`. `jvm_option_is_idle("-Xmx512m")` is `true` (exact lower bound `>= 512m`); forwarded to helper JVM when `.packs()` is true. Direct `parse_command` without `launch()` marks `unsure`. Inside `@argfile`, `javac 24` rejects `-J-Xmx512m` with `invalid flag`. |
 | `-J-Dfoo=bar` | Fallback | `jvm_option_is_idle("-Dfoo=bar")` is `false`, so `launch()` delegates to `javac` (or forwards to helper JVM if `.packs()` is true). |
 | `--patch-module` | Parsed / **Native gap** | `takes_value`, duplicate module check, and empty-value check (`a=`) match `javac 24`. Sets `opaque = true`; `paths_refused()` delegates to `javac`/helper. |
@@ -39,7 +39,7 @@ Black-box audit of `cli/flags.blood`, `cli/command_line.blood`, `cli/launch.bloo
 | `-implicit:none` | Supported | Sets `ImplicitMode.None`, `PathOpts.implicit = false`; preserved by `build_javac_args_for_helper`. |
 | `-implicit:class` | Supported | Sets `ImplicitMode.Class`, `PathOpts.implicit = true`; preserved by `build_javac_args_for_helper`. |
 | `-Akey=val` | Partial | Validates dotted keys; rejects `-A`, `-A1`, `-A=x`. **Gap**: `javac 24` accepts `-Akey=`, `-Akey==val`, and `-Akey=a b` (exit 0), whereas `command_line.blood` sets `unsure` and delegates to `javac`. |
-| `-Xlint:...` | **Gap (keys & diags)** | Empty `-Xlint:` rejected. `LINT_KEYS` in `cli/command_line.blood` is missing 6 keys present in `javac 24 --help-lint`: `dangling-doc-comments`, `incubating`, `lossy-conversions`, `output-file-clash`, `this-escape`, and `restricted` (each sets `unsure` and falls back). General lint warning emission awaits the langserve update noted in commit `d7a8ce9`. (Note: `-Xlint:-options -Xlint:options` suppresses the options warning in both `options_lint()` and `javac 24`.) |
+| `-Xlint:...` | **Gap (diags)** | Empty `-Xlint:` rejected. The 6 JDK 24 keys (`dangling-doc-comments`, `incubating`, `lossy-conversions`, `output-file-clash`, `this-escape`, `restricted`) are now in `LINT_KEYS`; positive `-Xlint:<key>` flags remain refused by `typed_options_refused()` for native emission. General lint warning emission awaits the langserve update noted in commit `d7a8ce9`. (Note: `-Xlint:-options -Xlint:options` suppresses the options warning in both `options_lint()` and `javac 24`.) |
 | `-Xmaxerrs` | Supported (passthrough) | `takes_value`; accepts `0`, `-1`, and non-numeric strings (matching `javac 24`, exit 0). No native error count capping. |
 | `-Xmaxwarns` | Supported (passthrough) | Same as `-Xmaxerrs`. |
 | `-Xstdout` | Supported | `takes_value`; emits `StepKind.Log(path)`, redirects stdout/errors in `launch.blood`, dropped by `part_flags()`. Directory target, empty path, or missing parent dir falls back to `javac`. |
@@ -48,7 +48,7 @@ Black-box audit of `cli/flags.blood`, `cli/command_line.blood`, `cli/launch.bloo
 | `--add-reads` | Parsed / **Native gap** | `takes_value`, validates `<mod>=<other>`. `paths_refused()` delegates to `javac`/helper. |
 | `--add-opens` | Parsed / **Native gap** | `takes_value`, emits `warning: [options] --add-opens has no effect at compile time`, skips syntax validation (matching `javac 24`, which accepts `--add-opens bad` with that warning and exit 0). `paths_refused()` delegates to `javac`/helper. |
 | `--add-modules` | Parsed / **Native gap** | `takes_value`, rejects empty value with `no value for --add-modules option`. `paths_refused()` delegates to `javac`/helper. |
-| `--limit-modules` | Parsed / **Native gap** | `takes_value`. **Gap**: `javac 24` rejects `--limit-modules ""` with `error: no value for --limit-modules option`, whereas `path_opts()` in `cli/paths.blood` does not reject an empty value. `paths_refused()` delegates to `javac`/helper. |
+| `--limit-modules` | Parsed / **Native gap** | `takes_value`, rejects empty value with `no value for --limit-modules option` (matching `javac 24` and `--add-modules`). `paths_refused()` delegates to `javac`/helper. |
 
 ## `@argfile` Parity Matrix
 
