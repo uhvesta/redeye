@@ -159,6 +159,8 @@ pub struct ConstPool {
     priv nodes: Vec<CpNode>,
     /// Open addressing: `hash << 32 | node`, 0 when empty.
     priv table: Vec<u64>,
+    /// Occupied indices in `table`, so `clear` can zero only dirty slots when sparse.
+    priv dirty: Vec<u32>,
     priv text: Vec<u8>,
     /// The constant in each pool slot; 0 for slot 0 and second halves.
     priv slots: Vec<u32>,
@@ -181,6 +183,7 @@ pub fn ConstPool.new() -> ConstPool {
     let cp = ConstPool {
         nodes: Vec.with_capacity(256),
         table: Vec.filled(1024, 0u64),
+        dirty: Vec.with_capacity(256),
         text: Vec.with_capacity(4096),
         slots: Vec.with_capacity(256),
         written: 1,
@@ -200,9 +203,17 @@ pub fn ConstPool.new() -> ConstPool {
 /// Forgets everything but keeps the buffers, for the next class on this thread.
 pub fn ConstPool.clear(mut cp: ConstPool) {
     cp.nodes.clear()
-    for i in 0..cp.table.len() {
-        cp.table[i] = 0u64
+    if cp.dirty.len() * 2 >= cp.table.len() {
+        for i in 0..cp.table.len() {
+            cp.table[i] = 0u64
+        }
+    } else {
+        for i in 0..cp.dirty.len() {
+            let idx = cp.dirty[i].to_u64()
+            cp.table[idx] = 0u64
+        }
     }
+    cp.dirty.clear()
     cp.text.clear()
     cp.slots.clear()
     cp.written = 1
@@ -273,13 +284,16 @@ priv fn ConstPool.grow(mut cp: ConstPool) {
     let size = cp.table.len() * 2
     let fresh: Vec<u64> = Vec.filled(size, 0u64)
     let mask = size - 1
-    for e in cp.table {
+    cp.dirty.clear()
+    for i in 0..cp.table.len() {
+        let e = cp.table[i]
         if e != 0u64 {
             let at = (e >> 32u64) & mask
             while fresh[at] != 0u64 {
                 at = (at + 1) & mask
             }
             fresh[at] = e
+            cp.dirty.push(at.to_u32())
         }
     }
     cp.table = move fresh
@@ -290,6 +304,7 @@ priv fn ConstPool.insert(mut cp: ConstPool, at: u64, hash: u64, tag: u32, a: u32
     let id = cp.nodes.len()
     cp.nodes.push(CpNode { tag: tag, a: a, b: b, c: c, slot: 0u32, memo: 0u32, array: 0u32 })
     cp.table[at] = (hash << 32u64) | id
+    cp.dirty.push(at.to_u32())
     if id * 2 > cp.table.len() {
         cp.grow()
     }
