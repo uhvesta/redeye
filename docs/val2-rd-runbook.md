@@ -173,7 +173,7 @@ What `compare_runs.py` flags as **REGRESS**:
 - New crash or timeout (`rc == 0 -> timed_out or rc != 0`, timeout labeled for `timed_out == True` or legacy `rc == -9`).
 - `lost-identical` (`identical == True -> False`).
 
-Tier flips (`Hottest`/`Mixed`/`Normal`) and native/javac file shifts without correctness regression are reported under **Tier Flips & Coverage Shifts** (`TIER-FLIP` / `SHIFT`). Note that `compare_runs.py`'s summary counts `normal` by `tier_kind` and `crashes` by `timed_out or rc != 0` independently — unlike `results.tsv`, those two counts can overlap in its table if a crashed repo fell back to `Normal`.
+Tier flips (`Hottest`/`Mixed`/`Normal`) and native/javac file shifts without correctness regression are reported under **Tier Flips & Coverage Shifts** (`TIER-FLIP` / `SHIFT`). Since `b167ce3`, `compare_runs.py` assigns `tier_kind = "Crash"` and `identical = False` when `timed_out or rc != 0` (when explicit `hottest`/`mixed`/`normal` flags are not set `true`, as on `corpus.py` since `112e433`), so `hottest`/`mixed`/`normal` and `crashes` stay disjoint like `results.tsv`.
 
 ## 6. Triaging `differ > 0`, `extra > 0`, or Crashes
 
