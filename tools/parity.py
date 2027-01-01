@@ -533,7 +533,8 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
         elif c.group == "neg_release":
             complain(c, [RELEASES[-1]] if not g[RELEASES[-1]]["ok"] else [], "expected javac to accept")
             complain(c, real if all(g[r]["ok"] for r in real) else [], "expected javac to reject at some release")
-        elif c.group == "jdk_versions": pass
+        elif c.group in ("extremes", "jdk_versions"):
+            pass
         else:
             # not at every release: `_` was a name once
             complain(c, [r for r in real[-1:] if g[r]["ok"]], "expected javac to reject")
@@ -544,7 +545,7 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
 
 
 def cross_check(cases, refs: References, jdks, pool) -> list[str]:
-    """Compares `javac 24 --release N` with JDK N's own javac: accept/reject and line of the first error."""
+    """Compares `javac <newest> --release N` with JDK N's own javac: accept/reject and line of the first error."""
     out = []
     jobs = [(c, n) for n in jdks if 8 <= n < refs.newest for c in cases]
 

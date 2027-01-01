@@ -55,9 +55,12 @@ def detect_java_home() -> pathlib.Path:
             rel = p / "release"
             if not rel.is_file() or not (p / "bin" / "javac").exists():
                 continue
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
+            m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
             if m:
-                ver = int(m.group(1))
+                parts = re.findall(r"\d+", m.group(1))
+                if not parts:
+                    continue
+                ver = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
                 if ver == 24:
                     return p
                 found.append((ver, p))
