@@ -880,8 +880,17 @@ def last_tier(output: str) -> tuple[str, str]:
 
 
 def quote_arg(s: str) -> str:
-    if any(ch in s for ch in (" ", "\t", '"', "'", "\\")):
-        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if not s:
+        return '""'
+    if s.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in s):
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\f", "\\f")
+        )
+        return f'"{escaped}"'
     return s
 
 
@@ -1395,8 +1404,12 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
         def find(tmp: Path) -> None:
             (tmp / "in").write_text("\n".join(cands) + "\n")
             cp = os.pathsep.join(map(str, [helper, main, tests, *t.main_cp, *t.test_cp, *launcher]))
+            (tmp / "java.args").write_text(
+                "\n".join(quote_arg(x) for x in ["-cp", cp, "OssTestRunner"]) + "\n",
+                encoding="utf-8",
+            )
             try:
-                r = subprocess.run([b.jdk / "bin/java", "-cp", cp, "OssTestRunner", "discover", t.mode, tmp / "in", tmp / "out"],
+                r = subprocess.run([b.jdk / "bin/java", f"@{tmp / 'java.args'}", "discover", t.mode, tmp / "in", tmp / "out"],
                                    capture_output=True, text=True, timeout=b.a.javac_timeout)
             except subprocess.TimeoutExpired as e:
                 raise Setup(f"test discovery timed out after {b.a.javac_timeout:.0f} s") from e

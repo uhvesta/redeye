@@ -222,8 +222,17 @@ def find_jar(
 
 
 def quote_arg(s: str) -> str:
-    if any(ch in s for ch in (" ", "\t", '"', "'", "\\")):
-        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if not s:
+        return '""'
+    if s.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in s):
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\f", "\\f")
+        )
+        return f'"{escaped}"'
     return s
 
 
@@ -914,10 +923,14 @@ def run_redeye_worker(
 
 def run_verify(jdk: Path, classes_dir: Path, cp: list[Path], main_class: str, timeout: float) -> tuple[int, str, str]:
     full_cp = os.pathsep.join(map(str, [classes_dir, *cp]))
-    r = subprocess.run(
-        [str(jdk / "bin/java"), "-Xverify:all", "-cp", full_cp, main_class],
-        capture_output=True, text=True, timeout=timeout,
-    )
+    args = ["-Xverify:all", "-cp", full_cp, main_class]
+    with tempfile.TemporaryDirectory(prefix="ap-verify-") as tmp:
+        af = Path(tmp) / "verify.args"
+        af.write_text("\n".join(quote_arg(x) for x in args) + "\n", encoding="utf-8")
+        r = subprocess.run(
+            [str(jdk / "bin/java"), f"@{af}"],
+            capture_output=True, text=True, timeout=timeout,
+        )
     return r.returncode, r.stdout, r.stderr
 
 
