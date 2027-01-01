@@ -83,7 +83,9 @@ def find_jdks() -> dict[int, Path]:
     pats = ["/Library/Java/JavaVirtualMachines/*/Contents/Home", "~/Library/Java/JavaVirtualMachines/*/Contents/Home",
             "~/.local-jdks/*/*/Contents/Home", "~/.local-jdks/*/Contents/Home", "~/.local-jdks/*/*", "~/.local-jdks/*",
             "/usr/lib/jvm/*"]
-    for home in [os.environ.get("JAVA_HOME", "")] + [p for q in pats for p in sorted(glob.glob(os.path.expanduser(q)))]:
+    javac = shutil.which("javac")
+    path_home = [str(Path(javac).resolve().parent.parent)] if javac else []
+    for home in [os.environ.get("JAVA_HOME", "")] + path_home + [p for q in pats for p in sorted(glob.glob(os.path.expanduser(q)))]:
         rel = Path(home) / "release"
         if not home or not rel.is_file() or not (Path(home) / "bin/javac").exists():
             continue

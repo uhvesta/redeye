@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """incbench.py ROUNDS TARGETS EXE...: benchmark persistent worker incremental rebuilds.
 
 Compares Bazel targets (from $REDEYE_AQ_JSON if present) or corpus repositories
