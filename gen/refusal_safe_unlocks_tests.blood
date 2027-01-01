@@ -1,0 +1,410 @@
+/// Pure cached boundary tests locking in current behavior of remaining Top-15
+/// `gen/` refusal sites documented in `docs/gen-refusal-remaining.md`.
+///
+/// NOTE: Pure-authoring file; Blood code and tests are uncompiled/unrun.
+namespace redeye.gen
+
+// ============================================================================
+// Self-contained helpers and annotation stubs (prefixed `rsu_`)
+// ============================================================================
+
+priv fn rsu_anno_stubs() -> Vec<(str, str)> {
+    let meta: Vec<(str, str)> = [
+        ("java/lang/annotation/Annotation.java", r#"package java.lang.annotation;
+public interface Annotation {
+    Class<? extends Annotation> annotationType();
+}
+"#),
+        ("java/lang/annotation/RetentionPolicy.java", r#"package java.lang.annotation;
+public enum RetentionPolicy {
+    SOURCE, CLASS, RUNTIME
+}
+"#),
+        ("java/lang/annotation/ElementType.java", r#"package java.lang.annotation;
+public enum ElementType {
+    TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE,
+    ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE, MODULE, RECORD_COMPONENT
+}
+"#),
+        ("java/lang/annotation/Retention.java", r#"package java.lang.annotation;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Retention {
+    RetentionPolicy value();
+}
+"#),
+        ("java/lang/annotation/Target.java", r#"package java.lang.annotation;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Target {
+    ElementType[] value();
+}
+"#),
+        ("java/lang/annotation/Repeatable.java", r#"package java.lang.annotation;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Repeatable {
+    Class<? extends Annotation> value();
+}
+"#),
+    ]
+    meta
+}
+
+priv fn rsu_compile_ok(src: str, extra: Vec<(str, str)>, opts: Opts) -> Vec<ClassOut> {
+    match gen_compile_full([("T.java", src.clone())], extra.view_of(), JAVA_24, opts) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn rsu_compile_err(src: str, extra: Vec<(str, str)>, opts: Opts) -> str {
+    match gen_compile_full([("T.java", src.clone())], extra.view_of(), JAVA_24, opts) {
+        .Ok(_) => { assert "expected refusal" == ""; "" },
+        .Err(e) => e,
+    }
+}
+
+// ============================================================================
+// Rank #5 boundaries: `gen/anno.blood:416,420,421,487`
+// ============================================================================
+
+test "gen/rsu_local_single_type_anno_allowed_and_two_refused" {
+    let stubs = rsu_anno_stubs()
+    let ok_src = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    String m() {
+        @A String s = "x";
+        return s;
+    }
+}
+"#
+    let cs = rsu_compile_ok(ok_src, stubs.clone(), Opts {})
+    assert cs.len() == 2
+
+    let two_src = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface B {}
+class T {
+    String m() {
+        @A @B String s = "x";
+        return s;
+    }
+}
+"#
+    let err = rsu_compile_err(two_src, stubs, Opts {})
+    assert err.contains("type annotations on a variable")
+}
+
+test "gen/rsu_local_var_source_allowed_runtime_refused" {
+    let stubs = rsu_anno_stubs()
+    let src_ok = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.SOURCE)
+@Target(ElementType.TYPE_USE)
+@interface S {}
+class T {
+    int m() {
+        @S var x = 1;
+        return x;
+    }
+}
+"#
+    let cs = rsu_compile_ok(src_ok, stubs.clone(), Opts {})
+    assert cs.len() == 2
+
+    let src_rt = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface R {}
+class T {
+    int m() {
+        @R var x = 1;
+        return x;
+    }
+}
+"#
+    let err = rsu_compile_err(src_rt, stubs, Opts {})
+    assert err.contains("type annotations on a variable")
+}
+
+test "gen/rsu_local_shadowed_name_vars_boundary" {
+    let stubs = rsu_anno_stubs()
+    let src = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    String m(boolean b) {
+        if (b) {
+            @A String s = "a";
+            return s;
+        }
+        String s = "b";
+        return s;
+    }
+}
+"#
+    let cs = rsu_compile_ok(src.clone(), stubs.clone(), Opts { vars: false })
+    assert cs.len() == 2
+
+    let err = rsu_compile_err(src, stubs, Opts { vars: true })
+    assert err.contains("type annotations on a variable")
+}
+
+test "gen/rsu_local_shared_ctor_boundary" {
+    let stubs = rsu_anno_stubs()
+    let one_ctor = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    {
+        @A String s = "x";
+    }
+    T() {}
+}
+"#
+    let cs = rsu_compile_ok(one_ctor, stubs.clone(), Opts {})
+    assert cs.len() == 2
+
+    let two_ctors = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    {
+        @A String s = "x";
+    }
+    T() {}
+    T(int i) {}
+}
+"#
+    let err = rsu_compile_err(two_ctors, stubs, Opts {})
+    assert err.contains("type annotation on a variable of several constructors")
+}
+
+test "gen/rsu_lambda_var_param_source_allowed_runtime_refused" {
+    let stubs = rsu_anno_stubs()
+    let src_ok = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.SOURCE)
+@Target(ElementType.TYPE_USE)
+@interface S {}
+class T {
+    interface F { int apply(int x); }
+    F f() { return (@S var x) -> x; }
+}
+"#
+    let cs = rsu_compile_ok(src_ok, stubs.clone(), Opts {})
+    assert cs.len() == 3
+
+    let src_rt = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface R {}
+class T {
+    interface F { int apply(int x); }
+    F f() { return (@R var x) -> x; }
+}
+"#
+    let err = rsu_compile_err(src_rt, stubs, Opts {})
+    assert err.contains("type annotations on a variable")
+}
+
+// ============================================================================
+// Rank #6 boundaries: `gen/anno.blood:696,746,759`
+// ============================================================================
+
+test "gen/rsu_qualified_type_anno_on_simple_name_allowed" {
+    let stubs = rsu_anno_stubs()
+    let src = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    java.lang.@A String s;
+}
+"#
+    let cs = rsu_compile_ok(src, stubs, Opts {})
+    assert cs.len() == 2
+}
+
+test "gen/rsu_field_type_anno_single_vs_multi_declarator" {
+    let stubs = rsu_anno_stubs()
+    let single = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    @A String a;
+}
+"#
+    let cs = rsu_compile_ok(single, stubs.clone(), Opts {})
+    assert cs.len() == 2
+
+    let multi = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    @A String a, b;
+}
+"#
+    let err = rsu_compile_err(multi, stubs, Opts {})
+    assert err.contains("place of a type annotation")
+}
+
+test "gen/rsu_array_dim_anno_prefix_allowed_postfix_refused" {
+    let stubs = rsu_anno_stubs()
+    let prefix = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    String @A [] a;
+}
+"#
+    let cs = rsu_compile_ok(prefix, stubs.clone(), Opts {})
+    assert cs.len() == 2
+
+    let postfix = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface A {}
+class T {
+    String a @A [];
+}
+"#
+    let err = rsu_compile_err(postfix, stubs, Opts {})
+    assert err.contains("place of a type annotation")
+}
+
+// ============================================================================
+// Rank #12 boundary: `gen/anno.blood:797`
+// ============================================================================
+
+test "gen/rsu_receiver_param_still_refused" {
+    let src = r#"
+class T {
+    void m(T this) {}
+}
+"#
+    let err = rsu_compile_err(src, [], Opts {})
+    assert err.contains("receiver parameter")
+}
+
+// ============================================================================
+// Rank #13 boundaries: `gen/anno.blood:145`
+// ============================================================================
+
+test "gen/rsu_repeatable_source_single_and_source_container_allowed" {
+    let stubs = rsu_anno_stubs()
+    let src = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.SOURCE)
+@Target(ElementType.TYPE)
+@interface SrcBox { Src[] value(); }
+@Retention(RetentionPolicy.SOURCE)
+@Target(ElementType.TYPE)
+@Repeatable(SrcBox.class)
+@interface Src {}
+@Src @Src class T {}
+"#
+    let cs = rsu_compile_ok(src, stubs.clone(), Opts {})
+    assert cs.len() == 3
+
+    let single = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@interface RtBox { SrcRt[] value(); }
+@Retention(RetentionPolicy.SOURCE)
+@Target(ElementType.TYPE)
+@Repeatable(RtBox.class)
+@interface SrcRt {}
+@SrcRt class T {}
+"#
+    let cs2 = rsu_compile_ok(single, stubs, Opts {})
+    assert cs2.len() == 3
+}
+
+test "gen/rsu_repeatable_runtime_allowed_and_non_repeatable_refused" {
+    let stubs = rsu_anno_stubs()
+    let rt = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@interface RtBox { Rt[] value(); }
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@Repeatable(RtBox.class)
+@interface Rt {}
+@Rt @Rt class T {}
+"#
+    let cs = rsu_compile_ok(rt, stubs.clone(), Opts {})
+    assert cs.len() == 3
+
+    let bad = r#"
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+@interface Plain {}
+@Plain @Plain class T {}
+"#
+    let err = rsu_compile_err(bad, stubs, Opts {})
+    assert err.contains("repeated annotation")
+}
+
+// ============================================================================
+// Rank #15 boundaries: `gen/expr.blood:1097-1111`
+// ============================================================================
+
+test "gen/rsu_string_and_object_plus_assign_allowed" {
+    let src = r#"
+class T {
+    static String strPlus(String s, int n) {
+        s += n;
+        return s;
+    }
+    static Object objPlus(Object o, String s) {
+        o += s;
+        return o;
+    }
+}
+"#
+    let cs = rsu_compile_ok(src, [], Opts {})
+    assert method_code(cs.clone(), "T", "strPlus") == std.text.join([
+        "0: aload_0",
+        "1: iload_1",
+        "2: invokedynamic bsm#0:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;",
+        "7: astore_0",
+        "8: aload_0",
+        "9: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "objPlus") == std.text.join([
+        "0: aload_0",
+        "1: invokestatic java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;",
+        "4: aload_1",
+        "5: invokedynamic bsm#0:makeConcatWithConstants:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+        "10: astore_0",
+        "11: aload_0",
+        "12: areturn",
+    ], "\n")
+}
