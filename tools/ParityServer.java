@@ -133,12 +133,13 @@ public final class ParityServer {
         var t = new Thread(null, () -> {
             CAPTURE.set(out);
             try {
-                Method m = mainOf(Class.forName(main, true, loader));
+                Class<?> c = Class.forName(main, true, loader);
+                Method m = mainOf(c);
                 if (m == null) { outcome[0] = "1 no main method"; return; }
                 m.setAccessible(true);
                 Object self = null;
                 if (!Modifier.isStatic(m.getModifiers())) {
-                    var k = m.getDeclaringClass().getDeclaredConstructor();
+                    var k = c.getDeclaredConstructor();
                     k.setAccessible(true);
                     self = k.newInstance();
                 }
