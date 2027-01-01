@@ -36,7 +36,12 @@ fn Gen.shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let best: u64 = 0
     for idx in 1..found.len() {
         let (ir, br) = (found[idx].1, found[best].1)
-        if ir != br && ir != langserve.JT_UNK && br != langserve.JT_UNK && is_ref(ir) && is_ref(br) && q.java_goes_j(br, ir) == 1u8 { best = idx }
+        if ir == langserve.JT_UNK || br == langserve.JT_UNK { g.no(cx, n, "lambda with several erasures"); return .None }
+        if ir != br && is_ref(ir) && is_ref(br) {
+            let fits = q.java_goes_j(br, ir)
+            if fits == 2u8 { g.no(cx, n, "lambda with several erasures"); return .None }
+            if fits == 1u8 { best = idx }
+        }
     }
     let best_m = found[best].0
     let own = q.jt.inst(home_of(q, best_m), 0, 0)
@@ -62,17 +67,28 @@ fn Gen.shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 }
 
 /// Returns the erased return type of method `zr` declared in `r` when viewed as a member of `target`, or `JT_UNK`.
+/// Raw supertypes (`up.args.len() == 0`) erase `zr`'s declared return type directly per JLS 4.8.
 fn erased_ret_in(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, zr: langserve.Ref) -> u32 needs { langserve.Stop } {
     let up = q.java_as(target, r) ?? return langserve.JT_UNK
-    if up.args.len() != q.java_arity(r) { return langserve.JT_UNK }
+    let arity = q.java_arity(r)
+    if up.args.len() != 0 && up.args.len() != arity { return langserve.JT_UNK }
     let ret = q.java_sig(zr)
     erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
 }
 
 /// Adds the declarations of abstract method `m` in the types of interface `r` that none of the others there overrides, the
-/// last type first. False when a type has several that may be meant or matching is ambiguous or raw/uncertain.
+/// last type first. False when a type has several that may be meant or matching is ambiguous or uncertain.
+/// Raw superinterfaces (`up.args.len() == 0`) match and return erased parameter/return types per JLS 4.8.
 fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>) -> bool needs { langserve.Stop } {
+    let seen: Set<u64> = Set.new()
+    callers_seen(mut q, target, r, m, params, mut out, mut seen)
+}
+
+fn callers_seen(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>, mut seen: Set<u64>) -> bool needs { langserve.Stop } {
+    let rk = ref_key(r)
+    if seen.contains(rk) { return true }
     for o in out { let oh = home_of(q, o.0); if q.java_is_sub(oh, r) { return true } }
+    seen.insert(rk)
     let yh = q.w.x.sym(m).h
     let d = q.jattr_method_desc(m) ?? ""
     let own: Vec<(langserve.Ref, u32)> = []
@@ -89,7 +105,8 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
         let ps = q.java_params_of(zr)
         if ps.len() != params.len() { continue }
         let up = q.java_as(target, r) ?? return false
-        if up.args.len() != q.java_arity(r) { return false }
+        let arity = q.java_arity(r)
+        if up.args.len() != 0 && up.args.len() != arity { return false }
         let fit = true
         for j in 0..ps.len() {
             let sp = if up.args.len() > 0 { langserve.java_subst(ps[j], r, up.args.view_of()) } else { ps[j].clone() }
@@ -105,6 +122,7 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
     }
     if own.len() > 1 {
         // The others are overloads.
+        if d.is_empty() { return false }
         let like: Vec<(langserve.Ref, u32)> = []
         for o in own { if (q.jattr_method_desc(o.0) ?? "") == d { like.push(o) } }
         if like.len() != 1 { return false }
@@ -113,7 +131,7 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
     if own.len() == 1 { out.push(own[0]) }
     let (_, ifs) = bases_of(mut q, r)
     let k = ifs.len()
-    while k > 0 { k -= 1; if !callers(mut q, target, ifs[k], m, params, mut out) { return false } }
+    while k > 0 { k -= 1; if !callers_seen(mut q, target, ifs[k], m, params, mut out, mut seen) { return false } }
     true
 }
 

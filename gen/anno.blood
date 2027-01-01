@@ -555,8 +555,8 @@ fn Gen.mark_local(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let p = Place { target: [], found: TypeMarks {} }
     let from = mods_end(cx, ta)
     g.on_modified(mut q, cx, mut a, n, ta, langserve.AT_LOCAL_VARIABLE, t, from, mut p)
-    // javac repeats the ranges for each.
-    if p.found.vis.len() + p.found.inv.len() > 1 || cx.toks[from].h == W_VAR && p.found.vis.len() + p.found.inv.len() > 0 { g.no(cx, n, "type annotations on a variable"); return }
+    // `var` has no written type; dual-target suppression awaits langserve (JLS 9.7.4).
+    if cx.toks[from].h == W_VAR && p.found.vis.len() + p.found.inv.len() > 0 { g.no(cx, n, "type annotations on a variable"); return }
     g.after_name(cx, n, name)
     if has_anno(cx, from, name.to_u64()) { if g.walk(mut q, cx, mut a, n, from, t, [], mut p) != name.to_u64() { g.unplaced(cx, n) } }
     // Ranges of one constructor get into the others.
@@ -589,6 +589,7 @@ fn Gen.mark_catch(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
 }
 
 /// Builds the lazy per-file token and variable-name indexes used by `Gen.once`.
+/// Only variable declaration nodes (`J_VAR`, `J_PARAM`, `J_PAT`, `J_CATCH`) are indexed into `g.once_node_by_t`.
 fn Gen.ensure_once_index(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr) {
     if g.once_ready { return }
     g.once_ready = true
@@ -597,32 +598,86 @@ fn Gen.ensure_once_index(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr) {
     for i in 0..a.c.tree.nodes.len() {
         let v = a.c.tree.nodes[i]
         if v.t == langserve.NONE { continue }
-        g.once_node_by_t.insert(v.t, i.to_u32())
         if v.k == langserve.J_VAR || v.k == langserve.J_PARAM || v.k == langserve.J_PAT || v.k == langserve.J_CATCH {
+            g.once_node_by_t.insert(v.t, i.to_u32())
             g.once_vars.push((cx.toks[v.t.to_u64()].h, v.t))
         }
     }
     g.once_vars.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
 }
 
-/// Whether the method around the variable at token `name`, or the initialisers of its class, have no other variable of that name.
+/// Counts variable declarations with identifier hash `h` in the AST subtree `id` that share the same method bytecode,
+/// skipping nested classes, anonymous bodies, and lambdas.
+fn count_named_in(cx: langserve.Cx, a: langserve.JAttr, id: u32, h: u32) -> u64 {
+    let n = a.c.tree.node(id)
+    if n.k == langserve.J_CLASS || n.k == langserve.J_BODY || n.k == langserve.J_LAMBDA { return 0 }
+    let count: u64 = 0
+    if (n.k == langserve.J_VAR || n.k == langserve.J_PARAM || n.k == langserve.J_PAT || n.k == langserve.J_CATCH) && n.t != langserve.NONE && cx.toks[n.t.to_u64()].h == h { count += 1 }
+    for k in kids(a, n) { count += count_named_in(cx, a, k, h) }
+    count
+}
+
+/// Counts variable declarations with identifier hash `h` in the initialisers of class/body `cls` matching `is_static`.
+/// Field declarators themselves are not locals, so only their initialiser expressions are walked.
+fn Gen.count_in_inits(g: Gen, cx: langserve.Cx, a: langserve.JAttr, cls: langserve.JNode, is_static: bool, h: u32) -> u64 {
+    let count: u64 = 0
+    for k in kids(a, cls) {
+        let c = a.c.tree.node(k)
+        if c.k == langserve.J_INIT && (c.f & langserve.JF_STATIC != 0u8) == is_static {
+            for b in kids(a, c) { count += count_named_in(cx, a, b, h) }
+        } else if is_static && c.k == langserve.J_ECONST {
+            for b in kids(a, c) { count += count_named_in(cx, a, b, h) }
+        } else if c.k == langserve.J_FIELDS {
+            let vs = kids(a, c)
+            if vs.len() < 2 { continue }
+            let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
+            if g.c.kind == langserve.K_INTERFACE { mods |= 0x0019u16 }
+            if (mods & 0x0008u16 != 0u16) != is_static { continue }
+            for i in 1..vs.len() {
+                let v = a.c.tree.node(vs[i])
+                if v.n > 0u32 { count += count_named_in(cx, a, a.c.tree.kid(v, 0), h) }
+            }
+        }
+    }
+    count
+}
+
+/// Whether the method, lambda, or initialiser bytecode around the variable at token `name` has no other variable of that name.
 fn Gen.once(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, name: u32) -> bool {
     if name == langserve.NONE { return false }
     g.ensure_once_index(cx, a)
     let at = g.once_node_by_t.lookup(name) ?? return false
-    while g.up[at.to_u64()] != langserve.NONE && a.c.tree.node(at).k != langserve.J_METHOD && a.c.tree.node(at).k != langserve.J_CLASS && a.c.tree.node(at).k != langserve.J_BODY { at = g.up[at.to_u64()] }
+    while g.up[at.to_u64()] != langserve.NONE {
+        let k = a.c.tree.node(at).k
+        if k == langserve.J_METHOD || k == langserve.J_CLASS || k == langserve.J_BODY || k == langserve.J_LAMBDA { break }
+        at = g.up[at.to_u64()]
+    }
     let n = a.c.tree.node(at)
     let h = cx.toks[name.to_u64()].h
-    let lo: u64 = 0
-    let hi = g.once_vars.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let e = g.once_vars[mid]
-        if e.0 < h || e.0 == h && e.1 < n.a { lo = mid + 1 } else { hi = mid }
+    if n.k == langserve.J_CLASS || n.k == langserve.J_BODY {
+        let found = g.count_in_inits(cx, a, n, g.in_static, h)
+        if !g.in_static {
+            for k in kids(a, n) {
+                let c = a.c.tree.node(k)
+                if c.k == langserve.J_METHOD && c.f & langserve.JF_CTOR != 0u8 {
+                    for b in kids(a, c) { found += count_named_in(cx, a, b, h) }
+                }
+            }
+        }
+        return found == 1
     }
-    let has_first = lo < g.once_vars.len() && g.once_vars[lo].0 == h && g.once_vars[lo].1 < n.b
-    let has_second = lo + 1 < g.once_vars.len() && g.once_vars[lo + 1].0 == h && g.once_vars[lo + 1].1 < n.b
-    has_first && !has_second
+    if n.k == langserve.J_METHOD || n.k == langserve.J_LAMBDA {
+        let found: u64 = 0
+        for k in kids(a, n) { found += count_named_in(cx, a, k, h) }
+        if n.k == langserve.J_METHOD && n.f & langserve.JF_CTOR != 0u8 && g.up[at.to_u64()] != langserve.NONE {
+            let cls = a.c.tree.node(g.up[at.to_u64()])
+            if cls.k == langserve.J_CLASS || cls.k == langserve.J_BODY {
+                found += g.count_in_inits(cx, a, cls, false, h)
+            }
+        }
+        return found == 1
+    }
+    false
 }
 
 /// Sort key for `CodeMark` matching `CodeMark.before`, with `idx` for deterministic tie-breaking.
