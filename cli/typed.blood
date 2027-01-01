@@ -585,15 +585,25 @@ fn sat_add(a: u64, b: u64) -> u64 {
 }
 
 fn jdk_slot_key(library: u32, java_home: str, jdk_text: str) -> str {
-    "$library|${java_home.len()}:$java_home|${jdk_text.len()}:$jdk_text"
+    let h = strip_trailing_slashes(java_home)
+    "$library|${h.len()}:$h|${jdk_text.len()}:$jdk_text"
 }
 
-/// Takes an existing JDK slot or opens a new one without disturbing any cached targets or other JDK slots on failure.
+/// Takes an existing JDK slot or opens a new one without disturbing other JDK slots on failure.
+/// If replacing an empty slot fails, drops any targets bound to `jdk_key` so none remain orphaned.
 fn take_or_open_jdk(mut keep: TypedKeep, jdk_key: str, java_home: str, library: u32) -> Result<java_frontend.Jdk, str> needs { std.sys.Fs } {
+    let replacing = false
     if move keep.jdks.remove(jdk_key) is .Some(slot) {
         if move slot.jdk is .Some(j) { return .Ok(j) }
+        replacing = true
     }
-    java_frontend.Jdk.open(java_home, library)
+    match java_frontend.Jdk.open(java_home, library) {
+        .Ok(j) => .Ok(j)
+        .Err(e) => {
+            if replacing { keep.drop_jdk(jdk_key) }
+            .Err(e)
+        }
+    }
 }
 
 /// A directory on the class path has no mark, and may hold anything the next time.
@@ -2037,8 +2047,7 @@ fn TypedKeep.record_theirs(mut keep: TypedKeep, lbl: str, theirs: Vec<(str, Vec<
         new_bytes = t.size()
         active_jdk = t.jdk_key.clone()
     }
-    if has_lbl {
-        let _ = keep.targets.modify(lbl, { mut t => t.bytes = new_bytes })
-    }
+    if !has_lbl { return }
+    let _ = keep.targets.modify(lbl, { mut t => t.bytes = new_bytes })
     keep.shrink(lbl, active_jdk)
 }
