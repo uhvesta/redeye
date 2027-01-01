@@ -77,7 +77,7 @@ struct LClass {
 }
 
 /// How accessors look: 1 for yes, 0 for no, -1 when nobody said.
-struct LWay { fluent: i32, chain: i32 }
+struct LWay { fluent: i32, chain: i32, make_final: i32 = -1 }
 
 const LM_PUBLIC: u16 = 1u16
 const LM_PRIVATE: u16 = 2u16
@@ -135,7 +135,7 @@ pub fn unlombok(source: str, quiet: bool = false, cfg: LombokCfg = LombokCfg {})
     u.imports()
     for n in u.tree.nodes { if n.k == langserve.J_CLASS { let s = u.word(n.t.to_u64()); u.declared.insert(s) } }
     let root = u.tree.node(u.tree.root)
-    for i in 0..root.n.to_u64() { let k = u.tree.kid(root, i); u.class(k, "", "", true, LWay { fluent: -1, chain: -1 }) }
+    for i in 0..root.n.to_u64() { let k = u.tree.kid(root, i); u.class(k, "", "", true, LWay { fluent: -1, chain: -1, make_final: -1 }) }
     u.loose()
     u.rest()
     u.finish()
@@ -276,13 +276,25 @@ fn Un.head(u: Un, i0: u64, mut annos: Vec<LAnno>) -> (u16, u64) {
 
 /// The way of accessors with the annotations `annos`, in a class or field where it was `was`.
 fn Un.way_of(mut u: Un, annos: Vec<LAnno>, was: LWay) -> LWay {
-    let i = find(annos, "lombok.experimental.Accessors") ?? return LWay { fluent: was.fluent, chain: was.chain }
+    let i = find(annos, "lombok.experimental.Accessors") ?? return LWay { fluent: was.fluent, chain: was.chain, make_final: was.make_final }
     let a = annos[i].clone()
     u.done.insert(a.a)
-    if !only(a, ["fluent", "chain"]) { u.vague("argument of @Accessors") }
+    if !only(a, ["fluent", "chain", "makeFinal"]) { u.vague("argument of @Accessors") }
     if a.args.len() == 0 { u.no("@Accessors that says nothing") }
     let (f, c) = (u.flag(a, "fluent"), u.flag(a, "chain"))
-    LWay { fluent: if f == -1 { was.fluent } else { f }, chain: if c == -1 { was.chain } else { c } }
+    let (mf, seen_mf): (i32, bool) = (-1, false)
+    for x in a.args {
+        if x.0 != "makeFinal" { continue }
+        if seen_mf { u.vague("duplicate makeFinal of @Accessors") }
+        seen_mf = true
+        if x.2 != x.1 + 1 || !(u.is(x.1, "true") || u.is(x.1, "false")) { u.vague("argument makeFinal of @Accessors") }
+        else { mf = if u.is(x.1, "true") { 1 } else { 0 } }
+    }
+    LWay {
+        fluent: if f == -1 { was.fluent } else { f },
+        chain: if c == -1 { was.chain } else { c },
+        make_final: if mf == -1 { was.make_final } else { mf },
+    }
 }
 
 fn LWay.chains(w: LWay) -> bool { if w.chain == -1 { w.fluent == 1 } else { w.chain == 1 } }
@@ -624,9 +636,11 @@ fn Un.getter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if had == 2u8 { u.vague("a method like ${g}"); return }
     let marks = u.copies(f)
     let st = f.mods & LM_STATIC != 0u16
+    if f.way.make_final == 1 && st { u.no("@Accessors(makeFinal = true) on a static getter"); return }
+    let fin = if f.way.make_final == 1 { "final " } else { "" }
     if g == "getClass" { u.vague("a field named class"); return }
     let lg = u.lg()
-    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$extra$lg$acc${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
+    u.put(c, line, "$marks${if f.old { "@java.lang.Deprecated " } else { "" }}$extra$lg$acc$fin${if st { "static " } else { "" }}${f.ty} $g() { return ${if st { c.name.clone() } else { "this" }}.${f.name}; }")
 }
 
 fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
@@ -638,10 +652,12 @@ fn Un.setter(mut u: Un, c: LClass, f: LField, acc: str, line: u32, extra: str) {
     if had == 2u8 { u.vague("a method like ${g}"); return }
     let marks = u.copies(f)
     let st = f.mods & LM_STATIC != 0u16
+    if f.way.make_final == 1 && st { u.no("@Accessors(makeFinal = true) on a static setter"); return }
+    let fin = if f.way.make_final == 1 { "final " } else { "" }
     let chain = f.way.chains()
     if chain && st { u.no("a static setter in a chain"); return }
     let lg = u.lg()
-    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$extra$lg$acc${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
+    u.put(c, line, "${if f.old { "@java.lang.Deprecated " } else { "" }}${u.setter_marks(f)}$extra$lg$acc$fin${if st { "static " } else { "" }}${if chain { "${c.path}${c.tas}" } else { "void" }} $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}${if st { c.name.clone() } else { "this" }}.${f.name} = ${f.name}; ${if chain { "return this; " } else { "" }}}")
 }
 
 /// Extra annotations from `onMethod_` (JDK 8+ underscore syntax) on `@Getter` or `@Setter`.
@@ -712,7 +728,7 @@ fn Un.loose(mut u: Un) {
         let n = u.tree.node(id)
         let ks: Vec<u32> = []
         for j in 0..n.n.to_u64() { ks.push(u.tree.kid(n, j)) }
-        let none = LWay { fluent: -1, chain: -1 }
+        let none = LWay { fluent: -1, chain: -1, make_final: -1 }
         if n.k == langserve.J_CLASS {
             let annos: Vec<LAnno> = []
             let _ = u.head(n.a.to_u64(), mut annos)
@@ -736,7 +752,7 @@ fn Un.loose(mut u: Un) {
         } }
         u.members(c)
         u.locks(c, ks)
-        for m in ks { if u.tree.node(m).k == langserve.J_CLASS { u.class(m, "", "", false, LWay { fluent: -1, chain: -1 }) } }
+        for m in ks { if u.tree.node(m).k == langserve.J_CLASS { u.class(m, "", "", false, LWay { fluent: -1, chain: -1, make_final: -1 }) } }
     }
 }
 
@@ -1075,11 +1091,50 @@ fn Un.equals(mut u: Un, c: LClass, a: Option<LAnno>, line: u32) {
     u.put(c, line, "${k}return result; }")
 }
 
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn valid_ident_prefix(s: str) -> bool {
+    if s.len() == 0 { return true }
+    if !is_ident_start(s.byte(0)) { return false }
+    for i in 1..s.len() { if !is_ident_part(s.byte(i)) { return false } }
+    true
+}
+
+fn builder_setter_name(prefix: str, name: str) -> str {
+    if prefix == "" { return name.clone() }
+    "$prefix${upper(name)}"
+}
+
+/// The `setterPrefix` argument of `@Builder`, empty when omitted or `""`, `.None` when invalid or duplicated.
+fn Un.setter_prefix(mut u: Un, a: LAnno) -> Option<str> {
+    let seen = false
+    let out = ""
+    for x in a.args {
+        if x.0 != "setterPrefix" { continue }
+        if seen { u.vague("duplicate setterPrefix of @Builder"); return .None }
+        seen = true
+        if x.2 != x.1 + 1 || u.toks[x.1].kind != langserve.T_STR { u.vague("arguments of @Builder"); return .None }
+        let raw = u.word(x.1)
+        if raw.contains("\\") || raw.starts_with("\"\"\"") || raw.len() < 2 { u.vague("arguments of @Builder"); return .None }
+        let val = raw[1..raw.len() - 1].clone()
+        if !valid_ident_prefix(val) { u.vague("setterPrefix of @Builder"); return .None }
+        out = val
+    }
+    .Some(out)
+}
+
 /// `@Builder` on a class: the builder in it, the way to one, and the constructor it calls.
 fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
     if c.kind != "class" { u.vague("@Builder on ${c.kind}"); return }
     if !c.alone { u.vague("@Builder on an inner class"); return }
-    if !u.take(a, ["toBuilder", "builderMethodName", "buildMethodName", "builderClassName", "access"]) { return }
+    if !u.take(a, ["toBuilder", "builderMethodName", "buildMethodName", "builderClassName", "access", "setterPrefix"]) { return }
+    let sp = u.setter_prefix(a) ?? return
     let (make, done, own) = (u.text_arg(a, "builderMethodName"), u.text_arg(a, "buildMethodName"), u.text_arg(a, "builderClassName"))
     if make == "" { make = "builder" }
     if done == "" { done = "build" }
@@ -1107,10 +1162,10 @@ fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
         u.put(c, a.line, "; }")
     }
     if c.ctors == 0 && !asks_args(c) { u.ctor(c, fields, "", "", a.line, false) }
-    u.make_builder(c, a.line, fields, acc, make, done, own, c.tps, c.tas, "${c.path}${c.tas}", "new ${c.path}${c.tas}", "")
+    u.make_builder(c, a.line, fields, acc, make, done, own, c.tps, c.tas, "${c.path}${c.tas}", "new ${c.path}${c.tas}", "", sp)
     if u.flag(a, "toBuilder") == 1 {
         let whole = ""
-        for f in fields { if defaulted(f) || c.tps != "" || find(f.annos, "lombok.Singular") is .Some(_) { u.no("toBuilder with these fields") }; whole.push(".${f.name}(this.${f.name})") }
+        for f in fields { if defaulted(f) || c.tps != "" || find(f.annos, "lombok.Singular") is .Some(_) { u.no("toBuilder with these fields") }; whole.push(".${builder_setter_name(sp, f.name)}(this.${f.name})") }
         let me = "${c.path}.$own${c.tas}"
         let lg = u.lg()
         u.put(c, a.line, "$lg$acc$me toBuilder() { return new $me()$whole; }")
@@ -1119,7 +1174,8 @@ fn Un.builder(mut u: Un, c: LClass, a: LAnno) {
 
 /// `@Builder` on a method or constructor.
 fn Un.builder_of(mut u: Un, c: LClass, m: LMethod, a: LAnno) {
-    if !u.take(a, ["builderMethodName", "buildMethodName", "builderClassName", "access"]) { return }
+    if !u.take(a, ["builderMethodName", "buildMethodName", "builderClassName", "access", "setterPrefix"]) { return }
+    let sp = u.setter_prefix(a) ?? return
     if !c.alone && m.ctor || !m.ctor && m.mods & LM_STATIC == 0u16 || c.kind != "class" { u.vague("@Builder on such a method"); return }
     let n = u.tree.node(m.node)
     // `<T> List<T> of(`
@@ -1148,14 +1204,14 @@ fn Un.builder_of(mut u: Un, c: LClass, m: LMethod, a: LAnno) {
         let dims: u64 = 0
         let bare = ty.clone()
         while bare.ends_with("[]") { dims += 1; bare = bare[0..bare.len() - 2].clone() }
-        fields.push(LField { name: u.word(p.t.to_u64()), ty, dims, mods: 0u16, line: a.line, annos: on, set: false, old: false, at_type: at, eq: 0, stop: 0, way: LWay { fluent: -1, chain: -1 }, single: true })
+        fields.push(LField { name: u.word(p.t.to_u64()), ty, dims, mods: 0u16, line: a.line, annos: on, set: false, old: false, at_type: at, eq: 0, stop: 0, way: LWay { fluent: -1, chain: -1, make_final: -1 }, single: true })
         k = p.b.to_u64()
     }
     while !u.is(k, ")") { k += 1 }
     let fails = ""
     if u.is(k + 1, "throws") { let e = k + 1; while !u.is(e, "{") { e += 1 }; fails = "${u.words(k + 1, e)} " }
     let call = if m.ctor { "new ${c.path}${c.tas}" } else { "${c.path}.$tas${m.name}" }
-    u.make_builder(c, a.line, fields, acc, make, done, own, tps, tas, kind, call, fails)
+    u.make_builder(c, a.line, fields, acc, make, done, own, tps, tas, kind, call, fails, sp)
 }
 
 /// The type parameters at token `i`: with their bounds, their names, and what follows them.
@@ -1221,9 +1277,14 @@ fn singular(name: str) -> str {
 }
 
 /// The class `own` with a method for each of `fields`, and the method that makes one. `kind` is what it builds, with `call`.
-fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: str, make: str, done: str, own: str, tps: str, tas: str, kind: str, call: str, fails: str) {
+fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: str, make: str, done: str, own: str, tps: str, tas: str, kind: str, call: str, fails: str, sp: str = "") {
     let me = "${c.path}.$own$tas"
     if !u.made.insert("${c.path}.$own") { u.vague("two builders with one name"); return }
+    let seen_m: Set<str> = Set.new()
+    if sp != "" {
+        seen_m.insert(done.clone())
+        seen_m.insert("toString")
+    }
     let lg = u.lg()
     let s = "$lg${acc}static class $own$tps { "
     let many: Vec<Option<LMany>> = []
@@ -1245,23 +1306,27 @@ fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: st
             if marks != "" || f.old { u.no("@Singular with an annotation that is copied") }
             let _ = u.setter_marks(f)
             let up = upper(n)
+            let one_m = builder_setter_name(sp, m.one)
+            let all_m = builder_setter_name(sp, n)
+            let clr_m = "clear$up"
+            if sp != "" && (!seen_m.insert(one_m.clone()) || !seen_m.insert(all_m.clone()) || !seen_m.insert(clr_m.clone())) { u.vague("setterPrefix collision in @Builder"); return }
             let head = "$lg$acc$me "
             let gone = "if ($n == null) { throw new java.lang.NullPointerException(\"$n cannot be null\"); } "
             pass.push(n)
             if m.kind == 2u8 {
                 let (a, b) = ("this.$n$$key", "this.$n$$value")
                 let fresh = "if ($a == null) { $a = new java.util.ArrayList<${m.k}>(); $b = new java.util.ArrayList<${m.v}>(); } "
-                s.push("$head${m.one}(final ${m.k} ${m.one}Key, final ${m.v} ${m.one}Value) { $fresh$a.add(${m.one}Key); $b.add(${m.one}Value); return this; } ")
-                s.push("$head$n(final java.util.Map<? extends ${m.k}, ? extends ${m.v}> $n) { $gone${fresh}for (final java.util.Map.Entry<? extends ${m.k}, ? extends ${m.v}> $$lombokEntry : $n.entrySet()) { $a.add($$lombokEntry.getKey()); $b.add($$lombokEntry.getValue()); } return this; } ")
-                s.push("${head}clear$up() { if ($a != null) { $a.clear(); $b.clear(); } return this; } ")
+                s.push("$head$one_m(final ${m.k} ${m.one}Key, final ${m.v} ${m.one}Value) { $fresh$a.add(${m.one}Key); $b.add(${m.one}Value); return this; } ")
+                s.push("$head$all_m(final java.util.Map<? extends ${m.k}, ? extends ${m.v}> $n) { $gone${fresh}for (final java.util.Map.Entry<? extends ${m.k}, ? extends ${m.v}> $$lombokEntry : $n.entrySet()) { $a.add($$lombokEntry.getKey()); $b.add($$lombokEntry.getValue()); } return this; } ")
+                s.push("$head$clr_m() { if ($a != null) { $a.clear(); $b.clear(); } return this; } ")
                 first.push("java.util.Map<${m.k}, ${m.v}> $n; switch ($a == null ? 0 : $a.size()) { case 0: $n = java.util.Collections.emptyMap(); break; case 1: $n = java.util.Collections.singletonMap($a.get(0), $b.get(0)); break; default: $n = new java.util.LinkedHashMap<${m.k}, ${m.v}>($a.size() < 1073741824 ? 1 + $a.size() + ($a.size() - 3) / 3 : java.lang.Integer.MAX_VALUE); for (int $$i = 0; $$i < $a.size(); $$i++) $n.put($a.get($$i), (${m.v}) $b.get($$i)); $n = java.util.Collections.unmodifiableMap($n); } ")
                 show.push("${if show == "" { "" } else { " + \", " }}$n$$key=\" + $a + \", $n$$value=\" + $b")
                 continue
             }
             let fresh = "if (this.$n == null) this.$n = new java.util.ArrayList<${m.k}>(); "
-            s.push("$head${m.one}(final ${m.k} ${m.one}) { ${fresh}this.$n.add(${m.one}); return this; } ")
-            s.push("$head$n(final java.util.Collection<? extends ${m.k}> $n) { $gone${fresh}this.$n.addAll($n); return this; } ")
-            s.push("${head}clear$up() { if (this.$n != null) this.$n.clear(); return this; } ")
+            s.push("$head$one_m(final ${m.k} ${m.one}) { ${fresh}this.$n.add(${m.one}); return this; } ")
+            s.push("$head$all_m(final java.util.Collection<? extends ${m.k}> $n) { $gone${fresh}this.$n.addAll($n); return this; } ")
+            s.push("$head$clr_m() { if (this.$n != null) this.$n.clear(); return this; } ")
             let size = "this.$n.size()"
             let sort = if m.kind == 1u8 { "Set" } else { "List" }
             first.push("java.util.$sort<${m.k}> $n; switch (this.$n == null ? 0 : $size) { case 0: $n = java.util.Collections.empty$sort(); break; case 1: $n = java.util.Collections.singleton${if m.kind == 1u8 { "" } else { "List" }}(this.$n.get(0)); break; default: ")
@@ -1271,8 +1336,10 @@ fn Un.make_builder(mut u: Un, c: LClass, line: u32, fields: Vec<LField>, acc: st
         }
         let marks = "${u.copies(f)}"
         if f.old { s.push("@java.lang.Deprecated ") }
+        let set_m = builder_setter_name(sp, n)
+        if sp != "" && !seen_m.insert(set_m.clone()) { u.vague("setterPrefix collision in @Builder"); return }
         let to = if defaulted(f) { "this.$n$$value = $n; $n$$set = true; " } else { "this.$n = $n; " }
-        s.push("${u.setter_marks(f)}$lg$acc$me $n(${marks}final ${f.ty} $n) { ${if non_null(f) { null_check(n) } else { "" }}${to}return this; } ")
+        s.push("${u.setter_marks(f)}$lg$acc$me $set_m(${marks}final ${f.ty} $n) { ${if non_null(f) { null_check(n) } else { "" }}${to}return this; } ")
         let v = if defaulted(f) { "$n$$value" } else { n.clone() }
         pass.push(if defaulted(f) { v.clone() } else { "this.$v" })
         if defaulted(f) { first.push("${f.ty} $v = this.$v; if (!this.$n$$set) $v = ${c.path}.$$default$$$n(); ") }
@@ -1307,8 +1374,9 @@ fn Un.wither(mut u: Un, c: LClass, f: LField, acc: str, line: u32) {
     let args = ""
     for x in every(c) { if args != "" { args.push(", ") }; args.push(if x.name == f.name { x.name.clone() } else { "this.${x.name}" }) }
     let me = "${c.path}${c.tas}"
+    let fin = if f.way.make_final == 1 { "final " } else { "" }
     let lg = u.lg()
-    u.put(c, line, "$lg$acc$me $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}return this.${f.name} == ${f.name} ? this : new $me($args); }")
+    u.put(c, line, "$lg$acc$fin$me $g(${marks}final ${f.ty} ${f.name}) { ${if non_null(f) { null_check(f.name) } else { "" }}return this.${f.name} == ${f.name} ? this : new $me($args); }")
 }
 
 /// `@Getter(lazy = true)`: the value is made at the first call and kept in a reference.
@@ -1317,16 +1385,18 @@ fn Un.lazy(mut u: Un, c: LClass, f: LField, a: LAnno) {
     if acc == "?" || acc == "none" || f.mods & LM_PRIVATE == 0u16 || f.mods & LM_FINAL == 0u16 || !f.set || !f.single { u.vague("@Getter(lazy = true) here"); return }
     let g = getter_name(f)
     if has_method(c, getter_names(f), g, 0) != 0u8 { u.vague("a method like ${g}"); return }
+    let st = f.mods & LM_STATIC != 0u16
+    if f.way.make_final == 1 && st { u.no("@Accessors(makeFinal = true) on a static lazy getter"); return }
+    let fin = if f.way.make_final == 1 { "final " } else { "" }
     let marks = u.copies(f)
     if f.old || u.is(f.eq + 1, "{") { u.no("@Getter(lazy = true) on such a field") }
-    let st = f.mods & LM_STATIC != 0u16
     let at = "${if st { c.name.clone() } else { "this" }}.${f.name}"
     let (p, q) = (u.toks[f.at_type].at.to_u64(), u.toks[f.stop - 1].end.to_u64())
     let kind = "java.util.concurrent.atomic.AtomicReference<java.lang.Object>"
     u.edits.push(LEdit { at: p, cut: q - p, text: u.ends(p, q), line: 0u32 })
     u.edits.push(LEdit { at: q, cut: 0, text: " $kind ${f.name} = new $kind()", line: if st { f.line } else { a.line } })
     let gen_mark = if u.cfg.add_generated { "@lombok.Generated " } else { "" }
-    u.put(c, a.line, "$marks@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) $gen_mark$acc${if st { "static " } else { "" }}${f.ty} $g() { java.lang.Object $$value = $at.get(); if ($$value == null) { synchronized ($at) { $$value = $at.get(); if ($$value == null) { final ${f.ty} actualValue =")
+    u.put(c, a.line, "$marks@java.lang.SuppressWarnings({\"all\", \"unchecked\"}) $gen_mark$acc$fin${if st { "static " } else { "" }}${f.ty} $g() { java.lang.Object $$value = $at.get(); if ($$value == null) { synchronized ($at) { $$value = $at.get(); if ($$value == null) { final ${f.ty} actualValue =")
     u.put_value(c, f.eq + 1, f.stop)
     let prim = is_primitive(f.ty)
     let back = if prim { "($$BOX) $$value".replace("$$BOX", boxed(f.ty)) } else { "(${f.ty}) ($$value == $at ? null : $$value)" }
