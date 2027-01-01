@@ -1,0 +1,388 @@
+namespace redeye.worker
+
+// ---------------------------------------------------------------------------
+// Platform-safe path-list delimiter helpers (WB-13)
+// ---------------------------------------------------------------------------
+
+pub const PATH_SEP_UNIX: u8 = 58u8 // ':'
+pub const PATH_SEP_WINDOWS: u8 = 59u8 // ';'
+
+pub fn path_list_separator(is_windows: bool) -> u8 {
+    if is_windows { PATH_SEP_WINDOWS } else { PATH_SEP_UNIX }
+}
+
+pub fn path_contains_separator(path: str, is_windows: bool) -> bool {
+    let sep = path_list_separator(is_windows)
+    let bs = std.bytes.of_str(path)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == sep {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates that no non-empty entry contains the platform path-list delimiter
+/// (':' on Unix, ';' on Windows).
+pub fn validate_path_entries(entries: Vec<str>, is_windows: bool) -> Result<(), str> {
+    let sep_name = if is_windows { ";" } else { ":" }
+    for entry in entries {
+        if !entry.is_empty() && path_contains_separator(entry, is_windows) {
+            return .Err("path entry contains delimiter '${sep_name}': ${entry}")
+        }
+    }
+    .Ok(())
+}
+
+/// Joins non-empty path entries with the platform delimiter, failing clearly if any
+/// entry contains that delimiter (WB-13).
+pub fn join_path_list_checked(entries: Vec<str>, is_windows: bool) -> Result<str, str> {
+    let filtered: Vec<str> = Vec.new()
+    let sep_name = if is_windows { ";" } else { ":" }
+    for entry in entries {
+        let trimmed = std.text.trim(entry)
+        if !trimmed.is_empty() {
+            if path_contains_separator(trimmed, is_windows) {
+                return .Err("path entry contains delimiter '${sep_name}': ${trimmed}")
+            }
+            filtered.push(trimmed.clone())
+        }
+    }
+    .Ok(std.text.join(filtered, sep_name))
+}
+
+/// Splits a platform path list (':' on Unix, ';' on Windows), trimming whitespace
+/// and dropping empty entries.
+/// - On Windows, colons inside drive prefixes (e.g. "C:\\foo.jar") are preserved.
+/// - On Unix, strict POSIX semantics apply ("a:/b" splits into ["a", "/b"]).
+pub fn split_path_list(raw: str, is_windows: bool) -> Vec<str> {
+    let sep = path_list_separator(is_windows)
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i <= bs.len() {
+        let at_sep = if i < bs.len() { bs[i] == sep } else { true }
+        if at_sep {
+            if cur.len() > 0u64 {
+                let raw_s = std.text.from_utf8_lossy(cur)
+                cur.clear()
+                let s = std.text.trim(raw_s)
+                if !s.is_empty() {
+                    out.push(s.clone())
+                }
+            }
+        } else {
+            cur.push(bs[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Splits a delimiter-separated path list where backslash escapes the delimiter
+/// or a literal backslash. Backslashes before any other byte are preserved verbatim.
+/// Returns Err on a dangling trailing backslash.
+pub fn split_path_list_escaped(raw: str, sep: u8) -> Result<Vec<str>, str> {
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 92u8 {
+            if i + 1u64 >= bs.len() {
+                return .Err("dangling backslash escape in path list")
+            }
+            let next = bs[i + 1u64]
+            if next == sep || next == 92u8 {
+                cur.push(next)
+            } else {
+                cur.push(92u8)
+                cur.push(next)
+            }
+            i += 2u64
+        } else if b == sep {
+            if cur.len() > 0u64 {
+                let raw_s = std.text.from_utf8_lossy(cur)
+                cur.clear()
+                let s = std.text.trim(raw_s)
+                if !s.is_empty() {
+                    out.push(s.clone())
+                }
+            }
+            i += 1u64
+        } else {
+            cur.push(b)
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 {
+        let raw_s = std.text.from_utf8_lossy(cur)
+        let s = std.text.trim(raw_s)
+        if !s.is_empty() {
+            out.push(s.clone())
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & JAR suffix check (WB-06)
+// ---------------------------------------------------------------------------
+
+fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_windows_drive_prefix(seg: str) -> bool {
+    let bs = std.bytes.of_str(seg)
+    bs.len() == 2u64 && is_ascii_letter(bs[0]) && bs[1] == 58u8
+}
+
+/// ASCII case-insensitive check for a ".jar" suffix.
+pub fn is_jar_path(path: str) -> bool {
+    let bs = std.bytes.of_str(path)
+    let n = bs.len()
+    if n < 4u64 {
+        return false
+    }
+    bs[n - 4u64] == 46u8
+        && ascii_lower_byte(bs[n - 3u64]) == 106u8
+        && ascii_lower_byte(bs[n - 2u64]) == 97u8
+        && ascii_lower_byte(bs[n - 1u64]) == 114u8
+}
+
+/// Normalizes a dependency or classpath entry path for deduplication and .jdeps emission:
+/// - converts backslash separators to '/'
+/// - collapses repeated separators and strips trailing separators (except root '/')
+/// - removes '.' segments and resolves redundant '..' segments
+/// - preserves leading '..' on relative paths and clamps '..' at '/' or drive root ('C:')
+pub fn normalize_dep_path(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    if bs.len() == 0u64 {
+        return ""
+    }
+    let is_abs = bs[0] == 47u8 || bs[0] == 92u8
+    let segs: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i <= bs.len() {
+        let at_sep = if i < bs.len() {
+            bs[i] == 47u8 || bs[i] == 92u8
+        } else {
+            true
+        }
+        if at_sep {
+            if cur.len() > 0u64 {
+                let seg = std.text.from_utf8_lossy(cur)
+                cur.clear()
+                if seg == "." {
+                    // skip current-directory segment
+                } else if seg == ".." {
+                    let can_pop = false
+                    let at_drive_root = false
+                    if segs.len() > 0u64 {
+                        let last_idx = segs.len() - 1u64
+                        let top = segs[last_idx].clone()
+                        at_drive_root = last_idx == 0u64 && is_windows_drive_prefix(top)
+                        can_pop = top != ".." && !at_drive_root
+                    }
+                    if can_pop {
+                        let popped = segs.pop() ?? ""
+                        let _ = popped
+                    } else if !is_abs && !at_drive_root {
+                        segs.push("..")
+                    }
+                } else {
+                    segs.push(seg)
+                }
+            }
+        } else {
+            cur.push(bs[i])
+        }
+        i += 1u64
+    }
+    if segs.len() == 0u64 {
+        if is_abs { return "/" }
+        return "."
+    }
+    let joined = std.text.join(segs, "/")
+    if is_abs {
+        "/${joined}"
+    } else {
+        joined
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rule label sanitization (WB-06)
+// ---------------------------------------------------------------------------
+
+/// Sanitizes a Bazel rule_label for .jdeps emission.
+/// Empty strings and the internal "<default>" sentinel both normalize to "".
+pub fn sanitize_rule_label(label: str) -> str {
+    let trimmed = std.text.trim(label)
+    if trimmed.is_empty() || trimmed == "<default>" {
+        return ""
+    }
+    trimmed.clone()
+}
+
+/// Extracts --target_label / --rule_label from extra CLI flags, returning "" when
+/// absent (never falling back to a jar/dir path or "<default>").
+pub fn extract_rule_label(extra_flags: Vec<str>) -> str {
+    let i: u64 = 0u64
+    while i < extra_flags.len() {
+        let f = extra_flags[i]
+        if f.starts_with("--target_label=") {
+            return sanitize_rule_label(f[15..f.len()].clone())
+        }
+        if f.starts_with("--rule_label=") {
+            return sanitize_rule_label(f[13..f.len()].clone())
+        }
+        if (f == "--target_label" || f == "--rule_label") && i + 1u64 < extra_flags.len() {
+            return sanitize_rule_label(extra_flags[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Pure .jdeps dependency classification & model builder (WB-06, WB-11)
+// ---------------------------------------------------------------------------
+
+/// Inputs for classifying Bazel .jdeps dependency entries (blaze.Deps.Dependencies).
+pub struct JdepsInputs {
+    /// Direct compile-time dependencies (e.g. from --direct_dependencies).
+    /// When empty, `classpath` and `module_path` serve as the direct candidates.
+    pub direct_deps: Vec<str>
+    /// Full compile classpath entries (-cp / -classpath).
+    pub classpath: Vec<str>
+    /// Module-path entries (--module-path / -p).
+    pub module_path: Vec<str>
+    /// Annotation processor path entries (-processorpath).
+    /// Always excluded from EXPLICIT, IMPLICIT, and UNUSED output.
+    pub processor_path: Vec<str>
+    /// Action/worker input paths (e.g. WorkRequest.inputs).
+    /// Only .jar/.JAR entries confirmed in `used_jars` are emitted as IMPLICIT.
+    pub input_paths: Vec<str>
+    /// Paths actually referenced during compilation / class loading.
+    pub used_jars: Vec<str>
+    /// True when `used_jars` reflects real compiler usage tracking.
+    /// When false, direct candidates emit EXPLICIT (never UNUSED), processor jars
+    /// are excluded, and untouched input jars are not falsely marked IMPLICIT.
+    pub usage_tracked: bool
+    /// Optional Bazel target/rule label (sanitized so "<default>" becomes "").
+    pub rule_label: str
+    /// Compilation success flag propagated faithfully into JdepsModel.success (WB-11).
+    pub success: bool
+}
+
+fn build_normalized_set(paths: Vec<str>) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for p in paths {
+        let norm = normalize_dep_path(p)
+        if !norm.is_empty() {
+            set.insert(norm.clone())
+        }
+    }
+    set
+}
+
+fn push_direct_entries(
+    mut out: Vec<JdepsDep>,
+    mut seen: Set<str>,
+    paths: Vec<str>,
+    proc_set: Set<str>,
+    used_set: Set<str>,
+    usage_tracked: bool,
+) {
+    for p in paths {
+        let norm = normalize_dep_path(p)
+        if !norm.is_empty() && !proc_set.contains(norm) && !seen.contains(norm) {
+            seen.insert(norm.clone())
+            let kind = if usage_tracked {
+                if used_set.contains(norm) { JDEPS_EXPLICIT } else { JDEPS_UNUSED }
+            } else {
+                JDEPS_EXPLICIT
+            }
+            out.push(JdepsDep { path: norm.clone(), kind: kind })
+        }
+    }
+}
+
+fn push_implicit_if_used(
+    mut out: Vec<JdepsDep>,
+    mut seen: Set<str>,
+    paths: Vec<str>,
+    proc_set: Set<str>,
+    used_set: Set<str>,
+    jars_only: bool,
+) {
+    for p in paths {
+        let norm = normalize_dep_path(p)
+        if norm.is_empty() || proc_set.contains(norm) || seen.contains(norm) {
+            continue
+        }
+        if jars_only && !is_jar_path(norm) {
+            continue
+        }
+        if used_set.contains(norm) {
+            seen.insert(norm.clone())
+            out.push(JdepsDep { path: norm.clone(), kind: JDEPS_IMPLICIT })
+        }
+    }
+}
+
+/// Classifies dependencies deterministically into JDEPS_EXPLICIT, JDEPS_IMPLICIT,
+/// and JDEPS_UNUSED with normalized deduplication, module_path inclusion, and
+/// processor_path exclusion.
+pub fn classify_jdeps(inputs: JdepsInputs) -> Vec<JdepsDep> {
+    let out: Vec<JdepsDep> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let proc_set = build_normalized_set(inputs.processor_path)
+    let used_set = build_normalized_set(inputs.used_jars)
+    let direct_mode = inputs.direct_deps.len() > 0u64
+
+    // Pass 1: Direct compile dependencies (EXPLICIT if used or untracked; UNUSED if tracked & unused).
+    if direct_mode {
+        push_direct_entries(mut out, mut seen, inputs.direct_deps, proc_set, used_set, inputs.usage_tracked)
+    } else {
+        push_direct_entries(mut out, mut seen, inputs.classpath, proc_set, used_set, inputs.usage_tracked)
+        push_direct_entries(mut out, mut seen, inputs.module_path, proc_set, used_set, inputs.usage_tracked)
+    }
+
+    // Passes 2-4: IMPLICIT entries only when compiler usage tracking is active.
+    if inputs.usage_tracked {
+        if direct_mode {
+            push_implicit_if_used(mut out, mut seen, inputs.classpath, proc_set, used_set, false)
+            push_implicit_if_used(mut out, mut seen, inputs.module_path, proc_set, used_set, false)
+        }
+        push_implicit_if_used(mut out, mut seen, inputs.input_paths, proc_set, used_set, true)
+        push_implicit_if_used(mut out, mut seen, inputs.used_jars, proc_set, used_set, false)
+    }
+
+    out
+}
+
+/// Builds a complete JdepsModel with sanitized rule_label and faithful success flag (WB-06, WB-11).
+pub fn build_jdeps_model(inputs: JdepsInputs) -> JdepsModel {
+    JdepsModel {
+        rule_label: sanitize_rule_label(inputs.rule_label),
+        deps: classify_jdeps(inputs),
+        success: inputs.success,
+    }
+}
+
+/// Classifies and encodes a Bazel .jdeps protobuf payload (WB-06, WB-11).
+pub fn encode_classified_jdeps(inputs: JdepsInputs) -> Vec<u8> {
+    encode_jdeps(build_jdeps_model(inputs))
+}
