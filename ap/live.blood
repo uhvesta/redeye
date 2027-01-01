@@ -345,8 +345,8 @@ pub fn combine_helper_output(stdout: str, stderr: str) -> str {
 /// to avoid hitting Linux's 128 KiB `MAX_ARG_STRLEN` per-argument limit or aggregate argv caps.
 pub const HELPER_ARGFILE_THRESHOLD: u64 = 120000u64
 
-/// Returns `true` when any single argument or the aggregate byte length of `args`
-/// exceeds `HELPER_ARGFILE_THRESHOLD`.
+/// Returns `true` when any single argument or the aggregate NUL-terminated byte length
+/// of `args` (`len + 1` per argument) exceeds `HELPER_ARGFILE_THRESHOLD`.
 pub fn needs_argfile(args: Vec<str>) -> bool {
     let total: u64 = 0
     for a in args {
@@ -354,16 +354,17 @@ pub fn needs_argfile(args: Vec<str>) -> bool {
         if n > HELPER_ARGFILE_THRESHOLD {
             return true
         }
-        if n > HELPER_ARGFILE_THRESHOLD - total {
+        let cost = n + 1u64
+        if cost > HELPER_ARGFILE_THRESHOLD - total {
             return true
         }
-        total += n
+        total += cost
     }
     false
 }
 
 /// Formats `args` as a javac `@argfile`: each argument is double-quoted with
-/// `\` and `"` escaped, separated by newlines.
+/// `\`, `"`, `\n`, and `\r` escaped, separated by newlines.
 pub fn format_argfile(args: Vec<str>) -> str {
     if args.len() == 0 {
         return ""
@@ -383,8 +384,16 @@ pub fn format_argfile(args: Vec<str>) -> str {
         for b in bs {
             if b == 92u8 || b == 34u8 {
                 out.push(92u8)
+                out.push(b)
+            } else if b == 10u8 {
+                out.push(92u8)
+                out.push(110u8)
+            } else if b == 13u8 {
+                out.push(92u8)
+                out.push(114u8)
+            } else {
+                out.push(b)
             }
-            out.push(b)
         }
         out.push(34u8)
         i += 1
@@ -753,6 +762,7 @@ priv fn resolve_tmpdir() -> str needs { std.sys.Host } {
     "/tmp"
 }
 
+// Follow-up: RedeyeHelper.resolveArgsForCwd only resolves the @argfile path itself, not relative entries inside it against `cwd` (wait for 769b485 merge).
 priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd: str, jvm: Vec<str>) -> (i32, str) needs { std.sys.Host } {
     let java_bin = path_join(java_home, "bin/java")
     let cmd = std.sys.command(java_bin)
@@ -778,7 +788,7 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
             return (2, "redeye: failed to write @argfile for RedeyeHelper --one-shot: ${af}")
         }
         std.sys.arg(mut cmd, "@${af}")
-        argfile_path = .Some(af.clone())
+        argfile_path = .Some(af)
     } else {
         for a in args {
             std.sys.arg(mut cmd, a)
