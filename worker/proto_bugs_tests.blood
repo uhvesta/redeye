@@ -1,0 +1,188 @@
+namespace redeye.worker
+
+fn b_make_8_bytes() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v.push(0x11u8)
+        i += 1u64
+    }
+    v
+}
+
+fn b_opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+fn b_make_raw_tag_varint(field_num: u64, wire_type: u32, payload: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    let tag = (field_num << 3u64) | (wire_type.to_u64())
+    encode_varint_u64(mut buf, tag)
+    match wire_type {
+        0 => encode_varint_u64(mut buf, payload),
+        2 => encode_varint_u64(mut buf, 0u64),
+        1 => {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                buf.push(0u8)
+                i += 1u64
+            }
+        },
+        5 => {
+            let i: u64 = 0u64
+            while i < 4u64 {
+                buf.push(0u8)
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+    buf
+}
+
+fn b_make_jdeps_with_raw_dep(dep_buf: Vec<u8>) -> Vec<u8> {
+    let outer: Vec<u8> = Vec.new()
+    encode_bytes_field(mut outer, 1u32, dep_buf)
+    outer
+}
+
+fn b_make_jdeps_dep_raw_kind(path: str, kind_val: u64) -> Vec<u8> {
+    let dep: Vec<u8> = Vec.new()
+    encode_str_field(mut dep, 1u32, path)
+    encode_tag(mut dep, 2u32, WIRE_VARINT)
+    encode_varint_u64(mut dep, kind_val)
+    dep
+}
+
+test "skip_field guards pos + 8 and pos + 4 against u64 overflow" {
+    let data = b_make_8_bytes()
+
+    // Fixed64 (pos + 8) overflow cases that previously wrapped <= 8
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFF8u64, WIRE_I64).is_none())
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFFCu64, WIRE_I64).is_none())
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFFFu64, WIRE_I64).is_none())
+
+    // Fixed32 (pos + 4) overflow cases that previously wrapped <= 8
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFFCu64, WIRE_I32).is_none())
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFFDu64, WIRE_I32).is_none())
+    assert(skip_field(data, 0xFFFF_FFFF_FFFF_FFFFu64, WIRE_I32).is_none())
+
+    // Past-end without overflow
+    assert(skip_field(data, 9u64, WIRE_I64).is_none())
+    assert(skip_field(data, 9u64, WIRE_I32).is_none())
+
+    // Valid boundaries still succeed
+    assert(b_opt_u64_eq(skip_field(data, 0u64, WIRE_I64), .Some(8u64)))
+    assert(skip_field(data, 1u64, WIRE_I64).is_none())
+    assert(b_opt_u64_eq(skip_field(data, 4u64, WIRE_I32), .Some(8u64)))
+    assert(skip_field(data, 5u64, WIRE_I32).is_none())
+}
+
+test "decoders reject field number 0 on all message types" {
+    // Field 0 across all valid wire types in WorkRequest
+    assert(decode_work_request(b_make_raw_tag_varint(0u64, WIRE_VARINT, 1u64)).is_none())
+    assert(decode_work_request(b_make_raw_tag_varint(0u64, WIRE_I64, 0u64)).is_none())
+    assert(decode_work_request(b_make_raw_tag_varint(0u64, WIRE_LEN, 0u64)).is_none())
+    assert(decode_work_request(b_make_raw_tag_varint(0u64, WIRE_I32, 0u64)).is_none())
+
+    // WorkerInput direct and nested inside WorkRequest
+    let bad_inp = b_make_raw_tag_varint(0u64, WIRE_LEN, 0u64)
+    assert(decode_worker_input(bad_inp).is_none())
+    let req_bad_inp: Vec<u8> = Vec.new()
+    encode_bytes_field(mut req_bad_inp, 2u32, bad_inp)
+    assert(decode_work_request(req_bad_inp).is_none())
+
+    // WorkResponse
+    assert(decode_work_response(b_make_raw_tag_varint(0u64, WIRE_VARINT, 0u64)).is_none())
+    assert(decode_work_response(b_make_raw_tag_varint(0u64, WIRE_LEN, 0u64)).is_none())
+
+    // JdepsModel and nested JdepsDep
+    assert(decode_jdeps(b_make_raw_tag_varint(0u64, WIRE_VARINT, 1u64)).is_none())
+    let bad_dep = b_make_raw_tag_varint(0u64, WIRE_VARINT, 0u64)
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(bad_dep)).is_none())
+}
+
+test "decoders reject tags with field number above 2^29 - 1 (no u32 aliasing)" {
+    let alias_f1: u64 = (1u64 << 32u64) | 1u64
+    let alias_f2: u64 = (1u64 << 32u64) | 2u64
+    let alias_f3: u64 = (1u64 << 32u64) | 3u64
+    let just_over_29: u64 = 0x2000_0000u64
+
+    // WorkerInput: (1 << 32) | 1 previously aliased path (field 1)
+    assert(decode_worker_input(b_make_raw_tag_varint(alias_f1, WIRE_LEN, 0u64)).is_none())
+    assert(decode_worker_input(b_make_raw_tag_varint(just_over_29, WIRE_VARINT, 0u64)).is_none())
+
+    // WorkRequest: (1 << 32) | 3 previously aliased request_id (field 3)
+    assert(decode_work_request(b_make_raw_tag_varint(alias_f3, WIRE_VARINT, 99u64)).is_none())
+    assert(decode_work_request(b_make_raw_tag_varint(just_over_29, WIRE_VARINT, 0u64)).is_none())
+
+    // WorkResponse: (1 << 32) | 1 and | 3 previously aliased exit_code / request_id
+    assert(decode_work_response(b_make_raw_tag_varint(alias_f1, WIRE_VARINT, 7u64)).is_none())
+    assert(decode_work_response(b_make_raw_tag_varint(alias_f3, WIRE_VARINT, 42u64)).is_none())
+    assert(decode_work_response(b_make_raw_tag_varint(just_over_29, WIRE_VARINT, 0u64)).is_none())
+
+    // JdepsModel: (1 << 32) | 3 previously aliased success (field 3)
+    assert(decode_jdeps(b_make_raw_tag_varint(alias_f3, WIRE_VARINT, 1u64)).is_none())
+    assert(decode_jdeps(b_make_raw_tag_varint(just_over_29, WIRE_VARINT, 0u64)).is_none())
+
+    // JdepsDep: (1 << 32) | 2 previously aliased kind (field 2)
+    let dep_alias = b_make_raw_tag_varint(alias_f2, WIRE_VARINT, 2u64)
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(dep_alias)).is_none())
+    let dep_over29 = b_make_raw_tag_varint(just_over_29, WIRE_VARINT, 0u64)
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(dep_over29)).is_none())
+
+    // Maximum valid protobuf field number (2^29 - 1 = 0x1FFF_FFFF) is accepted as unknown
+    let max_field: u64 = 0x1FFF_FFFFu64
+    let req_max = b_make_raw_tag_varint(max_field, WIRE_VARINT, 123u64)
+    let dec_req = decode_work_request(req_max).get()?
+    assert(dec_req.request_id == 0)
+
+    let resp_max = b_make_raw_tag_varint(max_field, WIRE_VARINT, 123u64)
+    let dec_resp = decode_work_response(resp_max).get()?
+    assert(dec_resp.exit_code == 0)
+
+    let jdeps_max = b_make_raw_tag_varint(max_field, WIRE_VARINT, 123u64)
+    let dec_jdeps = decode_jdeps(jdeps_max).get()?
+    assert(!dec_jdeps.success)
+}
+
+test "decode_jdeps validates dep kind is strictly in 0..=3 without truncation" {
+    // All four valid Dependency.Kind values succeed
+    let valid_deps: Vec<JdepsDep> = Vec.new()
+    valid_deps.push(JdepsDep { path: "a.jar", kind: JDEPS_EXPLICIT })
+    valid_deps.push(JdepsDep { path: "b.jar", kind: JDEPS_IMPLICIT })
+    valid_deps.push(JdepsDep { path: "c.jar", kind: JDEPS_UNUSED })
+    valid_deps.push(JdepsDep { path: "d.jar", kind: JDEPS_INCOMPLETE })
+
+    let valid_model = JdepsModel {
+        rule_label: "//pkg:t",
+        deps: valid_deps,
+        success: true,
+    }
+
+    let decoded = decode_jdeps(encode_jdeps(valid_model)).get()?
+    assert(decoded.deps.len() == 4u64)
+    assert(decoded.deps[0].kind == JDEPS_EXPLICIT)
+    assert(decoded.deps[1].kind == JDEPS_IMPLICIT)
+    assert(decoded.deps[2].kind == JDEPS_UNUSED)
+    assert(decoded.deps[3].kind == JDEPS_INCOMPLETE)
+
+    // Out-of-range small and large values fail
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", 4u64))).is_none())
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", 0xFFFF_FFFFu64))).is_none())
+
+    // Upper-32-bit values that previously truncated to 0..=3 via .to_u32() fail
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", 1u64 << 32u64))).is_none())
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", (1u64 << 32u64) | 1u64))).is_none())
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", (1u64 << 32u64) | 2u64))).is_none())
+    assert(decode_jdeps(b_make_jdeps_with_raw_dep(b_make_jdeps_dep_raw_kind("x.jar", (1u64 << 32u64) | 3u64))).is_none())
+}
