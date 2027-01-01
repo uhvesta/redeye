@@ -37,37 +37,197 @@ AQ_JSON = pathlib.Path(os.environ.get("REDEYE_AQ_JSON", str(WORK / "bz" / "aq.js
 CP_FILE = pathlib.Path(os.environ.get("REDEYE_CP", str(WORK / "corpus" / "cp")))
 
 
-def detect_java_home() -> pathlib.Path:
-    env = os.environ.get("JAVA_HOME")
-    if env and (pathlib.Path(env) / "bin" / "javac").exists():
-        return pathlib.Path(env)
-    pats = [
-        "~/.local-jdks/*/Contents/Home",
-        "~/.local-jdks/*/*/Contents/Home",
-        "~/.local-jdks/*",
-        "/Library/Java/JavaVirtualMachines/*/Contents/Home",
-        "/usr/lib/jvm/*",
-    ]
+def parse_java_version(release_text: str) -> tuple[str | None, int | None]:
+    """Parse JAVA_VERSION from a JDK release file into (raw_version, major)."""
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', release_text, re.M)
+    if not m:
+        return None, None
+    raw = m.group(1)
+    parts = re.findall(r"\d+", raw)
+    if not parts:
+        return raw, None
+    major = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+    return raw, major
+
+
+def jdk_release_info(jdk: pathlib.Path) -> tuple[str | None, int | None]:
+    """Read (raw_version, major) from jdk/release, or (None, None) if unavailable."""
+    rel = jdk / "release"
+    if not rel.is_file():
+        return None, None
+    try:
+        text = rel.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    return parse_java_version(text)
+
+
+def resolve_java_home(
+    env_java_home: str | None = None,
+    search_pats: list[str] | None = None,
+    which_javac: str | None = None,
+    use_env: bool = True,
+) -> tuple[pathlib.Path, str]:
+    """Locate a JDK home directory and return (path, selection_source)."""
+    env = (
+        env_java_home
+        if env_java_home is not None
+        else (os.environ.get("JAVA_HOME") if use_env else None)
+    )
+    stale_env: str | None = None
+    if env:
+        env_path = pathlib.Path(env)
+        if (env_path / "bin" / "javac").exists():
+            return env_path, "JAVA_HOME"
+        stale_env = env
+
+    def _tag(src: str) -> str:
+        return f"{src}; JAVA_HOME={stale_env!r} missing bin/javac" if stale_env else src
+
+    pats = (
+        search_pats
+        if search_pats is not None
+        else [
+            "~/.local-jdks/*/Contents/Home",
+            "~/.local-jdks/*/*/Contents/Home",
+            "~/.local-jdks/*",
+            "/Library/Java/JavaVirtualMachines/*/Contents/Home",
+            "/usr/lib/jvm/*",
+        ]
+    )
     found: list[tuple[int, pathlib.Path]] = []
     for pat in pats:
         for h in sorted(glob.glob(os.path.expanduser(pat))):
             p = pathlib.Path(h)
-            rel = p / "release"
-            if not rel.is_file() or not (p / "bin" / "javac").exists():
+            if not (p / "bin" / "javac").exists():
                 continue
-            m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-            if m:
-                ver = int(m.group(1))
-                if ver == 24:
-                    return p
-                found.append((ver, p))
+            _, ver = jdk_release_info(p)
+            if ver is None:
+                continue
+            if ver == 24:
+                return p, _tag("auto-jdk24")
+            found.append((ver, p))
     if found:
         found.sort(key=lambda x: x[0], reverse=True)
-        return found[0][1]
-    javac = shutil.which("javac")
+        return found[0][1], _tag("auto-highest")
+    javac = which_javac if which_javac is not None else shutil.which("javac")
     if javac:
-        return pathlib.Path(javac).resolve().parent.parent
-    sys.exit("incbench.py: could not locate JDK (set JAVA_HOME)")
+        return pathlib.Path(javac).resolve().parent.parent, _tag("PATH")
+    hint = f" (JAVA_HOME={stale_env!r} missing bin/javac)" if stale_env else ""
+    sys.exit(f"incbench.py: could not locate JDK{hint} (set JAVA_HOME)")
+
+
+def detect_java_home() -> pathlib.Path:
+    return resolve_java_home()[0]
+
+
+def format_jdk_banner(
+    java_home: pathlib.Path,
+    source: str,
+    *,
+    tool: str = "incbench.py",
+    work: pathlib.Path | None = None,
+    cp_file: pathlib.Path | None = None,
+    fuzz_javac: str | None = None,
+    env_cp_explicit: bool = False,
+) -> str:
+    """Format a startup diagnostic line describing the selected JDK and paths."""
+    javac_path = java_home / "bin" / "javac"
+    raw_ver, major = jdk_release_info(java_home)
+    ver_label = raw_ver or "unknown"
+    parts = [f"{tool}: javac={javac_path} (version={ver_label}, source={source})"]
+    if work is not None:
+        parts.append(f"REDEYE_WORK={work}")
+    if fuzz_javac is not None:
+        parts.append(f"FUZZ_JAVAC={fuzz_javac}")
+    lines = [" ".join(parts)]
+    if "missing bin/javac" in source:
+        lines.append(f"{tool}: warning: ignored invalid JAVA_HOME ({source})")
+    if major is not None and major != 24:
+        lines.append(
+            f"{tool}: warning: selected JDK major {major} (preferred 24; set JAVA_HOME to override)"
+        )
+    if work is not None and not work.exists():
+        lines.append(f"{tool}: warning: REDEYE_WORK directory does not exist: {work}")
+    if env_cp_explicit and cp_file is not None and not cp_file.is_file():
+        lines.append(f"{tool}: warning: REDEYE_CP file does not exist: {cp_file}")
+    return "\n".join(lines)
+
+
+def quote_argfile_arg(arg: str) -> str:
+    """Quote a single argument for a javac/redeye @argfile."""
+    if not arg:
+        return '""'
+    if arg.startswith("@") or any(
+        ch.isspace() or ch in ('"', "'", "\\", "#") for ch in arg
+    ):
+        escaped = (
+            arg.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+            .replace("\f", "\\f")
+        )
+        return f'"{escaped}"'
+    return arg
+
+
+def write_argfile(path: str | pathlib.Path, args: list[str]) -> pathlib.Path:
+    """Write CLI arguments to a javac/redeye @argfile with safe quoting."""
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = "\n".join(quote_argfile_arg(a) for a in args) + ("\n" if args else "")
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+def read_stderr_tail(
+    path: str | pathlib.Path, max_lines: int = 40, max_bytes: int = 8192
+) -> str:
+    """Return the trailing lines of a worker stderr log, or empty string if unavailable."""
+    if max_lines <= 0 or max_bytes <= 0:
+        return ""
+    p = pathlib.Path(path)
+    try:
+        size = p.stat().st_size
+        if size == 0:
+            return ""
+        truncated = size > max_bytes
+        with open(p, "rb") as fh:
+            if truncated:
+                fh.seek(size - max_bytes)
+            raw = fh.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    if truncated and "\n" in text:
+        text = text.split("\n", 1)[1]
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+    return "\n".join(lines[-max_lines:])
+
+
+def resolve_target_paths(
+    name: str,
+    work: pathlib.Path,
+    aq_json: pathlib.Path,
+    cp_file: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Return (files_path, ref_json_path) for a corpus target or raise with path hints."""
+    o = work / "corpus" / "out" / name
+    files_path = o / "files"
+    ref_path = o / "ref.json"
+    if not files_path.is_file() or not ref_path.is_file():
+        missing = [str(p) for p in (files_path, ref_path) if not p.is_file()]
+        raise FileNotFoundError(
+            f"target {name!r} not found (missing {', '.join(missing)}; "
+            f"REDEYE_WORK={work}, REDEYE_AQ_JSON={aq_json}, REDEYE_CP={cp_file})"
+        )
+    return files_path, ref_path
 
 
 def _load_worker_mod():
@@ -82,7 +242,8 @@ def _load_worker_mod():
 
 
 w = _load_worker_mod()
-J24 = str(detect_java_home())
+J24_PATH, J24_SOURCE = resolve_java_home()
+J24 = str(J24_PATH)
 ENV = dict(os.environ, JAVA_HOME=J24)
 W = os.path.join(tempfile.gettempdir(), f"redeye-incwork-{os.getpid()}")
 _digest_cache: dict[str, bytes] = {}
@@ -162,9 +323,13 @@ def bazel_target(name: str, base: str) -> Target:
                     base,
                 )
 
-    o = WORK / "corpus" / "out" / name
-    files = (o / "files").read_text(encoding="utf-8").split()
-    rel = int(json.loads((o / "ref.json").read_text(encoding="utf-8"))["rel"])
+    files_path, ref_path = resolve_target_paths(name, WORK, AQ_JSON, CP_FILE)
+    files = [
+        ln.strip()
+        for ln in files_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    rel = int(json.loads(ref_path.read_text(encoding="utf-8"))["rel"])
     cp: list[str] = []
     if CP_FILE.is_file():
         cp = [x for x in CP_FILE.read_text(encoding="utf-8").strip().split(":") if x]
@@ -184,6 +349,13 @@ class Worker:
             stdout=subprocess.PIPE,
             stderr=self._stderr_fh,
         )
+
+    def stderr_tail(self, max_lines: int = 40, max_bytes: int = 8192) -> str:
+        try:
+            self._stderr_fh.flush()
+        except (OSError, ValueError):
+            pass
+        return read_stderr_tail(self.stderr_path, max_lines=max_lines, max_bytes=max_bytes)
 
     def cpu(self) -> float:
         stat_path = f"/proc/{self.p.pid}/stat"
@@ -232,16 +404,33 @@ class Worker:
         c = self.cpu()
         a = time.time()
         assert self.p.stdin is not None and self.p.stdout is not None
-        self.p.stdin.write(q)
-        self.p.stdin.flush()
-        resp = w.decode_work_response(w.read_delimited_stream(self.p.stdout))
+        try:
+            self.p.stdin.write(q)
+            self.p.stdin.flush()
+            frame = w.read_delimited_stream(self.p.stdout)
+            if frame is None:
+                raise EOFError("worker closed stdout before sending WorkResponse")
+            resp = w.decode_work_response(frame)
+        except (OSError, EOFError, ValueError, TypeError) as exc:
+            tail = self.stderr_tail()
+            rc = self.p.poll()
+            msg = f"worker failed during run (exit={rc}): {exc}"
+            if tail:
+                msg += f"\n--- worker stderr tail ({self.stderr_path}) ---\n{tail}"
+            raise RuntimeError(msg) from exc
         return time.time() - a, self.cpu() - c, resp
 
     def close(self) -> None:
-        if self.p.stdin is not None:
-            self.p.stdin.close()
+        if self.p.stdin is not None and not self.p.stdin.closed:
+            try:
+                self.p.stdin.close()
+            except OSError:
+                pass
         self.p.wait()
-        self._stderr_fh.close()
+        try:
+            self._stderr_fh.close()
+        except OSError:
+            pass
 
 
 def classes(jar_path: str) -> dict[str, bytes]:
@@ -251,8 +440,7 @@ def classes(jar_path: str) -> dict[str, bytes]:
 
 def cold(exe: str, t: Target, out: str):
     argfile = f"{out}.args"
-    with open(argfile, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(t.args(out)) + "\n")
+    write_argfile(argfile, t.args(out))
     a = time.time()
     u = os.times()
     r = subprocess.run([exe, "@" + argfile], cwd=str(ROOT), env=ENV, capture_output=True, text=True)
@@ -289,6 +477,18 @@ def main() -> None:
     rounds = int(sys.argv[1])
     names = sys.argv[2].split(",")
     exes = [os.path.realpath(e) for e in sys.argv[3:]]
+    print(
+        format_jdk_banner(
+            J24_PATH,
+            J24_SOURCE,
+            tool="incbench.py",
+            work=WORK,
+            cp_file=CP_FILE,
+            env_cp_explicit=bool(os.environ.get("REDEYE_CP")),
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
     os.makedirs(W, exist_ok=True)
     try:
         for name in names:
