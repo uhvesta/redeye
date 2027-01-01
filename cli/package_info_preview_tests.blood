@@ -21,10 +21,10 @@ priv fn pkg_info_with_rva(in_class_attr: bool) -> Vec<u8> {
     let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 61u8]
     u2(mut out, 6u64)
     out.push(7u8); u2(mut out, 2u64)
-    utf8_entry(mut out, "package-info")
+    assert utf8_entry(mut out, "package-info")
     out.push(7u8); u2(mut out, 4u64)
-    utf8_entry(mut out, "java/lang/Object")
-    utf8_entry(mut out, "RuntimeVisibleAnnotations")
+    assert utf8_entry(mut out, "java/lang/Object")
+    assert utf8_entry(mut out, "RuntimeVisibleAnnotations")
     for v in [0x1600u64, 1u64, 3u64, 0u64, 0u64, 0u64] { u2(mut out, v) }
     if in_class_attr {
         u2(mut out, 1u64)
@@ -34,6 +34,22 @@ priv fn pkg_info_with_rva(in_class_attr: bool) -> Vec<u8> {
     } else {
         u2(mut out, 0u64)
     }
+    out
+}
+
+priv fn pkg_info_with_rva_payload(payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 61u8]
+    u2(mut out, 6u64)
+    out.push(7u8); u2(mut out, 2u64)
+    assert utf8_entry(mut out, "package-info")
+    out.push(7u8); u2(mut out, 4u64)
+    assert utf8_entry(mut out, "java/lang/Object")
+    assert utf8_entry(mut out, "RuntimeVisibleAnnotations")
+    for v in [0x1600u64, 1u64, 3u64, 0u64, 0u64, 0u64] { u2(mut out, v) }
+    u2(mut out, 1u64)
+    u2(mut out, 5u64)
+    u2(mut out, 0u64); u2(mut out, payload.len())
+    for b in payload { out.push(b) }
     out
 }
 
@@ -148,4 +164,97 @@ test "odd_letter accepts plain ASCII and common Unicode letters" {
     assert odd_letter("class A { int café = 1; }") == 0u32
     assert odd_letter("class A { int Α = 1; }") == 0u32
     assert odd_letter("class A { int \\u0061 = 1; }") == 92u32
+}
+
+test "declared_package rejects vertical tab and accepts Java whitespace" {
+    let ff = std.text.from_utf8_lossy([12u8])
+    let vt = std.text.from_utf8_lossy([11u8])
+    assert declared_package("${ff}package\ta${ff}.\nb\r;") is .Some("a/b")
+    assert declared_package("${vt}package a;") is .None
+    assert declared_package("package${vt}a;") is .None
+    assert declared_package("package a${vt}.b;") is .None
+    assert declared_package("package a${vt};") is .None
+    assert declared_package("// \\u000a\npackage a;") is .None
+}
+
+test "keeps_annotations requires non-empty annotation attribute" {
+    assert !keeps_annotations(pkg_info_with_rva_payload([]))
+    assert !keeps_annotations(pkg_info_with_rva_payload([0u8]))
+    assert !keeps_annotations(pkg_info_with_rva_payload([0u8, 0u8]))
+    assert keeps_annotations(pkg_info_with_rva_payload([0u8, 1u8]))
+
+    let nonempty = default_opts()
+    nonempty.extra_flags = ["-Xpkginfo:nonempty"]
+    let empty_rva: TypedOutcome = .Classes([("pk/package-info.class", pkg_info_with_rva_payload([0u8, 0u8]))], [], "")
+    let dropped = with_package_info(empty_rva, nonempty, 61u16, [])
+    match move dropped {
+        .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+}
+
+test "utf8_entry and plain_package_info guard the 65535-byte limit" {
+    let bs: Vec<u8> = []
+    for _ in 0u64..65535u64 { bs.push(97u8) }
+    let ok_s = std.text.from_utf8_lossy(bs.view_of())
+    let buf_ok: Vec<u8> = []
+    assert utf8_entry(mut buf_ok, ok_s)
+    assert buf_ok.len() == 65538u64
+    assert buf_ok[0] == 1u8 && buf_ok[1] == 0xFFu8 && buf_ok[2] == 0xFFu8
+
+    bs.push(97u8)
+    let bad_s = std.text.from_utf8_lossy(bs.view_of())
+    let buf_bad: Vec<u8> = []
+    assert !utf8_entry(mut buf_bad, bad_s)
+    assert buf_bad.len() == 0u64
+
+    let pkg_bs: Vec<u8> = []
+    for _ in 0u64..65523u64 { pkg_bs.push(97u8) }
+    let bad_pkg = std.text.from_utf8_lossy(pkg_bs.view_of())
+    assert plain_package_info(bad_pkg, 61u16, true).len() == 0u64
+
+    let opts = default_opts()
+    opts.extra_flags = ["-Xpkginfo:always"]
+    let units: Vec<java_frontend.JavaUnit> = [
+        java_frontend.JavaUnit { path: "big/package-info.java", source: "package $bad_pkg;" },
+    ]
+    let made_big: TypedOutcome = .Classes([], [], "")
+    let out = with_package_info(made_big, opts, 61u16, units)
+    assert out is .Refused(_)
+}
+
+test "with_package_info skips values of takes_value flags" {
+    let units: Vec<java_frontend.JavaUnit> = [
+        java_frontend.JavaUnit { path: "pk/package-info.java", source: "package pk;" },
+    ]
+
+    let enc = default_opts()
+    enc.extra_flags = ["-encoding", "-Xpkginfo:always"]
+    let made_enc: TypedOutcome = .Classes([], [], "")
+    let enc_out = with_package_info(made_enc, enc, 61u16, units)
+    match move enc_out {
+        .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+
+    let hdr = default_opts()
+    hdr.extra_flags = ["-h", "-Xpkginfo:always"]
+    let made_hdr: TypedOutcome = .Classes([], [], "")
+    let hdr_out = with_package_info(made_hdr, hdr, 61u16, units)
+    match move hdr_out {
+        .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+
+    let keep = default_opts()
+    keep.extra_flags = ["-Xpkginfo:always", "-encoding", "-Xpkginfo:nonempty"]
+    let made_keep: TypedOutcome = .Classes([], [], "")
+    let keep_out = with_package_info(made_keep, keep, 61u16, units)
+    match move keep_out {
+        .Classes(cs, _, _) => {
+            assert cs.len() == 1u64
+            assert cs[0].0 == "pk/package-info.class"
+        }
+        _ => assert false
+    }
 }

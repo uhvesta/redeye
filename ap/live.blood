@@ -341,6 +341,66 @@ pub fn combine_helper_output(stdout: str, stderr: str) -> str {
     }
 }
 
+/// Byte threshold above which `run_helper_one_shot` passes arguments via a javac `@argfile`
+/// to avoid hitting Linux's 128 KiB `MAX_ARG_STRLEN` per-argument limit or aggregate argv caps.
+pub const HELPER_ARGFILE_THRESHOLD: u64 = 120000u64
+
+/// Returns `true` when any single argument or the aggregate NUL-terminated byte length
+/// of `args` (`len + 1` per argument) exceeds `HELPER_ARGFILE_THRESHOLD`.
+pub fn needs_argfile(args: Vec<str>) -> bool {
+    let total: u64 = 0
+    for a in args {
+        let n = a.len()
+        if n > HELPER_ARGFILE_THRESHOLD {
+            return true
+        }
+        let cost = n + 1u64
+        if cost > HELPER_ARGFILE_THRESHOLD - total {
+            return true
+        }
+        total += cost
+    }
+    false
+}
+
+/// Formats `args` as a javac `@argfile`: each argument is double-quoted with
+/// `\`, `"`, `\n`, and `\r` escaped, separated by newlines.
+pub fn format_argfile(args: Vec<str>) -> str {
+    if args.len() == 0 {
+        return ""
+    }
+    let cap: u64 = 0
+    for a in args {
+        cap += a.len() + 3
+    }
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i < args.len() {
+        if i > 0 {
+            out.push(10u8)
+        }
+        out.push(34u8)
+        let bs = std.bytes.of_str(args[i])
+        for b in bs {
+            if b == 92u8 || b == 34u8 {
+                out.push(92u8)
+                out.push(b)
+            } else if b == 10u8 {
+                out.push(92u8)
+                out.push(110u8)
+            } else if b == 13u8 {
+                out.push(92u8)
+                out.push(114u8)
+            } else {
+                out.push(b)
+            }
+        }
+        out.push(34u8)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 // ============================================================================
 // Host-Effectful Warm Helper JVM Lifecycle & In-Process javac Client
 // ============================================================================
@@ -481,8 +541,8 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
     let src = redeye_helper_java_source()
     let expected_hash = helper_source_hash(src)
     // Each version of the helper has its own directory, so that two versions of redeye do not overwrite each other's.
-    let cache_dir = path_join(helper_cache_dir(cache_root, pool_key), expected_hash)
-    let java_file = path_join(cache_dir, "RedeyeHelper.java")
+    let parent = helper_cache_dir(cache_root, pool_key)
+    let cache_dir = path_join(parent, expected_hash)
     let class_file = path_join(cache_dir, "RedeyeHelper.class")
     let hash_file = path_join(cache_dir, "RedeyeHelper.sha")
 
@@ -493,33 +553,78 @@ pub fn ensure_helper_compiled(java_home: str) -> Result<(str, str), str> needs {
         return .Ok((cache_dir, pool_key))
     }
 
-    std.sys.Fs.make_dir_all(cache_dir) ?? {
-        return .Err("could not create helper cache dir: ${cache_dir}")
+    std.sys.Fs.make_dir_all(parent) ?? {
+        return .Err("could not create helper cache parent dir: ${parent}")
     }
-    std.sys.Fs.write(java_file, std.bytes.of_str(src)) ?? {
-        return .Err("could not write RedeyeHelper.java to ${java_file}")
+    let stage_dir = path_join(parent, ".stage-${expected_hash}-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    std.sys.Fs.make_dir_all(stage_dir) ?? {
+        return .Err("could not create helper staging dir: ${stage_dir}")
+    }
+    let stage_java = path_join(stage_dir, "RedeyeHelper.java")
+    let stage_hash = path_join(stage_dir, "RedeyeHelper.sha")
+    let stage_hash_tmp = path_join(stage_dir, "RedeyeHelper.sha.tmp")
+
+    std.sys.Fs.write(stage_java, std.bytes.of_str(src)) ?? {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return .Err("could not write RedeyeHelper.java to ${stage_java}")
     }
 
     let javac_bin = path_join(java_home, "bin/javac")
     let cmd = std.sys.command(javac_bin)
     std.sys.arg(mut cmd, "-d")
-    std.sys.arg(mut cmd, cache_dir)
-    std.sys.arg(mut cmd, java_file)
+    std.sys.arg(mut cmd, stage_dir)
+    std.sys.arg(mut cmd, stage_java)
     let output = std.sys.Process.run_status(cmd) ?? {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
         return .Err("failed to execute ${javac_bin} to compile RedeyeHelper.java")
     }
     match output.status {
         .Code { code } => {
             if code != 0 {
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
                 return .Err("failed to compile RedeyeHelper.java (rc=${code}): ${output.stderr}")
             }
         }
         _ => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
             return .Err("javac terminated abnormally while compiling RedeyeHelper.java")
         }
     }
-    std.sys.Fs.write(hash_file, std.bytes.of_str(expected_hash)) ?? {
-        return .Err("could not write helper hash marker: ${hash_file}")
+    std.sys.Fs.write(stage_hash_tmp, std.bytes.of_str(expected_hash)) ?? {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return .Err("could not write helper hash marker: ${stage_hash_tmp}")
+    }
+    let hash_rename_err: Option<str> = .None
+    try {
+        std.sys.Fs.rename(stage_hash_tmp, stage_hash)?
+    } catch {
+        std.sys.IoError { .. } => {
+            hash_rename_err = .Some("could not finalize helper hash marker: ${stage_hash}")
+        }
+    }
+    if hash_rename_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return .Err(msg)
+    }
+
+    let pub_err: Option<str> = .None
+    try {
+        std.sys.Fs.rename(stage_dir, cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            pub_err = .Some("could not publish helper cache dir: ${cache_dir}")
+        }
+    }
+    if pub_err is .Some(msg) {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        // Another process may have won the race and published cache_dir first.
+        let race_hash = std.text.trim(std.sys.Fs.read_text(hash_file) ?? "")
+        let race_class = std.sys.Fs.exists(class_file) ?? false
+        if race_class && race_hash == expected_hash {
+            return .Ok((cache_dir, pool_key))
+        }
+        return .Err(msg)
     }
     .Ok((cache_dir, pool_key))
 }
@@ -607,29 +712,57 @@ priv fn start_warm_helper_daemon(java_home: str, cache_dir: str, port_file: str,
     let child = std.sys.spawn_io(cmd, opts) ?? {
         return .Err("failed to spawn warm helper JVM daemon")
     }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
-            std.sys.IoChild.abort(move ch)
-            return .Err("failed to detach warm helper JVM daemon")
-        }
-    }
-
     // Wait up to 3 seconds (60 x 50ms) for the daemon to bind and publish its port file.
+    // Keep `child` live until OP_PING succeeds so a timeout can abort and reap it cleanly.
+    let ready_port: Option<u16> = .None
     let attempt: u32 = 0
     while attempt < 60 {
         let text = std.sys.Fs.read_text(port_file) ?? ""
         if parse_port_file(text) is .Some(port) {
             if send_frame_tcp(port, OP_PING, 1, []) is .Ok(_) {
-                return .Ok(port)
+                ready_port = .Some(port)
+                break
             }
         }
         std.sys.Clock.sleep(std.time.millis(50))
         attempt += 1
     }
-    .Err("timed out waiting for warm helper JVM daemon to start")
+    match ready_port {
+        .Some(port) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => .Ok(port)
+                .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+                    std.sys.IoChild.abort(move ch)
+                    let _ = try std.sys.Fs.remove(port_file)
+                    .Err("failed to detach warm helper JVM daemon")
+                }
+            }
+        }
+        .None => {
+            std.sys.IoChild.abort(move child)
+            let _ = try std.sys.Fs.remove(port_file)
+            .Err("timed out waiting for warm helper JVM daemon to start")
+        }
+    }
 }
 
+priv fn resolve_tmpdir() -> str needs { std.sys.Host } {
+    if std.sys.Env.var("TMPDIR") is .Some(raw) {
+        let t = std.text.trim(raw)
+        if t.len() > 0 {
+            if t.starts_with("/") {
+                return t
+            }
+            let resolved = std.sys.Fs.resolve(t) ?? ""
+            if resolved.starts_with("/") {
+                return resolved
+            }
+        }
+    }
+    "/tmp"
+}
+
+// Follow-up: RedeyeHelper.resolveArgsForCwd only resolves the @argfile path itself, not relative entries inside it against `cwd` (wait for 769b485 merge).
 priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd: str, jvm: Vec<str>) -> (i32, str) needs { std.sys.Host } {
     let java_bin = path_join(java_home, "bin/java")
     let cmd = std.sys.command(java_bin)
@@ -642,11 +775,34 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
     std.sys.arg(mut cmd, "RedeyeHelper")
     std.sys.arg(mut cmd, "--one-shot")
     std.sys.arg(mut cmd, cwd)
-    for a in args {
-        std.sys.arg(mut cmd, a)
+
+    let argfile_path: Option<str> = .None
+    if needs_argfile(args) {
+        let tmp_dir = resolve_tmpdir()
+        let pid = std.sys.Process.pid()
+        let nonce = std.sys.Clock.now()
+        let af = path_join(tmp_dir, "redeye-helper-args-${pid}-${nonce}.argfile")
+        let content = format_argfile(args)
+        std.sys.Fs.write(af, std.bytes.of_str(content)) ?? {
+            let _ = try std.sys.Fs.remove(af)
+            return (2, "redeye: failed to write @argfile for RedeyeHelper --one-shot: ${af}")
+        }
+        std.sys.arg(mut cmd, "@${af}")
+        argfile_path = .Some(af)
+    } else {
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
     }
+
     let output = std.sys.Process.run_status(cmd) ?? {
+        if argfile_path is .Some(af) {
+            let _ = try std.sys.Fs.remove(af)
+        }
         return (2, "redeye: failed to launch RedeyeHelper --one-shot")
+    }
+    if argfile_path is .Some(af) {
+        let _ = try std.sys.Fs.remove(af)
     }
     let rc: i32 = match output.status {
         .Code { code } => code.to_i32()

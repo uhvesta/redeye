@@ -3,6 +3,8 @@ namespace redeye
 
 /// The name in `package a.b;` of a `package-info.java`, with slashes; none if it is not certain.
 fn declared_package(source: str) -> Option<str> {
+    // Keep backslash conservative: JLS §3.3 translates Unicode escapes before comments and tokens,
+    // so a `\` inside what looks like a comment can end the comment or alter tokens.
     if source.contains("\\") { return .None }
     let b = std.bytes.of_str(source)
     let i: u64 = 0u64
@@ -19,11 +21,11 @@ fn declared_package(source: str) -> Option<str> {
             i += 2u64
             continue
         }
-        if c == 32u8 || (c >= 9u8 && c <= 13u8) { i += 1u64; continue }
+        if c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8 || c == 32u8 { i += 1u64; continue }
         if !seen {
             if i + 7u64 >= b.len() || std.text.from_utf8_lossy(b.view_of()[i..i + 7u64]) != "package" { return .None }
             let after = b[i + 7u64]
-            let is_ws = after == 32u8 || (after >= 9u8 && after <= 13u8)
+            let is_ws = after == 9u8 || after == 10u8 || after == 12u8 || after == 13u8 || after == 32u8
             let is_cmt = after == 47u8 && i + 8u64 < b.len() && (b[i + 8u64] == 47u8 || b[i + 8u64] == 42u8)
             if !is_ws && !is_cmt { return .None }
             seen = true
@@ -53,22 +55,29 @@ priv fn u2(mut out: Vec<u8>, v: u64) {
     out.push((v & 255u64).to_u8())
 }
 
-priv fn utf8_entry(mut out: Vec<u8>, s: str) {
+priv fn utf8_entry(mut out: Vec<u8>, s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() > 65535u64 { return false }
     out.push(1u8)
-    u2(mut out, s.len())
-    for b in std.bytes.of_str(s) { out.push(b) }
+    u2(mut out, bytes.len())
+    for b in bytes { out.push(b) }
+    true
 }
 
 /// The class for a package without annotations, which `-Xpkginfo:always` asks for.
+/// Returns empty when a CONSTANT_Utf8 entry exceeds 65535 bytes.
 fn plain_package_info(pkg: str, major: u16, source_attr: bool) -> Vec<u8> {
     let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8]
     u2(mut out, major.to_u64())
     u2(mut out, if source_attr { 7u64 } else { 5u64 })
     out.push(7u8); u2(mut out, 2u64)
-    utf8_entry(mut out, "$pkg/package-info")
+    if !utf8_entry(mut out, "$pkg/package-info") { return [] }
     out.push(7u8); u2(mut out, 4u64)
-    utf8_entry(mut out, "java/lang/Object")
-    if source_attr { utf8_entry(mut out, "SourceFile"); utf8_entry(mut out, "package-info.java") }
+    if !utf8_entry(mut out, "java/lang/Object") { return [] }
+    if source_attr {
+        if !utf8_entry(mut out, "SourceFile") { return [] }
+        if !utf8_entry(mut out, "package-info.java") { return [] }
+    }
     for v in [0x1600u64, 1u64, 3u64, 0u64, 0u64, 0u64] { u2(mut out, v) }
     u2(mut out, if source_attr { 1u64 } else { 0u64 })
     if source_attr { u2(mut out, 5u64); u2(mut out, 0u64); u2(mut out, 2u64); u2(mut out, 6u64) }
@@ -165,7 +174,9 @@ priv fn keeps_annotations(class: Vec<u8>) -> bool {
         let len = u4_at(b, pos + 2u64)
         pos += 6u64
         if len > b.len - pos { return false }
-        for j in 0u64..anno_cp.len() { if anno_cp[j] == name_idx { return true } }
+        if len >= 2u64 && u2_at(b, pos) > 0u64 {
+            for j in 0u64..anno_cp.len() { if anno_cp[j] == name_idx { return true } }
+        }
         pos += len
     }
     false
@@ -174,7 +185,18 @@ priv fn keeps_annotations(class: Vec<u8>) -> bool {
 /// Applies the last `-Xpkginfo` to what the native compiler made; without one it is `legacy`.
 fn with_package_info(move made: TypedOutcome, opts: CompileOpts, major: u16, units: Vec<java_frontend.JavaUnit>) -> TypedOutcome {
     let mode = ""
-    for f in opts.extra_flags { if f.starts_with("-Xpkginfo:") { mode = f[10..f.len()].clone() } }
+    let i: u64 = 0u64
+    while i < opts.extra_flags.len() {
+        let f = opts.extra_flags[i]
+        if f.starts_with("-Xpkginfo:") {
+            mode = f[10u64..f.len()].clone()
+            i += 1u64
+        } else if takes_value(f) && i + 1u64 < opts.extra_flags.len() {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
     if mode == "" || mode == "legacy" { return made }
     let classes: Vec<(str, Vec<u8>)> = []
     let headers: Vec<(str, Vec<u8>)> = []
@@ -191,6 +213,9 @@ fn with_package_info(move made: TypedOutcome, opts: CompileOpts, major: u16, uni
     }
     let out: Vec<(str, Vec<u8>)> = []
     let have: Set<str> = Set.new()
+    // Count-only accounting: `declared_package` does not parse annotations or Unicode escapes,
+    // so `.None` units cannot be matched to class names directly. Any count mismatch or
+    // collision with `have` fails closed via `.Refused(...)`.
     let annotated = 0u64
     for c in classes {
         let is_pkg_info = c.0 == "package-info.class" || c.0.ends_with("/package-info.class")
@@ -220,8 +245,10 @@ fn with_package_info(move made: TypedOutcome, opts: CompileOpts, major: u16, uni
             }
             let name = "$pkg/package-info.class"
             if have.contains(name) { return .Refused("$name is made twice") }
+            let cls = plain_package_info(pkg, major, source_attr)
+            if cls.len() == 0u64 { return .Refused("${u.path}: -Xpkginfo:always") }
             have.insert(name.clone())
-            out.push((name, plain_package_info(pkg, major, source_attr)))
+            out.push((name, cls))
         }
         if annotated != 0u64 { return .Refused("-Xpkginfo:always") }
     }
