@@ -183,17 +183,25 @@ pub fn commit_halfb_source_out(
     source_out_dir: Option<str>,
     generated: Vec<redeye.ap.GeneratedSource>,
 ) -> Result<(), str> needs { std.sys.Fs } {
-    let abs_out: Option<str> = match source_out_dir {
-        .None => .None
-        .Some(d) => .Some(at_dir(dir, d))
+    let root = match source_out_dir {
+        .None => return .Ok(())
+        .Some(d) => check_sandbox_output_path(dir, "-s", d)?
+    }
+    redeye.ap.validate_generated_sources(generated, [])?
+    let root_st = std.sys.Fs.lstat(root) ?? {
+        return .Err("could not inspect -s directory: $root")
+    }
+    if !(root_st.kind is .Dir) {
+        return .Err("-s directory must not be a symlink or non-directory: $root")
     }
     let sorted = redeye.ap.halfb_canonical_sort_generated(generated)
-    let plan = redeye.ap.halfb_plan_source_out_writes(abs_out, sorted.clone())
+    let plan = redeye.ap.halfb_plan_source_out_writes(.Some(root.clone()), sorted.clone())
     let i: u64 = 0u64
     while i < plan.len() {
+        let rel_path = plan[i].0.clone()
         let target = plan[i].1.clone()
         let content = std.bytes.of_str(sorted[i].content.clone())
-        write_file_ensuring_parent(target, content)?
+        write_file_create_new_no_symlink(root, rel_path, target, content)?
         i += 1u64
     }
     .Ok(())
@@ -208,9 +216,9 @@ priv fn halfb_resolve_stage_dir(dir: str, tag: str) -> str needs { std.sys.Host 
     let base = if raw_base.starts_with("/") { raw_base } else { "" }
     let raw_tmp = std.sys.Env.var("TMPDIR") ?? ""
     let tmpdir = if base == "" && raw_tmp != "" && !raw_tmp.starts_with("/") {
-        std.sys.Fs.resolve(raw_tmp) ?? "/tmp"
+        safe_stage_root(std.sys.Fs.resolve(raw_tmp) ?? "")
     } else {
-        raw_tmp
+        safe_stage_root(raw_tmp)
     }
     let raw_stage = redeye.worker.staging_dir_for_request(base, tmpdir, std.sys.Process.pid().to_u64(), "ap-${tag}")
     if raw_stage.starts_with("/") {
@@ -255,9 +263,15 @@ pub fn run_halfb_two_phase(
     }
     // Enforce F8 and non-empty -s fallback before halfb_build_ap_args strips -s.
     if opts.source_out_dir is .Some(sdir) {
-        let abs_sdir = at_dir(dir, sdir)
-        if !(what_is(abs_sdir) is .Dir) {
+        let abs_sdir = match check_sandbox_output_path(dir, "-s", sdir) {
+            .Ok(p) => p
+            .Err(msg) => return .Fallback(.MissingSourceOutDir, msg)
+        }
+        let sdir_st = (try std.sys.Fs.lstat(abs_sdir)).ok() ?? {
             return .Fallback(.MissingSourceOutDir, "-s names no directory")
+        }
+        if !(sdir_st.kind is .Dir) {
+            return .Fallback(.MissingSourceOutDir, "-s must be a real directory")
         }
         let entries = std.sys.Fs.list(abs_sdir) ?? {
             return .Fallback(.NonEmptySourceOutDir, "-s directory could not be read")
@@ -295,20 +309,23 @@ pub fn run_halfb_two_phase(
     }
     let (s3, _) = redeye.ap.halfb_step(s2, .OutputsValidated)
 
-    let stage_dir = halfb_resolve_stage_dir(dir, tag)
-    let _ = try std.sys.Fs.remove_tree(stage_dir)
-    std.sys.Fs.make_dir_all(stage_dir) ?? {
-        let (_, _) = redeye.ap.halfb_step(s3, .StagingFailed("could not create staging dir"))
-        return .Fallback(.DaemonError, "could not create AP staging directory")
+    let base_stage_dir = halfb_resolve_stage_dir(dir, tag)
+    let stage_dir = match create_private_stage_dir(base_stage_dir) {
+        .Ok(d) => d
+        .Err(msg) => {
+            let (_, _) = redeye.ap.halfb_step(s3, .StagingFailed(msg.clone()))
+            return .Fallback(.DaemonError, "could not create AP staging directory")
+        }
     }
     let sorted = redeye.ap.halfb_canonical_sort_generated(ap_res.generated)
     let stage_plan = redeye.ap.halfb_plan_stage_paths(stage_dir, sorted.clone())
     let staged_sources: Vec<str> = Vec.with_capacity(stage_plan.len())
     let si: u64 = 0u64
     while si < stage_plan.len() {
+        let rel_path = stage_plan[si].0.clone()
         let staged_path = stage_plan[si].1.clone()
         let content = std.bytes.of_str(sorted[si].content.clone())
-        if write_file_ensuring_parent(staged_path.clone(), content) is .Err(msg) {
+        if write_file_create_new_no_symlink(stage_dir, rel_path, staged_path.clone(), content) is .Err(msg) {
             let _ = try std.sys.Fs.remove_tree(stage_dir)
             let (_, _) = redeye.ap.halfb_step(s3, .StagingFailed(msg.clone()))
             return .Fallback(.DaemonError, msg)

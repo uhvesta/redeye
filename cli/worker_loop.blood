@@ -589,23 +589,40 @@ priv fn compile_worker_via_helper(
         },
         .None => {
             if using_staging {
-                let tmpdir = std.sys.Env.var("TMPDIR") ?? ""
-                redeye.worker.staging_dir_for_worker_request(
+                let tmpdir = safe_stage_root(std.sys.Env.var("TMPDIR") ?? "")
+                let base_stage = redeye.worker.staging_dir_for_worker_request(
                     req.sandbox_dir,
                     tmpdir,
                     std.sys.Process.pid().to_u64(),
                     req.request_id,
                 )
+                match create_private_stage_dir(base_stage) {
+                    .Ok(d) => d,
+                    .Err(msg) => return redeye.worker.WorkResponse {
+                        exit_code: 2,
+                        output: "redeye: ${msg}\n",
+                        request_id: req.request_id,
+                        was_cancelled: false,
+                    },
+                }
             } else {
                 cwd.clone()
             }
         }
     }
-    if using_staging {
-        let _ = try std.sys.Fs.remove_tree(work_out_dir)
-    }
-    if work_out_dir != "." {
+    if !using_staging && work_out_dir != "." {
         let _ = try std.sys.Fs.make_dir_all(work_out_dir)
+    }
+    if check_worker_output_paths(req.sandbox_dir, opts) is .Err(msg) {
+        if using_staging {
+            let _ = try std.sys.Fs.remove_tree(work_out_dir)
+        }
+        return redeye.worker.WorkResponse {
+            exit_code: 2,
+            output: "redeye: ${msg}\n",
+            request_id: req.request_id,
+            was_cancelled: false,
+        }
     }
 
     let jargs = build_javac_args_for_helper(opts, work_out_dir)

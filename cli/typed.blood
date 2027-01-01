@@ -442,8 +442,8 @@ pub fn parse_lombok_config(text: str) -> Option<LombokCfg> {
 /// Resolves effective `LombokCfg` above file `path`, respecting `stopBubbling = true` and refusing any unsupported config.
 fn lombok_cfg_above(path: str, mut seen: Map<str, LombokCfgState>) -> LombokCfgState needs { std.sys.Fs } {
     let dir = parent_dir_of(path)
+    let at = lombok_cfg_path_in_dir(dir) ?? { return LombokCfgState {} }
     if seen.lookup(dir) is .Some(s) { return clone_lombok_cfg_state(s) }
-    let at = "$dir/lombok.config"
     let out = LombokCfgState {}
     if std.sys.Fs.exists(at) ?? true {
         match parse_lombok_config_patch(std.sys.Fs.read_text(at) ?? "?") {
@@ -1759,7 +1759,10 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let headers = false
     if extra_value(opts, ["-h"]) is .Some(raw_h) {
         if raw_h == "" { return .Refused("-h \"\"") }
-        let hdir = at_dir(dir, raw_h)
+        let hdir = match check_sandbox_output_path(dir, "-h", raw_h) {
+            .Ok(p) => p
+            .Err(msg) => return .Refused(msg)
+        }
         if what_is(hdir) is .File { return .Fatal("error: not a directory: $raw_h\n") }
         headers = true
         build.headers = true
@@ -1792,7 +1795,13 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
         found_any = found.found_any
         claims = found.claims
         // javac asks for the directory of `-s` when processors run.
-        if opts.source_out_dir is .Some(d) { if !(std.sys.Fs.exists(at_dir(dir, d)) ?? false) { return .Refused("-s names no directory") } }
+        if opts.source_out_dir is .Some(d) {
+            let sdir = match check_sandbox_output_path(dir, "-s", d) {
+                .Ok(p) => p
+                .Err(msg) => return .Refused(msg)
+            }
+            if !(std.sys.Fs.exists(sdir) ?? false) { return .Refused("-s names no directory") }
+        }
         if lombok { for f in opts.extra_flags { if f.starts_with("-XDcompilePolicy") { return .Refused("$f with Lombok") } } }
     }
     let own_version = module_plain_version(plan.module_version)
@@ -1982,6 +1991,10 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
         .Joined(c, n, said) => return .Done(c, n, said)
         .Classes(c, hdrs, said) => {
             for h in hdrs {
+                if dir != "" && !redeye.worker.is_within_sandbox(dir, h.0) {
+                    return .Refused("header path escapes sandbox: ${h.0}")
+                }
+                if refuse_symlink_target(h.0) is .Err(e) { return .Refused(e) }
                 if write_file_ensuring_parent(h.0, h.1) is .Err(e) { return .Refused(e) }
             }
             return .Done(c, 0u64, said)
@@ -1993,15 +2006,19 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
         .Partly(p) => { if p.said != "" { return .Refused(p.why) }; p }
     }
     if opts.verbose { for w in part.whys { std.sys.Stdio.eprintln("[redeye] javac compiles $w") } }
-    let root = std.sys.Env.var("TMPDIR") ?? ""
-    let tmp = redeye.worker.staging_dir_for_request(dir, root, std.sys.Process.pid().to_u64(), tag)
+    let root = safe_stage_root(std.sys.Env.var("TMPDIR") ?? "")
+    let base_tmp = redeye.worker.staging_dir_for_request(dir, root, std.sys.Process.pid().to_u64(), tag)
+    let tmp = match create_private_stage_dir(base_tmp) {
+        .Ok(d) => d
+        .Err(e) => return .Refused(e)
+    }
     let out = "$tmp/out"
-    std.sys.Fs.make_dir_all(out) ?? {
+    std.sys.Fs.create_dir_mode(out, PRIVATE_DIR_MODE) ?? {
         let _ = try std.sys.Fs.remove_tree(tmp)
         return .Refused("no temporary directory")
     }
     let jar = "$tmp/native.jar"
-    if write_file_ensuring_parent(jar, jar_of(part.classes, false)) is .Err(e) {
+    if write_file_create_new_no_symlink(tmp, "native.jar", jar, jar_of(part.classes, false)) is .Err(e) {
         let _ = try std.sys.Fs.remove_tree(tmp)
         return .Refused(e)
     }
