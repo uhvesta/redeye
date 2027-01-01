@@ -18,7 +18,7 @@ struct Cls {
 }
 
 /// The access flags of a member class as `InnerClasses` states them.
-fn inner_flags(q: langserve.Q, r: langserve.Ref) -> u16 {
+fn inner_flags(mut g: Gen, q: langserve.Q, r: langserve.Ref) -> u16 {
     let y = q.w.x.sym(r)
     let f: u16 = 0u16
     if q.w.class_facts.lookup(r.file) is .Some(t) { if t.get(r.sym) is .Some(x) { if x.flags & langserve.JF_NESTED.to_u32() != 0u32 { return x.flags.to_u16() } } }
@@ -31,7 +31,7 @@ fn inner_flags(q: langserve.Q, r: langserve.Ref) -> u16 {
     if y.flags & (langserve.S_FINAL | langserve.S_RECORD) != 0u16 { f |= 0x0010u16 }
     if y.flags & langserve.S_ABSTRACT != 0u16 && y.kind == langserve.K_CLASS { f |= 0x0400u16 }
     if y.kind == langserve.K_INTERFACE { f |= if is_anno_type(q, r) { 0x2600u16 } else { 0x0600u16 } }
-    if y.kind == langserve.K_ENUM { f |= if enum_open(q, r) { 0x4000u16 } else { 0x4010u16 } }
+    if y.kind == langserve.K_ENUM { f |= if g.enum_open_m(q, r) { 0x4000u16 } else { 0x4010u16 } }
     f
 }
 
@@ -98,12 +98,12 @@ fn local_mods(cx: langserve.Cx, a: u32) -> u32 {
 }
 
 /// The flags of local class `r`.
-fn Gen.local_flags(g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, r: langserve.Ref) -> u16 {
+fn Gen.local_flags(mut g: Gen, q: langserve.Q, cx: langserve.Cx, a: langserve.JAttr, r: langserve.Ref) -> u16 {
     let n = a.c.tree.node(g.decl.lookup(r.sym) ?? 0u32)
     let f = written_mods(cx, local_mods(cx, n.a), n.t) & 0x0410u16
     let y = q.w.x.sym(r)
     if y.kind == langserve.K_INTERFACE { f |= 0x0608u16 }
-    if y.kind == langserve.K_ENUM { f |= if enum_open(q, r) { 0x4008u16 } else { 0x4018u16 } }
+    if y.kind == langserve.K_ENUM { f |= if g.enum_open_m(q, r) { 0x4008u16 } else { 0x4018u16 } }
     if y.flags & langserve.S_RECORD != 0u16 { f |= 0x0018u16 }
     f
 }
@@ -170,7 +170,7 @@ fn Gen.class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let bodies = false
     for k in ks { let c = a.c.tree.node(k); if c.k == langserve.J_ECONST && c.f & langserve.JF_BODY != 0u8 { bodies = true } }
     access |= if is_anno { 0x2600u16 } else if kind == langserve.K_INTERFACE { 0x0600u16 } else if kind == langserve.K_ENUM { if bodies { 0x4020u16 } else { 0x4030u16 } } else if of_enum { 0x4030u16 } else { 0x0020u16 }
-    if enum_is_abstract(mut q, r) { access |= 0x0400u16 }
+    if g.enum_is_abstract_m(mut q, r) { access |= 0x0400u16 }
     let outer = if g.inner(q, r) { q.jt.inst(g.outer_holder(q, r), 0, 0) } else { 0u32 }
     let keeps = outer != 0u32 && !(g.outer_known && major >= 62u16 && !g.outer_used.contains(r.sym) && !serial(mut q, r))
     g.c = Cls { r, name: me.clone(), sup: sup.clone(), sup_r, kind, is_anno, mods, outer, keeps, strict: major < 61u16 && g.strict_at(cx, a, id) }
@@ -417,7 +417,10 @@ fn Gen.inner_rows(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, a: langserve
         let access = if is_map(m) { 0x1008u16 } else if body {
             // A constant with a body is a final enum class.
             if q.w.x.sym(holder(q, m)).kind == langserve.K_ENUM && a.c.tree.node(g.up[(g.decl.lookup(m.sym) ?? 0u32).to_u64()]).k == langserve.J_ECONST { 0x4010u16 } else { 0u16 }
-        } else { (if local { g.local_flags(q, cx, a, m) } else { inner_flags(q, m) }) | if enum_is_abstract(mut q, m) { 0x0400u16 } else { 0u16 } }
+        } else {
+            let fl = if local { g.local_flags(q, cx, a, m) } else { inner_flags(mut g, q, m) }
+            if g.enum_is_abstract_m(mut q, m) { fl | 0x0400u16 } else { fl }
+        }
         out.push(redeye.classfile.InnerClassRow { inner: ik, outer: ok, name: nk, access })
     }
     if g.indy && !g.lookup_listed(q, rows) {
@@ -684,21 +687,55 @@ const ENUM_HAS_DESCS: [(str, str); 9] = [
     ("getClass", "()Ljava/lang/Class;"),
 ]
 
+/// Memoized `enum_is_abstract`: caches results in `g.enum_abs_memo` keyed by `ref_key(r)`
+/// (guarded against incomplete/tired/doubtful query states) and reuses `g.enum_open_m`.
+fn Gen.enum_is_abstract_m(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
+    if q.w.x.sym(r).kind != langserve.K_ENUM { return false }
+    let k = ref_key(r)
+    let can_cache = !q.tired && !q.jt.tired
+    if can_cache {
+        if g.enum_abs_memo.lookup(k) is .Some(v) { return v }
+    }
+    if !g.enum_open_m(q, r) { return false }
+    let missed = q.missed
+    let doubt = q.doubt
+    let res = enum_is_abstract_open(mut q, r)
+    if can_cache && q.missed == missed && !doubt && !q.doubt && !q.tired && !q.jt.tired && q.fuel > 0 && !q.rung() {
+        g.enum_abs_memo.insert(k, res)
+    }
+    res
+}
+
 /// Whether enum `r` leaves an abstract method to its constants, all of which then have bodies.
 /// Matches `ENUM_HAS_DESCS` by `(name, desc)` rather than arity, respects package-private visibility,
 /// and ignores supertype `default` methods when a subtype or the enum itself re-abstracts the method.
 fn enum_is_abstract(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
     if q.w.x.sym(r).kind != langserve.K_ENUM || !enum_open(q, r) { return false }
+    enum_is_abstract_open(mut q, r)
+}
+
+/// Core check for an enum `r` already known to have `kind == K_ENUM` and an open constant body.
+/// Indexes open `K_METHOD`s per owner via `q.java_open_methods` and buckets concrete methods by
+/// name hash (`h`) to avoid repeated `file.syms` scans and `O(|all|^2)` override checks.
+fn enum_is_abstract_open(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langserve.Stop } {
     let ups: Vec<langserve.Ref> = [r]
-    bridge_order(mut q, r, mut ups)
+    for u in types_above(mut q, r) {
+        if !same(u, r) { ups.push(u) }
+    }
     let all: Vec<langserve.Ref> = []
     for u in ups {
-        for i in u.sym.to_u64() + 1..q.w.x.files[u.file.to_u64()].file.syms.len() {
-            let m = langserve.Ref { file: u.file, sym: i.to_u32() }
-            let y = q.w.x.sym(m)
-            if y.parent == u.sym && y.kind == langserve.K_METHOD && y.flags & (langserve.S_STATIC | langserve.S_PRIVATE) == 0u16 { all.push(m) }
+        let (first, end) = q.java_open_methods(u)
+        let j = first
+        while j < end {
+            let z = q.jt.gen.meths[j]
+            j += 1
+            if z.sym <= u.sym { continue }
+            let m = langserve.Ref { file: u.file, sym: z.sym }
+            if q.w.x.sym(m).kind == langserve.K_METHOD { all.push(m) }
         }
     }
+    let concrete_ready = false
+    let concrete_by_h: Map<u32, Vec<u32>> = Map.new()
     for m in all {
         if !q.java_abstract(m) { continue }
         let mo = holder(q, m)
@@ -714,14 +751,23 @@ fn enum_is_abstract(mut q: langserve.Q, r: langserve.Ref) -> bool needs { langse
             for x in ENUM_HAS_DESCS { if x.0 == mn && x.1 == md { done = true; break } }
         }
         if !done {
-            for w in all {
-                if q.java_abstract(w) { continue }
-                let wy_h = q.w.x.sym(w).h
-                if wy_h != my_h { continue }
-                let wo = holder(q, w)
-                if !can_override(q, wo, mo, my_flags) { continue }
-                if !(same(wo, r) || (!is_iface(q, wo) && is_iface(q, mo)) || q.java_is_sub(wo, mo)) { continue }
-                if q.java_same_override(w, m) { done = true; break }
+            if !concrete_ready {
+                concrete_ready = true
+                for wi in 0..all.len() {
+                    let w = all[wi]
+                    if !q.java_abstract(w) {
+                        concrete_by_h.push_entry(q.w.x.sym(w).h, wi.to_u32())
+                    }
+                }
+            }
+            if concrete_by_h.get_view(my_h) is .Some(ws) {
+                for wi in ws {
+                    let w = all[wi.to_u64()]
+                    let wo = holder(q, w)
+                    if !can_override(q, wo, mo, my_flags) { continue }
+                    if !(same(wo, r) || (!is_iface(q, wo) && is_iface(q, mo)) || q.java_is_sub(wo, mo)) { continue }
+                    if q.java_same_override(w, m) { done = true; break }
+                }
             }
         }
         if !done { return true }
