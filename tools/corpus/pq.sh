@@ -73,8 +73,22 @@ if [ "$TIMER" = "auto" ]; then
     fi
 fi
 
-OUT="$(mktemp -d "${WORK}/pq.XXXXXX")"
-trap 'rm -rf "$OUT"' EXIT
+WORK_CLEAN="${WORK%/}"
+OUT="$(mktemp -d "${WORK_CLEAN}/pq.XXXXXX")"
+validate_out() {
+    local d="${1:-}"
+    [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    case "$d" in
+        "${WORK_CLEAN}"/pq.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+cleanup() {
+    if validate_out "${OUT:-}"; then
+        rm -rf -- "$OUT"
+    fi
+}
+trap cleanup EXIT
 
 one() {
     local exe="$1"
@@ -84,7 +98,11 @@ one() {
     local ref="$5"
     local rel="${6:-17}"
 
-    rm -rf "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
+    if ! validate_out "${OUT:-}"; then
+        echo "pq.sh: refusing to clean unsafe temp dir: ${OUT:-}" >&2
+        return 1
+    fi
+    rm -rf -- "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
     mkdir -p "$OUT/o"
 
     local exe_abs
@@ -131,7 +149,8 @@ with open(log_path, "wb") as log_fh:
 
     proc = subprocess.Popen(wrapped, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
     _pid, _status, ru = os.wait4(proc.pid, 0)
-    rc = proc.wait()
+    rc = os.waitstatus_to_exitcode(_status)
+    proc.returncode = rc
 
 cpu_s = ru.ru_utime + ru.ru_stime
 rss_mb = ru.ru_maxrss / (1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0)
@@ -206,8 +225,9 @@ PY
 }
 
 REPOS="${PQ_REPOS:-jackson-databind commons-collections jsoup gson netty commons-io}"
-GCJ_REF="$WORK/gcj/ref17"
-DF_CP="$WORK/gcj/prof/df.cp"
+GCJ_DIR="${GCJ_DIR:-$WORK/gcj}"
+GCJ_REF="$GCJ_DIR/ref17"
+DF_CP="$GCJ_DIR/prof/df.cp"
 DF_FILES="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.files"
 DF_JAR="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.jar"
 CORPUS_CP="$WORK/corpus/cp"
