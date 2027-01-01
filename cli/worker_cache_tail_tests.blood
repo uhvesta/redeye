@@ -1,0 +1,460 @@
+namespace redeye
+
+// ============================================================================
+// Pure Cached Native Tests for Worker Cache Tail Fixes
+// (WC-01, WC-02, WC-07, WC-08, WC-09, WC-10, WC-13a, WC-13b, WC-14)
+// ============================================================================
+
+priv fn wct_bytes4(a: u8, b: u8, c: u8, d: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v
+}
+
+priv fn wct_opts(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            default_opts()
+        },
+    }
+}
+
+priv fn wct_has_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wct_count_str(xs: Vec<str>, needle: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn wct_has_jar_entry(jar_bytes: Vec<u8>, entry_name: str) -> bool {
+    let entries = redeye.classfile.list_jar_entries(jar_bytes.view_of())
+    for i in 0..entries.len() {
+        if entries[i].name == entry_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wct_has_class_pair(classes: Vec<(str, Vec<u8>)>, entry_name: str) -> bool {
+    for i in 0..classes.len() {
+        if classes[i].0 == entry_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wct_no_argfiles(_path: str) -> Option<str> {
+    .None
+}
+
+priv fn wct_src_error_and_a_v1(path: str) -> Option<str> {
+    if path == "src/A.java" {
+        return .Some("package com.example;\npublic class A { public int run() { return 1; } }\n")
+    }
+    if path == "src/Error.java" {
+        return .Some("package com.example;\npublic class Error { public int code() { return 7; } }\n")
+    }
+    .None
+}
+
+priv fn wct_src_error_and_a_v2_body(path: str) -> Option<str> {
+    if path == "src/A.java" {
+        return .Some("package com.example;\npublic class A { public int run() { int x = 1; return x; } }\n")
+    }
+    if path == "src/Error.java" {
+        return .Some("package com.example;\npublic class Error { public int code() { return 7; } }\n")
+    }
+    .None
+}
+
+priv fn wct_src_multi_type_v1(path: str) -> Option<str> {
+    if path == "src/Multi.java" {
+        return .Some("package demo;\npublic class Multi {\n  public static class Inner { public int v() { return 1; } }\n}\nclass PkgHelper { int h() { return 2; } }\n")
+    }
+    if path == "src/Other.java" {
+        return .Some("package demo;\npublic class Other { public int k() { return 9; } }\n")
+    }
+    .None
+}
+
+priv fn wct_src_multi_type_v2_body_only(path: str) -> Option<str> {
+    if path == "src/Multi.java" {
+        return .Some("package demo;\npublic class Multi {\n  public static class Inner { public int v() { int t = 1; return t; } }\n}\nclass PkgHelper { int h() { return 2; } }\n")
+    }
+    // Deliberately return .None for unchanged Other.java to verify --ijar
+    // preserves its header from TargetCache instead of silently dropping it.
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// WC-01: Config flags in TargetCache key
+// ----------------------------------------------------------------------------
+
+test "wc01 pure_config_hash differentiates flags affecting emitted bytecode" {
+    let base = wct_opts(["--release", "17", "-g:none", "--output", "out/a.jar", "src/A.java"])
+    let same = wct_opts(["--release", "17", "-g:none", "--output", "out/a.jar", "src/A.java"])
+    let rel21 = wct_opts(["--release", "21", "-g:none", "--output", "out/a.jar", "src/A.java"])
+    let dbg_all = wct_opts(["--release", "17", "-g", "--output", "out/a.jar", "src/A.java"])
+    let params = wct_opts(["--release", "17", "-g:none", "-parameters", "--output", "out/a.jar", "src/A.java"])
+    let xlint = wct_opts(["--release", "17", "-g:none", "-Xlint:all", "--output", "out/a.jar", "src/A.java"])
+    let werror = wct_opts(["--release", "17", "-g:none", "-Werror", "--output", "out/a.jar", "src/A.java"])
+    let preview = wct_opts(["--release", "17", "-g:none", "--enable-preview", "--output", "out/a.jar", "src/A.java"])
+    let implicit_none = wct_opts(["--release", "17", "-g:none", "-implicit:none", "--output", "out/a.jar", "src/A.java"])
+
+    assert pure_config_hash(base) == pure_config_hash(same)
+    assert pure_config_hash(base) != pure_config_hash(rel21)
+    assert pure_config_hash(base) != pure_config_hash(dbg_all)
+    assert pure_config_hash(base) != pure_config_hash(params)
+    assert pure_config_hash(base) != pure_config_hash(xlint)
+    assert pure_config_hash(base) != pure_config_hash(werror)
+    assert pure_config_hash(base) != pure_config_hash(preview)
+    assert pure_config_hash(base) != pure_config_hash(implicit_none)
+}
+
+test "wc01 handle_work_request_pure recompiles cleanly when compiler flags change" {
+    let cache = redeye.worker.TargetCache.new()
+    let inputs: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 2u8, 3u8, 4u8) },
+    ]
+    let req1 = redeye.worker.WorkRequest {
+        arguments: ["--release", "17", "-g:none", "--output", "out/cfg.jar", "src/A.java"],
+        inputs: inputs,
+        request_id: 1,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r1 = handle_work_request_pure(mut cache, req1, wct_no_argfiles, wct_src_error_and_a_v1)
+    assert r1.response.exit_code == 0
+    if r1.artifacts is .Some(a1) {
+        assert a1.stats.recompiled_files == 1
+        assert a1.stats.reused_files == 0
+    } else {
+        assert false
+    }
+
+    // Same source digest, changed --release 21 -parameters -> must miss cache and recompile
+    let req2 = redeye.worker.WorkRequest {
+        arguments: ["--release", "21", "-g", "-parameters", "--output", "out/cfg.jar", "src/A.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 2u8, 3u8, 4u8) },
+        ],
+        request_id: 2,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r2 = handle_work_request_pure(mut cache, req2, wct_no_argfiles, wct_src_error_and_a_v1)
+    assert r2.response.exit_code == 0
+    if r2.artifacts is .Some(a2) {
+        assert a2.stats.recompiled_files == 1
+        assert a2.stats.reused_files == 0
+        assert a2.class_files.len() == 1
+        let ci = redeye.classfile.read_class(a2.class_files[0].1.view_of())
+        match ci {
+            .Some(info) => assert info.major_version == 65u16,
+            .None => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WC-02 & WC-10: Dependency digests, fail-closed gating, and sandbox/default key
+// ----------------------------------------------------------------------------
+
+test "wc02 wc10 pure_target_cache_key gates on target identity, sandbox, and dep digests" {
+    // Missing --output, -d, and --target_label -> uncacheable (never "<default>")
+    let bare = wct_opts(["src/A.java"])
+    let bare_key = pure_target_cache_key(bare, "sb1", Vec.new())
+    assert !bare_key.cacheable
+
+    // --target_label provides identity even without --output / -d
+    let labeled = wct_opts(["--target_label=//pkg:lib", "src/A.java"])
+    let lk1 = pure_target_cache_key(labeled, "sb1", Vec.new())
+    let lk1_slash = pure_target_cache_key(labeled, "sb1/", Vec.new())
+    let lk2 = pure_target_cache_key(labeled, "sb2", Vec.new())
+    assert lk1.cacheable
+    assert lk1.key == lk1_slash.key
+    assert lk1.key != lk2.key
+
+    // Missing -cp jar digest -> uncacheable (fail closed)
+    let cp_opts = wct_opts(["-cp", "deps/a.jar:deps/b.jar", "--output", "out/app.jar", "src/A.java"])
+    let only_src: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+    ]
+    assert !pure_target_cache_key(cp_opts, "", only_src).cacheable
+
+    // Empty digest for classpath jar -> uncacheable (fail closed)
+    let empty_jar_d: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+        redeye.worker.WorkerInput { path: "deps/a.jar", digest: wct_bytes4(2u8, 0u8, 0u8, 1u8) },
+        redeye.worker.WorkerInput { path: "deps/b.jar", digest: Vec.new() },
+    ]
+    assert !pure_target_cache_key(cp_opts, "", empty_jar_d).cacheable
+
+    // All classpath jars present with digests -> cacheable, and digest edit changes key
+    let full_v1: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+        redeye.worker.WorkerInput { path: "deps/a.jar", digest: wct_bytes4(2u8, 0u8, 0u8, 1u8) },
+        redeye.worker.WorkerInput { path: "deps/b.jar", digest: wct_bytes4(3u8, 0u8, 0u8, 1u8) },
+    ]
+    let full_v2: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+        redeye.worker.WorkerInput { path: "deps/a.jar", digest: wct_bytes4(2u8, 0u8, 0u8, 9u8) },
+        redeye.worker.WorkerInput { path: "deps/b.jar", digest: wct_bytes4(3u8, 0u8, 0u8, 1u8) },
+    ]
+    let ck1 = pure_target_cache_key(cp_opts, "sb", full_v1)
+    let ck2 = pure_target_cache_key(cp_opts, "sb", full_v2)
+    assert ck1.cacheable
+    assert ck2.cacheable
+    assert ck1.key != ck2.key
+
+    // Missing --module-path jar digest -> uncacheable
+    let mp_opts = wct_opts(["--module-path", "mods/m.jar", "--output", "out/app.jar", "src/A.java"])
+    assert !pure_target_cache_key(mp_opts, "", only_src).cacheable
+
+    // Extra non-source .jar input order does not change cache key
+    let bare_out = wct_opts(["--output", "out/ord.jar", "src/A.java"])
+    let ord1: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "deps/x.jar", digest: wct_bytes4(5u8, 5u8, 5u8, 5u8) },
+        redeye.worker.WorkerInput { path: "deps/y.jar", digest: wct_bytes4(6u8, 6u8, 6u8, 6u8) },
+    ]
+    let ord2: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "deps/y.jar", digest: wct_bytes4(6u8, 6u8, 6u8, 6u8) },
+        redeye.worker.WorkerInput { path: "deps/x.jar", digest: wct_bytes4(5u8, 5u8, 5u8, 5u8) },
+    ]
+    assert pure_target_cache_key(bare_out, "", ord1).key == pure_target_cache_key(bare_out, "", ord2).key
+}
+
+// ----------------------------------------------------------------------------
+// WC-07: Grouped class emission & stdlib-collision-free internal names
+// ----------------------------------------------------------------------------
+
+test "wc07 unit_type_internal_name avoids stdlib shortcuts and grouped emission attributes Error.java" {
+    assert unit_type_internal_name("com.example", "Error") == "com/example/Error"
+    assert unit_type_internal_name("com.example", "String") == "com/example/String"
+    assert unit_type_internal_name("com.example", "com.example.Object") == "com/example/Object"
+    assert unit_type_internal_name("", "Main") == "Main"
+
+    let cache = redeye.worker.TargetCache.new()
+    let req1 = redeye.worker.WorkRequest {
+        arguments: ["--output", "out/err.jar", "src/A.java", "src/Error.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+            redeye.worker.WorkerInput { path: "src/Error.java", digest: wct_bytes4(1u8, 0u8, 0u8, 2u8) },
+        ],
+        request_id: 1,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r1 = handle_work_request_pure(mut cache, req1, wct_no_argfiles, wct_src_error_and_a_v1)
+    assert r1.response.exit_code == 0
+
+    // Body-only edit to A.java must keep com/example/Error.class alive (not evict it!)
+    let req2 = redeye.worker.WorkRequest {
+        arguments: ["--output", "out/err.jar", "src/A.java", "src/Error.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(2u8, 0u8, 0u8, 1u8) },
+            redeye.worker.WorkerInput { path: "src/Error.java", digest: wct_bytes4(1u8, 0u8, 0u8, 2u8) },
+        ],
+        request_id: 2,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r2 = handle_work_request_pure(mut cache, req2, wct_no_argfiles, wct_src_error_and_a_v2_body)
+    assert r2.response.exit_code == 0
+    if r2.artifacts is .Some(a2) {
+        assert a2.stats.recompiled_files == 1
+        assert a2.stats.reused_files == 1
+        assert wct_has_class_pair(a2.class_files, "com/example/A.class")
+        assert wct_has_class_pair(a2.class_files, "com/example/Error.class")
+    } else {
+        assert false
+    }
+
+    // Deleting Error.java must remove com/example/Error.class instead of keeping it under A.java
+    let req3 = redeye.worker.WorkRequest {
+        arguments: ["--output", "out/err.jar", "src/A.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(2u8, 0u8, 0u8, 1u8) },
+        ],
+        request_id: 3,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r3 = handle_work_request_pure(mut cache, req3, wct_no_argfiles, wct_src_error_and_a_v2_body)
+    assert r3.response.exit_code == 0
+    if r3.artifacts is .Some(a3) {
+        assert a3.stats.removed_files == 1
+        assert wct_has_class_pair(a3.class_files, "com/example/A.class")
+        assert !wct_has_class_pair(a3.class_files, "com/example/Error.class")
+    } else {
+        assert false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WC-08: Nested exported symbols & complete --ijar generation
+// ----------------------------------------------------------------------------
+
+test "wc08 unit_exported_symbols_nested includes nested types deduplicated" {
+    let src = "package p;\npublic class Outer { public static class Inner { public static class Deep {} } }\nclass Sib { static class Inner {} }\n"
+    let syms = unit_exported_symbols_nested(redeye.emit.parse_java(src))
+    assert wct_has_str(syms, "Outer")
+    assert wct_has_str(syms, "p.Outer")
+    assert wct_has_str(syms, "Outer.Inner")
+    assert wct_has_str(syms, "Outer$$Inner")
+    assert wct_has_str(syms, "p.Outer.Inner")
+    assert wct_has_str(syms, "p.Outer$$Inner")
+    assert wct_has_str(syms, "p.Outer$$Inner$$Deep")
+    assert wct_has_str(syms, "p.Sib$$Inner")
+    assert wct_count_str(syms, "Inner") == 1u64
+}
+
+test "wc08 ijar includes secondary top-level, nested, and unchanged cached classes" {
+    let cache = redeye.worker.TargetCache.new()
+    let req1 = redeye.worker.WorkRequest {
+        arguments: ["--output_header", "out/multi-hjar.jar", "src/Multi.java", "src/Other.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/Multi.java", digest: wct_bytes4(1u8, 1u8, 0u8, 1u8) },
+            redeye.worker.WorkerInput { path: "src/Other.java", digest: wct_bytes4(1u8, 1u8, 0u8, 2u8) },
+        ],
+        request_id: 1,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r1 = handle_work_request_pure(mut cache, req1, wct_no_argfiles, wct_src_multi_type_v1)
+    assert r1.response.exit_code == 0
+    if r1.artifacts is .Some(a1) {
+        if a1.ijar_bytes is .Some(ij1) {
+            assert wct_has_jar_entry(ij1, "demo/Multi.class")
+            assert wct_has_jar_entry(ij1, "demo/Multi$$Inner.class")
+            assert wct_has_jar_entry(ij1, "demo/PkgHelper.class")
+            assert wct_has_jar_entry(ij1, "demo/Other.class")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Warm body-only edit to Multi.java where source_resolver returns .None for Other.java
+    let req2 = redeye.worker.WorkRequest {
+        arguments: ["--output_header", "out/multi-hjar.jar", "src/Multi.java", "src/Other.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/Multi.java", digest: wct_bytes4(2u8, 1u8, 0u8, 1u8) },
+            redeye.worker.WorkerInput { path: "src/Other.java", digest: wct_bytes4(1u8, 1u8, 0u8, 2u8) },
+        ],
+        request_id: 2,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let r2 = handle_work_request_pure(mut cache, req2, wct_no_argfiles, wct_src_multi_type_v2_body_only)
+    assert r2.response.exit_code == 0
+    if r2.artifacts is .Some(a2) {
+        assert a2.stats.recompiled_files == 1
+        assert a2.stats.reused_files == 1
+        if a2.ijar_bytes is .Some(ij2) {
+            assert wct_has_jar_entry(ij2, "demo/Multi.class")
+            assert wct_has_jar_entry(ij2, "demo/Multi$$Inner.class")
+            assert wct_has_jar_entry(ij2, "demo/PkgHelper.class")
+            assert wct_has_jar_entry(ij2, "demo/Other.class")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WC-09, WC-13a, WC-13b: Domain-separated hashes & conflicting duplicate WorkerInput
+// ----------------------------------------------------------------------------
+
+test "wc09 wc13a hash_tagged_bytes separates domains and duplicate conflicting inputs are rejected" {
+    let payload = wct_bytes4(9u8, 8u8, 7u8, 6u8)
+    let h_in = hash_tagged_bytes(DIGEST_TAG_INPUT, payload)
+    let h_src = hash_tagged_bytes(DIGEST_TAG_CONTENT, payload)
+    assert h_in != h_src
+
+    let inputs: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/Same.java", digest: wct_bytes4(1u8, 1u8, 1u8, 1u8) },
+        redeye.worker.WorkerInput { path: "src/Same.java", digest: wct_bytes4(1u8, 1u8, 1u8, 1u8) },
+        redeye.worker.WorkerInput { path: "src/Clash.java", digest: wct_bytes4(2u8, 2u8, 2u8, 2u8) },
+        redeye.worker.WorkerInput { path: "src/Clash.java", digest: wct_bytes4(3u8, 3u8, 3u8, 3u8) },
+        redeye.worker.WorkerInput { path: "src/MixEmpty.java", digest: wct_bytes4(4u8, 4u8, 4u8, 4u8) },
+        redeye.worker.WorkerInput { path: "src/MixEmpty.java", digest: Vec.new() },
+    ]
+    let checked = build_input_digest_map_checked(inputs)
+    assert !checked.ambiguous.contains("src/Same.java")
+    assert checked.ambiguous.contains("src/Clash.java")
+    assert checked.ambiguous.contains("src/MixEmpty.java")
+    assert checked.digests.lookup("src/Same.java") is .Some(_)
+    assert checked.digests.lookup("src/Clash.java") is .None
+    assert checked.digests.lookup("src/MixEmpty.java") is .None
+}
+
+test "wc13b input_digests drops conflicting duplicate raw digests" {
+    let inputs: Vec<redeye.worker.WorkerInput> = [
+        redeye.worker.WorkerInput { path: "src/Same.java", digest: wct_bytes4(1u8, 1u8, 1u8, 1u8) },
+        redeye.worker.WorkerInput { path: "src/Same.java", digest: wct_bytes4(1u8, 1u8, 1u8, 1u8) },
+        redeye.worker.WorkerInput { path: "src/Clash.java", digest: wct_bytes4(2u8, 2u8, 2u8, 2u8) },
+        redeye.worker.WorkerInput { path: "src/Clash.java", digest: wct_bytes4(3u8, 3u8, 3u8, 3u8) },
+        redeye.worker.WorkerInput { path: "src/MixEmpty.java", digest: wct_bytes4(4u8, 4u8, 4u8, 4u8) },
+        redeye.worker.WorkerInput { path: "src/MixEmpty.java", digest: Vec.new() },
+        redeye.worker.WorkerInput { path: "src/EmptyFirst.java", digest: Vec.new() },
+        redeye.worker.WorkerInput { path: "src/EmptyFirst.java", digest: wct_bytes4(5u8, 5u8, 5u8, 5u8) },
+    ]
+    let raw = input_digests(inputs)
+    assert raw.lookup("src/Same.java") is .Some(_)
+    assert raw.lookup("src/Clash.java") is .None
+    assert raw.lookup("src/MixEmpty.java") is .None
+    assert raw.lookup("src/EmptyFirst.java") is .None
+}
+
+// ----------------------------------------------------------------------------
+// WC-14: Duplicate source paths rejected in handle_work_request_pure
+// ----------------------------------------------------------------------------
+
+test "wc14 handle_work_request_pure rejects duplicate source paths" {
+    let cache = redeye.worker.TargetCache.new()
+    let req = redeye.worker.WorkRequest {
+        arguments: ["--output", "out/dup.jar", "src/A.java", "src/A.java"],
+        inputs: [
+            redeye.worker.WorkerInput { path: "src/A.java", digest: wct_bytes4(1u8, 0u8, 0u8, 1u8) },
+        ],
+        request_id: 7,
+        cancel: false,
+        verbosity: 0,
+        sandbox_dir: "",
+    }
+    let res = handle_work_request_pure(mut cache, req, wct_no_argfiles, wct_src_error_and_a_v1)
+    assert res.response.exit_code == 2
+    assert res.artifacts is .None
+}

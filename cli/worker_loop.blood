@@ -90,15 +90,85 @@ priv fn unit_exported_symbols(unit: redeye.emit.ParsedUnit) -> Vec<str> {
     out
 }
 
+priv fn unit_pkg_to_slash(pkg: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(pkg.len())
+    for i in 0..pkg.len() {
+        let b = pkg.byte(i)
+        if b == 46u8 {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn unit_type_internal_name(pkg: str, name: str) -> str {
+    let clean_name = unit_pkg_to_slash(name)
+    if pkg == "" {
+        return clean_name
+    }
+    if clean_name.starts_with("${unit_pkg_to_slash(pkg)}/") {
+        return clean_name
+    }
+    "${unit_pkg_to_slash(pkg)}/${clean_name}"
+}
+
+priv fn collect_internal_prefixes_td(pkg: str, td: redeye.emit.TypeDecl, mut out: Vec<str>) {
+    out.push(unit_type_internal_name(pkg, td.name))
+    for ni in 0..td.nested_types.len() {
+        collect_internal_prefixes_td(pkg, td.nested_types[ni], mut out)
+    }
+}
+
 priv fn unit_internal_prefixes(unit: redeye.emit.ParsedUnit) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for i in 0..unit.types.len() {
-        let internal = redeye.emit.resolve_internal_name(
-            unit.types[i].name,
-            unit.package_name,
-            unit.imports,
-        )
-        out.push(internal)
+        collect_internal_prefixes_td(unit.package_name, unit.types[i], mut out)
+    }
+    out
+}
+
+priv fn push_unique_sym(mut out: Vec<str>, mut seen: Set<str>, sym: str) {
+    if sym != "" && seen.insert(sym.clone()) {
+        out.push(sym)
+    }
+}
+
+priv fn collect_exported_symbols_td(
+    pkg: str,
+    outer_dot: str,
+    outer_dollar: str,
+    td: redeye.emit.TypeDecl,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+) {
+    let name = td.name.clone()
+    push_unique_sym(mut out, mut seen, name.clone())
+
+    let dot_name = if outer_dot == "" { name.clone() } else { "${outer_dot}.${name}" }
+    let dollar_name = if outer_dollar == "" { name.clone() } else { "${outer_dollar}$$${name}" }
+    push_unique_sym(mut out, mut seen, dot_name.clone())
+    push_unique_sym(mut out, mut seen, dollar_name.clone())
+    if pkg != "" {
+        push_unique_sym(mut out, mut seen, "${pkg}.${dot_name}")
+        push_unique_sym(mut out, mut seen, "${pkg}.${dollar_name}")
+    }
+
+    for ni in 0..td.nested_types.len() {
+        collect_exported_symbols_td(pkg, dot_name, dollar_name, td.nested_types[ni], mut out, mut seen)
+    }
+}
+
+/// Collects exported type symbols recursively including nested types
+/// (`Simple`, `Outer.Inner`, `Outer$Inner`, and package-qualified forms).
+/// Unqualified simple names remain included until `file_ref_names` resolves
+/// references against package/imports (WC-18 deferred).
+pub fn unit_exported_symbols_nested(unit: redeye.emit.ParsedUnit) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..unit.types.len() {
+        collect_exported_symbols_td(unit.package_name, "", "", unit.types[i], mut out, mut seen)
     }
     out
 }
@@ -141,14 +211,313 @@ priv fn target_cache_key(opts: CompileOpts) -> str {
     "<default>"
 }
 
-priv fn build_input_digest_map(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, u64> {
-    let map: Map<str, u64> = Map.new()
-    for inp in inputs {
-        if inp.digest.len() > 0 {
-            map.insert(inp.path.clone(), redeye.worker.hash_bytes(inp.digest))
+pub const DIGEST_TAG_INPUT: u8 = 1u8
+pub const DIGEST_TAG_CONTENT: u8 = 2u8
+
+/// Domain-separated hash combining a 1-byte kind tag, 8-byte little-endian
+/// payload length, and raw bytes so Bazel input digests can never collide
+/// with raw source file bytes.
+pub fn hash_tagged_bytes(tag: u8, data: Vec<u8>) -> u64 {
+    let n = data.len()
+    let buf: Vec<u8> = Vec.with_capacity(n + 9u64)
+    buf.push(tag)
+    buf.push((n & 255u64).to_u8())
+    buf.push(((n >> 8u64) & 255u64).to_u8())
+    buf.push(((n >> 16u64) & 255u64).to_u8())
+    buf.push(((n >> 24u64) & 255u64).to_u8())
+    buf.push(((n >> 32u64) & 255u64).to_u8())
+    buf.push(((n >> 40u64) & 255u64).to_u8())
+    buf.push(((n >> 48u64) & 255u64).to_u8())
+    buf.push(((n >> 56u64) & 255u64).to_u8())
+    for b in data {
+        buf.push(b)
+    }
+    redeye.worker.hash_bytes(buf)
+}
+
+priv fn bytes_equal_vec(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
         }
     }
-    map
+    true
+}
+
+pub struct InputDigestMapResult {
+    pub digests: Map<str, u64>
+    pub ambiguous: Set<str>
+}
+
+/// Builds a domain-tagged digest map from `WorkRequest.inputs`, failing closed
+/// on duplicate paths with conflicting digests (including empty vs non-empty).
+pub fn build_input_digest_map_checked(inputs: Vec<redeye.worker.WorkerInput>) -> InputDigestMapResult {
+    let first_raw: Map<str, Vec<u8>> = Map.new()
+    let digests: Map<str, u64> = Map.new()
+    let ambiguous: Set<str> = Set.new()
+    for inp in inputs {
+        if ambiguous.contains(inp.path) {
+            continue
+        }
+        match first_raw.lookup(inp.path) {
+            .Some(prev) => {
+                if !bytes_equal_vec(prev, inp.digest) {
+                    ambiguous.insert(inp.path.clone())
+                    let _ = digests.remove(inp.path)
+                }
+            },
+            .None => {
+                first_raw.insert(inp.path.clone(), clone_u8_vec(inp.digest))
+                if inp.digest.len() > 0 {
+                    digests.insert(inp.path.clone(), hash_tagged_bytes(DIGEST_TAG_INPUT, inp.digest))
+                }
+            },
+        }
+    }
+    InputDigestMapResult {
+        digests: digests,
+        ambiguous: ambiguous,
+    }
+}
+
+priv fn build_input_digest_map(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, u64> {
+    build_input_digest_map_checked(inputs).digests
+}
+
+priv fn strip_dir_trailing_slashes(dir: str) -> str {
+    let out = dir.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn opt_key_part(v: Option<str>) -> str {
+    if v is .Some(s) {
+        return "1:${s.len()}:${s}"
+    }
+    "0:"
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out = clone_str_vec(xs)
+    let i: u64 = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && str_less_than(cur, out[j - 1u64]) {
+            let prev = out[j - 1u64].clone()
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn hash_cfg_bool(h: u64, v: bool) -> u64 {
+    redeye.emit.fnv1a_byte(h, if v { 1u8 } else { 0u8 })
+}
+
+priv fn hash_cfg_opt_u16(h: u64, v: Option<u16>) -> u64 {
+    match v {
+        .Some(x) => redeye.emit.fnv1a_u64(redeye.emit.fnv1a_byte(h, 1u8), x.to_u64()),
+        .None => redeye.emit.fnv1a_byte(h, 0u8),
+    }
+}
+
+priv fn hash_cfg_opt_str(h: u64, v: Option<str>) -> u64 {
+    match v {
+        .Some(s) => redeye.emit.fnv1a_str_update(redeye.emit.fnv1a_byte(h, 1u8), s),
+        .None => redeye.emit.fnv1a_byte(h, 0u8),
+    }
+}
+
+priv fn hash_cfg_str_vec(h: u64, xs: Vec<str>) -> u64 {
+    let acc = redeye.emit.fnv1a_u64(h, xs.len())
+    for i in 0..xs.len() {
+        acc = redeye.emit.fnv1a_str_update(acc, xs[i])
+    }
+    acc
+}
+
+/// Deterministic fingerprint of all cache-relevant compiler options (WC-01).
+pub fn pure_config_hash(opts: CompileOpts) -> u64 {
+    let h = redeye.emit.FNV_OFFSET_BASIS
+    h = redeye.emit.fnv1a_u64(h, effective_major_version(opts).to_u64())
+    h = hash_cfg_opt_u16(h, opts.release)
+    h = hash_cfg_opt_u16(h, opts.source_ver)
+    h = hash_cfg_opt_u16(h, opts.target_ver)
+    h = match opts.debug_info {
+        .Default => redeye.emit.fnv1a_byte(h, 0u8),
+        .All => redeye.emit.fnv1a_byte(h, 1u8),
+        .None => redeye.emit.fnv1a_byte(h, 2u8),
+        .Custom(s) => redeye.emit.fnv1a_str_update(redeye.emit.fnv1a_byte(h, 3u8), s),
+    }
+    h = hash_cfg_bool(h, opts.parameters)
+    h = hash_cfg_bool(h, opts.nowarn)
+    h = hash_cfg_bool(h, opts.werror)
+    h = hash_cfg_bool(h, opts.incremental)
+    h = match opts.proc_mode {
+        .Full => redeye.emit.fnv1a_byte(h, 0u8),
+        .Only => redeye.emit.fnv1a_byte(h, 1u8),
+        .None => redeye.emit.fnv1a_byte(h, 2u8),
+    }
+    h = match opts.implicit_mode {
+        .Default => redeye.emit.fnv1a_byte(h, 0u8),
+        .None => redeye.emit.fnv1a_byte(h, 1u8),
+        .Class => redeye.emit.fnv1a_byte(h, 2u8),
+    }
+    h = hash_cfg_opt_str(h, opts.output_dir)
+    h = hash_cfg_opt_str(h, opts.source_out_dir)
+    h = hash_cfg_opt_str(h, opts.output_jar)
+    h = hash_cfg_opt_str(h, opts.ijar_path)
+    h = hash_cfg_opt_str(h, opts.jdeps_path)
+    h = hash_cfg_str_vec(h, opts.classpath)
+    h = hash_cfg_str_vec(h, opts.module_path)
+    h = hash_cfg_str_vec(h, opts.processors)
+    h = hash_cfg_str_vec(h, opts.processor_path)
+    h = hash_cfg_str_vec(h, opts.xlint)
+    h = hash_cfg_str_vec(h, opts.xplugins)
+    h = hash_cfg_str_vec(h, opts.extra_flags)
+    h
+}
+
+/// Computes a deterministic hash of classpath, module-path, processor-path,
+/// and non-source `.jar` input digests (WC-02).
+/// Returns `.None` (fail closed to full rebuild) when any declared dependency
+/// lacks a digest, has an empty digest, or has conflicting duplicate digests.
+pub fn pure_dep_digests_hash(
+    opts: CompileOpts,
+    req_inputs: Vec<redeye.worker.WorkerInput>,
+    src_set: Set<str>,
+) -> Option<u64> {
+    let checked = build_input_digest_map_checked(req_inputs)
+    let h = redeye.emit.FNV_OFFSET_BASIS
+
+    // Every classpath, module-path, and processor-path entry must have an unambiguous digest.
+    h = redeye.emit.fnv1a_u64(h, opts.classpath.len())
+    for i in 0..opts.classpath.len() {
+        let p = opts.classpath[i]
+        let d = match checked.digests.lookup(p) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        h = redeye.emit.fnv1a_str_update(h, p)
+        h = redeye.emit.fnv1a_u64(h, d)
+    }
+
+    h = redeye.emit.fnv1a_u64(h, opts.module_path.len())
+    for i in 0..opts.module_path.len() {
+        let p = opts.module_path[i]
+        let d = match checked.digests.lookup(p) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        h = redeye.emit.fnv1a_str_update(h, p)
+        h = redeye.emit.fnv1a_u64(h, d)
+    }
+
+    h = redeye.emit.fnv1a_u64(h, opts.processor_path.len())
+    for i in 0..opts.processor_path.len() {
+        let p = opts.processor_path[i]
+        let d = match checked.digests.lookup(p) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        h = redeye.emit.fnv1a_str_update(h, p)
+        h = redeye.emit.fnv1a_u64(h, d)
+    }
+
+    // Also include all non-source .jar entries from req_inputs (sorted for order independence).
+    let jar_paths: Vec<str> = Vec.new()
+    let seen_jars: Set<str> = Set.new()
+    for inp in req_inputs {
+        if inp.path.ends_with(".jar") && !src_set.contains(inp.path) {
+            if checked.ambiguous.contains(inp.path) {
+                return .None
+            }
+            if seen_jars.insert(inp.path.clone()) {
+                jar_paths.push(inp.path.clone())
+            }
+        }
+    }
+    let sorted_jars = sort_str_vec(jar_paths)
+    h = redeye.emit.fnv1a_u64(h, sorted_jars.len())
+    for i in 0..sorted_jars.len() {
+        let p = sorted_jars[i]
+        let d = match checked.digests.lookup(p) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        h = redeye.emit.fnv1a_str_update(h, p)
+        h = redeye.emit.fnv1a_u64(h, d)
+    }
+
+    .Some(h)
+}
+
+pub struct PureTargetKey {
+    pub key: str
+    pub cacheable: bool
+    pub display_label: str
+}
+
+/// Computes the `TargetCache` key for `handle_work_request_pure` incorporating
+/// normalized `sandbox_dir`, target label, output flags, full compiler config
+/// hash, and dependency digests (WC-01, WC-02, WC-10).
+/// Marks requests uncacheable (fail closed) when no target identity exists or
+/// when any dependency JAR digest is missing/ambiguous.
+pub fn pure_target_cache_key(
+    opts: CompileOpts,
+    sandbox_dir: str,
+    req_inputs: Vec<redeye.worker.WorkerInput>,
+) -> PureTargetKey {
+    let display_label = target_cache_key(opts)
+    let extracted_label = extract_target_label(opts, "")
+    if opts.output_jar is .None && opts.output_dir is .None && extracted_label == "" {
+        return PureTargetKey {
+            key: "<uncacheable>",
+            cacheable: false,
+            display_label: display_label,
+        }
+    }
+    let src_set: Set<str> = Set.new()
+    for s in opts.sources {
+        src_set.insert(s.clone())
+    }
+    let dep_hash = match pure_dep_digests_hash(opts, req_inputs, src_set) {
+        .Some(dh) => dh,
+        .None => return PureTargetKey {
+            key: "<uncacheable>",
+            cacheable: false,
+            display_label: display_label,
+        },
+    }
+    let norm_sb = strip_dir_trailing_slashes(sandbox_dir)
+    let cfg_hash = pure_config_hash(opts)
+    let full_key = "${norm_sb.len()}:${norm_sb}|${extracted_label.len()}:${extracted_label}|${opt_key_part(opts.output_jar)}|${opt_key_part(opts.output_dir)}|${opt_key_part(opts.ijar_path)}|${cfg_hash}|${dep_hash}"
+    PureTargetKey {
+        key: full_key,
+        cacheable: true,
+        display_label: display_label,
+    }
 }
 
 priv fn build_jdeps_bytes(
@@ -214,12 +583,13 @@ priv fn is_body_only_edit(cache: redeye.worker.TargetCache, target_key: str, pat
 priv fn finalize_incremental_compile(
     mut cache: redeye.worker.TargetCache,
     target_key: str,
+    display_label: str,
+    use_cache: bool,
     opts: CompileOpts,
     req_inputs: Vec<redeye.worker.WorkerInput>,
     recompiled_infos: Vec<CompiledUnitInfo>,
     recompiled_paths: Vec<str>,
     removed_files: Vec<str>,
-    unchanged_header_units: Vec<redeye.emit.ParsedUnit>,
     body_only_hits: u32,
     request_id: i32,
     verbosity: i32,
@@ -227,74 +597,64 @@ priv fn finalize_incremental_compile(
 ) -> WorkerHandleResult {
     let major = effective_major_version(opts)
 
-    // 1. Collect reused .class files from TargetCache for unchanged, non-affected files
-    let reused_entries = cache.reused_classes(target_key, recompiled_paths, removed_files)
+    // 1. Collect reused .class files from TargetCache when caching is allowed
     let all_classes: Vec<(str, Vec<u8>)> = Vec.new()
-    for rc in reused_entries {
-        all_classes.push((rc.name.clone(), clone_u8_vec(rc.bytecode)))
+    if use_cache {
+        let reused_entries = cache.reused_classes(target_key, recompiled_paths, removed_files)
+        for rc in reused_entries {
+            all_classes.push((rc.name.clone(), clone_u8_vec(rc.bytecode)))
+        }
     }
 
-    // 2. Emit bytecode for all recompiled units together via emit_all_rich_units_with_cp
+    // 2. Emit bytecode grouped by owning input unit index (no prefix fallback, WC-07)
     let recompiled_rich_units: Vec<redeye.emit.RichParsedUnit> = Vec.new()
     for info in recompiled_infos {
         recompiled_rich_units.push(info.rich_unit.clone())
     }
-    let newly_emitted: Vec<(str, Vec<u8>)> = if recompiled_rich_units.len() > 0 {
-        redeye.emit.emit_all_rich_units_with_cp(recompiled_rich_units, major, cp_idx)
+    let grouped_emitted: Vec<Vec<(str, Vec<u8>)>> = if recompiled_rich_units.len() > 0 {
+        redeye.emit.emit_all_rich_units_grouped_with_cp(recompiled_rich_units, major, cp_idx)
     } else {
         Vec.new()
     }
 
-    // 3. Partition newly emitted classes back to their owning FileEntry for TargetCache
-    let per_file_classes: Vec<Vec<redeye.worker.EmittedClass>> = Vec.new()
+    // 3. Attribute each unit's emitted classes directly to its own FileEntry
+    let per_file_classes: Vec<Vec<redeye.worker.EmittedClass>> = Vec.with_capacity(recompiled_infos.len())
     let fi: u64 = 0
     while fi < recompiled_infos.len() {
-        per_file_classes.push(Vec.new())
-        fi += 1
-    }
-
-    for pair in newly_emitted {
-        let cls_name = pair.0
-        let cls_bytes = pair.1
-        all_classes.push((cls_name.clone(), clone_u8_vec(cls_bytes)))
-
-        let assigned = false
-        let j: u64 = 0
-        while j < recompiled_infos.len() {
-            if class_belongs_to_prefixes(cls_name, recompiled_infos[j].prefixes) {
-                per_file_classes[j].push(redeye.worker.EmittedClass {
+        let unit_classes: Vec<redeye.worker.EmittedClass> = Vec.new()
+        if fi < grouped_emitted.len() {
+            for pair in grouped_emitted[fi] {
+                let cls_name = pair.0
+                let cls_bytes = pair.1
+                all_classes.push((cls_name.clone(), clone_u8_vec(cls_bytes)))
+                unit_classes.push(redeye.worker.EmittedClass {
                     name: cls_name.clone(),
                     bytecode: clone_u8_vec(cls_bytes),
                 })
-                assigned = true
-                break
             }
-            j += 1
         }
-        if !assigned && per_file_classes.len() > 0 {
-            per_file_classes[0].push(redeye.worker.EmittedClass {
-                name: cls_name.clone(),
-                bytecode: clone_u8_vec(cls_bytes),
-            })
-        }
-    }
-
-    // 4. Commit updated FileEntries & removed files into TargetCache
-    let updated_entries: Vec<redeye.worker.FileEntry> = Vec.new()
-    fi = 0
-    while fi < recompiled_infos.len() {
-        let info = recompiled_infos[fi]
-        updated_entries.push(redeye.worker.make_file_entry(
-            info.path,
-            info.digest_hash,
-            info.abi_hash,
-            info.exported_symbols,
-            info.refs,
-            per_file_classes[fi],
-        ))
+        per_file_classes.push(unit_classes)
         fi += 1
     }
-    cache.commit_build(target_key, move updated_entries, removed_files)
+
+    // 4. Commit updated FileEntries & removed files into TargetCache when cacheable
+    if use_cache {
+        let updated_entries: Vec<redeye.worker.FileEntry> = Vec.new()
+        fi = 0
+        while fi < recompiled_infos.len() {
+            let info = recompiled_infos[fi]
+            updated_entries.push(redeye.worker.make_file_entry(
+                info.path,
+                info.digest_hash,
+                info.abi_hash,
+                info.exported_symbols,
+                info.refs,
+                per_file_classes[fi],
+            ))
+            fi += 1
+        }
+        cache.commit_build(target_key, move updated_entries, removed_files)
+    }
 
     // 5. Pack --output <jar> if requested
     let jar_bytes: Option<Vec<u8>> = if opts.output_jar is .Some(_) {
@@ -308,31 +668,13 @@ priv fn finalize_incremental_compile(
         .None
     }
 
-    // 6. Pack --ijar / --output_header <ijar> if requested
+    // 6. Pack --ijar / --output_header <ijar> by stripping all emitted classes (WC-08)
     let ijar_bytes: Option<Vec<u8>> = if opts.ijar_path is .Some(_) {
         let jb = redeye.classfile.JarBuilder.new()
         jb.set_manifest("", [])
-        for info in recompiled_infos {
-            let hdr = redeye.emit.emit_header_only_class(info.unit, major)
-            if hdr.len() > 0 && info.unit.types.len() > 0 {
-                let internal = redeye.emit.resolve_internal_name(
-                    info.unit.types[0].name,
-                    info.unit.package_name,
-                    info.unit.imports,
-                )
-                jb.add_entry("${internal}.class", hdr)
-            }
-        }
-        for u in unchanged_header_units {
-            let hdr = redeye.emit.emit_header_only_class(u, major)
-            if hdr.len() > 0 && u.types.len() > 0 {
-                let internal = redeye.emit.resolve_internal_name(
-                    u.types[0].name,
-                    u.package_name,
-                    u.imports,
-                )
-                jb.add_entry("${internal}.class", hdr)
-            }
+        for pair in all_classes {
+            let hdr_bytes = strip_class_to_header(pair.1)
+            jb.add_entry(pair.0, hdr_bytes)
         }
         .Some(jb.finish())
     } else {
@@ -341,7 +683,7 @@ priv fn finalize_incremental_compile(
 
     // 7. Encode --jdeps / --output_deps_proto <jdeps> if requested
     let jdeps_bytes: Option<Vec<u8>> = if opts.jdeps_path is .Some(_) {
-        .Some(build_jdeps_bytes(opts, req_inputs, target_key))
+        .Some(build_jdeps_bytes(opts, req_inputs, display_label))
     } else {
         .None
     }
@@ -409,6 +751,12 @@ priv fn make_error_result(request_id: i32, exit_code: i32, msg: str) -> WorkerHa
 // Pure in-memory WorkRequest handler (100% Pure cached in native tests!)
 // ----------------------------------------------------------------------------
 
+/// Legacy/pure in-memory `TargetCache` request handler used by unit tests
+/// (live `--persistent_worker` stdio traffic uses `WorkerLoopState.typed`; WC-15).
+/// Note: because this pure signature has no binary JAR resolver callback, it
+/// passes an empty `ClasspathIndex` and fails closed (bypassing cache reuse)
+/// whenever any classpath/module-path/processor-path/`.jar` digest is missing
+/// or ambiguous (WC-02).
 pub fn handle_work_request_pure(
     mut cache: redeye.worker.TargetCache,
     req: redeye.worker.WorkRequest,
@@ -445,30 +793,45 @@ pub fn handle_work_request_pure(
         return make_error_result(req.request_id, 2, "no source files")
     }
 
-    // 3. Build digest inputs for TargetCache.plan_rebuild
-    let target_key = target_cache_key(opts)
-    let input_digests = build_input_digest_map(req.inputs)
+    // 3. Reject duplicate source paths (matching cli/typed.blood; WC-14)
+    let seen_sources: Set<str> = Set.new()
+    for src_path in opts.sources {
+        if !seen_sources.insert(src_path.clone()) {
+            return make_error_result(req.request_id, 2, "duplicate source file: ${src_path}")
+        }
+    }
+
+    // 4. Compute full config/dep/sandbox cache key & domain-separated digests
+    //    (WC-01, WC-02, WC-09, WC-10, WC-13a)
+    let key_info = pure_target_cache_key(opts, req.sandbox_dir, req.inputs)
+    let checked_inputs = build_input_digest_map_checked(req.inputs)
     let plan_inputs: Vec<(str, u64)> = Vec.new()
     let digest_by_path: Map<str, u64> = Map.new()
 
     for src_path in opts.sources {
-        let d: u64 = try {
-            input_digests.get(src_path)?
-        } catch {
-            std.NotFound { .. } => {
-                match source_resolver(src_path) {
-                    .Some(content) => redeye.worker.hash_bytes(std.bytes.of_str(content)),
-                    .None => return make_error_result(req.request_id, 1, "could not read source file: $src_path"),
-                }
+        let d: u64 = match checked_inputs.digests.lookup(src_path) {
+            .Some(dv) => dv,
+            .None => match source_resolver(src_path) {
+                .Some(content) => hash_tagged_bytes(DIGEST_TAG_CONTENT, std.bytes.of_str(content)),
+                .None => return make_error_result(req.request_id, 1, "could not read source file: ${src_path}"),
             },
         }
         plan_inputs.push((src_path.clone(), d))
         digest_by_path.insert(src_path.clone(), d)
     }
 
-    let plan = cache.plan_rebuild(target_key, plan_inputs)
+    let plan: redeye.worker.RebuildPlan = if key_info.cacheable {
+        cache.plan_rebuild(key_info.key, plan_inputs)
+    } else {
+        redeye.worker.RebuildPlan {
+            unchanged_files: Vec.new(),
+            changed_files: clone_str_vec(opts.sources),
+            removed_files: Vec.new(),
+            affected_files: Vec.new(),
+        }
+    }
 
-    // 4. Parse changed files and compute ABI hashes
+    // 5. Parse changed files and compute ABI hashes
     let recompiled_infos: Vec<CompiledUnitInfo> = Vec.new()
     let parsed_abis: Vec<redeye.worker.ParsedAbi> = Vec.new()
     let recompiled_paths: Vec<str> = Vec.new()
@@ -477,20 +840,23 @@ pub fn handle_work_request_pure(
     for path in plan.changed_files {
         let content = match source_resolver(path) {
             .Some(c) => c,
-            .None => return make_error_result(req.request_id, 1, "could not read source file: $path"),
+            .None => return make_error_result(req.request_id, 1, "could not read source file: ${path}"),
         }
         let rich_unit = redeye.emit.parse_java_rich(content)
         let unit = rich_unit.unit.clone()
         if unit.types.len() == 0 {
-            return make_error_result(req.request_id, 1, "no top-level type declarations found in: $path")
+            return make_error_result(req.request_id, 1, "no top-level type declarations found in: ${path}")
         }
         let abi = redeye.emit.file_abi_hash(unit)
-        let exported = unit_exported_symbols(unit)
+        let exported = unit_exported_symbols_nested(unit)
         let refs = redeye.emit.file_ref_names(unit)
         let prefixes = unit_internal_prefixes(unit)
-        let d: u64 = try { digest_by_path.get(path)? } catch { std.NotFound { .. } => 0u64 }
+        let d: u64 = match digest_by_path.lookup(path) {
+            .Some(dv) => dv,
+            .None => return make_error_result(req.request_id, 1, "missing digest for source file: ${path}"),
+        }
 
-        if is_body_only_edit(cache, target_key, path, abi) {
+        if key_info.cacheable && is_body_only_edit(cache, key_info.key, path, abi) {
             body_only_hits += 1
         }
 
@@ -512,63 +878,52 @@ pub fn handle_work_request_pure(
         })
     }
 
-    // 5. Find ABI-affected unchanged dependents and parse them for recompilation
-    let affected = cache.compute_affected(target_key, plan, parsed_abis)
-    let affected_set: Set<str> = Set.new()
-    for aff_path in affected {
-        affected_set.insert(aff_path.clone())
-        let content = match source_resolver(aff_path) {
-            .Some(c) => c,
-            .None => return make_error_result(req.request_id, 1, "could not read source file: $aff_path"),
-        }
-        let rich_unit = redeye.emit.parse_java_rich(content)
-        let unit = rich_unit.unit.clone()
-        if unit.types.len() == 0 {
-            return make_error_result(req.request_id, 1, "no top-level type declarations found in: $aff_path")
-        }
-        let abi = redeye.emit.file_abi_hash(unit)
-        let exported = unit_exported_symbols(unit)
-        let refs = redeye.emit.file_ref_names(unit)
-        let prefixes = unit_internal_prefixes(unit)
-        let d: u64 = try { digest_by_path.get(aff_path)? } catch { std.NotFound { .. } => 0u64 }
-
-        recompiled_paths.push(aff_path.clone())
-        recompiled_infos.push(CompiledUnitInfo {
-            path: aff_path.clone(),
-            digest_hash: d,
-            abi_hash: abi,
-            exported_symbols: exported,
-            refs: refs,
-            prefixes: prefixes,
-            unit: unit,
-            rich_unit: rich_unit,
-        })
-    }
-
-    // 6. If --output_header / --ijar is requested, collect unchanged units for header emission
-    let unchanged_header_units: Vec<redeye.emit.ParsedUnit> = Vec.new()
-    if opts.ijar_path is .Some(_) {
-        for unch_path in plan.unchanged_files {
-            if !affected_set.contains(unch_path) {
-                if source_resolver(unch_path) is .Some(content) {
-                    let unit = redeye.emit.parse_java(content)
-                    if unit.types.len() > 0 {
-                        unchanged_header_units.push(unit)
-                    }
-                }
+    // 6. Find ABI-affected unchanged dependents and parse them for recompilation
+    if key_info.cacheable {
+        let affected = cache.compute_affected(key_info.key, plan, parsed_abis)
+        for aff_path in affected {
+            let content = match source_resolver(aff_path) {
+                .Some(c) => c,
+                .None => return make_error_result(req.request_id, 1, "could not read source file: ${aff_path}"),
             }
+            let rich_unit = redeye.emit.parse_java_rich(content)
+            let unit = rich_unit.unit.clone()
+            if unit.types.len() == 0 {
+                return make_error_result(req.request_id, 1, "no top-level type declarations found in: ${aff_path}")
+            }
+            let abi = redeye.emit.file_abi_hash(unit)
+            let exported = unit_exported_symbols_nested(unit)
+            let refs = redeye.emit.file_ref_names(unit)
+            let prefixes = unit_internal_prefixes(unit)
+            let d: u64 = match digest_by_path.lookup(aff_path) {
+                .Some(dv) => dv,
+                .None => return make_error_result(req.request_id, 1, "missing digest for source file: ${aff_path}"),
+            }
+
+            recompiled_paths.push(aff_path.clone())
+            recompiled_infos.push(CompiledUnitInfo {
+                path: aff_path.clone(),
+                digest_hash: d,
+                abi_hash: abi,
+                exported_symbols: exported,
+                refs: refs,
+                prefixes: prefixes,
+                unit: unit,
+                rich_unit: rich_unit,
+            })
         }
     }
 
     finalize_incremental_compile(
         mut cache,
-        target_key,
+        key_info.key,
+        key_info.display_label,
+        key_info.cacheable,
         opts,
         req.inputs,
         recompiled_infos,
         recompiled_paths,
         plan.removed_files,
-        unchanged_header_units,
         body_only_hits,
         req.request_id,
         req.verbosity,
@@ -973,9 +1328,31 @@ priv fn handle_work_request_fs(
 }
 
 /// The digests that Bazel sends along, as they are: bytes to compare.
+/// Conflicting duplicate entries for the same path (including empty vs non-empty)
+/// are dropped so the caller falls back to reading/hashing from disk (WC-13b).
 fn input_digests(inputs: Vec<redeye.worker.WorkerInput>) -> Map<str, Vec<u8>> {
+    let first_raw: Map<str, Vec<u8>> = Map.new()
     let out: Map<str, Vec<u8>> = Map.new()
-    for i in inputs { if i.digest.len() > 0 { out.insert(i.path.clone(), i.digest.clone()) } }
+    let ambiguous: Set<str> = Set.new()
+    for inp in inputs {
+        if ambiguous.contains(inp.path) {
+            continue
+        }
+        match first_raw.lookup(inp.path) {
+            .Some(prev) => {
+                if !bytes_equal_vec(prev, inp.digest) {
+                    ambiguous.insert(inp.path.clone())
+                    let _ = out.remove(inp.path)
+                }
+            },
+            .None => {
+                first_raw.insert(inp.path.clone(), clone_u8_vec(inp.digest))
+                if inp.digest.len() > 0 {
+                    out.insert(inp.path.clone(), clone_u8_vec(inp.digest))
+                }
+            },
+        }
+    }
     out
 }
 
