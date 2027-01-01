@@ -85,6 +85,16 @@ fn Gen.coerce(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNo
     g.prim(from, to)
 }
 
+/// Narrow `f64` to `i64` per JLS 5.1.3: NaN yields 0; out-of-range values saturate to Long bounds.
+fn f64_to_i64(x: f64) -> i64 {
+    if x != x { 0i64 } else if x >= 9223372036854775808.0f64 { 9223372036854775807i64 } else if x <= -9223372036854775808.0f64 { -9223372036854775807i64 - 1i64 } else { x.to_i64() }
+}
+
+/// Narrow `f64` to `i32` per JLS 5.1.3: NaN yields 0; out-of-range values saturate to Integer bounds.
+fn f64_to_i32(x: f64) -> i32 {
+    if x != x { 0i32 } else if x >= 2147483647.0f64 { 2147483647i32 } else if x <= -2147483648.0f64 { -2147483647i32 - 1i32 } else { x.to_i64().to_i32() }
+}
+
 fn Gen.push(mut g: Gen, c: langserve.JConst, want: u32) -> bool {
     match c {
         .Int(v) => g.push_as(v.to_i64(), want),
@@ -92,9 +102,21 @@ fn Gen.push(mut g: Gen, c: langserve.JConst, want: u32) -> bool {
         .Byte(v) => g.push_as(v.to_i64(), want),
         .Short(v) => g.push_as(v.to_i64(), want),
         .Bool(v) => { g.m.push_int(mut g.w.cp, if v { 1i32 } else { 0i32 }); want == langserve.JT_BOOL }
-        .Long(v) => { if want == langserve.JT_LONG { g.m.push_long(mut g.w.cp, v); true } else if want == langserve.JT_FLOAT || want == langserve.JT_DOUBLE { g.push_as(v, want) } else { false } }
-        .Float(v) => { if want == langserve.JT_FLOAT { g.m.push_float(mut g.w.cp, v); true } else if want == langserve.JT_DOUBLE { g.m.push_double(mut g.w.cp, f32.from_bits(v).to_f64().to_bits()); true } else { false } }
-        .Double(v) => { if want == langserve.JT_DOUBLE { g.m.push_double(mut g.w.cp, v); true } else { false } }
+        .Long(v) => g.push_as(v, want),
+        .Float(v) => {
+            if want == langserve.JT_FLOAT { g.m.push_float(mut g.w.cp, v); true }
+            else if want == langserve.JT_DOUBLE { g.m.push_double(mut g.w.cp, f32.from_bits(v).to_f64().to_bits()); true }
+            else if want == langserve.JT_LONG { g.m.push_long(mut g.w.cp, f64_to_i64(f32.from_bits(v).to_f64())); true }
+            else if is_intlike(want) { g.push_as(f64_to_i32(f32.from_bits(v).to_f64()).to_i64(), want) }
+            else { false }
+        },
+        .Double(v) => {
+            if want == langserve.JT_DOUBLE { g.m.push_double(mut g.w.cp, v); true }
+            else if want == langserve.JT_FLOAT { g.m.push_float(mut g.w.cp, f64.from_bits(v).to_f32().to_bits()); true }
+            else if want == langserve.JT_LONG { g.m.push_long(mut g.w.cp, f64_to_i64(f64.from_bits(v))); true }
+            else if is_intlike(want) { g.push_as(f64_to_i32(f64.from_bits(v)).to_i64(), want) }
+            else { false }
+        },
         .Str(s) => { let k = g.w.cp.k_string(std.bytes.of_str(s)); g.m.ldc(mut g.w.cp, k); is_ref(want) }
         _ => false,
     }
