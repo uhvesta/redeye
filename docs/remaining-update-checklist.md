@@ -1,49 +1,50 @@
-# `REMAINING.md` Update Checklist (Wave 2 `a0924a4` & Wave 3 `557d4f1`)
+# `REMAINING.md` Update Checklist (Wave 2 `a0924a4`, Wave 3 `557d4f1`, & W3 Plus 15 `fca61b2`)
 
-Audit baseline: `REMAINING.md` at `a0924a4` (last modified in `5182e43`; untouched in both `5182e43..a0924a4` and `a0924a4..557d4f1`).
+Audit baseline: `REMAINING.md` at `fca61b2` (last modified in `5182e43`; untouched across `5182e43..a0924a4`, `a0924a4..557d4f1`, and `557d4f1..fca61b2`).
 This checklist records only verified git/file state; do **not** fill in benchmark, test, or corpus numbers until the corresponding gate actually runs.
 
 ## 1. Verified Git & Manifest State
 
 | Ref / Range | Fact |
 |---|---|
-| `main` | `2dd946d` (`merge-base main a0924a4` = `2dd946d`) |
-| `5182e43` | last commit touching `REMAINING.md` |
+| `main` | `2dd946d` (`merge-base main fca61b2` = `2dd946d`) |
+| `5182e43` | last commit touching `REMAINING.md` (ancestor of `fca61b2`) |
 | `5182e43..a0924a4` | 202 commits (`stage/wave2-ultra-plus`) |
 | `a0924a4..557d4f1` | 109 commits (`stage/redeye-w3-ultra-6`; `a0924a4` is an ancestor of `557d4f1`) |
-| `package.lock` | pins `langserve` and `java_frontend` to `6bcdb06daf1e3a1103b52c20d5759c4d2e71dfe8` (`6bcdb06d`) on both `a0924a4` and `557d4f1` |
+| `557d4f1..fca61b2` | 111 commits (`stage/redeye-w3-plus15`; `557d4f1` is an ancestor of `fca61b2`; total `5182e43..fca61b2`: 422 commits) |
+| `package.lock` | pins `langserve` and `java_frontend` to `6bcdb06daf1e3a1103b52c20d5759c4d2e71dfe8` (`6bcdb06d`) on `a0924a4`, `557d4f1`, and `fca61b2` |
 
-## 2. Corpus TSV Audit (`tools/corpus/*.tsv` on `a0924a4` and `557d4f1`)
+## 2. Corpus TSV Audit (`tools/corpus/*.tsv` on `fca61b2`)
 
-No `val_round*.tsv` or `results.tsv` diff exists between `a0924a4` and `557d4f1`.
+Between `a0924a4` and `557d4f1`, no `val_round*.tsv` or `results.tsv` diff existed. Between `557d4f1` and `fca61b2`, only `val_round3.tsv` changed (`cf421c3` updated `quarkus` release from `17` to `21`).
 
 | File | Rows | Releases | SHAs | Duplicates / Overlaps | `files compared` total | Notes |
 |---|---:|---|---|---|---:|---|
 | `tools/corpus/repos.tsv` | 185 | 185× `17` | all 40-hex | 0 / 0 | 29,184 | matches prior macOS arm64 count; Linux 3A ran 34,935 files |
 | `tools/corpus/val_round1.tsv` | 10 | 9× `17`, 1× `21` | all 40-hex | 0 / 0 | 5,902 | all non-zero |
 | `tools/corpus/val_round2.tsv` | 10 | 8× `17`, 2× `21` | all 40-hex | 0 / 0 | 4,129 | all non-zero |
-| `tools/corpus/val_round3.tsv` | 10 | 7× `17`, 1× `24`, 2× `25` | all 40-hex | 0 / 0 | 0 | **all 10 rows are `0`** (added in `3ce453f`, not yet run) |
+| `tools/corpus/val_round3.tsv` | 10 | 6× `17`, 1× `21`, 1× `24`, 2× `25` | all 40-hex | 0 / 0 | 0 | **all 10 rows are `0`** (added in `3ce453f`, `quarkus` bumped to `21` in `cf421c3`; not yet run) |
 | `tools/corpus/results.tsv` | 2 | n/a | n/a | n/a | n/a | 1-indexed data rows — row 1 (file line 2): `fa1bb35ca` / `efa4e2071`; row 2 (file line 3): `e1bcc95+3a` / `6bcdb06da` |
 
 Hygiene check: all 4 repo TSVs use `https://github.com/` URLs; no local paths, emails, or file-URI links found in `tools/corpus/*.tsv` or `REMAINING.md`.
 
 Stale items in `results.tsv`:
 - Data row 2 (file line 3) records `225/225 tests`, which conflicts with `REMAINING.md` line 58 (`228/228 pass`).
-- No rows exist yet for `5182e43`, `2dd946d` (`main`), `a0924a4` (Wave 2 Ultra Plus), `557d4f1` (Wave 3 Ultra 6), or any `val_round1` / `val_round2` / `val_round3` run.
+- No rows exist yet for `5182e43`, `2dd946d` (`main`), `a0924a4` (Wave 2 Ultra Plus), `557d4f1` (Wave 3 Ultra 6), `fca61b2` (Wave 3 Plus 15), or any `val_round1` / `val_round2` / `val_round3` run.
 
-## 3. Existing Stale Claims & Caveats in `REMAINING.md` (at `a0924a4`)
+## 3. Existing Stale Claims & Caveats in `REMAINING.md` (at `fca61b2`)
 
 - **§1 line 9 vs §2 line 58**: `225/225 unit tests` contradicts `228/228 pass` (also `results.tsv` data row 2, file line 3, says `225/225`).
-- **§1 lines 9–10, §2 line 15, §5 line 203, §6 line 212**: `work/merge` is no longer current (`main` is `2dd946d`; staging is `stage/wave2-ultra-plus` and `stage/redeye-w3-ultra-6`).
-- **§3F.7 lines 144–145**: claims `pq.sh` and `gcj/` "still need porting from `wip/harness`"; both `tools/corpus/pq.sh` and `tools/corpus/gcj/` already exist on `a0924a4`.
+- **§1 lines 9–10, §2 line 15, §5 line 203, §6 line 212**: `work/merge` is no longer current (`main` is `2dd946d`; staging is `stage/wave2-ultra-plus`, `stage/redeye-w3-ultra-6`, and `stage/redeye-w3-plus15`).
+- **§3F.7 lines 144–145**: claims `pq.sh` and `gcj/` "still need porting from `wip/harness`"; both `tools/corpus/pq.sh` and `tools/corpus/gcj/` already exist on `a0924a4`–`fca61b2`.
 - **§2 lines 19–28, 52–54 (macOS arm64)**: labeled as previous machine / not yet re-measured on Linux; keep clearly marked historical until Linux Dialogflow is measured. (No macOS-only absolute paths appear in `REMAINING.md` or `tools/corpus/*.tsv`; `/Library/Java/JavaVirtualMachines/*/Contents/Home` appears only as a cross-platform JDK discovery glob in harness scripts.)
-- **§2 line 64 (`strict` parity)**: lists `Ternaries`, `WideJumps`, `WideJumpsTry` as 12 mismatches in 1,312; fixes `1b61ff5` (`Ternaries`) and `75b4254` (`WideJumps`/`WideJumpsTry`) are committed on `a0924a4` but unmeasured until re-run.
-- **§2 line 69**: omits `val_round3.tsv` (`3ce453f`) from the "Not yet run" list.
-- **§3F.1 line 133**: lists 4 remaining caveats on `a0924a4`:
+- **§2 line 64 (`strict` parity)**: lists `Ternaries`, `WideJumps`, `WideJumpsTry` as 12 mismatches in 1,312; fixes `1b61ff5` (`Ternaries`) and `75b4254` (`WideJumps`/`WideJumpsTry`) are committed on `a0924a4`–`fca61b2` but unmeasured until re-run.
+- **§2 line 69**: omits `val_round3.tsv` (`3ce453f`, `cf421c3`) from the "Not yet run" list.
+- **§3F.1 line 133**: lists 4 remaining caveats on `a0924a4`, now all resolved in source by `fca61b2`:
   - `incbench.py` `JAVA_VERSION="1.8..."` parsing is **already fixed** on `a0924a4` (`06f9b4d`).
-  - `corpus.py` (`write_cp_argfile` quoting/empty dir, `1.8` parse), `gcj/common.py` (`1.8` parse), and `gp-f` single-argv `cp` limit are still open on `a0924a4` and addressed on `557d4f1` (`51a7b0f`, `dbb5851`, `e21d068`).
-  - `tools/corpus/gcj/sana.py` remains macOS `sample(1)`-only on both `a0924a4` and `557d4f1` (`dbb5851` adds Linux `perf` equivalent notes in its docstring only).
-- **§3G line 150**: `emit/` is still present and no root `LICENSE` file exists on either `a0924a4` or `557d4f1`.
+  - `corpus.py` (`write_cp_argfile` quoting/empty dir, `1.8` parse), `gcj/common.py` (`1.8` parse), and `gp-f` single-argv `cp` limit are fixed on `557d4f1` (`51a7b0f`, `dbb5851`, `e21d068`), and `gcj/_env.sh` quoting was aligned in `3b2c14d` (`scale_bench.py` `1.x` parse in `164a17a`).
+  - `tools/corpus/gcj/sana.py` now supports Linux `perf script` call stacks (`d390f49`), no longer macOS `sample(1)`-only.
+- **§3G line 150**: legacy `emit/` and `ir/` packages (and the pure worker handler) were **removed at `d790a76`** (with `docs/architecture.md` and `docs/3g-cleanup-checklist.md` updated in `24b71e5`). Root `LICENSE` file is still absent on `fca61b2`.
 - **§6 lines 213–215**: still instructs porting `corpus.py ref` and the harness from `wip/harness` (already in `tools/`).
 - **§6 lines 233–244**: states "None of these is in the list yet", though most listed candidates are now in `val_round1.tsv`, `val_round2.tsv`, or `val_round3.tsv` (only Elasticsearch, Spark, Hadoop, Helidon 4, JUnit 6 tests, AutoValue/Dagger tests, JavaFX, Bazel, Spring Boot, Gradle, AWS SDK v2, and the rest of Google SDK remain unlisted).
 
@@ -77,7 +78,21 @@ Update on top of the Wave 2 update, again only with measured outputs:
 - [ ] **§3B.2 (Processors)**: record Half-B two-phase AP wiring across helper, live, CLI, and worker (`cca3f91`) and note remaining unverified real-processor runs.
 - [ ] **§3B.3 / §3D / §3F refusals**: record serial lambda raw superinterfaces/diamond guard (`8c44476`), multiple local type annotations (`d65a0a0`), interface asserts and gated `--add-opens` (`2158937`), record-pattern / joined-switch fixes (`85c0abd`, `ec6bc64`, `f50628e`, `16a35eb`), and CLI unblocks/guards (`055da52`, `830607e`, `7671ece`, `7edc4ab`, `f542406`).
 - [ ] **§3E (Speed)**: record `REDEYE_TRACE_RECHECK` wiring (`0b14374`), `want_trace` + `scale_bench.py` (`8ee5d74`), and Wave 3 perf commits (`cf5d8aa`, `d11d00b`, `4d78bf9`, `70c5dce`, `9abba6b`, `6f4d2b4`, `79e64bf`, `0f2bbf7`, `8c2205b`, `bea1210`, `c0793a7`, `b07236a`, `a8a81f8`). Record Linux Dialogflow CPU/instructions only after `pq.sh` actually runs.
-- [ ] **§3F.1 line 133**: clear `1.8` version parsing (`51a7b0f`, `dbb5851`), `write_cp_argfile` quoting/empty-dir (`51a7b0f`, `e21d068`), and `gp-f` single-argv guard (`dbb5851`). Keep `sana.py` noted as macOS `sample(1)`-only (with Linux `perf` commands documented in its docstring).
+- [ ] **§3F.1 line 133**: clear `1.8` version parsing (`51a7b0f`, `dbb5851`), `write_cp_argfile` quoting/empty-dir (`51a7b0f`, `e21d068`), and `gp-f` single-argv guard (`dbb5851`). (Note: `gcj/sana.py` was still macOS `sample(1)`-only at `557d4f1`; Linux `perf script` support landed later in `d390f49`.)
 - [ ] **§3F.7 / `tools/corpus/`**: note `corpus.py` `rd` accounting fixes (`112e433`), `compare_runs.py` timeout handling (`140751d`), and `gcj`/`pq.sh` Linux fixes (`dbb5851`, `a64f1d2`, `5075239`, `e21d068`).
-- [ ] **§3G**: confirm `emit/` removal and `LICENSE` choice remain open (neither changed on `557d4f1`).
+- [ ] **§3G**: confirm `emit/` removal and `LICENSE` choice remained open at `557d4f1` (`emit/` and `ir/` were subsequently removed at `d790a76`).
 - [ ] **`tools/corpus/results.tsv`**: append a new measured row for `557d4f1` (and update `val_round3.tsv` `files compared` counts only after syncing/measuring those 10 repos).
+
+## 6. Checklist: Delta from `557d4f1` to Wave 3 Plus 15 (`fca61b2`)
+
+Update on top of the Wave 3 Ultra 6 update, again only with measured outputs:
+
+- [ ] **Header (line 3) & §1 table**: advance state to `fca61b2` (`stage/redeye-w3-plus15`) and keep `langserve` pin recorded as `6bcdb06d` unless bumped.
+- [ ] **§2 (`val_round3.tsv`)**: record the updated release mix `6× 17, 1× 21, 1× 24, 2× 25` (`quarkus` bumped to `21` in `cf421c3`), with all 10 `files compared` rows still `0` until run.
+- [ ] **§3A / §3C / §3D / §3F (code & CLI)**: record `@Delegate` pass-1 extraction + temporary CLI refusal guard (`812a267`, `fca61b2`), decided conditions / `Gen.far` / `passed_over` (`60f0a7f`, `75affd5`), 10 remaining javac version flags (`9c93838`), pattern labels & `drop_idle_line` (`d33015a`), null-conditional concat/assign (`547c403`), `package_info` / preview API tables (`d157436`, `17e5789`), hardened `jb_args` + `--` terminator handling (`863e11b`, `e9acf6d`), Bazel Java packaging (`43cb028`), wildcard classpath jar listing (`6e8dab5`), and Blood 0.0.25 moved-param/borrow fixes (`9f03f55`).
+- [ ] **§3E (Speed)**: record `gen/` per-class memos (`a4b8aac`), `tree.kid` / `note_erased` (`317bffb`), `classes_k` / `has_lambdas` (`d31b883`), `Gen.captured` / `Gen.stated` (`b264cfa`, `bc33a6e`), `tokenize_argfile` fast path (`6538273`), worker output loop / dir cache (`fa9183e`), and zero-copy `jar.blood` writers (`4dc8e7d`).
+- [ ] **§3F.1 / §3F.7 (`tools/corpus/`)**:
+  - [ ] Clear `gcj/sana.py` macOS-only caveat (`d390f49` adds Linux `perf script` call stack support).
+  - [ ] Note `gcj/_env.sh` quoting alignment (`3b2c14d`), `compare_runs.py` crash accounting fix (`b167ce3`), `scale_bench.py` `1.x` version parse (`164a17a`), `--javac-xmx` + `min_release` / explicit `JAVA_HOME` checks in `corpus.py` (`6302338`, `0dd5ca0`), nested Linux JDK glob (`ddc385f`), and `@argfile` `-cp` in `oss_junit_test` / `ap_parity` (`8dbd00d`).
+- [ ] **§3G**: mark legacy `emit/` and `ir/` packages (and pure worker handler) **removed at `d790a76`** (docs updated in `24b71e5`); keep root `LICENSE` choice open (still absent on `fca61b2`).
+- [ ] **`tools/corpus/results.tsv`**: append a new measured row once `fca61b2` gates complete.

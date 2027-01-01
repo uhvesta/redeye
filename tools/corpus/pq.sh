@@ -154,7 +154,7 @@ if os.path.isfile(cp_file):
     with open(cp_file, encoding="utf-8") as fh:
         cp_val = fh.read().strip().replace("\r", "").replace("\n", "")
     if cp_val:
-        if any(ch in cp_val for ch in (" ", "\t", '"', "'", "\\")):
+        if cp_val.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in cp_val):
             cp_val = '"' + cp_val.replace("\\", "\\\\").replace('"', '\\"') + '"'
         with open(cp_arg_path, "w", encoding="utf-8") as fh:
             fh.write("-cp\n" + cp_val + "\n")
