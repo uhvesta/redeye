@@ -13,18 +13,18 @@ Investigation of the 3 `tools/parity.py --strict --code` mismatches (12 results 
   ty(t ? null == null ? 1 : 2 : 3L)
   ```
 - **Symptom:** `redeye` emitted `ICONST_1; I2L` instead of `LCONST_1` for the inner conditional `null == null ? 1 : 2` when widened to `long` (and boxed to `Long`).
-- **Root cause:**
+- **Root cause (line numbers in `redeye` at `stage/redeye-w3-plus14` / `2f954e4`):**
   1. Per JLS 15.28, `null == null` is **not** a compile-time constant expression, so `langserve`'s `jattr_const` returns `.None` for both `null == null` and `null == null ? 1 : 2` (`engine/sem/java_attr.blood:1430`).
-  2. When the outer `J_COND` (`long`) lowers its true arm `null == null ? 1 : 2` with `want = JT_LONG`, `Gen.expr` ([expr.blood](../gen/expr.blood#L179-L182)) calls `Gen.by_arm` ([expr.blood](../gen/expr.blood#L203-L219)).
-  3. `Gen.by_arm` called `chosen(...)` ([homes.blood](../gen/homes.blood#L100-L106)), which treats `null == null` and `null != null` as `.Some(same)`, instead of `settled(...)` ([homes.blood](../gen/homes.blood#L109-L117)), which returns `.None`.
+  2. When the outer `J_COND` (`long`) lowers its true arm `null == null ? 1 : 2` with `want = JT_LONG`, `Gen.expr` ([expr.blood](../gen/expr.blood#L178)) calls `Gen.by_arm` ([expr.blood](../gen/expr.blood#L200-L216)).
+  3. `Gen.by_arm` called `chosen(...)` ([homes.blood](../gen/homes.blood#L115-L121)), which treats `null == null` and `null != null` as `.Some(same)`, instead of `settled(...)` ([homes.blood](../gen/homes.blood#L124-L132)), which returns `.None`.
   4. Recursing into the literal `1` returned `false`, leaving `g.arm = JT_UNK`, so the inner conditional emitted `ICONST_1` as `JT_INT` and `Gen.expr` appended `I2L` via `g.coerce`.
   5. This regression was introduced in `b0ff7f0` when `Gen.by_arm` was added.
 - **Fix:**
-  - Changed `chosen(...)` to `settled(...)` in `Gen.by_arm` at [expr.blood](../gen/expr.blood#L214-L218).
-  - Kept `chosen(...)` on the `J_PAREN` guard ([expr.blood](../gen/expr.blood#L209)) so `(null == null ? 1 : 2)` behaves consistently with the unparenthesized form, and kept `chosen(...)` in `J_COND` lowering ([expr.blood](../gen/expr.blood#L314)) so `null == null` still skips emitting the dead comparison, line number, and false branch.
+  - Changed `chosen(...)` to `settled(...)` in `Gen.by_arm` at [expr.blood](../gen/expr.blood#L211-L214).
+  - Kept `chosen(...)` on the `J_PAREN` guard ([expr.blood](../gen/expr.blood#L206)) so `(null == null ? 1 : 2)` behaves consistently with the unparenthesized form, and kept `chosen(...)` in `J_COND` lowering ([expr.blood](../gen/expr.blood#L316)) so `null == null` still skips emitting the dead comparison, line number, and false branch.
   - `ON ? i : f` (`CondConstNumeric.java`) and pattern-binding conditionals (`CondPatternNumeric.java`) are unaffected because `settled` still matches JLS 15.28 constant/settled conditions and `g.opens(a, id)` still guards pattern-binding conditionals.
 - **Unit test:** Added `gen/null_eq_null_ternary_widens_arms_directly` in [gen_tests.blood](../gen/gen_tests.blood#L58-L64) asserting `1a9900070aa70006` (`iload_0; ifeq +7; lconst_1; goto +6`) for both unparenthesized and parenthesized `null == null ? 1 : 2 : 3L`, and `1a99000709a70006` (`lconst_0`) for `null != null ? 2 : 0 : 3L`.
-- **Follow-up to verify when running `javac`:** Check `CondConstNumeric.java` (`fNullEq`, `fNullNe`, `fNullEqParen`, `mNullEqParen`, `fVarParen` — added as unrun parity cases) to confirm whether `javac` matches `i2d` or `i2f; f2d` and how parenthesized conditionals interact with the `J_PAREN` guard at [expr.blood](../gen/expr.blood#L209).
+- **Follow-up to verify when running `javac`:** Check `CondConstNumeric.java` (`fNullEq`, `fNullNe`, `fNullEqParen`, `mNullEqParen`, `fVarParen`, `fTrueOr`, `fFalseAnd` — added as unrun parity cases) to confirm whether `javac` matches `i2d` or `i2f; f2d` and how parenthesized conditionals interact with the `J_PAREN` guard at [expr.blood](../gen/expr.blood#L206).
 
 ---
 
@@ -37,18 +37,18 @@ Investigation of the 3 `tools/parity.py --strict --code` mismatches (12 results 
   - `javac` emits a redundant `GOTO ->54` after `IINC 2+0` (in `WideJumps`) / after `LSTORE_3` (in `WideJumpsTry`) before falling through to the next statement.
   - Jump targets are shifted accordingly (`26053` vs `24753` in `WideJumps`, a difference of exactly `1300` instructions — matching the 1,300 one-armed `if` statements in lines 7..1306).
   - Note: [ClassParity.java](../tools/ClassParity.java#L164-L177) renders `GOTO_W` as `GOTO` and indexes both branch targets and `LineNumberTable` entries by **instruction index** (not byte offset), so the extra instructions also explain the `exact lines` mismatch on the same two cases.
-- **Exact code locations in `redeye`:**
-  - [stmt.blood](../gen/stmt.blood#L68-L85) (`J_IF` lowering): originally line 76 only called `out = g.m.branch(redeye.classfile.OP_GOTO)` when `ks.len() > 2` (i.e., when an `else` branch is present). One-armed `if` statements fell straight through to `g.m.land_here(no)` with no trailing `GOTO`. (Subsequent commit `75b4254` updated line 78 to also emit `OP_GOTO` when `g.m.is_fat() && no != 0u32 && on`.)
-  - [method.blood](../classfile/method.blood#L1446-L1477) (`MethodBuilder.branch`) and [method.blood](../classfile/method.blood#L1518-L1528) (`MethodBuilder.goto_insn`): when `m.fat` is `true`, conditional branches emit `negate_jump(op) +8; goto_w <target>` and set `m.fixed = m.here()`, and unconditional jumps emit 5-byte `OP_GOTO_W`.
-  - [method.blood](../classfile/method.blood#L1679-L1703) (`MethodBuilder.drop_last_goto`): only drops a trailing 3-byte `OP_GOTO` when `m.fixed != end`; it never drops `OP_GOTO_W`.
-  - [method.blood](../classfile/method.blood#L1479-L1516) (`MethodBuilder.branch_goto`): if `m.waiting != 0` when a `goto` is emitted, it retargets the waiting jumps and (if `m.alive`) emits another `goto`.
-  - [gen.blood](../gen/gen.blood#L842) / [gen.blood](../gen/gen.blood#L941) / [gen.blood](../gen/gen.blood#L956): retries the method with `fat: true` on `.NeedsWideJumps`.
+- **Exact code locations in `redeye` (line numbers at `stage/redeye-w3-plus14` / `2f954e4`):**
+  - [stmt.blood](../gen/stmt.blood#L70-L89) (`J_IF` lowering): originally (`5182e43` line 76) only called `out = g.m.branch(redeye.classfile.OP_GOTO)` when `ks.len() > 2` (i.e., when an `else` branch is present). One-armed `if` statements fell straight through to `g.m.land_here(no)` with no trailing `GOTO`. (Subsequent commit `75b4254` updated this branch — line 82 in `2f954e4` — to also emit `OP_GOTO` when `g.m.is_fat() && no != 0u32 && on`.)
+  - [method.blood](../classfile/method.blood#L1543-L1574) (`MethodBuilder.branch`) and [method.blood](../classfile/method.blood#L1615-L1625) (`MethodBuilder.goto_insn`): when `m.fat` is `true`, conditional branches emit `negate_jump(op) +8; goto_w <target>` and set `m.fixed = m.here()`, and unconditional jumps emit 5-byte `OP_GOTO_W`.
+  - [method.blood](../classfile/method.blood#L1776-L1800) (`MethodBuilder.drop_last_goto`): only drops a trailing 3-byte `OP_GOTO` when `m.fixed != end`; it never drops `OP_GOTO_W`.
+  - [method.blood](../classfile/method.blood#L1576-L1613) (`MethodBuilder.branch_goto`): if `m.waiting != 0` when a `goto` is emitted, it retargets the waiting jumps and (if `m.alive`) emits another `goto`.
+  - [gen.blood](../gen/gen.blood#L1063) / [gen.blood](../gen/gen.blood#L1164) / [gen.blood](../gen/gen.blood#L1179): retries the method with `fat: true` on `.NeedsWideJumps`.
 - **Why no change was made here:**
   - Without running `javac`/`javap`/`parity.py --strict`, we cannot verify whether emitting `out = g.m.branch(OP_GOTO)` for one-armed `if` in `fat: true` mode is exact across all edge cases:
     1. Empty `then` bodies (`if (c) {}`), where `m.fixed == end`.
     2. Nested one-armed `if` statements (`if (a) { if (b) s; }`), where `branch_goto` could retain the inner `goto_w` and emit a second one.
     3. The trailing `if (t != null) s += t.length();` right before `catch`/`finally` at [WideJumpsTry.java](../tools/parity_cases/java8_codegen/WideJumpsTry.java#L1408).
-    4. Line-number placement interaction with `g.m.hush()` ([stmt.blood](../gen/stmt.blood#L82)) and `m.held` ([method.blood](../classfile/method.blood#L1489)).
+    4. Line-number placement interaction with `g.m.hush()` ([stmt.blood](../gen/stmt.blood#L86)) and `m.held` ([method.blood](../classfile/method.blood#L1586)).
   - Both cases already pass standard `parity.py`, `--cross-check`, verifier, linking, and runtime output checks; only `--strict` sees the redundant `goto_w -> next`.
 - **Next step when tool execution is enabled:**
   - Run `javap -c -l` on `WideJumps` (around `IINC 2+0` and lines 1307-1308) and `WideJumpsTry` (around `LSTORE_3` and line 1408-1409) to confirm exact `goto_w` placement in `fat: true` methods, and test emitting `out = g.m.branch(OP_GOTO)` for one-armed `J_IF` when `fat` is true (with appropriate care for nested `if` and `try` exits).

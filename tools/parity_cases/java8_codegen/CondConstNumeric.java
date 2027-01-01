@@ -13,6 +13,8 @@ class CondConstNumeric {
     static double fNullEqParen(int i, float f) { return (null == null ? i : f); }
     static long mNullEqParen(boolean t) { return t ? (null == null ? 1 : 2) : 3L; }
     static double fVarParen(boolean z, int i, float f) { return (z ? i : f); }
+    static double fTrueOr(boolean z, int i, float f) { return true || z ? i : f; }
+    static double fFalseAnd(boolean z, int i, float f) { return false && z ? f : i; }
 
     public static void main(String[] args) {
         int big = 2000000007;
@@ -31,5 +33,9 @@ class CondConstNumeric {
         System.out.println(mNullEqParen(false));
         System.out.println(fVarParen(true, big, 1.0f));
         System.out.println(fVarParen(false, big, 1.0f));
+        System.out.println(fTrueOr(true, big, 1.0f));
+        System.out.println(fTrueOr(false, big, 1.0f));
+        System.out.println(fFalseAnd(true, big, 1.0f));
+        System.out.println(fFalseAnd(false, big, 1.0f));
     }
 }
