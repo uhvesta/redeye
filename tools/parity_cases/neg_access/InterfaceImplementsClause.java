@@ -1,0 +1,1 @@
+interface InterfaceImplementsClause implements Runnable {}

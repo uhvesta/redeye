@@ -1,0 +1,1 @@
+record RecordVarComponent(var x) {}
