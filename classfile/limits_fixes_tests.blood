@@ -1,0 +1,218 @@
+namespace redeye.classfile
+
+priv struct LfFixture {
+    cp: ConstPool,
+    m: MethodBuilder,
+    owner: u32,
+}
+
+priv fn lf_fixture(desc: str, major: u16) -> LfFixture {
+    let cp = ConstPool.new()
+    let owner = cp.k_class("T")
+    let m = MethodBuilder.new()
+    let d = cp.sym(desc)
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: d, major: major })
+    LfFixture { cp: move cp, m: move m, owner: owner }
+}
+
+priv fn lf_fault_of(mut f: LfFixture) -> Option<AsmFault> {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{}) is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+test "M-1: dead-declared V_LONG at slot 65534 stored while alive fails TooManyLocals" {
+    let f = lf_fixture("(I)V", JAVA_21)
+    f.m.load(0u32)
+    let alive_again = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_RETURN)
+    assert !f.m.is_alive()
+
+    // Slot 0 is the parameter; add 32766 longs (slots 1..=65532) and 1 int (slot 65533).
+    for _ in 0..32766 {
+        let _ = f.m.new_local(V_LONG)
+    }
+    let _ = f.m.new_local(V_INT)
+    let bad = f.m.new_local(V_LONG)
+    assert bad == 65534u32
+
+    f.m.land_here(alive_again)
+    f.m.emit(OP_LCONST_0)
+    f.m.store(bad)
+    f.m.emit(OP_RETURN)
+    assert lf_fault_of(mut f) == .Some(.TooManyLocals)
+}
+
+test "M-1: dead-declared V_INT at slot 65535 stored while alive fails TooManyLocals" {
+    let f = lf_fixture("(I)V", JAVA_21)
+    f.m.load(0u32)
+    let alive_again = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_RETURN)
+    assert !f.m.is_alive()
+
+    // Slot 0 is the parameter; add 65534 ints (slots 1..=65534).
+    for _ in 0..65534 {
+        let _ = f.m.new_local(V_INT)
+    }
+    let bad = f.m.new_local(V_INT)
+    assert bad == 65535u32
+
+    f.m.land_here(alive_again)
+    f.m.emit(OP_ICONST_0)
+    f.m.store(bad)
+    f.m.emit(OP_RETURN)
+    assert lf_fault_of(mut f) == .Some(.TooManyLocals)
+}
+
+test "M-1: slot 65534 V_INT reaches max_locals 65535 and finishes cleanly" {
+    let f = lf_fixture("(I)V", JAVA_21)
+    for _ in 0..65533 {
+        let _ = f.m.new_local(V_INT)
+    }
+    let last_ok = f.m.new_local(V_INT)
+    assert last_ok == 65534u32
+    f.m.emit(OP_ICONST_0)
+    f.m.store(last_ok)
+    f.m.emit(OP_RETURN)
+    assert lf_fault_of(mut f) == .None
+    assert f.m.max_locals == 65535u32
+}
+
+test "M-2: empty Code attribute is rejected" {
+    let f = lf_fixture("()V", JAVA_21)
+    f.m.mark_dead()
+    assert f.m.code.len() == 0
+    assert lf_fault_of(mut f) == .Some(.FallsOffEnd)
+}
+
+test "M-3: MethodBuilder.begin resets own, left, left_at, and idle" {
+    let f = lf_fixture("(Ljava/lang/String;)V", JAVA_21)
+    let str_cls = f.cp.k_class("java/lang/String")
+    let obj_cls = f.cp.k_class("java/lang/Object")
+
+    // Method A: record left/left_at via agree and mark idle_line.
+    f.m.load(0u32)
+    f.m.emit(OP_ICONST_0)
+    let c = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_ACONST_NULL)
+    assert f.m.here() == 7u32
+    f.m.agree(c, v_object(obj_cls))
+    f.m.line(7u32)
+    f.m.idle_line()
+    assert f.m.left_at == 7u32 && f.m.left == V_NULL && f.m.idle
+
+    // Method B: reuse the same builder.
+    let desc = f.cp.sym("(Ljava/lang/String;)V")
+    f.m.begin(mut f.cp, MethodShape { is_static: true, owner: f.owner, desc: desc, major: JAVA_21 })
+    assert f.m.own == NOWHERE && f.m.left == 0u32 && f.m.left_at == NOWHERE && !f.m.idle
+
+    // drop_idle_line must not clear Method B's due line.
+    f.m.line(10u32)
+    f.m.drop_idle_line()
+    assert f.m.line_due == 10u32
+
+    // Reaching pc == 7 must report Method B's String, not Method A's V_NULL.
+    for _ in 0..6 {
+        f.m.emit(OP_NOP)
+    }
+    f.m.load(0u32)
+    assert f.m.here() == 7u32
+    let tops = f.m.tops(0u32)
+    assert tops.len() == 1 && tops[0] == v_object(str_cls)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert lf_fault_of(mut f) == .None
+}
+
+test "M-4: entry_handler followed immediately by mark_dead is rejected" {
+    let f = lf_fixture("()V", JAVA_21)
+    let throwable = v_object(f.cp.k_class("java/lang/Throwable"))
+    let state = f.m.save_state()
+    f.m.emit(OP_NOP)
+    f.m.emit(OP_RETURN)
+    let _ = f.m.entry_handler(state, throwable)
+    f.m.mark_dead()
+    assert lf_fault_of(mut f) == .Some(.FallsOffEnd)
+}
+
+test "M-4: entry_handler with add_catch followed by mark_dead is rejected" {
+    let f = lf_fixture("()V", JAVA_21)
+    let throwable = v_object(f.cp.k_class("java/lang/Throwable"))
+    let state = f.m.save_state()
+    let start = f.m.pc()
+    f.m.emit(OP_NOP)
+    let end = f.m.pc()
+    f.m.emit(OP_RETURN)
+    let handler = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, handler, 0u32)
+    f.m.mark_dead()
+    assert lf_fault_of(mut f) == .Some(.FallsOffEnd)
+}
+
+test "M-4: valid try/catch with add_catch immediately after entry_handler succeeds" {
+    let f = lf_fixture("()V", JAVA_21)
+    let throwable = v_object(f.cp.k_class("java/lang/Throwable"))
+    let state = f.m.save_state()
+    let start = f.m.pc()
+    f.m.emit(OP_NOP)
+    let end = f.m.pc()
+    f.m.emit(OP_RETURN)
+    let handler = f.m.entry_handler(state, throwable)
+    f.m.add_catch(mut f.cp, start, end, handler, 0u32)
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert lf_fault_of(mut f) == .None
+}
+
+test "M-4: mark_line followed by mark_dead drops trailing line at code_length" {
+    let f = lf_fixture("(I)V", JAVA_21)
+    f.m.load(0u32)
+    let done = f.m.branch(OP_IFEQ)
+    f.m.line(1u32)
+    f.m.emit(OP_RETURN)
+    f.m.land_here(done)
+    f.m.line(2u32)
+    f.m.emit(OP_NOP)
+    f.m.line(99u32)
+    f.m.mark_line()
+    f.m.mark_dead()
+
+    let out = Blob.new()
+    assert f.m.finish(mut f.cp, mut out, .{ lines: true }).is_ok()
+    let code_len = f.m.code.len().to_u32()
+    assert code_len == 6u32
+    for l in f.m.lines {
+        assert (l >> 16u32) < code_len
+        assert (l & 0xFFFFu32) != 99u32
+    }
+}
+
+test "C-1: ClassWriter.finish rejects unclosed fields, methods, attrs, pre-begin, and repeated calls" {
+    let w = ClassWriter.new()
+    // Pre-begin finish must return an error without panicking.
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+
+    // Unclosed field.
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let fname = w.cp.sym("x")
+    let fdesc = w.cp.sym("I")
+    w.begin_field(ACC_PUBLIC, fname, fdesc)
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+
+    // Unclosed method.
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    let mname = w.cp.sym("m")
+    let mdesc = w.cp.sym("()V")
+    w.begin_method(ACC_PUBLIC, mname, mdesc)
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+
+    // Unclosed class attribute.
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    w.attrs.begin_attr(mut w.cp, "Deprecated")
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+
+    // Valid finish followed by repeated finish must fail cleanly without panicking.
+    let _ = w.begin(JAVA_21, ACC_PUBLIC, "A", "java/lang/Object")
+    assert w.finish().is_ok()
+    assert w.finish() is .Err(e) && e.fault == .TableTooLarge
+}
