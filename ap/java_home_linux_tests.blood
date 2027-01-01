@@ -1,0 +1,59 @@
+namespace redeye.ap
+
+// ============================================================================
+// Pure Cached Unit Tests for Linux /usr/lib/jvm Selection & Helper Output Merge
+// ============================================================================
+
+test "select_best_jvm_candidate: Linux distro layouts and tie-breaking" {
+    // Fedora / RHEL / Adoptium / Corretto / Zulu layouts with release files.
+    let fedora: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/jre-21", name: "jre-21", has_javac: false, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-17-amazon-corretto", name: "java-17-amazon-corretto", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-21-openjdk", name: "java-21-openjdk", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(fedora) is .Some("/usr/lib/jvm/java-21-openjdk"))
+
+    // Tie on release presence, version, and canonical name picks lexicographically smaller path.
+    let tied: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/zulu-21", name: "zulu-21", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/corretto-21", name: "corretto-21", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/temurin-21", name: "temurin-21", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(tied) is .Some("/usr/lib/jvm/corretto-21"))
+
+    // Canonical directory name wins over legacy -1.X symlink for the same release.
+    let legacy_vs_canonical: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/java-1.21.0-openjdk-amd64", name: "java-1.21.0-openjdk-amd64", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-21-openjdk-amd64", name: "java-21-openjdk-amd64", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(legacy_vs_canonical) is .Some("/usr/lib/jvm/java-21-openjdk-amd64"))
+
+    // default-java beats unversioned custom directory when both have release files.
+    let unversioned: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/custom-jdk", name: "custom-jdk", has_javac: true, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/default-java", name: "default-java", has_javac: true, has_release: true },
+    ]
+    assert(select_best_jvm_candidate(unversioned) is .Some("/usr/lib/jvm/default-java"))
+
+    // When no candidate has a release file, still selects the best candidate with bin/javac.
+    let no_release: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/java-17-openjdk-amd64", name: "java-17-openjdk-amd64", has_javac: true, has_release: false },
+        JvmCandidate { path: "/usr/lib/jvm/java-24-openjdk-amd64", name: "java-24-openjdk-amd64", has_javac: true, has_release: false },
+        JvmCandidate { path: "/usr/lib/jvm/java-25-openjdk-amd64", name: "java-25-openjdk-amd64", has_javac: true, has_release: false },
+    ]
+    assert(select_best_jvm_candidate(no_release) is .Some("/usr/lib/jvm/java-24-openjdk-amd64"))
+
+    // JRE-only directory with release file is skipped because has_javac is false.
+    let jre_only: Vec<JvmCandidate> = [
+        JvmCandidate { path: "/usr/lib/jvm/java-24-jre", name: "java-24-jre", has_javac: false, has_release: true },
+        JvmCandidate { path: "/usr/lib/jvm/java-17-openjdk-amd64", name: "java-17-openjdk-amd64", has_javac: true, has_release: false },
+    ]
+    assert(select_best_jvm_candidate(jre_only) is .Some("/usr/lib/jvm/java-17-openjdk-amd64"))
+}
+
+test "combine_helper_output preserves both stderr and stdout" {
+    assert(combine_helper_output("", "") == "")
+    assert(combine_helper_output("out\n", "") == "out\n")
+    assert(combine_helper_output("", "err\n") == "err\n")
+    assert(combine_helper_output("out\n", "err\n") == "err\nout\n")
+}

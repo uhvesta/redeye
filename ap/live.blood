@@ -165,38 +165,108 @@ pub struct JvmCandidate {
     pub has_release: bool
 }
 
-/// Parses the Java feature version from a JVM directory name such as
-/// `java-21-openjdk-amd64` (21), `java-1.21.0-openjdk-amd64` (21),
-/// `java-1.8.0-openjdk-amd64` (8), `jdk-24` (24), or `default-java` (0).
-pub fn parse_jvm_dir_version(name: str) -> u32 {
-    let bs = std.bytes.of_str(name)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn span_eq_ascii_ci(bs: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if end - start != lb.len() {
+        return false
+    }
     let i: u64 = 0
-    while i < bs.len() && (bs[i] < 48 || bs[i] > 57) {
-        i += 1
-    }
-    if i >= bs.len() {
-        return 0
-    }
-    let n: u32 = 0
-    while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
-        if n < 1000 {
-            n = n * 10 + (bs[i] - 48).to_u32()
+    while i < lb.len() {
+        if ascii_lower(bs[start + i]) != ascii_lower(lb[i]) {
+            return false
         }
         i += 1
     }
-    // Handle legacy `1.X` naming (e.g. `java-1.8.0-openjdk-amd64`, `java-1.21.0-openjdk-amd64`).
-    if n == 1 && i + 1 < bs.len() && bs[i] == 46 && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
-        i += 1
-        let m: u32 = 0
-        while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
-            if m < 1000 {
-                m = m * 10 + (bs[i] - 48).to_u32()
+    true
+}
+
+priv fn is_arch_segment(bs: [u8], start: u64, end: u64) -> bool {
+    span_eq_ascii_ci(bs, start, end, "x64")
+        || span_eq_ascii_ci(bs, start, end, "x86")
+        || span_eq_ascii_ci(bs, start, end, "x32")
+        || span_eq_ascii_ci(bs, start, end, "amd64")
+        || span_eq_ascii_ci(bs, start, end, "aarch64")
+        || span_eq_ascii_ci(bs, start, end, "arm64")
+        || span_eq_ascii_ci(bs, start, end, "ppc64")
+        || span_eq_ascii_ci(bs, start, end, "ppc64le")
+        || span_eq_ascii_ci(bs, start, end, "riscv64")
+        || span_eq_ascii_ci(bs, start, end, "s390x")
+        || span_eq_ascii_ci(bs, start, end, "i386")
+        || span_eq_ascii_ci(bs, start, end, "i486")
+        || span_eq_ascii_ci(bs, start, end, "i586")
+        || span_eq_ascii_ci(bs, start, end, "i686")
+        || span_eq_ascii_ci(bs, start, end, "ia64")
+        || span_eq_ascii_ci(bs, start, end, "sparc64")
+        || span_eq_ascii_ci(bs, start, end, "mips64")
+        || span_eq_ascii_ci(bs, start, end, "mips64el")
+        || span_eq_ascii_ci(bs, start, end, "armv7")
+        || span_eq_ascii_ci(bs, start, end, "armv7l")
+        || span_eq_ascii_ci(bs, start, end, "armv8")
+}
+
+/// Parses the Java feature version from a JVM directory name such as
+/// `java-21-openjdk-amd64` (21), `java-1.21.0-openjdk-amd64` (21),
+/// `java-1.8.0-openjdk-amd64` (8), `jdk-24` (24), `x64-jdk-21` (21),
+/// `x86_64-jdk-21` (21), or `default-java` (0).
+pub fn parse_jvm_dir_version(name: str) -> u32 {
+    let raw = std.bytes.of_str(name)
+    let bs = raw.view_of()
+    let pos: u64 = 0
+    let prev_is_x86 = false
+    while pos < bs.len() {
+        while pos < bs.len() && (bs[pos] == 45 || bs[pos] == 95) {
+            pos += 1
+        }
+        if pos >= bs.len() {
+            break
+        }
+        let start = pos
+        while pos < bs.len() && bs[pos] != 45 && bs[pos] != 95 {
+            pos += 1
+        }
+        let end = pos
+        if is_arch_segment(bs, start, end) {
+            prev_is_x86 = span_eq_ascii_ci(bs, start, end, "x86")
+            continue
+        }
+        if prev_is_x86 && (span_eq_ascii_ci(bs, start, end, "64") || span_eq_ascii_ci(bs, start, end, "32")) {
+            prev_is_x86 = false
+            continue
+        }
+        prev_is_x86 = false
+        let i = start
+        while i < end && (bs[i] < 48 || bs[i] > 57) {
+            i += 1
+        }
+        if i >= end {
+            continue
+        }
+        let n: u32 = 0
+        while i < end && bs[i] >= 48 && bs[i] <= 57 {
+            if n < 1000 {
+                n = n * 10 + (bs[i] - 48).to_u32()
             }
             i += 1
         }
-        n = m
+        // Handle legacy `1.X` naming (e.g. `java-1.8.0-openjdk-amd64`, `java-1.21.0-openjdk-amd64`).
+        if n == 1 && i + 1 < end && bs[i] == 46 && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+            i += 1
+            let m: u32 = 0
+            while i < end && bs[i] >= 48 && bs[i] <= 57 {
+                if m < 1000 {
+                    m = m * 10 + (bs[i] - 48).to_u32()
+                }
+                i += 1
+            }
+            n = m
+        }
+        return if n >= 8 && n <= 99 { n } else { 0 }
     }
-    if n >= 8 && n <= 99 { n } else { 0 }
+    0
 }
 
 priv fn jvm_candidate_score(c: JvmCandidate) -> (u32, u32, u32) {
@@ -257,6 +327,18 @@ pub fn select_best_jvm_candidate(candidates: Vec<JvmCandidate>) -> Option<str> {
         }
     }
     best_path
+}
+
+/// Combines captured stdout and stderr from `RedeyeHelper --one-shot` without
+/// silently dropping stdout when stderr is non-empty.
+pub fn combine_helper_output(stdout: str, stderr: str) -> str {
+    if stderr.len() > 0 && stdout.len() > 0 {
+        "${stderr}${stdout}"
+    } else if stderr.len() > 0 {
+        stderr.clone()
+    } else {
+        stdout.clone()
+    }
 }
 
 // ============================================================================
@@ -568,12 +650,21 @@ priv fn run_helper_one_shot(java_home: str, cache_dir: str, args: Vec<str>, cwd:
         .Code { code } => code.to_i32()
         _ => 2
     }
-    let diag = if output.stderr.len() > 0 {
-        output.stderr
-    } else {
-        output.stdout
-    }
+    let diag = combine_helper_output(output.stdout, output.stderr)
     (rc, diag)
+}
+
+/// Decodes a helper javac response frame only when its opcode and sequence number match the request.
+pub fn decode_matching_javac_response(resp_frame: ShmFrame, expected_opcode: u16, expected_seq: u32) -> Result<(i32, str), str> {
+    if resp_frame.opcode != expected_opcode {
+        let got = resp_frame.opcode
+        return .Err("unexpected response opcode: ${got}")
+    }
+    if resp_frame.seq != expected_seq {
+        let got = resp_frame.seq
+        return .Err("unexpected response seq: ${got}")
+    }
+    decode_javac_response(resp_frame.payload.view_of())
 }
 
 /// Compiles Java sources via the warm `<JAVA_HOME>/release`-keyed `RedeyeHelper` JVM
@@ -596,7 +687,7 @@ pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32,
     let existing_port_text = std.sys.Fs.read_text(port_file) ?? ""
     if parse_port_file(existing_port_text) is .Some(port) {
         if send_frame_tcp(port, OP_RUN_JAVAC_FALLBACK, 2, payload.view_of()) is .Ok(resp_frame) {
-            if decode_javac_response(resp_frame.payload.view_of()) is .Ok(res) {
+            if decode_matching_javac_response(resp_frame, OP_RUN_JAVAC_FALLBACK, 2) is .Ok(res) {
                 return res
             }
         }
@@ -605,7 +696,7 @@ pub fn compile_via_helper_jvm(java_home: str, args: Vec<str>, cwd: str) -> (i32,
     // 2. Start a fresh warm helper JVM daemon and send the compile request.
     if start_warm_helper_daemon(java_home, cache_dir, port_file) is .Ok(port) {
         if send_frame_tcp(port, OP_RUN_JAVAC_FALLBACK, 3, payload.view_of()) is .Ok(resp_frame) {
-            if decode_javac_response(resp_frame.payload.view_of()) is .Ok(res) {
+            if decode_matching_javac_response(resp_frame, OP_RUN_JAVAC_FALLBACK, 3) is .Ok(res) {
                 return res
             }
         }

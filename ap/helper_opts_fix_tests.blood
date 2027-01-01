@@ -1,0 +1,165 @@
+namespace redeye.ap
+
+priv fn helper_java_slice(src: str, start_marker: str, end_marker: str) -> str {
+    let after_parts = std.text.split(src, start_marker)
+    assert(after_parts.len() >= 2)
+    let body_parts = std.text.split(after_parts[1], end_marker)
+    assert(body_parts.len() >= 2)
+    body_parts[0].clone()
+}
+
+test "RedeyeHelper isSinglePathOpt classifies single-path options including -Xstdout and --system" {
+    let src = redeye_helper_java_source()
+    let single = helper_java_slice(
+        src,
+        "private static boolean isSinglePathOpt(String a) {",
+        "private static boolean isPathListOpt(String a) {",
+    )
+
+    assert(single.contains("\"-d\".equals(a)"))
+    assert(single.contains("\"-s\".equals(a)"))
+    assert(single.contains("\"-h\".equals(a)"))
+    assert(single.contains("\"-Xstdout\".equals(a)"))
+    assert(single.contains("\"--system\".equals(a)"))
+
+    // None of these may be misclassified into takesValueOpt or isPathListOpt.
+    let list_body = helper_java_slice(
+        src,
+        "private static boolean isPathListOpt(String a) {",
+        "private static boolean takesValueOpt(String a) {",
+    )
+    let val_body = helper_java_slice(
+        src,
+        "private static boolean takesValueOpt(String a) {",
+        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+    )
+    assert(!list_body.contains("\"-Xstdout\".equals(a)"))
+    assert(!list_body.contains("\"--system\".equals(a)"))
+    assert(!val_body.contains("\"-Xstdout\".equals(a)"))
+    assert(!val_body.contains("\"--system\".equals(a)"))
+}
+
+test "RedeyeHelper isPathListOpt classifies all standard JDK 8-25 path-list options" {
+    let src = redeye_helper_java_source()
+    let list_body = helper_java_slice(
+        src,
+        "private static boolean isPathListOpt(String a) {",
+        "private static boolean takesValueOpt(String a) {",
+    )
+
+    assert(list_body.contains("\"-cp\".equals(a)"))
+    assert(list_body.contains("\"-classpath\".equals(a)"))
+    assert(list_body.contains("\"--class-path\".equals(a)"))
+    assert(list_body.contains("\"-processorpath\".equals(a)"))
+    assert(list_body.contains("\"--processor-path\".equals(a)"))
+    assert(list_body.contains("\"-p\".equals(a)"))
+    assert(list_body.contains("\"--module-path\".equals(a)"))
+    assert(list_body.contains("\"-sourcepath\".equals(a)"))
+    assert(list_body.contains("\"--source-path\".equals(a)"))
+    assert(list_body.contains("\"-bootclasspath\".equals(a)"))
+    assert(list_body.contains("\"--boot-class-path\".equals(a)"))
+    assert(list_body.contains("\"-extdirs\".equals(a)"))
+    assert(list_body.contains("\"-endorseddirs\".equals(a)"))
+    assert(list_body.contains("\"--upgrade-module-path\".equals(a)"))
+    assert(list_body.contains("\"--processor-module-path\".equals(a)"))
+    assert(list_body.contains("\"--module-source-path\".equals(a)"))
+
+    // Path-list options must not remain in takesValueOpt where relative paths go unresolved.
+    let val_body = helper_java_slice(
+        src,
+        "private static boolean takesValueOpt(String a) {",
+        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+    )
+    assert(!val_body.contains("\"-bootclasspath\".equals(a)"))
+    assert(!val_body.contains("\"--boot-class-path\".equals(a)"))
+    assert(!val_body.contains("\"-extdirs\".equals(a)"))
+    assert(!val_body.contains("\"-endorseddirs\".equals(a)"))
+    assert(!val_body.contains("\"--upgrade-module-path\".equals(a)"))
+    assert(!val_body.contains("\"--processor-module-path\".equals(a)"))
+    assert(!val_body.contains("\"--module-source-path\".equals(a)"))
+}
+
+test "RedeyeHelper takesValueOpt covers all non-path two-argument JDK options" {
+    let src = redeye_helper_java_source()
+    let val_body = helper_java_slice(
+        src,
+        "private static boolean takesValueOpt(String a) {",
+        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+    )
+
+    assert(val_body.contains("\"--release\".equals(a)"))
+    assert(val_body.contains("\"-source\".equals(a)"))
+    assert(val_body.contains("\"--source\".equals(a)"))
+    assert(val_body.contains("\"-target\".equals(a)"))
+    assert(val_body.contains("\"--target\".equals(a)"))
+    assert(val_body.contains("\"-processor\".equals(a)"))
+    assert(val_body.contains("\"-encoding\".equals(a)"))
+    assert(val_body.contains("\"-profile\".equals(a)"))
+    assert(val_body.contains("\"-Xmaxerrs\".equals(a)"))
+    assert(val_body.contains("\"-Xmaxwarns\".equals(a)"))
+    assert(val_body.contains("\"-m\".equals(a)"))
+    assert(val_body.contains("\"--module\".equals(a)"))
+    assert(val_body.contains("\"--module-version\".equals(a)"))
+    assert(val_body.contains("\"--default-module-for-created-files\".equals(a)"))
+    assert(val_body.contains("\"--add-exports\".equals(a)"))
+    assert(val_body.contains("\"--add-reads\".equals(a)"))
+    assert(val_body.contains("\"--add-opens\".equals(a)"))
+    assert(val_body.contains("\"--add-modules\".equals(a)"))
+    assert(val_body.contains("\"--limit-modules\".equals(a)"))
+}
+
+test "RedeyeHelper resolveArgsForCwd handles --system none, module specs, mkdirs, and equals forms" {
+    let src = redeye_helper_java_source()
+
+    // --system none must be preserved verbatim, never rewritten to <cwd>/none.
+    let sys_fn = helper_java_slice(
+        src,
+        "private static String resolveSystemValue(File base, String val) {",
+        "private static String resolveModuleSpecPath(File base, String val) {",
+    )
+    assert(sys_fn.contains("\"none\".equals(val)"))
+    assert(sys_fn.contains("return resolveSinglePath(base, val);"))
+
+    // Module-specific <module>=<path-list> preserves module prefix before resolving RHS paths.
+    let mod_fn = helper_java_slice(
+        src,
+        "private static String resolveModuleSpecPath(File base, String val) {",
+        "private static final String[] PATH_LIST_EQ_PREFIXES",
+    )
+    assert(mod_fn.contains("int eq = val.indexOf('=');"))
+    assert(mod_fn.contains("File.pathSeparatorChar"))
+    assert(mod_fn.contains("File.separatorChar"))
+    assert(mod_fn.contains("val.substring(0, eq + 1) + resolvePathList(base, val.substring(eq + 1))"))
+    assert(mod_fn.contains("return resolvePathList(base, val);"))
+
+    // Equals-form long options resolve paths for all JDK 8-25 path flags.
+    let eq_fn = helper_java_slice(
+        src,
+        "private static final String[] PATH_LIST_EQ_PREFIXES",
+        "private static boolean isSinglePathOpt(String a) {",
+    )
+    assert(eq_fn.contains("\"--class-path=\""))
+    assert(eq_fn.contains("\"--processor-path=\""))
+    assert(eq_fn.contains("\"--module-path=\""))
+    assert(eq_fn.contains("\"--source-path=\""))
+    assert(eq_fn.contains("\"--boot-class-path=\""))
+    assert(eq_fn.contains("\"--upgrade-module-path=\""))
+    assert(eq_fn.contains("\"--processor-module-path=\""))
+    assert(eq_fn.contains("\"--module-source-path=\""))
+    assert(eq_fn.contains("\"--patch-module=\""))
+    assert(eq_fn.contains("\"--system=\""))
+
+    // resolveArgsForCwd wires special handlers and restricts mkdirs() to -d only (F8).
+    let resolve_fn = helper_java_slice(
+        src,
+        "private static List<String> resolveArgsForCwd(String cwd, List<String> args) {",
+        "private void cleanupPortFile() {",
+    )
+    assert(resolve_fn.contains("\"--system\".equals(a) ? resolveSystemValue(base, val) : resolveSinglePath(base, val)"))
+    assert(resolve_fn.contains("if (\"-d\".equals(a)) { new File(resolved).mkdirs(); }"))
+    assert(!resolve_fn.contains("if (\"-d\".equals(a) || \"-s\".equals(a)) { new File(resolved).mkdirs(); }"))
+    assert(resolve_fn.contains("\"--module-source-path\".equals(a) ? resolveModuleSpecPath(base, val) : resolvePathList(base, val)"))
+    assert(resolve_fn.contains("\"--patch-module\".equals(a) && i + 1 < args.size()"))
+    assert(resolve_fn.contains("resolveModuleSpecPath(base, args.get(i + 1))"))
+    assert(resolve_fn.contains("resolveEqualsOpt(base, a)"))
+}
