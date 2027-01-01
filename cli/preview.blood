@@ -1,0 +1,118 @@
+/// Whether sources use what is a preview in their release: javac then refuses them, or marks their classes.
+namespace redeye
+
+priv fn is_word_byte(b: u8) -> bool {
+    b == 95u8 || b == 36u8 || b >= 128u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Whether `text` has `word` that is not part of a longer name.
+priv fn has_name(text: [u8], word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    let from = 0u64
+    loop {
+        let at = std.bytes.find(text, from, text.len, w.view_of())
+        if at >= text.len { return false }
+        let end = at + w.len()
+        if (at == 0u64 || !is_word_byte(text[at - 1u64])) && (end >= text.len || !is_word_byte(text[end])) { return true }
+        from = at + 1u64
+    }
+    false
+}
+
+/// What of the preview API of `version` the source seems to use, or "". It looks at names, so it may take another class of
+/// that name for it, which costs only time.
+fn preview_used(source: str, version: u16) -> str {
+    let (classes, members) = preview_api(version)
+    let b = std.bytes.of_str(source)
+    let text = b.view_of()
+    for group in classes.split(";") {
+        let at = std.text.find(group, ":") ?? continue
+        let package = group[0..at].clone()
+        let lang = package == "java.lang"
+        if !lang && !source.contains(package) { continue }
+        let all = lang || source.contains("$package.*")
+        let names = group[at + 1u64..group.len()].clone()
+        for name in names.split(" ") {
+            // A nested class goes with the one around it, which is a preview too or has to be named.
+            if name.contains(".") {
+                let dot = std.text.find(name, ".") ?? 0u64
+                if classes.contains(":${name[0..dot]} ") || classes.contains(" ${name[0..dot]} ") { continue }
+                if source.contains(name) || source.contains("${name[0..dot]}.*") { return name.clone() }
+                continue
+            }
+            if (all && has_name(text, name)) || has_name(text, "$package.$name") { return name.clone() }
+        }
+    }
+    if members == "" { return "" }
+    for m in members.split(" ") {
+        let dot = std.text.rfind(m, ".") ?? continue
+        let owner = m[0..dot].clone()
+        // A caller of these has to name their class, or another preview class.
+        let near = if owner.contains("Tree") { "com.sun.source" } else if owner == "Console" { "onsole" }
+            else if owner == "FileChannel" || owner == "MethodHandles" || owner == "EncryptedPrivateKeyInfo" || owner == "StringConcatFactory" { owner } else { "" }
+        if near != "" && !source.contains(near) { continue }
+        if has_name(text, m[dot + 1u64..m.len()].clone()) { return m.clone() }
+    }
+    ""
+}
+
+/// The first character beyond ASCII that stands outside comments and literals and is not surely a letter to every JDK, or 0.
+/// The lexer of langserve takes all of them for parts of names, where javac says `illegal character`.
+fn odd_letter(source: str) -> u32 {
+    let bytes = std.bytes.of_str(source)
+    let b = bytes.view_of()
+    let any = false
+    for x in b { if x >= 128u8 { any = true; break } }
+    if !any { return 0u32 }
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        let next = if i + 1u64 < b.len { b[i + 1u64] } else { 0u8 }
+        if c == 47u8 && next == 47u8 { while i < b.len && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }; continue }
+        if c == 47u8 && next == 42u8 {
+            i += 2u64
+            while i + 1u64 < b.len && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == 34u8 && next == 34u8 && i + 2u64 < b.len && b[i + 2u64] == 34u8 {
+            i += 3u64
+            while i + 2u64 < b.len && !(b[i] == 34u8 && b[i + 1u64] == 34u8 && b[i + 2u64] == 34u8) { i += if b[i] == 92u8 { 2u64 } else { 1u64 } }
+            i += 3u64
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            i += 1u64
+            while i < b.len && b[i] != c && b[i] != 10u8 && b[i] != 13u8 { i += if b[i] == 92u8 { 2u64 } else { 1u64 } }
+            i += 1u64
+            continue
+        }
+        // An escape such as `\u0022` can start or end a literal.
+        if c == 92u8 { return 92u32 }
+        if c < 128u8 { i += 1u64; continue }
+        let n = if c >= 0xF0u8 { 4u64 } else if c >= 0xE0u8 { 3u64 } else { 2u64 }
+        if i + n > b.len { return 0xFFFDu32 }
+        let v = (c & (if n == 4u64 { 7u8 } else if n == 3u64 { 15u8 } else { 31u8 })).to_u32()
+        for k in 1u64..n { v = (v << 6u32) | (b[i + k] & 63u8).to_u32() }
+        // Latin, Greek, Cyrillic, kana, ideographs and Hangul: letters since the first versions of Unicode.
+        let letter = (v >= 0xC0u32 && v <= 0x21Fu32 && v != 0xD7u32 && v != 0xF7u32) || (v >= 0x3A3u32 && v <= 0x3CEu32) || (v >= 0x400u32 && v <= 0x481u32)
+            || (v >= 0x3041u32 && v <= 0x3094u32) || (v >= 0x30A1u32 && v <= 0x30FAu32) || (v >= 0x4E00u32 && v <= 0x9FA5u32) || (v >= 0xAC00u32 && v <= 0xD7A3u32)
+        if !letter { return v }
+        i += n
+    }
+    0u32
+}
+
+/// The first file that has a name with an unusual character.
+fn letters_refused(units: Vec<java_frontend.JavaUnit>) -> Option<str> needs { std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(units.view_of(), 16, { u => odd_letter(u.source) })
+    for i in 0..found.len() { if found[i] != 0u32 { return .Some("${units[i].path}: character ${found[i]} outside literals") } }
+    .None
+}
+
+/// The first file that seems to use a preview API.
+fn preview_refused(units: Vec<java_frontend.JavaUnit>, release: u16) -> Option<str> needs { std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(units.view_of(), 16, { u => preview_used(u.source, release) })
+    for i in 0..found.len() { if found[i] != "" { return .Some("${units[i].path}: ${found[i]} may be a preview API") } }
+    .None
+}

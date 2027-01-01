@@ -1,0 +1,90 @@
+/// Tests for standalone `-Xpkginfo:` and preview API / odd-letter helpers ported from `origin/wip/options-1`.
+/// The `argfile_words`, `env_words`, `parse_command`, `without_jvm_options`, and `charset_named` tests from
+/// `origin/wip/options-1:cli/command_line_tests.blood` are already covered in `cli/options_tests.blood`.
+namespace redeye
+
+test "the package that a package-info.java declares" {
+    assert declared_package("/** Doc; package no; */\n// package x;\npackage pk . doc ;\n") is .Some("pk/doc")
+    assert declared_package("package a.b;") is .Some("a/b")
+    assert declared_package("@Deprecated package a;") is .None
+}
+
+test "plain package-info class header and keeps_annotations" {
+    let cls = plain_package_info("pk/doc", 61u16, true)
+    assert cls.len() > 10u64
+    assert cls[0] == 0xCAu8 && cls[1] == 0xFEu8 && cls[2] == 0xBAu8 && cls[3] == 0xBEu8
+    assert cls[6] == 0u8 && cls[7] == 61u8
+    assert !keeps_annotations(cls)
+    let cls_no_src = plain_package_info("pk/doc", 65u16, false)
+    assert cls_no_src[6] == 0u8 && cls_no_src[7] == 65u8
+    assert cls_no_src.len() < cls.len()
+}
+
+test "with_package_info preserves TypedOutcome variants and synthesizes under always" {
+    let opts = default_opts()
+    opts.extra_flags = ["-Xpkginfo:always"]
+    let units: Vec<java_frontend.JavaUnit> = [
+        java_frontend.JavaUnit { path: "pk/package-info.java", source: "package pk;" },
+    ]
+    let made_ok: TypedOutcome = .Classes([], [], "note")
+    let out = with_package_info(made_ok, opts, 61u16, units)
+    match move out {
+        .Classes(cs, hs, said) => {
+            assert cs.len() == 1u64
+            assert cs[0].0 == "pk/package-info.class"
+            assert hs.len() == 0u64
+            assert said == "note"
+        }
+        _ => assert false
+    }
+
+    let nonempty = default_opts()
+    nonempty.extra_flags = ["-Xpkginfo:nonempty"]
+    let empty_pkg = plain_package_info("pk", 61u16, false)
+    let made_pkg: TypedOutcome = .Classes([("pk/package-info.class", empty_pkg)], [], "")
+    let dropped = with_package_info(made_pkg, nonempty, 61u16, [])
+    match move dropped {
+        .Classes(cs, _, _) => assert cs.len() == 0u64
+        _ => assert false
+    }
+
+    let part_in = TypedPart {
+        classes: [],
+        left: ["Other.java"],
+        with: [],
+        why: "other",
+        whys: ["Other.java: other"],
+        said: "warn",
+    }
+    let made_part: TypedOutcome = .Partly(part_in)
+    let part_out = with_package_info(made_part, opts, 61u16, units)
+    match move part_out {
+        .Partly(p) => {
+            assert p.classes.len() == 1u64
+            assert p.left == ["Other.java"]
+            assert p.whys == ["Other.java: other"]
+            assert p.said == "warn"
+        }
+        _ => assert false
+    }
+
+    let made_fatal: TypedOutcome = .Fatal("boom")
+    let fatal_out = with_package_info(made_fatal, opts, 61u16, [])
+    assert fatal_out is .Fatal("boom")
+}
+
+test "names of preview classes and methods" {
+    assert preview_used("class A { ScopedValue<String> s; }", 24u16) == "ScopedValue"
+    assert preview_used("class A { MyScopedValue s; }", 24u16) == ""
+    assert preview_used("class A { void f() { Thread.ofVirtual(); } }", 20u16) == "Thread.ofVirtual"
+    assert preview_used("class A { void f() { Thread.ofVirtual(); } }", 21u16) == ""
+    assert preview_used("import java.util.concurrent.*; class A { StructuredTaskScope<?> s; }", 25u16) == "StructuredTaskScope"
+    assert preview_used("class A { void f() { System.out.println(); } }", 24u16) == ""
+}
+
+test "odd_letter accepts plain ASCII and common Unicode letters" {
+    assert odd_letter("class A { int x = 1; }") == 0u32
+    assert odd_letter("class A { String s = \"\\u0022\"; }") == 0u32
+    assert odd_letter("class A { int café = 1; }") == 0u32
+    assert odd_letter("class A { int \\u0061 = 1; }") == 92u32
+}

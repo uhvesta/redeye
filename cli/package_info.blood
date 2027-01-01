@@ -1,0 +1,139 @@
+/// `-Xpkginfo`: which packages get a `package-info.class`.
+namespace redeye
+
+/// The name in `package a.b;` of a `package-info.java`, with slashes; none if it is not certain.
+fn declared_package(source: str) -> Option<str> {
+    if source.contains("\\") { return .None }
+    let b = std.bytes.of_str(source)
+    let i: u64 = 0u64
+    let name = ""
+    let seen = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 { while i < b.len() && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }; continue }
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < b.len() && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == 32u8 || (c >= 9u8 && c <= 13u8) { i += 1u64; continue }
+        if !seen {
+            if i + 7u64 >= b.len() || std.text.from_utf8_lossy(b.view_of()[i..i + 7u64]) != "package" { return .None }
+            seen = true
+            i += 7u64
+            continue
+        }
+        if c == 59u8 { return if name == "" { .None } else { .Some(name) } }
+        if c == 46u8 { name.push("/"); i += 1u64; continue }
+        let from = i
+        while i < b.len() && !(b[i] <= 32u8 || b[i] == 46u8 || b[i] == 47u8 || b[i] == 59u8) { i += 1u64 }
+        if i == from { return .None }
+        name.push(std.text.from_utf8_lossy(b.view_of()[from..i]))
+    }
+    .None
+}
+
+priv fn u2(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 8u64).to_u8())
+    out.push((v & 255u64).to_u8())
+}
+
+priv fn utf8_entry(mut out: Vec<u8>, s: str) {
+    out.push(1u8)
+    u2(mut out, s.len())
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+/// The class for a package without annotations, which `-Xpkginfo:always` asks for.
+fn plain_package_info(package: str, major: u16, source_attr: bool) -> Vec<u8> {
+    let out: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8]
+    u2(mut out, major.to_u64())
+    u2(mut out, if source_attr { 7u64 } else { 5u64 })
+    out.push(7u8); u2(mut out, 2u64)
+    utf8_entry(mut out, "$package/package-info")
+    out.push(7u8); u2(mut out, 4u64)
+    utf8_entry(mut out, "java/lang/Object")
+    if source_attr { utf8_entry(mut out, "SourceFile"); utf8_entry(mut out, "package-info.java") }
+    for v in [0x1600u64, 1u64, 3u64, 0u64, 0u64, 0u64] { u2(mut out, v) }
+    u2(mut out, if source_attr { 1u64 } else { 0u64 })
+    if source_attr { u2(mut out, 5u64); u2(mut out, 0u64); u2(mut out, 2u64); u2(mut out, 6u64) }
+    out
+}
+
+/// Whether the constant pool names an attribute for annotations that are kept in the class file.
+priv fn keeps_annotations(class: Vec<u8>) -> bool {
+    let b = class.view_of()
+    for n in ["RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"] {
+        let e: Vec<u8> = []
+        utf8_entry(mut e, n)
+        if std.bytes.find(b, 0u64, b.len, e.view_of()) < b.len { return true }
+    }
+    false
+}
+
+/// Applies the last `-Xpkginfo` to what the native compiler made; without one it is `legacy`.
+fn with_package_info(move made: TypedOutcome, opts: CompileOpts, major: u16, units: Vec<java_frontend.JavaUnit>) -> TypedOutcome {
+    let mode = ""
+    for f in opts.extra_flags { if f.starts_with("-Xpkginfo:") { mode = f[10..f.len()].clone() } }
+    if mode == "" || mode == "legacy" { return made }
+    let classes: Vec<(str, Vec<u8>)> = []
+    let headers: Vec<(str, Vec<u8>)> = []
+    let said = ""
+    let part: Option<TypedPart> = .None
+    match move made {
+        .Classes(c, h, s) => { classes = c; headers = h; said = s }
+        .Partly(p) => { classes = p.classes.clone(); part = .Some(p) }
+        .Joined(c, n, s) => return .Joined(c, n, s)
+        .Rejected(ds) => return .Rejected(ds)
+        .Failed(c, s) => return .Failed(c, s)
+        .Fatal(text) => return .Fatal(text)
+        .Refused(why) => return .Refused(why)
+    }
+    let out: Vec<(str, Vec<u8>)> = []
+    let have: Set<str> = Set.new()
+    let annotated = 0u64
+    for c in classes {
+        if c.0.ends_with("/package-info.class") { annotated += 1u64 }
+        if mode == "nonempty" && c.0.ends_with("/package-info.class") && !keeps_annotations(c.1) { continue }
+        have.insert(c.0.clone())
+        out.push((c.0.clone(), c.1.clone()))
+    }
+    if mode == "always" {
+        let source_attr = match opts.debug_info {
+            .Default => true
+            .All => true
+            .None => false
+            .Custom(s) => s.split(",").contains("source")
+        }
+        for u in units {
+            if last_part(u.path) != "package-info.java" { continue }
+            if part is .Some(p) { if p.left.contains(u.path) { continue } }
+            // One with annotations has its class already; each of those classes has to be accounted for.
+            let package = match declared_package(u.source) {
+                .Some(pkg) => pkg
+                .None => {
+                    if annotated == 0u64 { return .Refused("${u.path}: -Xpkginfo:always") }
+                    annotated -= 1u64
+                    continue
+                }
+            }
+            let name = "$package/package-info.class"
+            if have.contains(name) { return .Refused("$name is made twice") }
+            have.insert(name.clone())
+            out.push((name, plain_package_info(package, major, source_attr)))
+        }
+        if annotated != 0u64 { return .Refused("-Xpkginfo:always") }
+    }
+    match move part {
+        .None => .Classes(out, headers, said)
+        .Some(p) => .Partly(TypedPart {
+            classes: out,
+            left: p.left,
+            with: p.with,
+            why: p.why,
+            whys: p.whys,
+            said: p.said,
+        })
+    }
+}
