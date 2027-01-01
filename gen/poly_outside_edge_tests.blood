@@ -1,0 +1,518 @@
+/// Pure cached unit tests for `poly_arg_key`, `Gen.poly_call`, and `Gen.outside` edge cases.
+namespace redeye.gen
+
+priv const POE_LANG: str = r#"package java.lang;
+public class Object { public Object() { } public String toString() { return null; } }
+public class Throwable { public Throwable() { } }
+public final class String { }
+public final class Integer { }
+public final class Class<T> { }
+public final class Void { }
+public final class Boolean {
+    public static Boolean valueOf(boolean b) { return null; }
+    public boolean booleanValue() { return false; }
+}
+"#
+
+priv const POE_MH: str = r#"package java.lang.invoke;
+public abstract class MethodHandle {
+    public final native Object invokeExact(Object... args) throws Throwable;
+}
+"#
+
+priv const POE_VH: str = r#"package java.lang.invoke;
+public abstract class VarHandle {
+    public final native void set(Object... args);
+    public final native Object get(Object... args);
+    public final native boolean compareAndSet(Object... args);
+}
+"#
+
+priv const POE_UTIL: str = r#"package java.util;
+public interface List<E> { }
+"#
+
+priv fn poe_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn poe_compile_res(text: str) -> (bool, str, Vec<ClassOut>) { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    poe_put(mut w, "/jdk/src/java/lang/Lang.java", POE_LANG)
+    poe_put(mut w, "/jdk/src/java/lang/invoke/MethodHandle.java", POE_MH)
+    poe_put(mut w, "/jdk/src/java/lang/invoke/VarHandle.java", POE_VH)
+    poe_put(mut w, "/jdk/src/java/util/List.java", POE_UTIL)
+    poe_put(mut w, "/w/T.java", text)
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return (false, "missing /w/T.java", [])
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    if !g.file(mut q, d.cx(), mut a, 65u16, "T.java") { return (false, g.why.clone(), []) }
+    let out: Vec<ClassOut> = []
+    for c in g.out {
+        out.push(ClassOut { name: c.name.clone(), bytes: c.bytes.clone() })
+    }
+    (true, "", out)
+} }
+
+priv fn poe_compile(text: str) -> Option<Vec<ClassOut>> {
+    let (ok, _, out) = poe_compile_res(text)
+    if ok { .Some(out) } else { .None }
+}
+
+priv fn poe_class_bytes(cs: Vec<ClassOut>, name: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for c in cs {
+        if c.name == name { raw = c.bytes.clone() }
+    }
+    raw
+}
+
+priv fn poe_u2(bytes: Vec<u8>, i: u64) -> u64 {
+    (bytes[i].to_u64() << 8) | bytes[i + 1].to_u64()
+}
+
+priv fn poe_count_methodrefs(bytes: Vec<u8>, owner: str, name: str, descriptor: str) -> u32 {
+    let n = bytes.len()
+    if n < 10 { return 0u32 }
+    let cp_count = poe_u2(bytes, 8)
+    let tags: Vec<u8> = [0u8]
+    let utf8s: Vec<str> = [""]
+    let cls_name: Vec<u64> = [0]
+    let nat_n: Vec<u64> = [0]
+    let nat_d: Vec<u64> = [0]
+    let ref_c: Vec<u64> = [0]
+    let ref_nt: Vec<u64> = [0]
+    let p: u64 = 10
+    let idx: u64 = 1
+    while idx < cp_count {
+        let tag = bytes[p]
+        p += 1
+        tags.push(tag)
+        utf8s.push("")
+        cls_name.push(0)
+        nat_n.push(0)
+        nat_d.push(0)
+        ref_c.push(0)
+        ref_nt.push(0)
+        if tag == 1u8 {
+            let len = poe_u2(bytes, p)
+            p += 2
+            let s = ""
+            for j in 0..len { s.push_byte(bytes[p + j]) }
+            utf8s[idx] = s
+            p += len
+        } else if tag == 7u8 {
+            cls_name[idx] = poe_u2(bytes, p)
+            p += 2
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 12u8 {
+            nat_n[idx] = poe_u2(bytes, p)
+            nat_d[idx] = poe_u2(bytes, p + 2)
+            p += 4
+        } else if tag == 9u8 || tag == 10u8 || tag == 11u8 {
+            ref_c[idx] = poe_u2(bytes, p)
+            ref_nt[idx] = poe_u2(bytes, p + 2)
+            p += 4
+        } else if tag == 3u8 || tag == 4u8 || tag == 17u8 || tag == 18u8 {
+            p += 4
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            idx += 1
+            tags.push(0u8)
+            utf8s.push("")
+            cls_name.push(0)
+            nat_n.push(0)
+            nat_d.push(0)
+            ref_c.push(0)
+            ref_nt.push(0)
+        } else if tag == 15u8 {
+            p += 3
+        } else {
+            return 0u32
+        }
+        idx += 1
+    }
+    let hits: u32 = 0u32
+    for i in 1..tags.len() {
+        if tags[i] == 10u8 {
+            let ci = ref_c[i]
+            let nti = ref_nt[i]
+            if utf8s[cls_name[ci]] == owner && utf8s[nat_n[nti]] == name && utf8s[nat_d[nti]] == descriptor {
+                hits += 1u32
+            }
+        }
+    }
+    hits
+}
+
+test "gen/poly_arg_key_direct_nested_and_empty_tvar_fallback" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 21
+        poe_put(mut w, "/jdk/src/java/lang/Lang.java", POE_LANG)
+        let q = langserve.Q.new(w)
+
+        // Unnamed TY_VAR returns false and leaves buffer untouched.
+        let out_empty = ""
+        assert !poly_arg_key(mut q, langserve.Ty { k: langserve.TY_VAR }, mut out_empty)
+        assert out_empty == ""
+
+        // Array(s) wrapping unnamed TY_VAR return false; partial '[' prefix is written
+        // before recursion fails (safe in Gen.poly_call because `part` is discarded on false).
+        let out_arr1 = ""
+        let arr_empty = langserve.Ty.of("array", [langserve.Ty { k: langserve.TY_VAR }])
+        assert !poly_arg_key(mut q, arr_empty, mut out_arr1)
+        assert out_arr1 == "["
+
+        let out_arr2 = ""
+        let arr2_empty = langserve.Ty.of("array", [langserve.Ty.of("array", [langserve.Ty { k: langserve.TY_VAR }])])
+        assert !poly_arg_key(mut q, arr2_empty, mut out_arr2)
+        assert out_arr2 == "[["
+
+        // Nested E[][] preserves both array dimensions and type-var name.
+        let out_e2 = ""
+        let e_tv = langserve.Ty { k: langserve.TY_VAR, name: "E" }
+        let e2 = langserve.Ty.of("array", [langserve.Ty.of("array", [e_tv])])
+        assert poly_arg_key(mut q, e2, mut out_e2)
+        assert out_e2 == "[[TE;"
+
+        // null maps to Ljava/lang/Void;.
+        let out_null = ""
+        assert poly_arg_key(mut q, langserve.Ty.builtin("null"), mut out_null)
+        assert out_null == "Ljava/lang/Void;"
+    }
+}
+
+test "gen/poly_call_nested_tvar_arrays" {
+    let src = r#"import java.lang.invoke.VarHandle;
+class T<E> {
+    void f(VarHandle vh, E[][] ea2, Object[][] oa2, String[][] sa2, E[] ea1) {
+        vh.set(ea2);
+        vh.set(ea2);
+        vh.set(oa2);
+        vh.set(sa2);
+        vh.set(ea1);
+    }
+}
+"#
+    let cs = poe_compile(src) ?? { assert false; return }
+    let raw = poe_class_bytes(cs, "T")
+    assert raw.len() > 0
+    // E[][] (deduped across 2 calls) and Object[][] stay distinct; String[][] and E[] are distinct.
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([[Ljava/lang/Object;)V") == 2u32
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([[Ljava/lang/String;)V") == 1u32
+    assert poe_count_methodrefs(raw, "java/lang/invoke/VarHandle", "set", "([Ljava/lang/Object;)V") == 1u32
+}
+
+test "gen/poly_call_param_type_array_collapses" {
+    let src = r#"import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+import java.util.List;
+class T<E> {
+    void f(MethodHandle mh, VarHandle vh,
+           List<E>[] le, List<String>[] ls, List<Integer>[] li, List[] lr,
+           List<E>[][] le2, List<String>[][] ls2, List[][] lr2, E[][] ea2) throws Throwable {
+        vh.set(le);
+        vh.set(ls);
+        vh.set(li);
+        vh.set(lr);
+        vh.set(le2);
+        vh.set(ls2);
+        vh.set(lr2);
+        vh.set(ea2);
+        mh.invokeExact(le);
+        mh.invokeExact(ls);
+        mh.invokeExact(lr);
+    }
+}
+"#
+    let cs = poe_compile(src) ?? { assert false; return }
+    let raw = poe_class_bytes(cs, "T")
+    assert raw.len() > 0
+    // Parameterized-type arrays collapse to [Ljava/util/List; / [[Ljava/util/List;.
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([Ljava/util/List;)V") == 1u32
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([[Ljava/util/List;)V") == 1u32
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "([[Ljava/lang/Object;)V") == 1u32
+    assert poe_count_methodrefs(raw, "java/lang/invoke/MethodHandle", "invokeExact", "([Ljava/util/List;)V") == 1u32
+}
+
+test "gen/poly_call_null_arg_maps_to_void_class" {
+    let src = r#"import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+class T {
+    void f(MethodHandle mh, VarHandle vh, Void v) throws Throwable {
+        vh.set(null);
+        vh.set((Void) null);
+        vh.set(v);
+        vh.set((Object) null);
+        mh.invokeExact(null);
+        mh.invokeExact(v);
+    }
+}
+"#
+    let cs = poe_compile(src) ?? { assert false; return }
+    let raw = poe_class_bytes(cs, "T")
+    assert raw.len() > 0
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Void;)V") == 1u32
+    assert poe_count_methodrefs(raw.clone(), "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 1u32
+    assert poe_count_methodrefs(raw, "java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/lang/Void;)V") == 1u32
+}
+
+test "gen/poly_call_same_named_tvar_across_class_and_methods" {
+    let src = r#"import java.lang.invoke.VarHandle;
+class S<T> {
+    void cls(VarHandle vh, T x) { vh.set(x); }
+    static <T> void m1(VarHandle vh, T x) { vh.set(x); }
+    static <T> void m2(VarHandle vh, T x) { vh.set(x); }
+    static <U> void m3(VarHandle vh, U x) { vh.set(x); }
+    static void obj(VarHandle vh, Object x) { vh.set(x); }
+}
+"#
+    let cs = poe_compile(src) ?? { assert false; return }
+    let raw = poe_class_bytes(cs, "S")
+    assert raw.len() > 0
+    // Current behavior (see docs/poly-outside-edge-notes.md):
+    // poly_arg_key keys only on `t.name`, so class <T>, m1 <T>, and m2 <T> collide into one
+    // entry "set(TT;)V", while <U> and Object stay distinct -> 3 Methodrefs total.
+    assert poe_count_methodrefs(raw, "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 3u32
+}
+
+test "gen/poly_call_dropped_bool_varhandle_stmt_vs_lambda" {
+    let src_two = r#"import java.lang.invoke.VarHandle;
+class T {
+    static void twoDropped(VarHandle vh, Object o) {
+        vh.compareAndSet(o, o, null);
+        vh.compareAndSet(o, o, null);
+    }
+}
+"#
+    let cs_two = poe_compile(src_two) ?? { assert false; return }
+    let raw_two = poe_class_bytes(cs_two, "T")
+    assert poe_count_methodrefs(raw_two, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 2u32
+
+    let src_ret_drop = r#"import java.lang.invoke.VarHandle;
+class T {
+    static boolean retThenDrop(VarHandle vh, Object o) {
+        boolean r = vh.compareAndSet(o, o, null);
+        vh.compareAndSet(o, o, null);
+        return r;
+    }
+}
+"#
+    let cs_rd = poe_compile(src_ret_drop) ?? { assert false; return }
+    let raw_rd = poe_class_bytes(cs_rd, "T")
+    assert poe_count_methodrefs(raw_rd, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 2u32
+
+    let src_drop_ret = r#"import java.lang.invoke.VarHandle;
+class T {
+    static boolean dropThenRet(VarHandle vh, Object o) {
+        vh.compareAndSet(o, o, null);
+        return vh.compareAndSet(o, o, null);
+    }
+}
+"#
+    let cs_dr = poe_compile(src_drop_ret) ?? { assert false; return }
+    let raw_dr = poe_class_bytes(cs_dr, "T")
+    // Current behavior (see docs/poly-outside-edge-notes.md):
+    // dropped call before returned call leaves its id in g.drops[key], so the returned call reuses it.
+    assert poe_count_methodrefs(raw_dr, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 1u32
+
+    let src_block_lam = r#"import java.lang.invoke.VarHandle;
+class T {
+    interface Run { void run(); }
+    static VarHandle VH;
+    static Object O;
+    static Run blockLambda() {
+        return () -> { VH.compareAndSet(O, O, null); };
+    }
+}
+"#
+    let cs_bl = poe_compile(src_block_lam) ?? { assert false; return }
+    let raw_bl = poe_class_bytes(cs_bl, "T")
+    assert poe_count_methodrefs(raw_bl, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 1u32
+
+    let src_expr_lam = r#"import java.lang.invoke.VarHandle;
+class T {
+    interface Run { void run(); }
+    static VarHandle VH;
+    static Object O;
+    static Run exprLambda() {
+        return () -> VH.compareAndSet(O, O, null);
+    }
+}
+"#
+    let (ok, why, _) = poe_compile_res(src_expr_lam)
+    assert !ok
+    assert why == "dropped result in a lambda"
+}
+
+test "gen/outside_nested_parens_cond" {
+    let src_direct = r#"class T {
+    static int nestedParens(Boolean b) {
+        if (
+            ((
+                b
+            ))
+        ) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    let cs_d = poe_compile(src_direct) ?? { assert false; return }
+    let md = find_method(find_parsed(cs_d, "T"), "nestedParens", "")
+    let saw_3 = false
+    let saw_4 = false
+    let saw_5 = false
+    for entry in md.lines {
+        if entry.ends_with(":3") { saw_3 = true }
+        if entry.ends_with(":4") { saw_4 = true }
+        if entry.ends_with(":5") { saw_5 = true }
+    }
+    // Gen.outside walks past nested ((...)) and the enclosing if ( on line 3.
+    assert saw_3
+    assert !saw_4
+    assert !saw_5
+
+    let src_rhs = r#"class T {
+    static class Box<U> {
+        U orElse(U other) { return other; }
+        Box<U> step() { return this; }
+    }
+    static Box<Boolean> start() { return null; }
+    static int rhsNestedParens(boolean ok) {
+        if (ok
+            && ((
+                start()
+                    .step()
+                    .orElse(true)
+            ))) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    let cs_r = poe_compile(src_rhs) ?? { assert false; return }
+    let mr = find_method(find_parsed(cs_r, "T"), "rhsNestedParens", "")
+    let saw_12 = false
+    let back_to_9 = false
+    for entry in mr.lines {
+        if entry.ends_with(":12") { saw_12 = true }
+        if entry.ends_with(":9") && saw_12 { back_to_9 = true }
+    }
+    // Current behavior (see docs/poly-outside-edge-notes.md):
+    // head_spot does not unwrap J_PAREN for J_CALL, so unbox returns to outer '(' line 9.
+    assert saw_12
+    assert back_to_9
+}
+
+test "gen/outside_unparen_multiline_call_chain" {
+    let src_rhs_generic = r#"class T {
+    static class Box<U> {
+        U orElse(U other) { return other; }
+        Box<U> step() { return this; }
+    }
+    static Box<Boolean> start() { return null; }
+    static int rhsGeneric(boolean ok) {
+        if (ok
+            && start()
+                .step()
+                .orElse(true)) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    let cs_rg = poe_compile(src_rhs_generic) ?? { assert false; return }
+    let mrg = find_method(find_parsed(cs_rg, "T"), "rhsGeneric", "")
+    let count_9: u32 = 0u32
+    let saw_11 = false
+    let back_to_9 = false
+    for entry in mrg.lines {
+        if entry.ends_with(":11") { saw_11 = true }
+        if entry.ends_with(":9") {
+            count_9 += 1u32
+            if saw_11 { back_to_9 = true }
+        }
+    }
+    assert saw_11
+    assert count_9 == 1u32
+    assert !back_to_9
+
+    let src_direct_generic = r#"class T {
+    static class Box<U> {
+        U orElse(U other) { return other; }
+        Box<U> step() { return this; }
+    }
+    static Box<Boolean> start() { return null; }
+    static int directGeneric() {
+        if (
+            start()
+                .step()
+                .orElse(true)
+        ) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    let cs_dg = poe_compile(src_direct_generic) ?? { assert false; return }
+    let mdg = find_method(find_parsed(cs_dg, "T"), "directGeneric", "")
+    let saw_11_dg = false
+    let back_to_8 = false
+    for entry in mdg.lines {
+        if entry.ends_with(":11") { saw_11_dg = true }
+        if entry.ends_with(":8") && saw_11_dg { back_to_8 = true }
+    }
+    // Current behavior (see docs/poly-outside-edge-notes.md):
+    // enclosing if ( and ) make Gen.outside take the paren branch instead of head_spot.
+    assert saw_11_dg
+    assert back_to_8
+
+    let src_rhs_nongeneric = r#"class T {
+    static class Chain {
+        Chain next() { return this; }
+        Boolean flag() { return false; }
+    }
+    static int rhsNonGeneric(boolean ok, Chain c) {
+        if (ok
+            && c
+                .next()
+                .flag()) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    let cs_rn = poe_compile(src_rhs_nongeneric) ?? { assert false; return }
+    let mrn = find_method(find_parsed(cs_rn, "T"), "rhsNonGeneric", "")
+    let saw_10 = false
+    let back_to_8_rn = false
+    for entry in mrn.lines {
+        if entry.ends_with(":10") { saw_10 = true }
+        if entry.ends_with(":8") && saw_10 { back_to_8_rn = true }
+    }
+    // Non-generic Boolean call delegates via head_spot to the receiver line (line 8).
+    assert saw_10
+    assert back_to_8_rn
+}
