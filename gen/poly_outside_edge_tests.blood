@@ -172,24 +172,23 @@ test "gen/poly_arg_key_direct_nested_and_empty_tvar_fallback" {
         assert !poly_arg_key(mut q, langserve.Ty { k: langserve.TY_VAR }, mut out_empty)
         assert out_empty == ""
 
-        // Array(s) wrapping unnamed TY_VAR return false; partial '[' prefix is written
-        // before recursion fails (safe in Gen.poly_call because `part` is discarded on false).
+        // Array(s) wrapping unnamed TY_VAR return false and leave the caller buffer untouched.
         let out_arr1 = ""
         let arr_empty = langserve.Ty.of("array", [langserve.Ty { k: langserve.TY_VAR }])
         assert !poly_arg_key(mut q, arr_empty, mut out_arr1)
-        assert out_arr1 == "["
+        assert out_arr1 == ""
 
         let out_arr2 = ""
         let arr2_empty = langserve.Ty.of("array", [langserve.Ty.of("array", [langserve.Ty { k: langserve.TY_VAR }])])
         assert !poly_arg_key(mut q, arr2_empty, mut out_arr2)
-        assert out_arr2 == "[["
+        assert out_arr2 == ""
 
-        // Nested E[][] preserves both array dimensions and type-var name.
+        // Nested E[][] preserves both array dimensions, declaring ref, index, and type-var name.
         let out_e2 = ""
-        let e_tv = langserve.Ty { k: langserve.TY_VAR, name: "E" }
+        let e_tv = langserve.Ty { k: langserve.TY_VAR, r: langserve.Ref { file: 0u32, sym: 0u32 }, name: "E", ptr: 0u8 }
         let e2 = langserve.Ty.of("array", [langserve.Ty.of("array", [e_tv])])
         assert poly_arg_key(mut q, e2, mut out_e2)
-        assert out_e2 == "[[TE;"
+        assert out_e2 == "[[T0:0:0:E;"
 
         // null maps to Ljava/lang/Void;.
         let out_null = ""
@@ -286,10 +285,9 @@ class S<T> {
     let cs = poe_compile(src) ?? { assert false; return }
     let raw = poe_class_bytes(cs, "S")
     assert raw.len() > 0
-    // Current behavior (see docs/poly-outside-edge-notes.md):
-    // poly_arg_key keys only on `t.name`, so class <T>, m1 <T>, and m2 <T> collide into one
-    // entry "set(TT;)V", while <U> and Object stay distinct -> 3 Methodrefs total.
-    assert poe_count_methodrefs(raw, "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 3u32
+    // Fixed in 05864c2: poly_arg_key includes declaring ref, index, and name, so
+    // class <T>, m1 <T>, m2 <T>, <U>, and Object produce 5 distinct Methodrefs.
+    assert poe_count_methodrefs(raw, "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 5u32
 }
 
 test "gen/poly_call_dropped_bool_varhandle_stmt_vs_lambda" {
@@ -328,9 +326,9 @@ class T {
 "#
     let cs_dr = poe_compile(src_drop_ret) ?? { assert false; return }
     let raw_dr = poe_class_bytes(cs_dr, "T")
-    // Current behavior (see docs/poly-outside-edge-notes.md):
-    // dropped call before returned call leaves its id in g.drops[key], so the returned call reuses it.
-    assert poe_count_methodrefs(raw_dr, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 1u32
+    // Fixed in 05864c2: g.drops key includes :drop/:ret mode, so dropped call before
+    // returned call emits 2 distinct Methodrefs.
+    assert poe_count_methodrefs(raw_dr, "java/lang/invoke/VarHandle", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Void;)Z") == 2u32
 
     let src_block_lam = r#"import java.lang.invoke.VarHandle;
 class T {
