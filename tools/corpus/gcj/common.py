@@ -197,6 +197,7 @@ def timed_run(
             wait = (deadline - time.monotonic()) if deadline is not None else None
             if wait is not None and wait <= 0:
                 proc.kill()
+                proc.wait()
                 raise subprocess.TimeoutExpired(cmd, timeout or 0)
             for key, _mask in sel.select(wait):
                 data = os.read(key.fd, 65536)
