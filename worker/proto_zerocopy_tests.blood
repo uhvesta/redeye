@@ -1,0 +1,465 @@
+namespace redeye.worker
+
+// Pure unit tests for the zero-copy slice codecs in worker/proto.blood
+// (ported from c6dd2bf onto 281b140 with all 9c1cc91 and 9d6c9f5 guards intact).
+// Covers malformed/truncated/boundary varints, length-delimited frames,
+// overflow/cap/tag/group/jdeps guards, and valid encode/decode roundtrips.
+
+priv fn zc_repeat_byte(count: u64, byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(byte)
+        i += 1u64
+    }
+    out
+}
+
+priv fn zc_append_vec(mut dst: Vec<u8>, src: Vec<u8>) {
+    dst.push_bytes(src.view_of())
+}
+
+priv fn zc_vecs_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn zc_opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+priv fn zc_opt_pair_eq(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
+    match a {
+        .Some((x0, x1)) => match b {
+            .Some((y0, y1)) => x0 == y0 && x1 == y1,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+priv fn zc_is_need_more(res: FrameResult) -> bool {
+    match res {
+        .Ready(_, _) => false,
+        .NeedMore => true,
+        .Invalid => false,
+    }
+}
+
+priv fn zc_is_invalid(res: FrameResult) -> bool {
+    match res {
+        .Ready(_, _) => false,
+        .NeedMore => false,
+        .Invalid => true,
+    }
+}
+
+priv fn zc_check_varint_roundtrip(val: u64, expected_len: u64) {
+    assert(varint_len(val) == expected_len)
+    let buf: Vec<u8> = Vec.with_capacity(expected_len)
+    encode_varint_u64(mut buf, val)
+    assert(buf.len() == expected_len)
+    let view = buf.view_of()
+    assert(zc_opt_pair_eq(
+        decode_varint_slice_fast(view, 0u64),
+        .Some((val, expected_len)),
+    ))
+    assert(zc_opt_pair_eq(
+        decode_varint_u64(buf, 0u64),
+        .Some((val, expected_len)),
+    ))
+}
+
+priv fn zc_wrap_jdeps_dep(dep_buf: Vec<u8>) -> Vec<u8> {
+    let outer: Vec<u8> = Vec.new()
+    encode_bytes_field(mut outer, 1u32, dep_buf)
+    outer
+}
+
+priv fn zc_push_nested_groups(mut buf: Vec<u8>, depth: u32) {
+    let i: u32 = 0u32
+    while i < depth {
+        encode_tag(mut buf, 20u32 + i, WIRE_SGROUP)
+        i += 1u32
+    }
+    let j: u32 = depth
+    while j > 0u32 {
+        j -= 1u32
+        encode_tag(mut buf, 20u32 + j, WIRE_EGROUP)
+    }
+}
+
+priv fn zc_ascii_str(n: u64, ch: u8) -> Option<str> {
+    let raw = zc_repeat_byte(n, ch)
+    slice_to_str(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Varint boundaries, non-canonical WB-24, truncation, and 10th-byte overflow
+// ---------------------------------------------------------------------------
+
+test "zerocopy: varint_len and decode_varint_slice_fast valid boundaries" {
+    zc_check_varint_roundtrip(0u64, 1u64)
+    zc_check_varint_roundtrip(1u64, 1u64)
+    zc_check_varint_roundtrip(127u64, 1u64)
+    zc_check_varint_roundtrip(128u64, 2u64)
+    zc_check_varint_roundtrip(16383u64, 2u64)
+    zc_check_varint_roundtrip(16384u64, 3u64)
+    zc_check_varint_roundtrip(0x1F_FFFFu64, 3u64)
+    zc_check_varint_roundtrip(0x20_0000u64, 4u64)
+    zc_check_varint_roundtrip(0x0FFF_FFFFu64, 4u64)
+    zc_check_varint_roundtrip(0x1000_0000u64, 5u64)
+    zc_check_varint_roundtrip(0xFFFF_FFFFu64, 5u64)
+    zc_check_varint_roundtrip(0x7FFF_FFFF_FFFF_FFFFu64, 9u64)
+    zc_check_varint_roundtrip(0x8000_0000_0000_0000u64, 10u64)
+    zc_check_varint_roundtrip(0xFFFF_FFFF_FFFF_FFFFu64, 10u64)
+
+    // Non-zero start offset hits both 1-byte fast path and multi-byte delegate path.
+    let packed: Vec<u8> = [0xAAu8, 0x00u8, 0x7Fu8, 0x80u8, 0x01u8, 0xBBu8]
+    let pv = packed.view_of()
+    assert(zc_opt_pair_eq(decode_varint_slice_fast(pv, 1u64), .Some((0u64, 2u64))))
+    assert(zc_opt_pair_eq(decode_varint_slice_fast(pv, 2u64), .Some((127u64, 3u64))))
+    assert(zc_opt_pair_eq(decode_varint_slice_fast(pv, 3u64), .Some((128u64, 5u64))))
+
+    // WB-24: non-canonical overlong varints (<= 10 bytes, 10th byte <= 0x01) remain accepted.
+    let overlong_2: Vec<u8> = [0x80u8, 0x00u8]
+    assert(zc_opt_pair_eq(decode_varint_slice_fast(overlong_2.view_of(), 0u64), .Some((0u64, 2u64))))
+    let overlong_10 = zc_repeat_byte(9u64, 0x80u8)
+    overlong_10.push(0x00u8)
+    assert(zc_opt_pair_eq(decode_varint_slice_fast(overlong_10.view_of(), 0u64), .Some((0u64, 10u64))))
+}
+
+test "zerocopy: decode_varint_slice_fast rejects empty, oob, truncated, and overflowing varints" {
+    let empty: Vec<u8> = Vec.new()
+    assert(decode_varint_slice_fast(empty.view_of(), 0u64).is_none())
+    assert(decode_varint_slice_fast(empty.view_of(), 0xFFFF_FFFF_FFFF_FFFFu64).is_none())
+
+    let one: Vec<u8> = [0x01u8]
+    assert(decode_varint_slice_fast(one.view_of(), 1u64).is_none())
+    assert(decode_varint_slice_fast(one.view_of(), 99u64).is_none())
+    assert(decode_varint_slice_fast(one.view_of(), 0xFFFF_FFFF_FFFF_FFFFu64).is_none())
+
+    // Truncated continuation sequences (1, 2, and 9 bytes).
+    let t1: Vec<u8> = [0x80u8]
+    assert(decode_varint_slice_fast(t1.view_of(), 0u64).is_none())
+    let t2: Vec<u8> = [0x80u8, 0x81u8]
+    assert(decode_varint_slice_fast(t2.view_of(), 0u64).is_none())
+    let t9 = zc_repeat_byte(9u64, 0xFFu8)
+    assert(decode_varint_slice_fast(t9.view_of(), 0u64).is_none())
+
+    // 10th byte > 0x01u8 (overflow bits 0x02..=0x7F and continuation >= 0x80).
+    let ov_02 = zc_repeat_byte(9u64, 0xFFu8)
+    ov_02.push(0x02u8)
+    assert(decode_varint_slice_fast(ov_02.view_of(), 0u64).is_none())
+
+    let ov_7f = zc_repeat_byte(9u64, 0xFFu8)
+    ov_7f.push(0x7Fu8)
+    assert(decode_varint_slice_fast(ov_7f.view_of(), 0u64).is_none())
+
+    let ov_80 = zc_repeat_byte(9u64, 0xFFu8)
+    ov_80.push(0x80u8)
+    assert(decode_varint_slice_fast(ov_80.view_of(), 0u64).is_none())
+
+    let ov_ff = zc_repeat_byte(9u64, 0xFFu8)
+    ov_ff.push(0xFFu8)
+    assert(decode_varint_slice_fast(ov_ff.view_of(), 0u64).is_none())
+
+    // 11-byte varint exceeds 64-bit limit even with 0x01 terminator.
+    let too_long = zc_repeat_byte(10u64, 0x80u8)
+    too_long.push(0x01u8)
+    assert(decode_varint_slice_fast(too_long.view_of(), 0u64).is_none())
+}
+
+// ---------------------------------------------------------------------------
+// Length-delimited spans, framing caps, EOF truncation, and UTF-8 validation
+// ---------------------------------------------------------------------------
+
+test "zerocopy: read_len_span and skip_field_slice preserve overflow and boundary guards" {
+    // Overflowing length prefixes must fail without u64 wraparound.
+    let max_len: Vec<u8> = Vec.new()
+    encode_varint_u64(mut max_len, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert(read_len_span(max_len.view_of(), 0u64).is_none())
+    assert(skip_field_slice(max_len.view_of(), 0u64, WIRE_LEN).is_none())
+
+    let wrap_zero: Vec<u8> = Vec.new()
+    encode_tag(mut wrap_zero, 15u32, WIRE_LEN)
+    encode_varint_u64(mut wrap_zero, 0xFFFF_FFFF_FFFF_FFF5u64)
+    wrap_zero.push(0x00u8)
+    assert(read_len_span(wrap_zero.view_of(), 1u64).is_none())
+    assert(skip_field_slice(wrap_zero.view_of(), 1u64, WIRE_LEN).is_none())
+
+    // Fixed-width overflow guards (9c1cc91).
+    let eight = zc_repeat_byte(8u64, 0x11u8)
+    let ev = eight.view_of()
+    assert(skip_field_slice(ev, 0xFFFF_FFFF_FFFF_FFF8u64, WIRE_I64).is_none())
+    assert(skip_field_slice(ev, 0xFFFF_FFFF_FFFF_FFFFu64, WIRE_I64).is_none())
+    assert(skip_field_slice(ev, 0xFFFF_FFFF_FFFF_FFFCu64, WIRE_I32).is_none())
+    assert(skip_field_slice(ev, 0xFFFF_FFFF_FFFF_FFFFu64, WIRE_I32).is_none())
+    assert(zc_opt_u64_eq(skip_field_slice(ev, 0u64, WIRE_I64), .Some(8u64)))
+    assert(skip_field_slice(ev, 1u64, WIRE_I64).is_none())
+    assert(zc_opt_u64_eq(skip_field_slice(ev, 4u64, WIRE_I32), .Some(8u64)))
+    assert(skip_field_slice(ev, 5u64, WIRE_I32).is_none())
+
+    // Valid empty trailing LEN field and non-empty slice span.
+    let empty_len: Vec<u8> = [0x00u8]
+    assert(zc_opt_pair_eq(read_len_span(empty_len.view_of(), 0u64), .Some((1u64, 1u64))))
+    let nonempty: Vec<u8> = [0x03u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    assert(zc_opt_pair_eq(read_len_span(nonempty.view_of(), 0u64), .Some((1u64, 4u64))))
+    let short_buf: Vec<u8> = [0x03u8, 0x10u8, 0x20u8]
+    assert(read_len_span(short_buf.view_of(), 0u64).is_none())
+
+    // Bare skip_field_slice returns None for wire types 3 and 4 (and unknown 6/7).
+    assert(skip_field_slice(ev, 0u64, WIRE_SGROUP).is_none())
+    assert(skip_field_slice(ev, 0u64, WIRE_EGROUP).is_none())
+    assert(skip_field_slice(ev, 0u64, 6u32).is_none())
+    assert(skip_field_slice(ev, 0u64, 7u32).is_none())
+}
+
+test "zerocopy: read_delimited_span and capped framing enforce DEFAULT_MAX_FRAME_LEN and EOF errors" {
+    let empty: Vec<u8> = Vec.new()
+    assert(read_delimited_span(empty.view_of(), 0u64).is_none())
+    assert(zc_is_need_more(read_delimited_capped(empty, 0u64, 16u64)))
+
+    // Valid single and concatenated frames.
+    let f1 = write_delimited([0xAAu8, 0xBBu8, 0xCCu8])
+    let f2 = write_delimited([0x01u8])
+    let stream: Vec<u8> = Vec.new()
+    zc_append_vec(mut stream, f1)
+    zc_append_vec(mut stream, f2)
+    let sv = stream.view_of()
+    assert(zc_opt_pair_eq(read_delimited_span(sv, 0u64), .Some((1u64, 4u64))))
+    assert(zc_opt_pair_eq(read_delimited_span(sv, 4u64), .Some((5u64, 6u64))))
+    assert(read_delimited_span(sv, 6u64).is_none())
+
+    let all = read_delimited_all_capped(stream, 16u64).get()?
+    assert(all.len() == 2u64)
+    assert(zc_vecs_eq(all[0], [0xAAu8, 0xBBu8, 0xCCu8]))
+    assert(zc_vecs_eq(all[1], [0x01u8]))
+
+    // Oversized frame (> DEFAULT_MAX_FRAME_LEN) rejected immediately by span and capped APIs.
+    let over_default: Vec<u8> = Vec.new()
+    encode_varint_u64(mut over_default, DEFAULT_MAX_FRAME_LEN + 1u64)
+    assert(read_delimited_span(over_default.view_of(), 0u64).is_none())
+    assert(zc_is_invalid(read_delimited_capped(over_default, 0u64, DEFAULT_MAX_FRAME_LEN)))
+    assert(read_delimited(over_default, 0u64).is_none())
+    assert(decode_work_request_delimited(over_default, 0u64).is_none())
+    assert(decode_work_response_delimited(over_default, 0u64).is_none())
+
+    // u64::MAX frame length: Invalid under default cap, NeedMore (no overflow) under u64::MAX cap.
+    let max_frame: Vec<u8> = Vec.new()
+    encode_varint_u64(mut max_frame, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert(read_delimited_span(max_frame.view_of(), 0u64).is_none())
+    assert(zc_is_invalid(read_delimited_capped(max_frame, 0u64, DEFAULT_MAX_FRAME_LEN)))
+    assert(zc_is_need_more(read_delimited_capped(max_frame, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64)))
+
+    // Truncated prefix (NeedMore) vs permanently invalid 10th/11th byte (Invalid).
+    let trunc_prefix = zc_repeat_byte(9u64, 0x80u8)
+    assert(read_delimited_span(trunc_prefix.view_of(), 0u64).is_none())
+    assert(zc_is_need_more(read_delimited_capped(trunc_prefix, 0u64, 16u64)))
+
+    let bad_10th = zc_repeat_byte(9u64, 0xFFu8)
+    bad_10th.push(0x02u8)
+    assert(read_delimited_span(bad_10th.view_of(), 0u64).is_none())
+    assert(zc_is_invalid(read_delimited_capped(bad_10th, 0u64, 16u64)))
+
+    let bad_11 = zc_repeat_byte(10u64, 0x80u8)
+    bad_11.push(0x01u8)
+    assert(zc_is_invalid(read_delimited_capped(bad_11, 0u64, 16u64)))
+
+    // Truncated payload at EOF fails read_delimited_all_capped and read_delimited_span.
+    let trunc_payload: Vec<u8> = [0x04u8, 0x11u8, 0x22u8]
+    assert(read_delimited_span(trunc_payload.view_of(), 0u64).is_none())
+    assert(zc_is_need_more(read_delimited_capped(trunc_payload, 0u64, 16u64)))
+    assert(read_delimited_all_capped(trunc_payload, 16u64).is_none())
+}
+
+test "zerocopy: slice_to_str accepts valid UTF-8 and rejects malformed sequences" {
+    let empty: Vec<u8> = Vec.new()
+    assert(slice_to_str(empty.view_of()).get()? == "")
+
+    let ascii: Vec<u8> = [0x61u8, 0x62u8, 0x63u8]
+    assert(slice_to_str(ascii.view_of()).get()? == "abc")
+
+    // Invalid UTF-8 sequences: lone continuation, 0xFF, truncated 2-byte, overlong '/'.
+    let lone_cont: Vec<u8> = [0x80u8]
+    assert(slice_to_str(lone_cont.view_of()).is_none())
+    let invalid_ff: Vec<u8> = [0xFFu8]
+    assert(slice_to_str(invalid_ff.view_of()).is_none())
+    let trunc_2: Vec<u8> = [0xC3u8]
+    assert(slice_to_str(trunc_2.view_of()).is_none())
+    let overlong_slash: Vec<u8> = [0xC0u8, 0xAFu8]
+    assert(slice_to_str(overlong_slash.view_of()).is_none())
+}
+
+// ---------------------------------------------------------------------------
+// Valid roundtrips and security guards across all message slice codecs
+// ---------------------------------------------------------------------------
+
+test "zerocopy: WorkRequest and WorkResponse roundtrip and encoded_len match" {
+    let long_arg = zc_ascii_str(140u64, 0x61u8).get()?
+    let inputs: Vec<WorkerInput> = Vec.new()
+    inputs.push(WorkerInput {
+        path: "src/Main.java",
+        digest: [0x01u8, 0x02u8, 0xFEu8, 0xFFu8],
+    })
+    inputs.push(WorkerInput {
+        path: "",
+        digest: Vec.new(),
+    })
+    let args: Vec<str> = Vec.new()
+    args.push("--release")
+    args.push(long_arg)
+    let req = WorkRequest {
+        arguments: args,
+        inputs: inputs,
+        request_id: -42,
+        cancel: true,
+        verbosity: 3,
+        sandbox_dir: "sandbox/w0",
+    }
+
+    let req_bytes = encode_work_request(req)
+    assert(req_bytes.len() == work_request_encoded_len(req))
+    let dec_req = decode_work_request_slice(req_bytes.view_of()).get()?
+    assert(dec_req.arguments.len() == 2u64)
+    assert(dec_req.arguments[0] == "--release")
+    assert(dec_req.arguments[1].len() == 140u64)
+    assert(dec_req.inputs.len() == 2u64)
+    assert(dec_req.inputs[0].path == "src/Main.java")
+    assert(zc_vecs_eq(dec_req.inputs[0].digest, [0x01u8, 0x02u8, 0xFEu8, 0xFFu8]))
+    assert(dec_req.inputs[1].path == "")
+    assert(dec_req.inputs[1].digest.len() == 0u64)
+    assert(dec_req.request_id == -42)
+    assert(dec_req.cancel)
+    assert(dec_req.verbosity == 3)
+    assert(dec_req.sandbox_dir == "sandbox/w0")
+
+    // Delimited WorkRequest stream roundtrip (two concatenated frames).
+    let req2 = WorkRequest {
+        arguments: Vec.new(),
+        inputs: Vec.new(),
+        request_id: 7,
+        cancel: false,
+        verbosity: -1,
+        sandbox_dir: "",
+    }
+    let req_stream: Vec<u8> = Vec.new()
+    zc_append_vec(mut req_stream, encode_work_request_delimited(req))
+    zc_append_vec(mut req_stream, encode_work_request_delimited(req2))
+    let (d1, pos1) = decode_work_request_delimited(req_stream, 0u64).get()?
+    assert(d1.request_id == -42 && d1.cancel)
+    let (d2, pos2) = decode_work_request_delimited(req_stream, pos1).get()?
+    assert(d2.request_id == 7 && !d2.cancel && d2.verbosity == -1)
+    assert(pos2 == req_stream.len())
+
+    // WorkResponse roundtrip including negative exit_code/request_id and delimited form.
+    let resp = WorkResponse {
+        exit_code: -1,
+        output: "error: sample diagnostic",
+        request_id: -99,
+        was_cancelled: true,
+    }
+    let resp_bytes = encode_work_response(resp)
+    assert(resp_bytes.len() == work_response_encoded_len(resp))
+    let dec_resp = decode_work_response_slice(resp_bytes.view_of()).get()?
+    assert(dec_resp.exit_code == -1)
+    assert(dec_resp.output == "error: sample diagnostic")
+    assert(dec_resp.request_id == -99)
+    assert(dec_resp.was_cancelled)
+
+    let resp_wire = encode_work_response_delimited(resp)
+    let (dr, dr_end) = decode_work_response_delimited(resp_wire, 0u64).get()?
+    assert(dr.exit_code == -1 && dr.request_id == -99 && dr.was_cancelled)
+    assert(dr_end == resp_wire.len())
+}
+
+test "zerocopy: Jdeps roundtrip and slice decoder guards (tags, required fields, kind, groups)" {
+    let deps: Vec<JdepsDep> = Vec.new()
+    deps.push(JdepsDep { path: "lib/a.jar", kind: JDEPS_EXPLICIT })
+    deps.push(JdepsDep { path: "lib/b.jar", kind: JDEPS_IMPLICIT })
+    deps.push(JdepsDep { path: "lib/c.jar", kind: JDEPS_UNUSED })
+    deps.push(JdepsDep { path: "", kind: JDEPS_INCOMPLETE })
+    let model = JdepsModel {
+        rule_label: "//pkg:target",
+        deps: deps,
+        success: true,
+    }
+    let wire = encode_jdeps(model)
+    let dec = decode_jdeps(wire).get()?
+    assert(dec.rule_label == "//pkg:target")
+    assert(dec.success)
+    assert(dec.deps.len() == 4u64)
+    assert(dec.deps[0].path == "lib/a.jar" && dec.deps[0].kind == JDEPS_EXPLICIT)
+    assert(dec.deps[1].path == "lib/b.jar" && dec.deps[1].kind == JDEPS_IMPLICIT)
+    assert(dec.deps[2].path == "lib/c.jar" && dec.deps[2].kind == JDEPS_UNUSED)
+    assert(dec.deps[3].path == "" && dec.deps[3].kind == JDEPS_INCOMPLETE)
+
+    // Missing required path or kind rejected (WB-10).
+    let path_only: Vec<u8> = Vec.new()
+    encode_str_field(mut path_only, 1u32, "only.jar")
+    assert(decode_jdeps(zc_wrap_jdeps_dep(path_only)).is_none())
+
+    let kind_only: Vec<u8> = Vec.new()
+    encode_u32_field(mut kind_only, 2u32, JDEPS_EXPLICIT)
+    assert(decode_jdeps(zc_wrap_jdeps_dep(kind_only)).is_none())
+
+    // Out-of-range and upper-bit-aliased kind rejected (9c1cc91).
+    let bad_kind_4: Vec<u8> = Vec.new()
+    encode_str_field(mut bad_kind_4, 1u32, "x.jar")
+    encode_tag(mut bad_kind_4, 2u32, WIRE_VARINT)
+    encode_varint_u64(mut bad_kind_4, 4u64)
+    assert(decode_jdeps(zc_wrap_jdeps_dep(bad_kind_4)).is_none())
+
+    let bad_kind_alias: Vec<u8> = Vec.new()
+    encode_str_field(mut bad_kind_alias, 1u32, "x.jar")
+    encode_tag(mut bad_kind_alias, 2u32, WIRE_VARINT)
+    encode_varint_u64(mut bad_kind_alias, (1u64 << 32u64) | 1u64)
+    assert(decode_jdeps(zc_wrap_jdeps_dep(bad_kind_alias)).is_none())
+
+    // Invalid UTF-8 in WorkRequest arg is rejected cleanly by slice_to_str.
+    let bad_utf8: Vec<u8> = [0x0Au8, 0x02u8, 0xC3u8, 0x28u8]
+    assert(decode_work_request_slice(bad_utf8.view_of()).is_none())
+
+    // Field number 0 and > 2^29 - 1 rejected in slice decoders (9c1cc91).
+    let field_0: Vec<u8> = [0x00u8, 0x01u8]
+    assert(decode_work_request_slice(field_0.view_of()).is_none())
+    let over_29: Vec<u8> = Vec.new()
+    encode_varint_u64(mut over_29, (0x2000_0000u64 << 3u64) | 0u64)
+    over_29.push(0x00u8)
+    assert(decode_work_request_slice(over_29.view_of()).is_none())
+
+    // Balanced unknown groups skipped up to MAX_GROUP_DEPTH; deeper/unterminated rejected (WB-12).
+    let ok_groups: Vec<u8> = Vec.new()
+    zc_push_nested_groups(mut ok_groups, MAX_GROUP_DEPTH)
+    encode_i32_field(mut ok_groups, 3u32, 19)
+    let g_req = decode_work_request_slice(ok_groups.view_of()).get()?
+    assert(g_req.request_id == 19)
+
+    let deep_groups: Vec<u8> = Vec.new()
+    zc_push_nested_groups(mut deep_groups, MAX_GROUP_DEPTH + 1u32)
+    assert(decode_work_request_slice(deep_groups.view_of()).is_none())
+
+    let unterm_group: Vec<u8> = Vec.new()
+    encode_tag(mut unterm_group, 15u32, WIRE_SGROUP)
+    encode_i32_field(mut unterm_group, 3u32, 19)
+    assert(decode_work_request_slice(unterm_group.view_of()).is_none())
+
+    let stray_egroup: Vec<u8> = Vec.new()
+    encode_tag(mut stray_egroup, 15u32, WIRE_EGROUP)
+    assert(decode_work_request_slice(stray_egroup.view_of()).is_none())
+}
