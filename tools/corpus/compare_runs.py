@@ -29,7 +29,7 @@ from typing import Any, Sequence
 @dataclasses.dataclass(frozen=True)
 class RepoResult:
     repo: str
-    rc: int
+    rc: int | None
     tier: str
     tier_kind: str  # "Hottest", "Mixed", or "Normal"
     files: int
@@ -44,10 +44,15 @@ class RepoResult:
     secs: float | None
     cpu_s: float | None
     why: str
+    timed_out: bool = False
 
     @property
     def is_crash(self) -> bool:
-        return self.rc != 0
+        return self.timed_out or self.rc != 0
+
+    @property
+    def is_timeout(self) -> bool:
+        return self.timed_out or self.rc == -9
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,7 +218,13 @@ def _normalize_row(raw: Any, source: str) -> RepoResult:
     if not isinstance(repo, str) or not repo.strip():
         raise ValueError(f"{source}: repo result missing non-empty string 'repo'")
     repo = repo.strip()
-    rc = _as_int(raw.get("rc"), 0)
+    timed_out = raw.get("timed_out") is True
+    if "rc" not in raw:
+        rc: int | None = None if timed_out else 0
+    elif raw["rc"] is None:
+        rc = None
+    else:
+        rc = _as_int(raw["rc"], 0)
     tier = str(raw.get("tier") or "")
     tier_kind = _infer_tier_kind(raw, tier)
 
@@ -237,7 +248,7 @@ def _normalize_row(raw: Any, source: str) -> RepoResult:
     if "identical" in raw and isinstance(raw["identical"], bool):
         identical = raw["identical"]
     else:
-        identical = differ == 0 and extra == 0
+        identical = (not timed_out) and rc == 0 and differ == 0 and extra == 0
 
     secs = _as_opt_float(raw.get("secs"))
     cpu_raw = raw.get("cpu_s") if "cpu_s" in raw else raw.get("cpu_secs")
@@ -261,6 +272,7 @@ def _normalize_row(raw: Any, source: str) -> RepoResult:
         secs=secs,
         cpu_s=cpu_s,
         why=why,
+        timed_out=timed_out,
     )
 
 
@@ -347,8 +359,8 @@ def _compare_one(base: RepoResult, cand: RepoResult) -> RepoComparison:
     if cand.extra > 0 and (base.extra == 0 or cand.extra > base.extra):
         regress.append(f"extra:{base.extra}->{cand.extra}")
     if new_crash:
-        label = "timeout" if cand.rc == -9 else "crash"
-        regress.append(f"{label}:rc={base.rc}->{cand.rc}")
+        label = "timeout" if cand.is_timeout else "crash"
+        regress.append(f"{label}:rc={_fmt_rc(base)}->{_fmt_rc(cand)}")
     if lost_identical:
         regress.append("lost-identical")
 
@@ -358,7 +370,7 @@ def _compare_one(base: RepoResult, cand: RepoResult) -> RepoComparison:
     if cand.extra < base.extra:
         improve.append(f"extra:{base.extra}->{cand.extra}")
     if fixed_crash:
-        improve.append(f"crash-fixed:rc={base.rc}->{cand.rc}")
+        improve.append(f"crash-fixed:rc={_fmt_rc(base)}->{_fmt_rc(cand)}")
     if gained_identical:
         improve.append("gained-identical")
 
@@ -375,8 +387,8 @@ def _compare_one(base: RepoResult, cand: RepoResult) -> RepoComparison:
         shifts.append(f"files:{native_delta:+d}nat/{javac_delta:+d}javac")
     elif files_delta != 0:
         shifts.append(f"files:{files_delta:+d}")
-    if base.is_crash and cand.is_crash and base.rc != cand.rc:
-        shifts.append(f"rc:{base.rc}->{cand.rc}")
+    if base.is_crash and cand.is_crash and (base.rc != cand.rc or base.timed_out != cand.timed_out):
+        shifts.append(f"rc:{_fmt_rc(base)}->{_fmt_rc(cand)}")
 
     return RepoComparison(
         repo=base.repo,
@@ -453,6 +465,12 @@ def _fmt_opt_float(val: float | None, *, signed: bool = False) -> str:
     return f"{val:.2f}"
 
 
+def _fmt_rc(res: RepoResult) -> str:
+    if res.timed_out:
+        return "TIMEOUT"
+    return "None" if res.rc is None else str(res.rc)
+
+
 def _fmt_tier(res: RepoResult) -> str:
     return res.tier if res.tier else res.tier_kind
 
@@ -488,7 +506,9 @@ def _render_change_table(
         javac_s = f"{c.cand.files_javac} ({c.javac_delta:+d})" if c.javac_delta else str(c.cand.files_javac)
         differ_s = f"{c.cand.differ} ({c.differ_delta:+d})" if c.differ_delta else str(c.cand.differ)
         extra_s = f"{c.cand.extra} ({c.extra_delta:+d})" if c.extra_delta else str(c.cand.extra)
-        rc_s = str(c.cand.rc) if c.base.rc == c.cand.rc else f"{c.base.rc} → {c.cand.rc}"
+        base_rc_s = _fmt_rc(c.base)
+        cand_rc_s = _fmt_rc(c.cand)
+        rc_s = cand_rc_s if base_rc_s == cand_rc_s else f"{base_rc_s} → {cand_rc_s}"
         time_s = _fmt_time_delta(c, show_cpu=show_cpu)
         lines.append(
             f"| `{_md_cell(c.repo)}` | {_md_cell(reason_s)} | {_md_cell(tier_s)} "
@@ -506,7 +526,7 @@ def _render_single_table(rows: Sequence[RepoResult]) -> list[str]:
         id_s = "yes" if r.identical else "no"
         lines.append(
             f"| `{_md_cell(r.repo)}` | {_md_cell(_fmt_tier(r))} | {r.files_native} "
-            f"| {r.files_javac} | {r.differ} | {r.extra} | {r.rc} | {id_s} |"
+            f"| {r.files_javac} | {r.differ} | {r.extra} | {_fmt_rc(r)} | {id_s} |"
         )
     return lines
 

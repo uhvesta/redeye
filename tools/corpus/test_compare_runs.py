@@ -30,7 +30,8 @@ cr = _load_module()
 def _repo(
     name: str,
     *,
-    rc: int = 0,
+    rc: int | None = 0,
+    timed_out: bool | None = None,
     tier: str = "Hottest",
     files: int = 10,
     classes: int = 15,
@@ -77,6 +78,8 @@ def _repo(
         "identical": identical,
         "why": why,
     }
+    if timed_out is not None:
+        row["timed_out"] = timed_out
     if cpu_s is not None:
         row["cpu_s"] = cpu_s
     return row
@@ -206,6 +209,128 @@ class CompareRunsTests(unittest.TestCase):
         self.assertIn("timeout:rc=0->-9", out)
         self.assertIn("crash-fixed:rc=101->0", out)
         self.assertIn("| Crashes (rc != 0) | 1 | 2 | +1 | +1 |", out)
+
+    def test_timed_out_true_with_rc_none(self) -> None:
+        base = _payload([
+            _repo("new_to", rc=0, timed_out=False),
+            _repo("fixed_to", rc=None, timed_out=True, identical=False),
+            _repo("still_to", rc=None, timed_out=True, identical=False),
+            _repo("legacy_to", rc=-9, identical=False),
+            _repo("old_only_to", rc=None, timed_out=True, identical=False),
+        ])
+        cand = _payload([
+            _repo("new_to", rc=None, timed_out=True, identical=False),
+            _repo("fixed_to", rc=0, timed_out=False),
+            _repo("still_to", rc=None, timed_out=True, identical=False),
+            _repo("legacy_to", rc=None, timed_out=True, identical=False),
+            _repo("new_only_to", rc=None, timed_out=True, identical=False),
+        ])
+        rc, out, err = self._run_cli(base, cand)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+        self.assertIn("timeout:rc=0->TIMEOUT", out)
+        self.assertNotIn("crash:rc=0->None", out)
+        self.assertIn("0 → TIMEOUT", out)
+        self.assertIn("crash-fixed:rc=TIMEOUT->0", out)
+        self.assertIn("TIMEOUT → 0", out)
+        self.assertIn("rc:-9->TIMEOUT", out)
+        self.assertIn("-9 → TIMEOUT", out)
+        self.assertIn("| `new_only_to` | Hottest | 10 | 0 | 0 | 0 | TIMEOUT | no |", out)
+        self.assertIn("| `old_only_to` | Hottest | 10 | 0 | 0 | 0 | TIMEOUT | no |", out)
+        self.assertIn("| Crashes (rc != 0) | 4 | 4 | 0 | 0 |", out)
+        self.assertIn("Unchanged: 1 repo(s).", out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            base_path = root / "b.json"
+            cand_path = root / "c.json"
+            json_out = root / "diff.json"
+            base_path.write_text(json.dumps(base), encoding="utf-8")
+            cand_path.write_text(json.dumps(cand), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                cr.main([str(base_path), str(cand_path), "--json-out", str(json_out)])
+            diff_json = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(diff_json["regressions"]), 1)
+            reg = diff_json["regressions"][0]
+            self.assertTrue(reg["new_crash"])
+            self.assertIsNone(reg["cand"]["rc"])
+            self.assertTrue(reg["cand"]["timed_out"])
+            self.assertEqual(reg["regression_reasons"], ["timeout:rc=0->TIMEOUT", "lost-identical"])
+
+    def test_timed_out_bare_rows_and_edge_cases(self) -> None:
+        base = [
+            {"repo": "to_no_rc", "tier": "Hottest", "files": 5},
+            {"repo": "null_rc", "tier": "Hottest", "files": 5},
+            {"repo": "to_rc_zero", "tier": "Hottest", "files": 5},
+        ]
+        cand = [
+            {"repo": "to_no_rc", "timed_out": True, "tier": "Hottest", "files": 5},
+            {"repo": "null_rc", "rc": None, "tier": "Hottest", "files": 5},
+            {"repo": "to_rc_zero", "rc": 0, "timed_out": True, "tier": "Hottest", "files": 5},
+        ]
+        norm_cand = cr.normalize_run(cand)
+        self.assertIsNone(norm_cand["to_no_rc"].rc)
+        self.assertTrue(norm_cand["to_no_rc"].timed_out)
+        self.assertTrue(norm_cand["to_no_rc"].is_crash)
+        self.assertTrue(norm_cand["to_no_rc"].is_timeout)
+        self.assertFalse(norm_cand["to_no_rc"].identical)
+
+        self.assertIsNone(norm_cand["null_rc"].rc)
+        self.assertFalse(norm_cand["null_rc"].timed_out)
+        self.assertTrue(norm_cand["null_rc"].is_crash)
+        self.assertFalse(norm_cand["null_rc"].is_timeout)
+        self.assertFalse(norm_cand["null_rc"].identical)
+
+        self.assertEqual(norm_cand["to_rc_zero"].rc, 0)
+        self.assertTrue(norm_cand["to_rc_zero"].timed_out)
+        self.assertTrue(norm_cand["to_rc_zero"].is_crash)
+        self.assertTrue(norm_cand["to_rc_zero"].is_timeout)
+        self.assertFalse(norm_cand["to_rc_zero"].identical)
+
+        rc, out, _ = self._run_cli(base, cand)
+        self.assertEqual(rc, 1)
+        self.assertIn("`to_no_rc`", out)
+        self.assertIn("timeout:rc=0->TIMEOUT", out)
+        self.assertIn("`null_rc`", out)
+        self.assertIn("crash:rc=0->None", out)
+        self.assertIn("`to_rc_zero`", out)
+        self.assertIn("0 → TIMEOUT", out)
+
+    def test_repo_result_rc_none_direct(self) -> None:
+        base_kw = dict(
+            repo="r",
+            tier="Hottest",
+            tier_kind="Hottest",
+            files=1,
+            classes=1,
+            files_native=1,
+            files_javac=0,
+            differ=0,
+            extra=0,
+            diff_classes=(),
+            extra_classes=(),
+            identical=False,
+            secs=1.0,
+            cpu_s=None,
+            why="",
+        )
+        r_to = cr.RepoResult(rc=None, timed_out=True, **base_kw)
+        self.assertTrue(r_to.is_crash)
+        self.assertTrue(r_to.is_timeout)
+
+        r_null = cr.RepoResult(rc=None, timed_out=False, **base_kw)
+        self.assertTrue(r_null.is_crash)
+        self.assertFalse(r_null.is_timeout)
+
+        r_legacy = cr.RepoResult(rc=-9, **base_kw)
+        self.assertFalse(r_legacy.timed_out)
+        self.assertTrue(r_legacy.is_crash)
+        self.assertTrue(r_legacy.is_timeout)
+
+        r_ok = cr.RepoResult(rc=0, **base_kw)
+        self.assertFalse(r_ok.timed_out)
+        self.assertFalse(r_ok.is_crash)
+        self.assertFalse(r_ok.is_timeout)
 
     def test_added_and_removed_repos(self) -> None:
         base = _payload([

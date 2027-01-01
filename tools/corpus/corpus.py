@@ -261,15 +261,17 @@ def run_rd_one(
     cp_arg = write_cp_argfile(o / "cp.arg", cp, empty_dir=empty_dir)
     env = dict(os.environ, JAVA_HOME=str(java_home), REDEYE_TRACE="1")
     t0 = time.time()
+    timed_out = False
     try:
         r = subprocess.run(
             [exe, "--verbose", "-nowarn", "-proc:none", "--release", str(i["rel"]), "@" + str(cp_arg), "-d", str(d), "@" + str(o / "files")],
             env=env, capture_output=True, cwd=str(o), timeout=600,
         )
-        rc = r.returncode
+        rc: int | None = r.returncode
         err = r.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
-        rc = -9
+        rc = None
+        timed_out = True
         err = ""
     dt = time.time() - t0
     tier = [l.split("tier=")[1] for l in err.splitlines() if l.startswith("[redeye] tier=") and "reason=" not in l]
@@ -278,11 +280,14 @@ def run_rd_one(
     diff = sorted(k for k in a if a[k] != b.get(k))
     extra = sorted(k for k in b if k not in a)
     tier_s = ",".join(tier)
-    is_mixed = tier_s.startswith("Hottest+")
-    is_hottest = tier == ["Hottest"]
+    last_tier = tier[-1] if tier else ""
+    is_crash = timed_out or rc != 0
+    is_mixed = (not is_crash) and last_tier.startswith("Hottest+")
+    is_hottest = (not is_crash) and last_tier == "Hottest"
+    is_normal = (not is_crash) and (not is_hottest) and (not is_mixed)
     if is_mixed:
         try:
-            k_javac = int(tier_s.rsplit("=", 1)[1])
+            k_javac = int(last_tier.rsplit("=", 1)[1])
         except ValueError:
             k_javac = i["files"]
     elif is_hottest:
@@ -290,12 +295,12 @@ def run_rd_one(
     else:
         k_javac = i["files"]
     return dict(
-        repo=name, rc=rc, tier=tier_s, files=i["files"], classes=len(a),
+        repo=name, rc=rc, timed_out=timed_out, tier=tier_s, files=i["files"], classes=len(a),
         secs=round(dt, 2), differ=len(diff), extra=len(extra),
         diff_classes=diff[:10], extra_classes=extra[:10],
         files_native=i["files"] - k_javac, files_javac=k_javac,
-        hottest=is_hottest, mixed=is_mixed, normal=(not is_hottest and not is_mixed),
-        identical=(not diff and not extra),
+        hottest=is_hottest, mixed=is_mixed, normal=is_normal,
+        identical=(not is_crash and not diff and not extra),
         why=(why[0][-130:] if why else ""),
     )
 
@@ -345,6 +350,14 @@ def main() -> None:
         print(f"Wrote {cp_file} with {len([x for x in cp.split(':') if x])} jars ({len(cp)} bytes)")
         return
 
+    exe = ""
+    if a.cmd == "rd":
+        if not a.exe:
+            ap.error("--exe required for rd")
+        exe = os.path.abspath(a.exe)
+        if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+            sys.exit(f"corpus.py: executable not found or not executable: {exe}")
+
     java_home = detect_java_home()
     out_dir.mkdir(parents=True, exist_ok=True)
     if not cp_file.exists() or (a.force and a.cmd == "ref"):
@@ -374,9 +387,6 @@ def main() -> None:
         print(f"REF DONE: {ok_repos}/{len(rows)} repos, {tot_files} files, {tot_classes} classes in {time.time()-t0:.1f}s", flush=True)
         return
 
-    if not a.exe:
-        ap.error("--exe required for rd")
-    exe = os.path.abspath(a.exe)
     t0 = time.time()
     results = []
     with cf.ThreadPoolExecutor(a.j) as ex:
@@ -388,13 +398,16 @@ def main() -> None:
     results.sort(key=lambda r: r["repo"])
     for r in results:
         mark = f" DIFF={r['diff_classes'][:3]} EXTRA={r['extra_classes'][:3]}" if (r["differ"] or r["extra"]) else ""
-        print(f"{r['repo']:28} rc={r['rc']} {r['tier']:12} files={r['files']:5} {r['secs']:6.2f}s differ={r['differ']:3} extra={r['extra']:3}{mark} {r['why']}", flush=True)
+        rc_s = "TIMEOUT" if r["timed_out"] else str(r["rc"])
+        print(f"{r['repo']:28} rc={rc_s} {r['tier']:12} files={r['files']:5} {r['secs']:6.2f}s differ={r['differ']:3} extra={r['extra']:3}{mark} {r['why']}", flush=True)
 
     h_all = sum(r["hottest"] for r in results)
     h_id = sum(r["hottest"] and r["identical"] for r in results)
     m_all = sum(r["mixed"] for r in results)
     m_id = sum(r["mixed"] and r["identical"] for r in results)
     n_all = sum(r["normal"] for r in results)
+    crash_repos = [r["repo"] for r in results if r["timed_out"] or r["rc"] != 0]
+    crashes = len(crash_repos)
     fn = sum(r["files_native"] for r in results)
     fj = sum(r["files_javac"] for r in results)
     tot_f = fn + fj
@@ -405,6 +418,7 @@ def main() -> None:
     print(f"All native (Hottest):           {h_all:4} repos, {h_id:4} identical")
     print(f"Mixed (Hottest + javac):        {m_all:4} repos, {m_id:4} identical")
     print(f"All by javac (Normal):          {n_all:4} repos (not evidence)")
+    print(f"Crashes / timeouts:             {crashes:4} repos" + (f" {crash_repos}" if crash_repos else ""))
     print(f"Total repos compared:           {len(results):4}")
     print(f"Files native / total:           {fn}/{tot_f} ({(100*fn/tot_f if tot_f else 0):.1f}%), to javac: {fj}")
     print(f"Classes differ / extra:         {diff_cls} / {extra_cls}")
@@ -415,14 +429,16 @@ def main() -> None:
             summary=dict(
                 hottest=h_all, hottest_identical=h_id,
                 mixed=m_all, mixed_identical=m_id,
-                normal=n_all, total_repos=len(results),
+                normal=n_all, crashes=crashes,
+                total_repos=len(results),
                 files_native=fn, files_javac=fj,
                 classes_differ=diff_cls, classes_extra=extra_cls,
                 diff_repos=diff_repos,
+                crash_repos=crash_repos,
             ),
             results=results,
         ), indent=2) + "\n")
-    sys.exit(1 if diff_repos else 0)
+    sys.exit(1 if (diff_repos or crashes) else 0)
 
 
 if __name__ == "__main__":
