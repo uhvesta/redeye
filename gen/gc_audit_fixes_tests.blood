@@ -1,0 +1,443 @@
+/// Pure cached unit tests for gen/gen.blood and gen/class.blood audit fixes (#1-#10 + fixed).
+namespace redeye.gen
+
+priv const GC_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String { }
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+"#
+
+priv const GC_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv fn gc_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn gc_world(files: Vec<(str, str)>) -> langserve.World {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 17
+    gc_put(mut w, "/jdk/src/java/lang/Lang.java", GC_LANG)
+    gc_put(mut w, "/jdk/src/java/io/Serializable.java", GC_IO)
+    for f in files { gc_put(mut w, f.0, f.1) }
+    w
+}
+
+priv fn gc_expect_fid(q: langserve.Q, path: str) -> u32 {
+    match q.w.x.find(path) {
+        .Some(fid) => fid,
+        .None => { assert false; langserve.NONE },
+    }
+}
+
+priv fn gc_find_sym(q: langserve.Q, fid: u32, name: str) -> langserve.Ref {
+    let f = fid.to_u64()
+    for i in 0..q.w.x.files[f].file.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        if q.w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn gc_u16(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn gc_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+priv fn gc_skip_attrs(b: [u8], at: u64) -> u64 {
+    let p = at
+    let n = gc_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..n {
+        let len = gc_u32(b, p + 2).to_u64()
+        p += 6 + len
+    }
+    p
+}
+
+priv fn gc_skip_members(b: [u8], at: u64) -> u64 {
+    let p = at
+    let n = gc_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..n {
+        p += 6
+        p = gc_skip_attrs(b, p)
+    }
+    p
+}
+
+/// Reads the internal names of all `InnerClasses` rows from classfile bytes.
+priv fn gc_inner_class_names(b: Vec<u8>) -> Vec<str> {
+    let v = b.view_of()
+    let cp_count = gc_u16(v, 8).to_u64()
+    let utf8: Vec<str> = Vec.filled(cp_count, "")
+    let cls_name_idx: Vec<u16> = Vec.filled(cp_count, 0u16)
+    let at: u64 = 10
+    let slot: u64 = 1
+    while slot < cp_count {
+        let tag = v[at]
+        at += 1
+        if tag == 1u8 {
+            let len = gc_u16(v, at).to_u64()
+            at += 2
+            utf8[slot] = std.text.from_utf8_lossy(v[at..at + len])
+            at += len
+            slot += 1
+        } else if tag == 7u8 {
+            cls_name_idx[slot] = gc_u16(v, at)
+            at += 2
+            slot += 1
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            at += 2
+            slot += 1
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            at += 4
+            slot += 1
+        } else if tag == 5u8 || tag == 6u8 {
+            at += 8
+            slot += 2
+        } else if tag == 15u8 {
+            at += 3
+            slot += 1
+        } else {
+            return []
+        }
+    }
+    at += 6
+    let if_count = gc_u16(v, at).to_u64()
+    at += 2 + if_count * 2
+    at = gc_skip_members(v, at)
+    at = gc_skip_members(v, at)
+    let attrs_count = gc_u16(v, at).to_u64()
+    at += 2
+    let out: Vec<str> = []
+    for _ in 0..attrs_count {
+        let name = utf8[gc_u16(v, at).to_u64()].clone()
+        let len = gc_u32(v, at + 2).to_u64()
+        let body = at + 6
+        if name == "InnerClasses" {
+            let rows = gc_u16(v, body).to_u64()
+            let p = body + 2
+            for _ in 0..rows {
+                let inner_slot = gc_u16(v, p).to_u64()
+                if inner_slot > 0 && inner_slot < cp_count {
+                    let ni = cls_name_idx[inner_slot].to_u64()
+                    if ni > 0 && ni < cp_count { out.push(utf8[ni].clone()) }
+                }
+                p += 8
+            }
+        }
+        at = body + len
+    }
+    out
+}
+
+priv fn gc_has_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+priv fn gc_find_out(outs: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for o in outs { if o.name == name { return .Some(o.bytes.clone()) } }
+    .None
+}
+
+priv fn gc_expect_bytes(outs: Vec<ClassOut>, name: str) -> Vec<u8> {
+    match gc_find_out(outs, name) {
+        .Some(b) => b,
+        .None => { assert false; [] },
+    }
+}
+
+// #1: Gen.ctor_desc keeps external classfile "()V" intact instead of prepending LOuter;.
+test "gen/gc1_ctor_desc_external_void_and_source_inner" { provide { langserve.Never } {
+    let src = "class Outer { class Inner { Inner() { } } }"
+    let w = gc_world([("/w/Outer.java", src)])
+    let q = langserve.Q.new(w)
+    let fid = gc_expect_fid(q, "/w/Outer.java")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let inner = gc_find_sym(q, fid, "Inner")
+    assert inner.sym != langserve.NONE
+    let g = Gen.new()
+    g.survey(mut q, d.cx(), a)
+    assert g.ctor_desc(mut q, d.cx(), mut a, inner, "()V") == "(LOuter;)V"
+    assert g.ctor_desc(mut q, d.cx(), mut a, inner, "") == ""
+    assert g.ctor_desc(mut q, d.cx(), mut a, inner, "()I") == ""
+    q.w.x.files[fid.to_u64()].external = true
+    assert g.ctor_desc(mut q, d.cx(), mut a, inner, "()V") == "()V"
+} }
+
+// #2: Gen.bridge refuses empty descriptors, mismatched parameter counts, and JT_UNK return types.
+test "gen/gc2_bridge_refuses_bad_desc_arity_and_ret" { provide { langserve.Never } {
+    let src = r#"class T {
+        void zero() { }
+        void one(int x) { }
+        void badRet() { }
+    }"#
+    let w = gc_world([("/w/T.java", src)])
+    let q = langserve.Q.new(w)
+    let fid = gc_expect_fid(q, "/w/T.java")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let cls_r = gc_find_sym(q, fid, "T")
+    let zero_r = gc_find_sym(q, fid, "zero")
+    let one_r = gc_find_sym(q, fid, "one")
+    let bad_r = gc_find_sym(q, fid, "badRet")
+    assert cls_r.sym != langserve.NONE && zero_r.sym != langserve.NONE && one_r.sym != langserve.NONE && bad_r.sym != langserve.NONE
+    let n = langserve.JNode { k: langserve.J_CLASS, a: 0u32 }
+
+    let g1 = Gen.new()
+    g1.survey(mut q, d.cx(), a)
+    g1.c = Cls { r: cls_r, name: "T", sup: "java/lang/Object", sup_r: NOWHERE, kind: langserve.K_CLASS, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }
+    g1.bridge(mut q, d.cx(), mut a, n, cls_r, zero_r, langserve.NONE, 61u16, 1u32)
+    assert g1.why == "bridge method descriptor not certain"
+
+    let g2 = Gen.new()
+    g2.survey(mut q, d.cx(), a)
+    g2.c = Cls { r: cls_r, name: "T", sup: "java/lang/Object", sup_r: NOWHERE, kind: langserve.K_CLASS, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }
+    g2.bridge(mut q, d.cx(), mut a, n, zero_r, one_r, langserve.NONE, 61u16, 1u32)
+    assert g2.why == "bridge parameter count not certain"
+
+    let g3 = Gen.new()
+    g3.survey(mut q, d.cx(), a)
+    g3.c = Cls { r: cls_r, name: "T", sup: "java/lang/Object", sup_r: NOWHERE, kind: langserve.K_CLASS, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }
+    q.jt.sig_j_memo.insert(langserve.jref_key(bad_r), langserve.JT_UNK + 1u32)
+    g3.bridge(mut q, d.cx(), mut a, n, bad_r, zero_r, langserve.NONE, 61u16, 1u32)
+    assert g3.why == "bridge return type not certain"
+} }
+
+// #3: Visibility-forwarding bridge emission in Gen.bridges deduplicates via `had`.
+test "gen/gc3_bridges_visibility_forwarding_dedup" {
+    let src = r#"
+class Base {
+    public int ping() { return 1; }
+}
+public class T extends Base { }
+"#
+    let cs = gen_compile(src)
+    let pc = find_parsed(cs, "T")
+    let count: u64 = 0
+    for m in pc.methods {
+        if m.name == "ping" && m.desc == "()I" { count += 1 }
+    }
+    assert count == 1
+}
+
+// #4: Synthetic marker class created during pass 1 on major < 55 appears in InnerClasses on pass 2,
+// and reusing a Gen across two files clears nest_of/nest/nest_named/around/tas.
+test "gen/gc4_nest_cache_pass2_marker_and_reuse_reset" { provide { langserve.Never } {
+    let src_a = r#"class Outer {
+    class Inner {
+        private Inner() { }
+    }
+    Inner make() { return new Inner(); }
+}
+"#
+    let src_b = r#"class Second {
+    static class Nested { }
+}
+"#
+    let w = gc_world([("/w/Outer.java", src_a), ("/w/Second.java", src_b)])
+    let q = langserve.Q.new(w)
+    let fid_a = gc_expect_fid(q, "/w/Outer.java")
+    let fid_b = gc_expect_fid(q, "/w/Second.java")
+    let da = langserve.Doc.open(fid_a, .Java, std.bytes.of_str(src_a))
+    let aa = langserve.JAttr.open(fid_a, std.bytes.of_str(src_a))
+    let g = Gen.new()
+    assert g.file(mut q, da.cx(), mut aa, 52u16, "Outer.java")
+    assert gc_find_out(g.out, "Outer$$1") is .Some(_)
+    let outer_bytes = gc_expect_bytes(g.out, "Outer")
+    assert gc_has_str(gc_inner_class_names(outer_bytes), "Outer$$1")
+
+    g.around = 99u32
+    let db = langserve.Doc.open(fid_b, .Java, std.bytes.of_str(src_b))
+    let ab = langserve.JAttr.open(fid_b, std.bytes.of_str(src_b))
+    assert g.file(mut q, db.cx(), mut ab, 61u16, "Second.java")
+    assert g.around == 0u32
+    assert g.tas.len() == 0
+    let second_bytes = gc_expect_bytes(g.out, "Second")
+    let names = gc_inner_class_names(second_bytes)
+    assert gc_has_str(names, "Second$$Nested")
+    assert !gc_has_str(names, "Outer$$Inner")
+    assert !gc_has_str(names, "Outer$$1")
+} }
+
+// #6: Gen.member refuses NOWHERE / empty descriptor without interning "" into ConstPool.
+test "gen/gc6_member_empty_descriptor_refuses" { provide { langserve.Never } {
+    let src = "class T { int x; }"
+    let w = gc_world([("/w/T.java", src)])
+    let q = langserve.Q.new(w)
+    let fid = gc_expect_fid(q, "/w/T.java")
+    let cls_r = gc_find_sym(q, fid, "T")
+    let fld_r = gc_find_sym(q, fid, "x")
+    assert cls_r.sym != langserve.NONE && fld_r.sym != langserve.NONE
+    let g = Gen.new()
+    let owner = g.w.cp.k_class("T")
+    let bad = g.member(mut q, NOWHERE, owner)
+    assert bad == 0u32
+    assert g.why == "member descriptor not certain"
+    assert g.w.cp.fault is .None
+
+    let g2 = Gen.new()
+    let owner2 = g2.w.cp.k_class("T")
+    let good = g2.member(mut q, fld_r, owner2)
+    assert good != 0u32
+    assert g2.why == ""
+} }
+
+// #7: Records with canonical and compact constructors compile cleanly with accurate descriptors.
+test "gen/gc7_record_canonical_and_compact" {
+    let cs1 = gen_compile_opts("record P(int x, String y) { }", [], 61u16, Opts {})
+    let m1 = class_methods(cs1, "P")
+    assert m1.contains("<init>(ILjava/lang/String;)V")
+
+    let cs2 = gen_compile_opts("record Q(int x) { Q { if (x < 0) x = 0; } }", [], 61u16, Opts {})
+    let m2 = class_methods(cs2, "Q")
+    assert m2.contains("<init>(I)V")
+}
+
+// #8: Enums emit values, valueOf, and $$values with valid Code attributes across Java 8 and 17.
+test "gen/gc8_enum_values_and_array_sealed" {
+    let cs8 = gen_compile_opts("enum E { A, B; }", [], 52u16, Opts {})
+    let ms8 = class_methods(cs8, "E")
+    assert ms8.contains("values()[LE;")
+    assert ms8.contains("valueOf(Ljava/lang/String;)LE;")
+    assert ms8.contains("$$values()[LE;")
+    assert method_code(cs8, "E", "values").contains("areturn")
+    assert method_code(cs8, "E", "valueOf").contains("areturn")
+    assert method_code(cs8, "E", "$$values").contains("areturn")
+
+    let cs17 = gen_compile_opts("enum E { A, B; }", [], 61u16, Opts {})
+    assert method_code(cs17, "E", "values").contains("areturn")
+    assert method_code(cs17, "E", "valueOf").contains("areturn")
+    assert method_code(cs17, "E", "$$values").contains("areturn")
+}
+
+// #9: Gen.cname refuses empty names without inserting "" into g.mentioned and records JK_TYPE/JK_INTER nested types.
+test "gen/gc9_cname_empty_and_jk_type_inter" { provide { langserve.Never } {
+    let src = "class Outer { static class Inner { } }"
+    let w = gc_world([("/w/Outer.java", src)])
+    let q = langserve.Q.new(w)
+    let fid = gc_expect_fid(q, "/w/Outer.java")
+    let inner = gc_find_sym(q, fid, "Inner")
+    assert inner.sym != langserve.NONE
+
+    let g1 = Gen.new()
+    assert g1.cname(mut q, langserve.JT_UNK) == ""
+    assert g1.why == "class not certain"
+    assert !g1.mentioned.contains("")
+
+    let g2 = Gen.new()
+    let ty_ref = q.jt.ty_of(inner)
+    let n2 = g2.cname(mut q, ty_ref)
+    assert n2 == "Outer$$Inner"
+    assert g2.why == ""
+    assert g2.mentioned.contains("Outer$$Inner")
+
+    let g3 = Gen.new()
+    let inst_ref = q.jt.inst(inner, 0u32, 0u8)
+    let lst = q.jt.list([inst_ref])
+    let inter_ref = q.jt.inter(lst, 0u8)
+    let n3 = g3.cname(mut q, inter_ref)
+    assert n3 == "Outer$$Inner"
+    assert g3.why == ""
+    assert g3.mentioned.contains("Outer$$Inner")
+
+    let g4 = Gen.new()
+    let arr_inter = q.jt.array(inter_ref, 0u8)
+    let n4 = g4.cname(mut q, arr_inter)
+    assert n4 == "[LOuter$$Inner;"
+    assert g4.why == ""
+    assert g4.mentioned.contains("Outer$$Inner")
+
+    let g5 = Gen.new()
+    let empty_inter = q.jt.inter(0u32, 0u8)
+    assert g5.cname(mut q, empty_inter) == ""
+    assert g5.why == "class not certain"
+    assert !g5.mentioned.contains("")
+} }
+
+// #10: Gen.vtype refuses JT_UNK and JT_VOID without recording BadDescriptor on ConstPool.
+test "gen/gc10_vtype_refuses_unk_and_void" { provide { langserve.Never } {
+    let w = gc_world([])
+    let q = langserve.Q.new(w)
+
+    let g1 = Gen.new()
+    assert g1.vtype(mut q, langserve.JT_NULL) == redeye.classfile.V_NULL
+    assert g1.why == ""
+    assert g1.w.cp.fault is .None
+
+    let g2 = Gen.new()
+    assert g2.vtype(mut q, langserve.JT_UNK) == redeye.classfile.V_TOP
+    assert g2.why == "local type not certain"
+    assert g2.w.cp.fault is .None
+
+    let g3 = Gen.new()
+    assert g3.vtype(mut q, langserve.JT_VOID) == redeye.classfile.V_TOP
+    assert g3.why == "local type not certain"
+    assert g3.w.cp.fault is .None
+
+    let g4 = Gen.new()
+    assert g4.vtype(mut q, langserve.JT_INT) != redeye.classfile.V_TOP
+    assert g4.why == ""
+    assert g4.w.cp.fault is .None
+} }
+
+// Bonus: Gen.fixed treats JConst.Unknown and JConst.None as non-constant, and JConst.Int as constant.
+test "gen/gc_fixed_rejects_unknown_const" { provide { langserve.Never } {
+    let src = "class T { static final int K = 7; }"
+    let w = gc_world([("/w/T.java", src)])
+    let q = langserve.Q.new(w)
+    let fid = gc_expect_fid(q, "/w/T.java")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src))
+    let fld = gc_find_sym(q, fid, "K")
+    assert fld.sym != langserve.NONE
+    let g = Gen.new()
+    g.survey(mut q, d.cx(), a)
+    let fld_tok = langserve.NONE
+    for i in 0..d.cx().toks.len() {
+        let tk = d.cx().toks[i]
+        if tk.h == langserve.hash_str("K") { fld_tok = i.to_u32(); break }
+    }
+    assert fld_tok != langserve.NONE
+    let vn = langserve.JNode { k: langserve.J_VAR, a: fld_tok, t: fld_tok }
+
+    q.jt.fconst.insert(fld, .Unknown)
+    assert !g.fixed(mut q, d.cx(), vn, 0x0018u16)
+
+    q.jt.fconst.insert(fld, .None)
+    assert !g.fixed(mut q, d.cx(), vn, 0x0018u16)
+
+    q.jt.fconst.insert(fld, .Int(7i32))
+    assert g.fixed(mut q, d.cx(), vn, 0x0018u16)
+    assert !g.fixed(mut q, d.cx(), vn, 0x0008u16)
+} }

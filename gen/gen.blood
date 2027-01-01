@@ -372,14 +372,31 @@ fn class_name(mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
 fn Gen.cname(mut g: Gen, mut q: langserve.Q, t: u32) -> str needs { langserve.Stop } {
     let s = class_name(mut q, t)
     // No class has an empty name: the type behind it was not known.
-    if s.is_empty() && g.why.is_empty() { g.why = "class not certain" }
+    if s.is_empty() {
+        if g.why.is_empty() { g.why = "class not certain" }
+        return s
+    }
     let e = t
-    while q.jt.nodes[e.to_u64()].k == langserve.JK_ARRAY { e = q.jt.nodes[e.to_u64()].list }
-    let x = q.jt.nodes[e.to_u64()]
-    if x.k == langserve.JK_INST {
-        let r = langserve.Ref { file: x.file, sym: x.sym }
-        g.settled(q, r)
-        if holder(q, r).sym != langserve.NONE { let c = if e == t { s.clone() } else { class_name(mut q, e) }; if !g.mentioned.contains(c) { g.mentioned.insert(c, r) } }
+    let depth: u32 = 0u32
+    while depth <= 300u32 {
+        let x = q.jt.g(e)
+        if x.k == langserve.JK_ARRAY { e = x.list; depth += 1u32; continue }
+        if x.k == langserve.JK_INTER {
+            if q.jt.len_of(x.list) == 0u32 { break }
+            e = q.jt.at(x.list, 0u32)
+            depth += 1u32
+            continue
+        }
+        if x.k == langserve.JK_INST || x.k == langserve.JK_TYPE {
+            if x.file == langserve.NONE || x.sym == langserve.NONE { break }
+            let r = langserve.Ref { file: x.file, sym: x.sym }
+            g.settled(q, r)
+            if holder(q, r).sym != langserve.NONE {
+                let c = if e == t { s.clone() } else { class_name(mut q, e) }
+                if !c.is_empty() && !g.mentioned.contains(c) { g.mentioned.insert(c, r) }
+            }
+        }
+        break
     }
     s
 }
@@ -408,9 +425,19 @@ fn Gen.note_params(mut g: Gen, mut q: langserve.Q, r: langserve.Ref) needs { lan
 
 fn Gen.vtype(mut g: Gen, mut q: langserve.Q, t: u32) -> u32 needs { langserve.Stop } {
     if t == langserve.JT_NULL { return redeye.classfile.V_NULL }
+    if t == langserve.JT_UNK || t == langserve.JT_VOID {
+        if g.why.is_empty() { g.why = "local type not certain" }
+        return redeye.classfile.V_TOP
+    }
     let d = desc(mut q, t)
+    if d.is_empty() {
+        if g.why.is_empty() { g.why = "local type not certain" }
+        return redeye.classfile.V_TOP
+    }
     let k = g.w.cp.sym(d)
-    g.w.cp.v_desc(k)
+    let v = g.w.cp.v_desc(k)
+    if v == redeye.classfile.V_TOP && g.why.is_empty() { g.why = "local type not certain" }
+    v
 }
 
 const MODS: [(str, u16); 11] = [
@@ -442,6 +469,11 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
     g.opened.clear()
     g.outer_used.clear()
     g.drops.clear()
+    g.nest_of = langserve.NONE
+    g.nest.clear()
+    g.nest_named.clear()
+    g.around = 0u32
+    g.tas.clear()
     g.file_id = cx.file
     g.survey(mut q, cx, a)
     g.no_newer(mut q, cx, mut a, major)
@@ -495,7 +527,7 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
             if (mods & 0x0008u16 != 0u16) != statics { continue }
             for i in 1..vs.len() {
                 let v = a.c.tree.node(vs[i])
-                if v.n == 0u32 || statics && mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None) { continue }
+                if v.n == 0u32 || statics && g.fixed(mut q, cx, v, mods) { continue }
                 t = line_at(g.lines, cx.toks[(if statics { v.a } else { c.a }).to_u64()].at)
                 if statics { done = true; break }
             }
@@ -536,6 +568,9 @@ fn Gen.last_check(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
 fn Gen.classes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, major: u16, source: str) -> bool needs { langserve.Stop } {
     g.out.clear()
     g.todo.clear()
+    g.nest_of = langserve.NONE
+    g.nest.clear()
+    g.nest_named.clear()
     if g.module_info(mut q, cx, mut a, major, source) { return g.why.is_empty() }
     for k in kids(a, a.c.tree.node(a.c.tree.root)) {
         let n = a.c.tree.node(k)
@@ -619,7 +654,9 @@ fn Gen.konst(mut g: Gen, c: langserve.JConst) -> Option<u32> {
 
 /// Whether field `v`, declared static with `mods`, is a constant without code.
 fn Gen.fixed(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, v: langserve.JNode, mods: u16) -> bool needs { langserve.Stop } {
-    mods & 0x0010u16 != 0u16 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None)
+    if mods & 0x0010u16 == 0u16 { return false }
+    let c = q.jattr_field_const(g.declared(cx, v.t))
+    !(c is .None) && !(c is .Unknown)
 }
 
 /// Runs the field initialisers and initialiser blocks, in the order written.
@@ -656,6 +693,7 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             g.expr(mut q, cx, mut a, a.c.tree.kid(v, 0), t)
             g.phase = 0u32
             let f = g.member(mut q, r, g.cls)
+            if !g.why.is_empty() { return }
             g.m.field(mut g.w.cp, if is_static { redeye.classfile.OP_PUTSTATIC } else { redeye.classfile.OP_PUTFIELD }, f)
         }
     }
@@ -665,9 +703,14 @@ fn Gen.inits(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 
 /// The pool constant of field or method `r` as a member of class constant `owner`.
 fn Gen.member(mut g: Gen, mut q: langserve.Q, r: langserve.Ref, owner: u32) -> u32 needs { langserve.Stop } {
+    let ds = q.jattr_method_desc(r) ?? ""
+    if ds.is_empty() {
+        if g.why.is_empty() { g.why = "member descriptor not certain" }
+        return 0u32
+    }
     let y = q.w.x.sym(r)
     g.note_member(mut q, r)
-    let d = g.w.cp.sym(q.jattr_method_desc(r) ?? "")
+    let d = g.w.cp.sym(ds)
     if y.kind == langserve.K_CTOR { let n = g.w.cp.sym("<init>"); return g.w.cp.k_method(owner, n, d) }
     let n = g.w.cp.sym(q.w.x.name(r))
     if !langserve.is_callable(y.kind) { return g.w.cp.k_field(owner, n, d) }
@@ -705,7 +748,9 @@ fn Gen.super_init(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         if e != langserve.JT_VOID { g.m.push_int(mut g.w.cp, 0i32); g.array_op(mut q, e) }
         g.push_caps(mut q, cx, mut a, n, g.c.sup_r)
         d = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
+        if d.is_empty() || !g.why.is_empty() { if g.why.is_empty() { g.no(cx, n, "constructor of the superclass not certain") }; return }
         d = g.ctor_hop(mut q, cx, g.spot_id, g.c.sup_r, c, d)
+        if d.is_empty() || !g.why.is_empty() { if g.why.is_empty() { g.no(cx, n, "constructor of the superclass not certain") }; return }
     }
     let sup = g.c.sup.clone()
     let k = g.method_const(sup, "<init>", d)
@@ -722,7 +767,15 @@ fn silent_ctor(mut q: langserve.Q, r: langserve.Ref) -> Option<(str, u32)> needs
         let y = q.w.x.files[f].file.syms[i]
         if y.parent != r.sym || y.kind != langserve.K_CTOR { continue }
         any = true
-        if y.pmax == 0u8 { return .Some(("()V", langserve.JT_VOID)) }
+        if y.pmax == 0u8 {
+            if q.w.x.files[f].external || q.w.class_facts.get_view(r.file) is .Some(_) {
+                let c = langserve.Ref { file: r.file, sym: i.to_u32() }
+                let d = q.jattr_method_desc(c) ?? return .None
+                if d.is_empty() { return .None }
+                return .Some((d, langserve.JT_VOID))
+            }
+            return .Some(("()V", langserve.JT_VOID))
+        }
         if y.pmin != 0u8 || y.pmax != 255u8 { continue }
         if !(found is .None) { return .None }
         let c = langserve.Ref { file: r.file, sym: i.to_u32() }
@@ -732,7 +785,9 @@ fn silent_ctor(mut q: langserve.Q, r: langserve.Ref) -> Option<(str, u32)> needs
         if t <= langserve.JT_NULL || q.jt.nodes[t.to_u64()].k != langserve.JK_ARRAY { return .None }
         let e = q.jt.nodes[t.to_u64()].list
         if e == langserve.JT_UNK || e == langserve.JT_NULL { return .None }
-        found = .Some((q.jattr_method_desc(c) ?? return .None, e))
+        let cd = q.jattr_method_desc(c) ?? return .None
+        if cd.is_empty() { return .None }
+        found = .Some((cd, e))
     }
     if any { found } else { .Some(("()V", langserve.JT_VOID)) }
 }
@@ -761,7 +816,13 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     if node is .Some(n) { compact = n.f & langserve.JF_COMPACT != 0u8 }
     // The constructor that takes the components, not written with parameters.
     let whole = compact || node is .None && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16
-    if whole { d = canonical(mut q, g.c.r); sig = g.canonical_sig(mut q, cx, cls); if g.comp_spreads(q) { flags |= 0x0080u16 } }
+    if whole {
+        d = canonical(mut q, g.c.r)
+        if d.is_empty() { g.no(cx, cls, "record canonical constructor not certain"); return }
+        sig = g.canonical_sig(mut q, cx, cls)
+        if !g.why.is_empty() { return }
+        if g.comp_spreads(q) { flags |= 0x0080u16 }
+    }
     if node is .Some(n) {
         if compact { for c in g.all { let x = a.c.tree.node(c); if x.a > n.a && x.b < n.b { g.no(cx, x, "class in a compact constructor"); return } } }
         ctor = n.f & langserve.JF_CTOR != 0u8
@@ -799,6 +860,15 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let written = d.clone()
     if ctor {
         d = g.ctor_desc(mut q, cx, mut a, g.c.r, d)
+        if d.is_empty() || !g.why.is_empty() {
+            if g.why.is_empty() {
+                match node {
+                    .Some(n) => g.no(cx, n, "constructor descriptor not certain"),
+                    .None => g.no(cx, cls, "constructor descriptor not certain"),
+                }
+            }
+            return
+        }
         if g.c.kind == langserve.K_ENUM { hidden = [0x1000u16, 0x1000u16] } else if g.c.outer != 0u32 { hidden = [if mods_private(q, g.c.r) && g.spot_of(g.c.r) == 0u8 { 0x1010u16 } else { 0x8010u16 }] }
     }
     let caps = if ctor { g.caps_of(mut q, cx, mut a, g.c.r) } else { [] }
@@ -862,7 +932,11 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
                 if compact {
                     if g.m.is_alive() { if node is .Some(n) { g.line(cx, n.t) }; g.comp_inits(mut q) }
                     // javac has these also where they cannot run.
-                    for c in g.comps.clone() { let f = g.comp_field(mut q, c.f); let _ = g.w.cp.place(f) }
+                    for c in g.comps.clone() {
+                        let f = g.comp_field(mut q, c.f)
+                        if !g.why.is_empty() { return }
+                        let _ = g.w.cp.place(f)
+                    }
                 }
                 g.close_records(mut q, cx, mut a, b, state)
             }
@@ -878,7 +952,11 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if !g.why.is_empty() { return }
     }
     if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
-    let known = ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16 && (whole || d == canonical(mut q, g.c.r))
+    let is_rec_ctor = ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16
+    let canon = if is_rec_ctor && !whole { canonical(mut q, g.c.r) } else { "" }
+    if is_rec_ctor && !whole && canon.is_empty() { g.no(cx, cls, "record canonical constructor not certain"); return }
+    let match_canon = is_rec_ctor && !whole && !d.is_empty() && !canon.is_empty() && d == canon
+    let known = is_rec_ctor && (whole || match_canon)
     if g.mandated_method_params() && hidden.len() > 0 || g.opts.params && (hidden.len() > 0 || !known && ps.len() + caps.len() > 0) {
         let ns: Vec<(str, u16)> = []
         for i in 0..hidden.len() { ns.push((if hidden.len() == 1 { g.outer_field(q, g.c.r) } else if i == 0 { "$$enum$$name" } else { "$$enum$$ordinal" }, hidden[i])) }
@@ -887,10 +965,10 @@ fn Gen.method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.param_list(ns)
     }
     g.parts.clear()
-    if ctor && q.w.x.sym(g.c.r).flags & langserve.S_RECORD != 0u16 {
+    if is_rec_ctor {
         let ns: Vec<(str, u16)> = []
         if whole { for c in g.comps { ns.push((q.w.x.name(c.f).clone(), if compact { 0x8000u16 } else { 0u16 })) } }
-        else if d == canonical(mut q, g.c.r) { for p in ps { let pn = a.c.tree.node(p); ns.push((local_name(cx, local_at(cx, pn.t)), if pn.f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 })) } }
+        else if match_canon { for p in ps { let pn = a.c.tree.node(p); ns.push((local_name(cx, local_at(cx, pn.t)), if pn.f & langserve.JF_FINAL != 0u8 { 0x0010u16 } else { 0u16 })) } }
         if ns.len() > 0 { g.param_names(ns) }
     }
     put_deprecated(mut g.w.methods, mut g.w.cp, marks)
