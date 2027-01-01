@@ -241,7 +241,7 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let t = g.type_of(mut q, cx, mut a, ks[0])
     if !g.why.is_empty() { return none }
     let open = is_open(cx, a, n)
-    if open && (g.w.major_version() < 65u16 || !is_ref(t)) { g.no(cx, n, "pattern"); return none }
+    if open && (g.w.major_version() < 65u16 || !is_ref(t) || t == langserve.JT_NULL || t == langserve.JT_UNK) { g.no(cx, n, "pattern"); return none }
     let u = unboxed(mut q, t)
     let text = !open && is_ref(t) && desc(mut q, t) == "Ljava/lang/String;"
     let of = enum_of(q, if open { langserve.JT_NULL } else { t })
@@ -299,8 +299,8 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     if what == X_SWITCH || text || open { g.line(cx, n.a) }
     let at: u32 = 0u32
-    if text && ks.len() > 1 { at = g.string_index(mut q, cx, mut a, n, words) }
-    if open { g.open_subject(mut q, cx, mut a, n, t, nulls, mut ask) }
+    if text && ks.len() > 1 { at = g.string_index(mut q, cx, mut a, n, words); if !g.why.is_empty() { return none } }
+    if open { g.open_subject(mut q, cx, mut a, n, t, nulls, mut ask); if !g.why.is_empty() { return none } }
     let kept: Vec<u32> = []
     let result = langserve.NONE
     // A handler starts with an empty stack.
@@ -310,9 +310,10 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let s = g.m.new_local(g.vtype(mut q, want))
         if what == X_YIELD { result = s }
     }
-    if open { g.open_ask(mut q, args, mut ask) } else if at != 0u32 { g.m.load(at) } else {
+    if open { g.open_ask(mut q, args, mut ask); if !g.why.is_empty() { return none } } else if at != 0u32 { g.m.load(at) } else {
         if of is .Some(_) && !mine { g.push_map(mut q, top, t) }
         g.expr(mut q, cx, mut a, ks[0], t)
+        if !g.why.is_empty() { return none }
         if of is .Some(_) {
             g.line(cx, n.a)
             g.virtual_(g.cname(mut q, t), "ordinal", "()I")
@@ -347,9 +348,14 @@ fn Gen.switch_on(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         }
         if c.f & langserve.JF_DEFAULT != 0u8 || open && i == ask.last_all { g.m.switch_default(id) }
         let was = g.hoisted
-        if open { g.case_head(mut q, cx, mut a, ks[i], if rows[i - 1].len() > 0 { rows[i - 1][0] + 1i32 } else { 0i32 }, mut ask); if has_patterns(a, c) { g.hoisted = true } }
+        if open {
+            g.case_head(mut q, cx, mut a, ks[i], if rows[i - 1].len() > 0 { rows[i - 1][0] + 1i32 } else { 0i32 }, mut ask)
+            if !g.why.is_empty() { return none }
+            if has_patterns(a, c) { g.hoisted = true }
+        }
         g.case_body(mut q, cx, mut a, c, what, me)
         g.hoisted = was
+        if !g.why.is_empty() { return none }
     }
     if open && what == X_SWITCH && g.m.is_alive() {
         // Where cases are joined javac also writes the jump that the last one leaves out.
@@ -442,6 +448,7 @@ fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let shape = a.c.tree.node(bare(a, value)).k
     if is_ref(want) && (shape == langserve.J_CALL || shape == langserve.J_NAME || shape == langserve.J_FIELD) {
         let t = g.type_of(mut q, cx, mut a, value)
+        if !g.why.is_empty() { return }
         if is_ref(t) && t != langserve.JT_NULL { own = t }
     }
     g.expr(mut q, cx, mut a, value, own)
@@ -449,8 +456,22 @@ fn Gen.yield_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     // A value that waits in a variable comes back with the type of that.
     let own_types = g.cond_lub_frames() && g.exits[i].result == langserve.NONE
     if is_ref(want) {
-        if g.exits[i].casts && !g.cond_lub_frames() && !g.is_null(mut q, cx, mut a, value) { let k = g.w.cp.k_class(g.cname(mut q, want)); g.m.checkcast(mut g.w.cp, k) }
-        else if !own_types { let v = g.vtype(mut q, want); g.m.force_stack_top(v) }
+        let need_cast = own != want && q.java_goes_j(want, own) != 1u8
+        if g.exits[i].casts && !g.cond_lub_frames() || need_cast {
+            let null_val = g.is_null(mut q, cx, mut a, value)
+            if !g.why.is_empty() { return }
+            if !null_val {
+                let k = g.w.cp.k_class(g.cname(mut q, want))
+                if !g.why.is_empty() { return }
+                g.m.checkcast(mut g.w.cp, k)
+            } else if !own_types {
+                let v = g.vtype(mut q, want)
+                g.m.force_stack_top(v)
+            }
+        } else if !own_types {
+            let v = g.vtype(mut q, want)
+            g.m.force_stack_top(v)
+        }
     }
     let j = g.go_out(mut q, cx, mut a, n, ran, i)
     let had = g.exits[i].brk
@@ -478,7 +499,9 @@ fn Gen.string_index(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     let s = g.m.new_local(sv)
     g.secret(cx, n, s, "", "")
     let t = g.type_of(mut q, cx, mut a, id)
+    if !g.why.is_empty() { return 0u32 }
     g.expr(mut q, cx, mut a, id, t)
+    if !g.why.is_empty() { return 0u32 }
     g.m.store(s)
     g.line(cx, n.a)
     let at = g.m.new_local(redeye.classfile.V_INT)

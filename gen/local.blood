@@ -306,7 +306,9 @@ fn Gen.anon_ctor(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
             for t in ps { g.m.load(first); first += redeye.classfile.v_width(g.m.local_type(first)) }
             g.push_caps(mut q, cx, mut a, p, g.c.sup_r)
             let w = if c.k == langserve.JM_DEFAULT_CTOR { "()V" } else { q.jattr_method_desc(c.r) ?? "" }
+            if w.is_empty() { g.no(cx, p, "constructor descriptor not certain"); return }
             let full = g.ctor_desc(mut q, cx, mut a, g.c.sup_r, w)
+            if full.is_empty() { g.no(cx, p, "constructor descriptor not certain"); return }
             g.ctor_hop(mut q, cx, id, g.c.sup_r, if c.k == langserve.JM_DEFAULT_CTOR { g.c.sup_r } else { c.r }, full)
         }
         let sup = g.c.sup.clone()
@@ -344,9 +346,10 @@ fn Gen.anon_throws(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
 /// Adds what calling `c` throws to `rs`.
 fn Gen.throws_of(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, c: langserve.JCallee, mut rs: Vec<langserve.Ref>) needs { langserve.Stop } {
     let (ts, sure) = q.java_throws(c.r)
+    if !sure { g.no(cx, n, "throws clause"); return }
     for t in ts {
         let e = langserve.java_subst(t, home_of(q, c.r), c.site.args.view_of())
-        if !sure || e.k != langserve.TY_INST { g.no(cx, n, "throws clause"); return }
+        if e.k != langserve.TY_INST { g.no(cx, n, "throws clause"); return }
         g.add_thrown(mut q, e.r, mut rs)
     }
 }
@@ -365,17 +368,31 @@ fn Gen.thrown(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     if n.k == langserve.J_TRY { g.no(cx, n, "try in an initialiser of an anonymous class"); return }
     let ks = kids(a, n)
     if n.k == langserve.J_FOR && ks.len() == 4 { ks = [ks[0], ks[1], ks[3], ks[2]] }
-    for k in ks { g.thrown(mut q, cx, mut a, k, mut rs) }
+    for k in ks { g.thrown(mut q, cx, mut a, k, mut rs); if !g.why.is_empty() { return } }
     if n.k == langserve.J_THROW {
         let t = q.jattr_ty(cx, mut a, ks[0])
         if t.k != langserve.TY_INST { g.no(cx, n, "exception type not certain"); return }
         g.add_thrown(mut q, t.r, mut rs)
     }
     if n.k != langserve.J_CALL && n.k != langserve.J_NEW { return }
+    if n.k == langserve.J_NEW && n.f & langserve.JF_BODY != 0u8 && ks.len() > 0 {
+        let body = a.c.tree.node(ks[ks.len() - 1])
+        if body.k == langserve.J_BODY {
+            let nested: Vec<langserve.Ref> = []
+            for bk in kids(a, body) {
+                let bn = a.c.tree.node(bk)
+                let on = bn.k == langserve.J_INIT && bn.f & langserve.JF_STATIC == 0u8 || bn.k == langserve.J_FIELDS && bn.n > 0u32 && written_mods(cx, bn.a, a.c.tree.node(a.c.tree.kid(bn, 0)).a) & 0x0008u16 == 0u16
+                if on { g.thrown(mut q, cx, mut a, bk, mut nested) }
+                if !g.why.is_empty() { return }
+            }
+            if nested.len() > 0 { g.no(cx, n, "exceptions of an anonymous class in an initialiser"); return }
+        }
+    }
     let c = q.jattr_call(cx, mut a, id)
     if c.r.sym == langserve.NONE || c.k == langserve.JM_NONE || c.k == langserve.JM_DEFAULT_CTOR { return }
     let had = rs.len()
     g.throws_of(mut q, cx, n, c, mut rs)
+    if !g.why.is_empty() { return }
     if n.k == langserve.J_NEW && n.f & langserve.JF_BODY != 0u8 && rs.len() != had { g.no(cx, n, "exceptions of an anonymous class in an initialiser") }
 }
 
