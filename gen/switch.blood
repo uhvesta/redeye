@@ -14,6 +14,7 @@ fn map_ref(top: langserve.Ref) -> langserve.Ref { langserve.Ref { file: top.file
 fn Gen.has_map(g: Gen, r: langserve.Ref) -> bool {
     if r.file != g.file_id { return false }
     for m in g.maps { if m.top == r.sym { return true } }
+    if has_off_top(g.offs, r.sym) { return true }
     g.marked.contains(r.sym)
 }
 
@@ -89,6 +90,7 @@ fn Gen.find_maps(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         if k != skip { g.find_maps(mut q, cx, mut a, k, top); continue }
         if has_kind(a, k, langserve.J_CLASS, langserve.J_BODY, true) && has_kind(a, k, langserve.J_SWITCH, langserve.J_SWITCH, true) { g.no(cx, n, "switch in a class that is never made") }
     }
+    if n.k == langserve.J_ASSERT && ks.len() > 0 && !(settled(mut q, cx, mut a, ks[0]) ?? false) { g.find_off(q, cx, a, id, top) }
     if n.k != langserve.J_SWITCH || is_open(cx, a, n) { return }
     let t = g.type_of(mut q, cx, mut a, ks[0])
     let r = enum_of(q, t) ?? return
@@ -157,7 +159,30 @@ fn Gen.map_class(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         g.w.begin_field(0x1018u16, nk, dk)
         g.w.end_field()
     }
-    // Without arrays it is there for constructors only.
+    for o in g.offs.clone() {
+        if o.top != top.sym { continue }
+        // javac can have several synthetic classes when both are needed; fall back cleanly.
+        if maps.len() > 0 || g.marked.contains(top.sym) { g.no(cx, n, "assert in an interface beside a switch on an enum"); return }
+        let nk = g.w.cp.sym(OFF)
+        let bk = g.w.cp.sym("Z")
+        g.w.begin_field(0x1018u16, nk, bk)
+        g.w.end_field()
+        let tries: u8 = 0u8
+        let mk = g.w.cp.sym("<clinit>")
+        let dk_init = g.w.cp.sym("()V")
+        g.w.begin_method(0x0008u16, mk, dk_init)
+        loop {
+            g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk_init, major, fat: tries > 0u8 })
+            g.m.line(o.line)
+            g.assert_init(mut q, top)
+            g.m.emit(redeye.classfile.OP_RETURN)
+            if g.seal(cx, n, mut tries) { break }
+            if !g.why.is_empty() { return }
+        }
+        g.w.end_method()
+        break
+    }
+    // Without arrays it is there for constructors or interface assertions only.
     if maps.len() > 0 {
         let gone = g.w.cp.k_class("java/lang/NoSuchFieldError")
         let gv = g.w.cp.v_class("java/lang/NoSuchFieldError")

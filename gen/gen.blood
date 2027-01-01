@@ -162,6 +162,7 @@ pub struct Gen {
     /// What an object cast to several types is wanted as.
     goal: u32,
     maps: Vec<EnumMap>,
+    offs: Vec<OffHome>,
     /// The file has patterns; the variables of those around here have their slots.
     has_pats: bool,
     hoisted: bool,
@@ -199,7 +200,7 @@ pub fn Gen.new() -> Gen {
         ret: langserve.JT_VOID, cls: 0u32, this_ref: langserve.Ref { file: langserve.NONE, sym: langserve.NONE },
         c: Cls { r: NOWHERE, name: "", sup: "", sup_r: NOWHERE, kind: 0u8, is_anno: false, mods: 0u16, outer: 0u32, keeps: false, strict: false }, in_ctor: false, lam_ctor: false, indy: false, around: 0u32, heads: [], todo: [],
         outer_used: Map.new(), outer_known: false, hops: [], hop_hosts: Set.new(), hop_at: Map.new(), hop_order: [], hop_seen: Set.new(), hops_known: false, hop_mark: Map.new(), single: false, host_of: langserve.NONE, spot_id: 0u32, marked: Map.new(), opened: Map.new(), mentioned: Map.new(),
-        lines: Lines { at: [0u32], no: [1u32], ours: [true] }, file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), rowed: [], vtypes: Recent.new(), line_last: 0u32, line_from: 1u32, line_to: 0u32, has_asserts: true, has_switch: true, names: Map.new(), methods_at: Map.new(), final_locals: Set.new(), once_ready: false, once_node_by_t: Map.new(), once_vars: [], decl: Map.new(), decl_bins: Set.new(), decl_bins_ready: false, ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", ref_sig: "", lam_out: [], serials: [], lam_sig: "", lam_var: "", goal: langserve.JT_UNK, maps: [], has_pats: false, hoisted: false, rec_slots: Map.new(), joined: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
+        lines: Lines { at: [0u32], no: [1u32], ours: [true] }, file_id: langserve.NONE, up: [], all: [], all_of: [], of_at: Map.new(), mate: [], nest_of: langserve.NONE, nest: [], nest_named: Map.new(), rowed: [], vtypes: Recent.new(), line_last: 0u32, line_from: 1u32, line_to: 0u32, has_asserts: true, has_switch: true, names: Map.new(), methods_at: Map.new(), final_locals: Set.new(), once_ready: false, once_node_by_t: Map.new(), once_vars: [], decl: Map.new(), decl_bins: Set.new(), decl_bins_ready: false, ends: Map.new(), ended: 0u32, dropped: langserve.NONE, drops: Map.new(), spot: Map.new(), caps: Map.new(), lams: [], lam_at: Map.new(), ref_name: "", ref_sig: "", lam_out: [], serials: [], lam_sig: "", lam_var: "", goal: langserve.JT_UNK, maps: [], offs: [], has_pats: false, hoisted: false, rec_slots: Map.new(), joined: Map.new(), rec_calls: [], rec_try: false, comps: [], parts: Map.new(),
         in_init: false, in_static: false, in_lambda: false, static_imports: [], static_import_exact: Map.new(), static_import_stars: [], static_imports_file: langserve.NONE, static_imports_known: false, enum_open_files: Set.new(), enum_open_set: Set.new(), enum_abs_memo: Map.new(), why: "", why_at: 0u32, out: [],
     }
 }
@@ -515,7 +516,8 @@ pub fn Gen.file(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
             _ => {}
         }
     }
-    if g.has_switch { g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE) }
+    g.offs.clear()
+    if g.has_switch || g.has_asserts { g.find_maps(mut q, cx, mut a, a.c.tree.root, langserve.NONE) }
     if !g.why.is_empty() { return false }
     g.trails.clear()
     for k in kids(a, a.c.tree.node(a.c.tree.root)) { let t: u32 = 0u32; g.find_trails(mut q, cx, mut a, k, mut t) }
@@ -544,7 +546,9 @@ fn Gen.find_trails(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     if n.k != langserve.J_CLASS && n.k != langserve.J_BODY { for k in ks { g.find_trails(mut q, cx, mut a, k, mut t) }; return }
     for k in ks { g.find_trails(mut q, cx, mut a, k, mut t) }
     // The field that says whether asserts are off is the first initialiser, on the line of the class.
-    if g.has_asserts && asserts(mut q, cx, mut a, ks) { t = line_at(g.lines, cx.toks[(if n.k == langserve.J_BODY { n.a } else { n.t - 1u32 }).to_u64()].at) }
+    let r = g.declared(cx, if n.k == langserve.J_BODY { n.a } else { n.t })
+    let needs_off = if r.sym != langserve.NONE && q.w.x.sym(r).kind == langserve.K_INTERFACE { is_off_by_sym(g.offs, r.sym) } else { g.has_asserts && asserts(mut q, cx, mut a, ks) }
+    if needs_off { t = line_at(g.lines, cx.toks[(if n.k == langserve.J_BODY { n.a } else { n.t - 1u32 }).to_u64()].at) }
     g.trails.insert(id, t)
     for statics in [false, true] {
         let done = false
@@ -1045,7 +1049,8 @@ fn Gen.clinit(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
         g.slots.clear()
         g.exits.clear()
-        if g.has_asserts && asserts(mut q, cx, mut a, ks) { g.line(cx, cls.a); g.assert_init(mut q) }
+        if g.c.kind == langserve.K_INTERFACE { g.off_probe(mut q, cx, cls) }
+        else if g.has_asserts && asserts(mut q, cx, mut a, ks) { g.line(cx, cls.a); g.assert_init(mut q, top_of(q, g.c.r)) }
         if g.c.kind == langserve.K_ENUM { g.enum_init(mut q, cx, mut a, cls, ks) }
         g.inits(mut q, cx, mut a, ks, true)
         if g.m.is_alive() { g.m.emit(redeye.classfile.OP_RETURN) }
