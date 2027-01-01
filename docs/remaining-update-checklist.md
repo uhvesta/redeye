@@ -23,19 +23,19 @@ No `val_round*.tsv` or `results.tsv` diff exists between `a0924a4` and `557d4f1`
 | `tools/corpus/val_round1.tsv` | 10 | 9× `17`, 1× `21` | all 40-hex | 0 / 0 | 5,902 | all non-zero |
 | `tools/corpus/val_round2.tsv` | 10 | 8× `17`, 2× `21` | all 40-hex | 0 / 0 | 4,129 | all non-zero |
 | `tools/corpus/val_round3.tsv` | 10 | 7× `17`, 1× `24`, 2× `25` | all 40-hex | 0 / 0 | 0 | **all 10 rows are `0`** (added in `3ce453f`, not yet run) |
-| `tools/corpus/results.tsv` | 2 | n/a | n/a | n/a | n/a | row 1: `fa1bb35ca` / `efa4e2071`; row 2: `e1bcc95+3a` / `6bcdb06da` |
+| `tools/corpus/results.tsv` | 2 | n/a | n/a | n/a | n/a | 1-indexed data rows — row 1 (file line 2): `fa1bb35ca` / `efa4e2071`; row 2 (file line 3): `e1bcc95+3a` / `6bcdb06da` |
 
 Hygiene check: all 4 repo TSVs use `https://github.com/` URLs; no local paths, emails, or file-URI links found in `tools/corpus/*.tsv` or `REMAINING.md`.
 
 Stale items in `results.tsv`:
-- Row 2 records `225/225 tests`, which conflicts with `REMAINING.md` line 58 (`228/228 pass`).
+- Data row 2 (file line 3) records `225/225 tests`, which conflicts with `REMAINING.md` line 58 (`228/228 pass`).
 - No rows exist yet for `5182e43`, `2dd946d` (`main`), `a0924a4` (Wave 2 Ultra Plus), `557d4f1` (Wave 3 Ultra 6), or any `val_round1` / `val_round2` / `val_round3` run.
 
 ## 3. Existing Stale Claims & Caveats in `REMAINING.md` (at `a0924a4`)
 
-- **§1 line 9 vs §2 line 58**: `225/225 unit tests` contradicts `228/228 pass` (also `results.tsv` row 2 says `225/225`).
-- **§1 lines 10, 12**: `work/merge` is no longer current (`main` is `2dd946d`; staging is `stage/wave2-ultra-plus` and `stage/redeye-w3-ultra-6`).
-- **§1 line 13 & §3F.7 lines 144–145**: claim `pq.sh` and `gcj/` "still need porting from `wip/harness`"; both `tools/corpus/pq.sh` and `tools/corpus/gcj/` already exist on `a0924a4`.
+- **§1 line 9 vs §2 line 58**: `225/225 unit tests` contradicts `228/228 pass` (also `results.tsv` data row 2, file line 3, says `225/225`).
+- **§1 lines 9–10, §2 line 15, §5 line 203, §6 line 212**: `work/merge` is no longer current (`main` is `2dd946d`; staging is `stage/wave2-ultra-plus` and `stage/redeye-w3-ultra-6`).
+- **§3F.7 lines 144–145**: claims `pq.sh` and `gcj/` "still need porting from `wip/harness`"; both `tools/corpus/pq.sh` and `tools/corpus/gcj/` already exist on `a0924a4`.
 - **§2 lines 19–28, 52–54 (macOS arm64)**: labeled as previous machine / not yet re-measured on Linux; keep clearly marked historical until Linux Dialogflow is measured. (No macOS-only absolute paths appear in `REMAINING.md` or `tools/corpus/*.tsv`; `/Library/Java/JavaVirtualMachines/*/Contents/Home` appears only as a cross-platform JDK discovery glob in harness scripts.)
 - **§2 line 64 (`strict` parity)**: lists `Ternaries`, `WideJumps`, `WideJumpsTry` as 12 mismatches in 1,312; fixes `1b61ff5` (`Ternaries`) and `75b4254` (`WideJumps`/`WideJumpsTry`) are committed on `a0924a4` but unmeasured until re-run.
 - **§2 line 69**: omits `val_round3.tsv` (`3ce453f`) from the "Not yet run" list.
@@ -53,7 +53,7 @@ Update only with measured gate outputs:
 
 - [ ] **Header (line 3)**: bump date and state summary from §3A to Wave 2 Ultra Plus (`a0924a4`) and actual `langserve` pin (if bumped; currently still `6bcdb06d`).
 - [ ] **§1 table (lines 7–13)**: update `redeye` revision, unit test count (reconcile `225/225` vs `228/228`), corpus result, `main`/`stage/wave2-ultra-plus` rows, and `langserve` row.
-- [ ] **§2 suites & corpus (lines 41–69)**:
+- [ ] **§2 suites & corpus (lines 15–72; current 3A results in lines 41–69)**:
   - [ ] Replace/append measured `blood check`, `blood test` (including 2nd-run cache count), `blood build`, `tools/oracle.py`, `tools/parity.py` (CLI + worker + `--cross-check` + `--strict`), and 185-repo corpus numbers.
   - [ ] Re-verify `Ternaries`, `WideJumps`, `WideJumpsTry` (`1b61ff5`, `75b4254`) before clearing line 64.
   - [ ] Update `val_round1.tsv` line (65–68) with actual re-run results, and add `val_round3.tsv` (unrun, all `files compared = 0`) to line 69.
