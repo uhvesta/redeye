@@ -332,6 +332,97 @@ class CompareRunsTests(unittest.TestCase):
         self.assertFalse(r_ok.is_crash)
         self.assertFalse(r_ok.is_timeout)
 
+    def test_crashed_row_ignores_identical_true_and_tier_fallback(self) -> None:
+        base = [
+            {
+                "repo": "boom",
+                "rc": 0,
+                "tier": "Hottest",
+                "files": 10,
+                "hottest": True,
+                "mixed": False,
+                "normal": False,
+                "identical": True,
+            },
+            {
+                "repo": "hang",
+                "rc": 0,
+                "tier": "Hottest+javac=2",
+                "files": 10,
+                "hottest": False,
+                "mixed": True,
+                "normal": False,
+                "identical": True,
+            },
+        ]
+        cand = [
+            {
+                "repo": "boom",
+                "rc": 101,
+                "timed_out": False,
+                "tier": "Hottest",
+                "files": 10,
+                "hottest": False,
+                "mixed": False,
+                "normal": False,
+                "identical": True,
+            },
+            {
+                "repo": "hang",
+                "rc": 0,
+                "timed_out": True,
+                "tier": "Hottest+javac=2",
+                "files": 10,
+                "hottest": False,
+                "mixed": False,
+                "normal": False,
+                "identical": True,
+            },
+        ]
+        norm = cr.normalize_run(cand)
+        for name in ("boom", "hang"):
+            row = norm[name]
+            self.assertTrue(row.is_crash)
+            self.assertFalse(row.identical)
+            self.assertEqual(row.tier_kind, "Crash")
+            self.assertNotIn(row.tier_kind, ("Hottest", "Mixed", "Normal"))
+
+        summary = cr.summarize_results(list(norm.values()))
+        self.assertEqual(summary.hottest, 0)
+        self.assertEqual(summary.mixed, 0)
+        self.assertEqual(summary.normal, 0)
+        self.assertEqual(summary.crashes, 2)
+        self.assertEqual(summary.hottest + summary.mixed + summary.normal + summary.crashes, summary.total_repos)
+
+        rc, out, err = self._run_cli(base, cand)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+        self.assertIn("crash:rc=0->101, lost-identical", out)
+        self.assertIn("timeout:rc=0->TIMEOUT, lost-identical", out)
+        self.assertIn("| Hottest (all native) | 1 | 0 | -1 | -1 |", out)
+        self.assertIn("| Mixed (Hottest+javac) | 1 | 0 | -1 | -1 |", out)
+        self.assertIn("| Normal (all javac) | 0 | 0 | 0 | 0 |", out)
+        self.assertIn("| Crashes (rc != 0) | 0 | 2 | +2 | +2 |", out)
+
+    def test_infer_tier_kind_uses_last_tier(self) -> None:
+        rows = [
+            {"repo": "to_mixed", "tier": "Hottest,Hottest+javac=2", "files": 10},
+            {"repo": "to_hottest", "tier": "Hottest+javac=2,Hottest", "files": 10},
+            {"repo": "to_normal", "tier": "Hottest,Normal", "files": 10},
+            {"repo": "mixed_to_normal", "tier": "Hottest+javac=2,Normal", "files": 10},
+            {"repo": "trailing_comma", "tier": "Hottest,Hottest+javac=2,", "files": 10},
+        ]
+        norm = cr.normalize_run(rows)
+        self.assertEqual(norm["to_mixed"].tier_kind, "Mixed")
+        self.assertEqual((norm["to_mixed"].files_native, norm["to_mixed"].files_javac), (8, 2))
+        self.assertEqual(norm["to_hottest"].tier_kind, "Hottest")
+        self.assertEqual((norm["to_hottest"].files_native, norm["to_hottest"].files_javac), (10, 0))
+        self.assertEqual(norm["to_normal"].tier_kind, "Normal")
+        self.assertEqual((norm["to_normal"].files_native, norm["to_normal"].files_javac), (0, 10))
+        self.assertEqual(norm["mixed_to_normal"].tier_kind, "Normal")
+        self.assertEqual((norm["mixed_to_normal"].files_native, norm["mixed_to_normal"].files_javac), (0, 10))
+        self.assertEqual(norm["trailing_comma"].tier_kind, "Mixed")
+
     def test_added_and_removed_repos(self) -> None:
         base = _payload([
             _repo("common", tier="Hottest", files=10, secs=1.0),
