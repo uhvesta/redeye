@@ -1,0 +1,336 @@
+namespace redeye
+
+priv fn base_halfb_opts() -> CompileOpts {
+    let opts = default_opts()
+    opts.release = .Some(21u16)
+    opts.output_dir = .Some("out/classes")
+    opts.source_out_dir = .Some("out/gen")
+    opts.proc_mode = .Full
+    opts.processors = ["com.example.GenProcessor"]
+    opts.processor_path = ["ap/gen.jar"]
+    opts.sources = ["src/App.java"]
+    opts
+}
+
+priv fn base_halfb_ctx() -> ApHalfBGateCtx {
+    ApHalfBGateCtx {
+        halfb_enabled: true,
+        proc_full: false,
+        found_any: true,
+        found_lombok: false,
+        found_claims_len: 1u64,
+        found_why: "",
+        source_out_dir_ok: true,
+    }
+}
+
+test "ap_halfb_env_enabled requires exact value 1" {
+    assert ap_halfb_env_enabled(.Some("1"))
+    assert !ap_halfb_env_enabled(.None)
+    assert !ap_halfb_env_enabled(.Some(""))
+    assert !ap_halfb_env_enabled(.Some("0"))
+    assert !ap_halfb_env_enabled(.Some("true"))
+    assert !ap_halfb_env_enabled(.Some(" 1 "))
+}
+
+test "is_ap_option recognizes AP flags and rejects non-AP or malformed flags" {
+    assert is_ap_option("-Afoo")
+    assert is_ap_option("-Afoo=bar")
+    assert is_ap_option("-Akey=")
+    assert is_ap_option("-proc:none")
+    assert is_ap_option("-proc:only")
+    assert is_ap_option("-proc:full")
+    assert is_ap_option("-processor")
+    assert is_ap_option("-processorpath")
+    assert is_ap_option("--processor-path")
+    assert is_ap_option("--processor-path=ap/a.jar")
+    assert is_ap_option("--processor-module-path")
+    assert is_ap_option("--processor-module-path=mods/ap.jar")
+    assert is_ap_option("-s")
+
+    assert !is_ap_option("-A")
+    assert !is_ap_option("-A=")
+    assert !is_ap_option("-A=value")
+    assert !is_ap_option("-Bfoo")
+    assert !is_ap_option("--add-exports")
+    assert !is_ap_option("-proc:")
+    assert !is_ap_option("-proc:bogus")
+    assert !is_ap_option("--processor-path=")
+    assert !is_ap_option("--processor-module-path=")
+    assert !is_ap_option("-processorfoo")
+    assert !is_ap_option("-source")
+    assert !is_ap_option("-sourcepath")
+    assert !is_ap_option("-Werror")
+    assert !is_ap_option("-Xplugin:ErrorProne")
+}
+
+test "can_run_ap_two_phase accepts valid explicit AP configuration" {
+    let opts = base_halfb_opts()
+    opts.xlint = ["none", "-serial"]
+    opts.extra_flags = [
+        "-Aopt=val",
+        "-Aflag",
+        "-encoding", "UTF-8",
+        "--processor-module-path", "mods/ap.jar",
+        "--target_label=//demo:app",
+    ]
+    let ctx = base_halfb_ctx()
+    assert can_run_ap_two_phase(opts, 23u16, ctx) is .None
+    assert can_run_ap_two_phase(opts, 22u16, ctx) is .None
+}
+
+test "can_run_ap_two_phase honors REDEYE_AP_HALFB gate and refuses unsupported modes or flags" {
+    let ctx = base_halfb_ctx()
+
+    // Gate disabled
+    let off_ctx = base_halfb_ctx()
+    off_ctx.halfb_enabled = false
+    assert can_run_ap_two_phase(base_halfb_opts(), 23u16, off_ctx) is .Some(_)
+
+    // -proc:none and -proc:only (parsed and raw extra_flags)
+    let p_none = base_halfb_opts()
+    p_none.proc_mode = .None
+    assert can_run_ap_two_phase(p_none, 23u16, ctx) is .Some(_)
+
+    let p_only = base_halfb_opts()
+    p_only.proc_mode = .Only
+    assert can_run_ap_two_phase(p_only, 23u16, ctx) is .Some(_)
+
+    let raw_only = base_halfb_opts()
+    raw_only.extra_flags = ["-proc:only"]
+    assert can_run_ap_two_phase(raw_only, 23u16, ctx) is .Some(_)
+
+    let raw_none = base_halfb_opts()
+    raw_none.extra_flags = ["-proc:none"]
+    assert can_run_ap_two_phase(raw_none, 23u16, ctx) is .Some(_)
+
+    // -Werror, -Xplugin, --module-path, -Xlint:all
+    let werr = base_halfb_opts()
+    werr.werror = true
+    assert can_run_ap_two_phase(werr, 23u16, ctx) is .Some(_)
+
+    let plug = base_halfb_opts()
+    plug.xplugins = ["ErrorProne"]
+    assert can_run_ap_two_phase(plug, 23u16, ctx) is .Some(_)
+
+    let mp = base_halfb_opts()
+    mp.module_path = ["mods/m.jar"]
+    assert can_run_ap_two_phase(mp, 23u16, ctx) is .Some(_)
+
+    let lint = base_halfb_opts()
+    lint.xlint = ["all"]
+    assert can_run_ap_two_phase(lint, 23u16, ctx) is .Some(_)
+
+    // Unknown or malformed extra flags
+    let bare_a = base_halfb_opts()
+    bare_a.extra_flags = ["-A"]
+    assert can_run_ap_two_phase(bare_a, 23u16, ctx) is .Some(_)
+
+    let add_exp = base_halfb_opts()
+    add_exp.extra_flags = ["--add-exports", "java.base/sun.misc=ALL-UNNAMED"]
+    assert can_run_ap_two_phase(add_exp, 23u16, ctx) is .Some(_)
+
+    let dangling_pmp = base_halfb_opts()
+    dangling_pmp.extra_flags = ["--processor-module-path"]
+    assert can_run_ap_two_phase(dangling_pmp, 23u16, ctx) is .Some(_)
+
+    // Invalid custom debug info
+    let bad_g = base_halfb_opts()
+    bad_g.debug_info = .Custom("lines,bogus")
+    assert can_run_ap_two_phase(bad_g, 23u16, ctx) is .Some(_)
+}
+
+test "can_run_ap_two_phase enforces release checks, mixed Lombok refusal, F6, and F8" {
+    let ctx = base_halfb_ctx()
+
+    // Non-compared releases and older JDK
+    let r11 = base_halfb_opts()
+    r11.release = .Some(11u16)
+    assert can_run_ap_two_phase(r11, 23u16, ctx) is .Some(_)
+
+    let r26 = base_halfb_opts()
+    r26.release = .Some(26u16)
+    assert can_run_ap_two_phase(r26, 26u16, ctx) is .Some(_)
+
+    let r24_on_23 = base_halfb_opts()
+    r24_on_23.release = .Some(24u16)
+    assert can_run_ap_two_phase(r24_on_23, 23u16, ctx) is .Some(_)
+
+    assert can_run_ap_two_phase(base_halfb_opts(), 21u16, ctx) is .Some(_)
+
+    let mix_st = base_halfb_opts()
+    mix_st.source_ver = .Some(21u16)
+    assert can_run_ap_two_phase(mix_st, 23u16, ctx) is .Some(_)
+
+    let bad_order = base_halfb_opts()
+    bad_order.release = .None
+    bad_order.source_ver = .Some(22u16)
+    bad_order.target_ver = .Some(21u16)
+    assert can_run_ap_two_phase(bad_order, 23u16, ctx) is .Some(_)
+
+    // Mixed Lombok + AP refused
+    let lombok_ctx = base_halfb_ctx()
+    lombok_ctx.found_lombok = true
+    assert can_run_ap_two_phase(base_halfb_opts(), 23u16, lombok_ctx) is .Some(_)
+
+    // Discovery error refused
+    let err_ctx = base_halfb_ctx()
+    err_ctx.found_why = "unreadable jar"
+    assert can_run_ap_two_phase(base_halfb_opts(), 23u16, err_ctx) is .Some(_)
+
+    // Nothing discovered refused
+    let empty_ctx = base_halfb_ctx()
+    empty_ctx.found_any = false
+    empty_ctx.found_claims_len = 0u64
+    assert can_run_ap_two_phase(base_halfb_opts(), 23u16, empty_ctx) is .Some(_)
+
+    // F6: JDK 22 implicit discovery with zero claimed annotations must refuse
+    let impl_opts = base_halfb_opts()
+    impl_opts.processors = []
+    impl_opts.processor_path = []
+    impl_opts.classpath = ["lib/implicit-ap.jar"]
+    let f6_ctx = base_halfb_ctx()
+    f6_ctx.proc_full = false
+    f6_ctx.found_any = true
+    f6_ctx.found_claims_len = 0u64
+    assert ap_halfb_implicit_refused(impl_opts, 22u16, f6_ctx)
+    assert can_run_ap_two_phase(impl_opts, 22u16, f6_ctx) is .Some(_)
+
+    // F6 allowed when -proc:full is explicit
+    let f6_full_ctx = base_halfb_ctx()
+    f6_full_ctx.proc_full = true
+    f6_full_ctx.found_any = true
+    f6_full_ctx.found_claims_len = 0u64
+    assert !ap_halfb_implicit_refused(impl_opts, 22u16, f6_full_ctx)
+    assert can_run_ap_two_phase(impl_opts, 22u16, f6_full_ctx) is .None
+
+    // F8: missing or non-directory -s must refuse
+    let f8_ctx = base_halfb_ctx()
+    f8_ctx.source_out_dir_ok = false
+    assert can_run_ap_two_phase(base_halfb_opts(), 23u16, f8_ctx) is .Some(_)
+
+    let no_s_opts = base_halfb_opts()
+    no_s_opts.source_out_dir = .None
+    assert can_run_ap_two_phase(no_s_opts, 23u16, f8_ctx) is .None
+}
+
+test "ap_cache_key_suffix is deterministic, sensitive to all AP inputs, and collision-free" {
+    let base = base_halfb_opts()
+    base.extra_flags = ["-Aalpha=1", "-Abeta=2"]
+    let k_base = ap_cache_key_suffix(base, false, 111u64, true, 222u64)
+    let k_same = ap_cache_key_suffix(base, false, 111u64, true, 222u64)
+    assert k_base == k_same
+
+    // Changing any field invalidates key
+    let k_pf = ap_cache_key_suffix(base, true, 111u64, true, 222u64)
+    assert k_pf != k_base
+
+    let k_cp = ap_cache_key_suffix(base, false, 112u64, true, 222u64)
+    assert k_cp != k_base
+
+    let k_inc = ap_cache_key_suffix(base, false, 111u64, false, 222u64)
+    assert k_inc != k_base
+
+    let k_gd = ap_cache_key_suffix(base, false, 111u64, true, 223u64)
+    assert k_gd != k_base
+
+    let o_mode = base_halfb_opts()
+    o_mode.extra_flags = ["-Aalpha=1", "-Abeta=2"]
+    o_mode.proc_mode = .Only
+    assert ap_cache_key_suffix(o_mode, false, 111u64, true, 222u64) != k_base
+
+    let o_proc = base_halfb_opts()
+    o_proc.extra_flags = ["-Aalpha=1", "-Abeta=2"]
+    o_proc.processors = ["com.example.OtherProcessor"]
+    assert ap_cache_key_suffix(o_proc, false, 111u64, true, 222u64) != k_base
+
+    let o_path = base_halfb_opts()
+    o_path.extra_flags = ["-Aalpha=1", "-Abeta=2"]
+    o_path.processor_path = ["ap/gen.jar", "ap/extra.jar"]
+    assert ap_cache_key_suffix(o_path, false, 111u64, true, 222u64) != k_base
+
+    let o_a = base_halfb_opts()
+    o_a.extra_flags = ["-Aalpha=9", "-Abeta=2"]
+    assert ap_cache_key_suffix(o_a, false, 111u64, true, 222u64) != k_base
+
+    let o_a_order = base_halfb_opts()
+    o_a_order.extra_flags = ["-Abeta=2", "-Aalpha=1"]
+    assert ap_cache_key_suffix(o_a_order, false, 111u64, true, 222u64) != k_base
+
+    // Distinct source_out_dir encodings: .None vs .Some("") vs .Some("0;")
+    let s_none = base_halfb_opts()
+    s_none.source_out_dir = .None
+    let s_empty = base_halfb_opts()
+    s_empty.source_out_dir = .Some("")
+    let s_trick = base_halfb_opts()
+    s_trick.source_out_dir = .Some("0;")
+    let ks_none = ap_cache_key_suffix(s_none, false, 1u64, true, 2u64)
+    let ks_empty = ap_cache_key_suffix(s_empty, false, 1u64, true, 2u64)
+    let ks_trick = ap_cache_key_suffix(s_trick, false, 1u64, true, 2u64)
+    assert ks_none != ks_empty
+    assert ks_empty != ks_trick
+    assert ks_none != ks_trick
+
+    // Order sensitivity and delimiter collision freedom on list fields
+    let p_ab = base_halfb_opts()
+    p_ab.processors = ["a", "b"]
+    let p_ba = base_halfb_opts()
+    p_ba.processors = ["b", "a"]
+    let p_semi = base_halfb_opts()
+    p_semi.processors = ["a;b"]
+    let p_comma = base_halfb_opts()
+    p_comma.processors = ["a,b"]
+    let kp_ab = ap_cache_key_suffix(p_ab, false, 1u64, true, 2u64)
+    let kp_ba = ap_cache_key_suffix(p_ba, false, 1u64, true, 2u64)
+    let kp_semi = ap_cache_key_suffix(p_semi, false, 1u64, true, 2u64)
+    let kp_comma = ap_cache_key_suffix(p_comma, false, 1u64, true, 2u64)
+    assert kp_ab != kp_ba
+    assert kp_ab != kp_semi
+    assert kp_ab != kp_comma
+    assert kp_semi != kp_comma
+
+    // Values consumed by another flag (e.g. -h -Afoo) must not be treated as -A* options
+    let h_plain = base_halfb_opts()
+    h_plain.extra_flags = ["-h", "headers"]
+    let h_fake_a = base_halfb_opts()
+    h_fake_a.extra_flags = ["-h", "-Afoo"]
+    assert ap_cache_key_suffix(h_plain, false, 1u64, true, 2u64) == ap_cache_key_suffix(h_fake_a, false, 1u64, true, 2u64)
+
+    // --processor-module-path space vs equals forms normalize identically
+    let pmp_space = base_halfb_opts()
+    pmp_space.extra_flags = ["--processor-module-path", "mods/a.jar:mods/b.jar"]
+    let pmp_eq = base_halfb_opts()
+    pmp_eq.extra_flags = ["--processor-module-path=mods/a.jar:mods/b.jar"]
+    assert ap_cache_key_suffix(pmp_space, false, 1u64, true, 2u64) == ap_cache_key_suffix(pmp_eq, false, 1u64, true, 2u64)
+
+    let pmp_other = base_halfb_opts()
+    pmp_other.extra_flags = ["--processor-module-path=mods/other.jar"]
+    assert ap_cache_key_suffix(pmp_space, false, 1u64, true, 2u64) != ap_cache_key_suffix(pmp_other, false, 1u64, true, 2u64)
+}
+
+priv fn gen_src(path: str, content: str) -> redeye.ap.GeneratedSource {
+    redeye.ap.GeneratedSource { path: path, content: content }
+}
+
+test "ap_generated_digest is order-independent and collision-resistant" {
+    let d12 = ap_generated_digest([
+        gen_src("a/GenA.java", "class GenA {}"),
+        gen_src("b/GenB.java", "class GenB {}"),
+    ])
+    let d21 = ap_generated_digest([
+        gen_src("b/GenB.java", "class GenB {}"),
+        gen_src("a/GenA.java", "class GenA {}"),
+    ])
+    assert d12 == d21
+
+    assert ap_generated_digest([
+        gen_src("a/GenA.java", "class GenA {}"),
+        gen_src("b/GenB.java", "class GenB { int x; }"),
+    ]) != d12
+    assert ap_generated_digest([
+        gen_src("a/GenA.java", "class GenA {}"),
+    ]) != d12
+
+    // Boundary collision check
+    assert ap_generated_digest([gen_src("a", "bc")]) != ap_generated_digest([gen_src("ab", "c")])
+}
