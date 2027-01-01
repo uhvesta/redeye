@@ -164,6 +164,29 @@ def _redeye_java_test_impl(ctx):
     script = """#!/usr/bin/env bash
 set -euo pipefail
 RUNFILES_DIR="${{RUNFILES_DIR:-${{TEST_SRCDIR:-$0.runfiles}}}}"
+_manifest_unescape() {{
+    local s="$1"
+    local out=""
+    local i=0
+    local len="${{#s}}"
+    while [ "$i" -lt "$len" ]; do
+        local ch="${{s:$i:1}}"
+        if [ "$ch" = '\\' ] && [ $((i + 1)) -lt "$len" ]; then
+            local nxt="${{s:$((i + 1)):1}}"
+            case "$nxt" in
+                s) out="${{out}} " ;;
+                n) out="${{out}}"$'\\n' ;;
+                b) out="${{out}}\\\\" ;;
+                *) out="${{out}}\\\\${{nxt}}" ;;
+            esac
+            i=$((i + 2))
+        else
+            out="${{out}}${{ch}}"
+            i=$((i + 1))
+        fi
+    done
+    printf '%s' "$out"
+}}
 _rloc_lookup() {{
     local rloc="$1"
     if [ -e "${{RUNFILES_DIR}}/${{rloc}}" ]; then
@@ -171,11 +194,34 @@ _rloc_lookup() {{
         return 0
     fi
     if [ -n "${{RUNFILES_MANIFEST_FILE:-}}" ] && [ -f "${{RUNFILES_MANIFEST_FILE}}" ]; then
-        local k v
-        while IFS=' ' read -r k v || [ -n "$k" ]; do
-            if [ "$k" = "$rloc" ]; then
-                printf '%s' "$v"
-                return 0
+        local line k v rest
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${{line%$'\\r'}}"
+            if [ "${{line# }}" != "$line" ]; then
+                rest="${{line# }}"
+                k="${{rest%% *}}"
+                if [ "$k" = "$rest" ]; then
+                    continue
+                fi
+                v="${{rest#* }}"
+                k="$(_manifest_unescape "$k"; printf x)"
+                k="${{k%x}}"
+                if [ "$k" = "$rloc" ]; then
+                    v="$(_manifest_unescape "$v"; printf x)"
+                    v="${{v%x}}"
+                    printf '%s' "$v"
+                    return 0
+                fi
+            else
+                k="${{line%% *}}"
+                if [ "$k" = "$line" ]; then
+                    continue
+                fi
+                v="${{line#* }}"
+                if [ "$k" = "$rloc" ]; then
+                    printf '%s' "$v"
+                    return 0
+                fi
             fi
         done < "${{RUNFILES_MANIFEST_FILE}}"
     fi
