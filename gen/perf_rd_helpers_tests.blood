@@ -1,0 +1,266 @@
+/// Pure cached unit tests for `gen/` performance helpers ported from `c6dd2bf`.
+namespace redeye.gen
+
+priv fn prh_tok(at: u32, h: u32, kind: u8) -> langserve.Tok {
+    langserve.Tok { at, end: at, h, kind, flags: 0u8 }
+}
+
+priv fn prh_cx(src: [u8], toks: [langserve.Tok]) -> langserve.Cx {
+    let empty_loc: Vec<langserve.Local> = []
+    let empty_u32: Vec<u32> = []
+    langserve.Cx {
+        src,
+        toks,
+        locals: empty_loc.view_of(),
+        order: empty_u32.view_of(),
+        file: 0u32,
+        lang: .Java,
+        owner: langserve.NONE,
+        env: langserve.Env {},
+    }
+}
+
+test "gen/perf_rd_word_hash_constants_match_langserve_hash" {
+    assert W_BLANK == langserve.hash(b"_")
+    assert W_ABSTRACT == langserve.hash(b"abstract")
+    assert W_CLASS == langserve.hash(b"class")
+    assert W_DEFAULT == langserve.hash(b"default")
+    assert W_EXPORTS == langserve.hash(b"exports")
+    assert W_EXTENDS == langserve.hash(b"extends")
+    assert W_FINAL == langserve.hash(b"final")
+    assert W_IMPLEMENTS == langserve.hash(b"implements")
+    assert W_IMPORT == langserve.hash(b"import")
+    assert W_INTERFACE == langserve.hash(b"interface")
+    assert W_ITERATOR == langserve.hash(b"iterator")
+    assert W_METHODHANDLE == langserve.hash(b"MethodHandle")
+    assert W_MODULE == langserve.hash(b"module")
+    assert W_NATIVE == langserve.hash(b"native")
+    assert W_NON == langserve.hash(b"non")
+    assert W_NULL == langserve.hash(b"null")
+    assert W_OPEN == langserve.hash(b"open")
+    assert W_OPENS == langserve.hash(b"opens")
+    assert W_PACKAGE == langserve.hash(b"package")
+    assert W_PERMITS == langserve.hash(b"permits")
+    assert W_PRIVATE == langserve.hash(b"private")
+    assert W_PROTECTED == langserve.hash(b"protected")
+    assert W_PROVIDES == langserve.hash(b"provides")
+    assert W_PUBLIC == langserve.hash(b"public")
+    assert W_RECORD == langserve.hash(b"record")
+    assert W_REQUIRES == langserve.hash(b"requires")
+    assert W_SAFEVARARGS == langserve.hash(b"SafeVarargs")
+    assert W_SEALED == langserve.hash(b"sealed")
+    assert W_STATIC == langserve.hash(b"static")
+    assert W_STRICTFP == langserve.hash(b"strictfp")
+    assert W_SUPER == langserve.hash(b"super")
+    assert W_SYNCHRONIZED == langserve.hash(b"synchronized")
+    assert W_THIS == langserve.hash(b"this")
+    assert W_THROWS == langserve.hash(b"throws")
+    assert W_TO == langserve.hash(b"to")
+    assert W_TRANSIENT == langserve.hash(b"transient")
+    assert W_TRANSITIVE == langserve.hash(b"transitive")
+    assert W_USES == langserve.hash(b"uses")
+    assert W_VALUES == langserve.hash(b"values")
+    assert W_VAR == langserve.hash(b"var")
+    assert W_VARHANDLE == langserve.hash(b"VarHandle")
+    assert W_VOLATILE == langserve.hash(b"volatile")
+}
+
+test "gen/perf_rd_mod_flag_and_written_mods_match_expected_bits" {
+    assert mod_flag(W_PUBLIC) == 0x0001u16
+    assert mod_flag(W_PRIVATE) == 0x0002u16
+    assert mod_flag(W_PROTECTED) == 0x0004u16
+    assert mod_flag(W_STATIC) == 0x0008u16
+    assert mod_flag(W_FINAL) == 0x0010u16
+    assert mod_flag(W_SYNCHRONIZED) == 0x0020u16
+    assert mod_flag(W_VOLATILE) == 0x0040u16
+    assert mod_flag(W_TRANSIENT) == 0x0080u16
+    assert mod_flag(W_NATIVE) == 0x0100u16
+    assert mod_flag(W_ABSTRACT) == 0x0400u16
+    assert mod_flag(W_STRICTFP) == 0x0800u16
+
+    assert mod_flag(0u32) == 0u16
+    assert mod_flag(W_DEFAULT) == 0u16
+    assert mod_flag(W_SEALED) == 0u16
+    assert mod_flag(W_NON) == 0u16
+    assert mod_flag(W_VAR) == 0u16
+    assert mod_flag(langserve.hash(b"Public")) == 0u16
+
+    let toks: Vec<langserve.Tok> = [
+        prh_tok(0u32, W_PUBLIC, langserve.T_IDENT),
+        prh_tok(7u32, W_STATIC, langserve.T_IDENT),
+        prh_tok(14u32, W_DEFAULT, langserve.T_IDENT),
+        prh_tok(22u32, W_FINAL, langserve.T_IDENT),
+        prh_tok(28u32, W_CLASS, langserve.T_IDENT),
+    ]
+    let cx = prh_cx(b"", toks.view_of())
+    assert written_mods(cx, 0u32, 0u32) == 0u16
+    assert written_mods(cx, 0u32, 4u32) == 0x0019u16
+    assert written_mods(cx, 2u32, 5u32) == 0x0010u16
+}
+
+test "gen/perf_rd_has_byte_handles_boundaries" {
+    assert !has_byte(b"", 36u8)
+    assert has_byte(b"$", 36u8)
+    assert !has_byte(b"$", 46u8)
+    assert has_byte(b"$abc", 36u8)
+    assert has_byte(b"a$bc", 36u8)
+    assert has_byte(b"abc$", 36u8)
+    assert !has_byte(b"abcd", 36u8)
+    assert has_byte(b"Outer.Inner", 46u8)
+    assert has_byte(b"@deprecated", 64u8)
+    assert has_byte(b"\\u0040deprecated", 92u8)
+}
+
+test "gen/perf_rd_attr_kind_matches_all_handled_attributes" {
+    assert attr_kind(b"") == ROW_NONE
+    assert attr_kind(b"Signature") == ROW_SIGNATURE
+    assert attr_kind(b"StackMapTable") == ROW_FRAMES
+    assert attr_kind(b"Exceptions") == ROW_CLASSES
+    assert attr_kind(b"EnclosingMethod") == ROW_CLASS
+    assert attr_kind(b"NestMembers") == ROW_CLASSES
+    assert attr_kind(b"NestHost") == ROW_CLASS
+    assert attr_kind(b"PermittedSubclasses") == ROW_CLASSES
+    assert attr_kind(b"AnnotationDefault") == ROW_VALUE
+    assert attr_kind(b"RuntimeVisibleAnnotations") == ROW_ANNOS
+    assert attr_kind(b"RuntimeInvisibleAnnotations") == ROW_ANNOS
+    assert attr_kind(b"RuntimeVisibleTypeAnnotations") == ROW_TYPE_ANNOS
+    assert attr_kind(b"RuntimeInvisibleTypeAnnotations") == ROW_TYPE_ANNOS
+    assert attr_kind(b"RuntimeVisibleParameterAnnotations") == ROW_PARAM_ANNOS
+    assert attr_kind(b"RuntimeInvisibleParameterAnnotations") == ROW_PARAM_ANNOS
+    assert attr_kind(b"Record") == ROW_RECORD
+    assert attr_kind(b"Code") == ROW_CODE
+    assert attr_kind(b"LocalVariableTable") == ROW_VARS
+    assert attr_kind(b"LocalVariableTypeTable") == ROW_VARS
+
+    // Non-handled attributes, including same-first-letter prefixes.
+    assert attr_kind(b"SourceFile") == ROW_NONE
+    assert attr_kind(b"ConstantValue") == ROW_NONE
+    assert attr_kind(b"LineNumberTable") == ROW_NONE
+    assert attr_kind(b"CodeX") == ROW_NONE
+    assert attr_kind(b"RecordX") == ROW_NONE
+    assert attr_kind(b"ExceptionsX") == ROW_NONE
+    assert attr_kind(b"Unknown") == ROW_NONE
+}
+
+test "gen/perf_rd_recent_cache_tracks_hits_aliasing_and_clear" {
+    let r = Recent.new()
+    assert r.at(0u32) is .None
+    assert r.at(12u32) is .None
+    assert r.at(langserve.NONE) is .None
+
+    r.put(langserve.NONE, 99u32)
+    assert r.at(langserve.NONE) is .None
+
+    r.put(12u32, 101u32)
+    assert r.at(12u32) == .Some(101u32)
+    assert r.at(13u32) is .None
+
+    // Same low 8 bits overwrite the slot cleanly.
+    r.put(268u32, 202u32)
+    assert r.at(12u32) is .None
+    assert r.at(268u32) == .Some(202u32)
+
+    r.clear()
+    assert r.at(268u32) is .None
+}
+
+test "gen/perf_rd_was_rowed_and_forget_track_word_boundaries" {
+    let g = Gen.new()
+    assert !g.was_rowed(0u32)
+    assert g.was_rowed(0u32)
+
+    assert !g.was_rowed(63u32)
+    assert g.was_rowed(63u32)
+
+    assert !g.was_rowed(64u32)
+    assert g.was_rowed(64u32)
+
+    assert !g.was_rowed(128u32)
+    assert g.was_rowed(128u32)
+    assert g.rowed.len() == 3
+
+    g.vtypes.put(17u32, 42u32)
+    assert g.vtypes.at(17u32) == .Some(42u32)
+
+    g.forget()
+    assert g.rowed.len() == 0
+    assert g.vtypes.at(17u32) is .None
+    assert !g.was_rowed(0u32)
+    assert !g.was_rowed(64u32)
+    assert !g.was_rowed(128u32)
+}
+
+test "gen/perf_rd_line_cache_matches_line_at_across_jumps_and_written" {
+    let g = Gen.new()
+    // Offsets: [0, 5, 10, 10, 14] -> lines [1, 2, 99, 3, 4].
+    g.lines = Lines {
+        at: [0u32, 5u32, 10u32, 10u32, 14u32],
+        no: [1u32, 2u32, 99u32, 3u32, 4u32],
+        ours: [true, true, false, true, true],
+    }
+    let toks: Vec<langserve.Tok> = [
+        prh_tok(0u32, 0u32, 0u8),
+        prh_tok(4u32, 0u32, 0u8),
+        prh_tok(5u32, 0u32, 0u8),
+        prh_tok(10u32, 0u32, 0u8),
+        prh_tok(13u32, 0u32, 0u8),
+        prh_tok(14u32, 0u32, 0u8),
+        prh_tok(100u32, 0u32, 0u8),
+    ]
+    let cx = prh_cx(b"", toks.view_of())
+
+    g.line(cx, 0u32)
+    assert g.line_last == 1u32 && g.line_from == 0u32 && g.line_to == 5u32
+    // Cache hit within line 1.
+    g.line(cx, 1u32)
+    assert g.line_last == 1u32
+    // Forward jump to line 2.
+    g.line(cx, 2u32)
+    assert g.line_last == 2u32 && g.line_from == 5u32 && g.line_to == 10u32
+    // Repeated offset 10 resolves to the later entry (line 3).
+    g.line(cx, 3u32)
+    assert g.line_last == 3u32 && g.line_from == 10u32 && g.line_to == 14u32
+    // Cache hit within line 3.
+    g.line(cx, 4u32)
+    assert g.line_last == 3u32
+    // Last line extends to NONE.
+    g.line(cx, 5u32)
+    assert g.line_last == 4u32 && g.line_from == 14u32 && g.line_to == langserve.NONE
+    g.line(cx, 6u32)
+    assert g.line_last == 4u32
+    // Backward jump back to line 1.
+    g.line(cx, 0u32)
+    assert g.line_last == 1u32
+}
+
+test "gen/perf_rd_doc_tag_fast_path_and_is_marked" {
+    assert doc_tag(b"Plain javadoc without tags") == .Some(false)
+    assert doc_tag(b" * @param x value\n") == .Some(false)
+    assert doc_tag(b" * @deprecated use foo\n") == .Some(true)
+    assert doc_tag(b" * @deprecated*\n") is .None
+    assert doc_tag(b" * \\u0040deprecated\n") is .None
+    assert doc_tag(b" * \\u0041 ok\n") == .Some(false)
+
+    // `public <T> @A void f()` -> annotation after type params.
+    let toks: Vec<langserve.Tok> = [
+        prh_tok(0u32, W_PUBLIC, langserve.T_IDENT),
+        prh_tok(7u32, P_LT, langserve.T_PUNCT),
+        prh_tok(8u32, langserve.hash(b"T"), langserve.T_IDENT),
+        prh_tok(9u32, P_GT, langserve.T_PUNCT),
+        prh_tok(11u32, P_AT, langserve.T_PUNCT),
+        prh_tok(12u32, langserve.hash(b"A"), langserve.T_IDENT),
+        prh_tok(14u32, langserve.hash(b"void"), langserve.T_IDENT),
+        prh_tok(19u32, 0u32, langserve.T_EOF),
+    ]
+    let cx = prh_cx(b"", toks.view_of())
+    assert is_marked(cx, 0u32)
+
+    // `public void f()` -> unmarked.
+    let plain: Vec<langserve.Tok> = [
+        prh_tok(0u32, W_PUBLIC, langserve.T_IDENT),
+        prh_tok(7u32, langserve.hash(b"void"), langserve.T_IDENT),
+        prh_tok(12u32, 0u32, langserve.T_EOF),
+    ]
+    let cx2 = prh_cx(b"", plain.view_of())
+    assert !is_marked(cx2, 0u32)
+}
