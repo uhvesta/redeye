@@ -1,0 +1,74 @@
+/// Pure unit tests for TargetCache byte-budget eviction, keep_label protection, and overwrite accounting.
+namespace redeye.worker
+
+priv fn evict_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        out.push((i % 251).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn evict_entries(src: str, cls: str, size: u64) -> Vec<FileEntry> {
+    let classes: Vec<EmittedClass> = Vec.new()
+    classes.push(EmittedClass { name: cls, bytecode: evict_bytes(size) })
+    let entries: Vec<FileEntry> = Vec.new()
+    entries.push(make_file_entry(src, 1u64, 1u64, Vec.new(), Vec.new(), classes))
+    entries
+}
+
+test "target cache byte-budget eviction protects keep_label and respects access order" {
+    let cache = TargetCache.with_limits(10, 12)
+
+    let ea = evict_entries("A.java", "A.class", 4)
+    cache.commit_build("//t:a", move ea, Vec.new())
+    let eb = evict_entries("B.java", "B.class", 4)
+    cache.commit_build("//t:b", move eb, Vec.new())
+    let ec = evict_entries("C.java", "C.class", 4)
+    cache.commit_build("//t:c", move ec, Vec.new())
+    assert(cache.target_count() == 3)
+    assert(cache.total_bytes == 12)
+
+    // Touch //t:a so //t:b becomes the oldest target.
+    let _ = cache.plan_rebuild("//t:a", Vec.new())
+
+    // Committing //t:d (6 bytes) requires evicting both //t:b and //t:c to fit <= 12 bytes.
+    let ed = evict_entries("D.java", "D.class", 6)
+    cache.commit_build("//t:d", move ed, Vec.new())
+    assert(cache.target_count() == 2)
+    assert(cache.total_bytes == 10)
+    assert(cache.reused_classes("//t:a", Vec.new(), Vec.new()).len() == 1)
+    assert(cache.reused_classes("//t:b", Vec.new(), Vec.new()).len() == 0)
+    assert(cache.reused_classes("//t:c", Vec.new(), Vec.new()).len() == 0)
+    assert(cache.reused_classes("//t:d", Vec.new(), Vec.new()).len() == 1)
+
+    // A single target larger than max_bytes is kept because it is keep_label; older targets are evicted.
+    let ebig = evict_entries("Big.java", "Big.class", 20)
+    cache.commit_build("//t:big", move ebig, Vec.new())
+    assert(cache.target_count() == 1)
+    assert(cache.total_bytes == 20)
+    assert(cache.reused_classes("//t:big", Vec.new(), Vec.new()).len() == 1)
+}
+
+test "target cache overwrite updates total_bytes without underflow" {
+    let cache = TargetCache.with_limits(4, 32)
+    let ex1 = evict_entries("X.java", "X.class", 10)
+    cache.commit_build("//t:x", move ex1, Vec.new())
+    assert(cache.total_bytes == 10)
+
+    // Replacing X.class with a smaller artifact decreases total_bytes cleanly.
+    let ex2 = evict_entries("X.java", "X.class", 3)
+    cache.commit_build("//t:x", move ex2, Vec.new())
+    assert(cache.target_count() == 1)
+    assert(cache.total_bytes == 3)
+
+    // Removing the only file leaves total_bytes at 0.
+    let removed: Vec<str> = Vec.new()
+    removed.push("X.java")
+    let empty: Vec<FileEntry> = Vec.new()
+    cache.commit_build("//t:x", move empty, removed)
+    assert(cache.target_count() == 1)
+    assert(cache.total_bytes == 0)
+}
