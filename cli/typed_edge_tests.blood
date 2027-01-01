@@ -1,0 +1,568 @@
+namespace redeye
+
+// ============================================================================
+// Pure Cached Unit Tests for Edge Cases in cli/typed.blood and cli/router.blood
+// ============================================================================
+
+priv fn typed_edge_parse(args: Vec<str>) -> CompileOpts {
+    match parse_flags(args) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            default_opts()
+        }
+    }
+}
+
+priv fn edge_refused_reason(opts: CompileOpts, jdk_version: u16) -> str {
+    match typed_options_refused(opts, jdk_version) {
+        .Some(why) => why
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn edge_plain_args() -> Vec<str> {
+    ["--release", "17", "-proc:none", "-nowarn", "-d", "out", "A.java"]
+}
+
+priv fn edge_make_job(at: u64, size: u64) -> Job {
+    Job { fid: at.to_u32(), at, size }
+}
+
+priv fn edge_bytes1(b: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(b)
+    v
+}
+
+test "jdk_feature_version parses release files, legacy 1.x, suffixes, and rejects invalid inputs" {
+    assert jdk_feature_version("JAVA_VERSION=\"17.0.12\"") == .Some(17u16)
+    assert jdk_feature_version("JAVA_VERSION=\"21.0.5\"") == .Some(21u16)
+    assert jdk_feature_version("JAVA_VERSION=\"24.0.2\"") == .Some(24u16)
+    assert jdk_feature_version("JAVA_VERSION=\"25\"") == .Some(25u16)
+    assert jdk_feature_version("JAVA_VERSION=\"1.8.0_402\"") == .Some(8u16)
+    assert jdk_feature_version("JAVA_VERSION=\"1.7.0_80\"") == .Some(7u16)
+    assert jdk_feature_version("JAVA_VERSION=\"1.11.0\"") == .Some(11u16)
+    assert jdk_feature_version("JAVA_VERSION=\"25-ea\"") == .Some(25u16)
+    assert jdk_feature_version("JAVA_VERSION=\"21.0.1+12\"") == .Some(21u16)
+    assert jdk_feature_version("IMPLEMENTOR=\"x\"\r\nJAVA_VERSION=\"21.0.3\"\r\n") == .Some(21u16)
+    assert jdk_feature_version("JAVA_VERSION=\"1\"") == .Some(1u16)
+    assert jdk_feature_version("JAVA_VERSION=\"999\"") == .Some(999u16)
+
+    // Invalid entry followed by a valid entry falls through to the valid one.
+    assert jdk_feature_version("JAVA_VERSION=\"abc\"\nJAVA_VERSION=\"21.0.2\"\n") == .Some(21u16)
+
+    // Rejected formats and boundaries.
+    assert jdk_feature_version("") is .None
+    assert jdk_feature_version("IMPLEMENTOR=\"OpenJDK\"") is .None
+    assert jdk_feature_version("MY_JAVA_VERSION=\"21\"") is .None
+    assert jdk_feature_version("java_version=\"21\"") is .None
+    assert jdk_feature_version("JAVA_VERSION=21") is .None
+    assert jdk_feature_version("JAVA_VERSION=\"\"") is .None
+    assert jdk_feature_version("JAVA_VERSION=\"0\"") is .None
+    assert jdk_feature_version("JAVA_VERSION=\"abc\"") is .None
+    assert jdk_feature_version("JAVA_VERSION=\"1.\"") is .None
+    assert jdk_feature_version("JAVA_VERSION=\"1000\"") is .None
+}
+
+test "compared matches exact validated release range 17..=25" {
+    assert !compared(0u16)
+    assert !compared(8u16)
+    assert !compared(11u16)
+    assert !compared(16u16)
+    assert compared(17u16)
+    assert compared(18u16)
+    assert compared(21u16)
+    assert compared(24u16)
+    assert compared(25u16)
+    assert !compared(26u16)
+    assert !compared(99u16)
+}
+
+test "harmless option predicate handles encoding case, required values, and exact flags" {
+    assert harmless("-encoding", .Some("utf-8"))
+    assert harmless("-encoding", .Some("UTF-8"))
+    assert harmless("-encoding", .Some("utf8"))
+    assert harmless("-encoding", .Some("Utf8"))
+    assert !harmless("-encoding", .Some("ISO-8859-1"))
+    assert !harmless("-encoding", .Some("ASCII"))
+    assert !harmless("-encoding", .Some(""))
+    assert !harmless("-encoding", .None)
+
+    for opt in ["-Xmaxerrs", "-Xmaxwarns"] {
+        assert harmless(opt, .Some("0"))
+        assert harmless(opt, .Some("100"))
+        assert harmless(opt, .Some("2147483647"))
+        assert !harmless(opt, .Some("val"))
+        assert !harmless(opt, .Some(""))
+        assert !harmless(opt, .Some("-1"))
+        assert !harmless(opt, .Some("2147483648"))
+        assert !harmless(opt, .None)
+    }
+
+    for opt in ["-sourcepath", "--source-path", "-h"] {
+        assert harmless(opt, .Some("val"))
+        assert harmless(opt, .Some(""))
+        assert !harmless(opt, .None)
+    }
+
+    for flag in [
+        "-XDskipDuplicateBridges=true",
+        "-XDcompilePolicy=simple",
+        "--should-stop=ifError=FLOW",
+        "-implicit:none",
+        "-implicit:class",
+        "-XDuseUnsharedTable=true",
+        "-Xdiags:compact",
+        "-Xdiags:verbose",
+        "-Xdiags:",
+    ] {
+        assert harmless(flag, .None)
+        assert harmless(flag, .Some("ignored"))
+    }
+
+    for bad in [
+        "-XDskipDuplicateBridges=false",
+        "-XDcompilePolicy=byfile",
+        "--should-stop=ifNoError=FLOW",
+        "-implicit:other",
+        "-Xdiags",
+        "-Xprint",
+        "-verbose",
+        "-O",
+        "",
+    ] {
+        assert !harmless(bad, .None)
+        assert !harmless(bad, .Some("val"))
+    }
+}
+
+test "extra_value returns last matching value and handles dangling flags" {
+    let empty = default_opts()
+    assert extra_value(empty, ["-sourcepath", "--source-path"]) is .None
+
+    let dangling = default_opts()
+    dangling.extra_flags = ["-sourcepath"]
+    assert extra_value(dangling, ["-sourcepath", "--source-path"]) is .None
+
+    let multi = default_opts()
+    multi.extra_flags = [
+        "-sourcepath", "src1",
+        "-XDuseUnsharedTable=true",
+        "--source-path", "src2",
+        "-h", "hdr1",
+        "-h", "hdr2",
+    ]
+    assert extra_value(multi, ["-sourcepath", "--source-path"]) is .Some("src2")
+    assert extra_value(multi, ["-h"]) is .Some("hdr2")
+    assert extra_value(multi, ["-Xmaxerrs"]) is .None
+
+    // Value of a matched flag is skipped rather than re-interpreted as a flag name.
+    let tricky = default_opts()
+    tricky.extra_flags = ["-sourcepath", "-h", "-Xmaxerrs", "10"]
+    assert extra_value(tricky, ["-sourcepath"]) is .Some("-h")
+    assert extra_value(tricky, ["-h"]) is .None
+}
+
+test "typed_options_refused enforces full refusal matrix and precedence" {
+    // Module path (-p and --module-path)
+    assert edge_refused_reason(typed_edge_parse(["-p", "mods", "--release", "21", "A.java"]), 24u16) == "module path"
+    assert edge_refused_reason(typed_edge_parse(["--module-path=mods", "-proc:only", "-Werror", "A.java"]), 24u16) == "module path"
+
+    // -proc:only precedes -Werror and -Xlint
+    assert edge_refused_reason(typed_edge_parse(["-proc:only", "-Werror", "-Xlint:all", "A.java"]), 24u16) == "-proc:only"
+
+    // -Werror precedes -Xlint
+    assert edge_refused_reason(typed_edge_parse(["-Werror", "-Xlint:all", "A.java"]), 24u16) == "-Werror"
+
+    // -Xlint matrix
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint", "A.java"]), 24u16) == "-Xlint:all"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:unchecked", "A.java"]), 24u16) == "-Xlint:unchecked"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:-serial,rawtypes", "A.java"]), 24u16) == "-Xlint:rawtypes"
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Xlint:none,-deprecation", "-d", "out", "A.java"]), 24u16) is .None
+
+    // Bazel metadata flags are stripped before harmlessness checks.
+    let bazel = typed_edge_parse([
+        "--release", "21", "-proc:none", "-d", "out",
+        "--target_label=//pkg:lib",
+        "--strict_java_deps", "ERROR",
+        "--compress_jar",
+        "--rule_kind=java_library",
+        "A.java",
+    ])
+    assert typed_options_refused(bazel, 24u16) is .None
+
+    // Harmless javac extra flags are accepted.
+    let ok_extras: Vec<Vec<str>> = [
+        ["-encoding", "utf8"],
+        ["-Xmaxerrs", "50"],
+        ["-Xmaxwarns", "10"],
+        ["--source-path", "src"],
+        ["-h", "headers"],
+        ["-XDskipDuplicateBridges=true"],
+        ["-XDcompilePolicy=simple"],
+        ["--should-stop=ifError=FLOW"],
+        ["-implicit:none"],
+        ["-implicit:class"],
+        ["-Xdiags:compact"],
+        ["-Xdiags:verbose"],
+        ["-XDuseUnsharedTable=true"],
+    ]
+    for ok_extra in ok_extras {
+        let args = edge_plain_args()
+        for f in ok_extra { args.push(f.clone()) }
+        assert typed_options_refused(typed_edge_parse(args), 24u16) is .None
+    }
+
+    // Dangling value-taking flags and unsupported extra flags are refused.
+    for bad_flag in ["-encoding", "-Xmaxerrs", "-Xmaxwarns", "-sourcepath", "--source-path", "-h", "--enable-preview", "-Xprint"] {
+        let args = edge_plain_args()
+        args.push(bad_flag.clone())
+        assert edge_refused_reason(typed_edge_parse(args), 24u16) == "option $bad_flag"
+    }
+
+    // -g:<items> custom debug info matrix
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:lines", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:vars", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:source", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:lines,vars,source", "A.java"]), 24u16) is .None
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-g:lines,bad", "A.java"]), 24u16) == "-g:lines,bad"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-g:", "A.java"]), 24u16) == "-g:"
+
+    // --release combined with -source or -target
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-source", "17", "A.java"]), 24u16) == "-source or -target with --release"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-target", "17", "A.java"]), 24u16) == "-source or -target with --release"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-source", "17", "-target", "17", "A.java"]), 24u16) == "-source or -target with --release"
+
+    // Version ordering and comparison checks
+    assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "17", "A.java"]), 24u16) == "-target is older than -source"
+    assert edge_refused_reason(typed_edge_parse(["-source", "25", "A.java"]), 24u16) == "-target is older than -source"
+    assert edge_refused_reason(typed_edge_parse(["-source", "11", "-target", "11", "A.java"]), 24u16) == "-source 11 has not been compared with javac yet"
+    assert edge_refused_reason(typed_edge_parse(["-source", "16", "-target", "17", "A.java"]), 24u16) == "-source 16 has not been compared with javac yet"
+    assert edge_refused_reason(default_opts(), 11u16) == "-source 11 has not been compared with javac yet"
+    assert typed_options_refused(default_opts(), 17u16) is .None
+    assert typed_options_refused(default_opts(), 24u16) is .None
+
+    // Annotation processor discovery boundary at JDK 23
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 22u16) == "annotation processors may be on the class path"
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-cp", "a.jar", "-proc:none", "A.java"]), 22u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "A.java"]), 22u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 23u16) is .None
+
+    // Release newer than JDK and uncompared release target
+    assert edge_refused_reason(typed_edge_parse(["--release", "25", "A.java"]), 24u16) == "release 25 is newer than the JDK"
+    assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "25", "A.java"]), 24u16) == "release 25 is newer than the JDK"
+    assert typed_options_refused(typed_edge_parse(["--release", "24", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "25", "A.java"]), 25u16) is .None
+
+    let future_target = default_opts()
+    future_target.source_ver = .Some(17u16)
+    future_target.target_ver = .Some(26u16)
+    assert edge_refused_reason(future_target, 27u16) == "release 26 has not been compared with javac yet"
+}
+
+test "typed_build maps release, source/target, debug tables, parameters, and compile policy" {
+    let dflt = typed_build(typed_edge_parse(["A.java"]), 24u16)
+    assert dflt.library == 0u32
+    assert dflt.major == 68u16
+    assert dflt.gen.own_jdk
+    assert dflt.gen.level == 68u16
+    assert dflt.gen.javac == 24u16
+    assert dflt.gen.lines && dflt.gen.source && !dflt.gen.vars && !dflt.gen.params && !dflt.gen.simple
+
+    let rel25 = typed_build(typed_edge_parse(["--release", "25", "-XDcompilePolicy=simple", "A.java"]), 25u16)
+    assert rel25.library == 25u32
+    assert rel25.major == 69u16
+    assert !rel25.gen.own_jdk
+    assert rel25.gen.level == 0u16
+    assert rel25.gen.javac == 25u16
+    assert rel25.gen.simple
+
+    let only_src = typed_build(typed_edge_parse(["-source", "17", "-XDcompilePolicy=byfile", "A.java"]), 24u16)
+    assert only_src.library == 0u32
+    assert only_src.major == 68u16
+    assert only_src.gen.own_jdk
+    assert only_src.gen.level == 61u16
+    assert !only_src.gen.simple
+
+    let only_tgt = typed_build(typed_edge_parse(["-target", "21", "A.java"]), 24u16)
+    assert only_tgt.library == 0u32
+    assert only_tgt.major == 65u16
+    assert only_tgt.gen.own_jdk
+    assert only_tgt.gen.level == 68u16
+
+    let g_all = typed_build(typed_edge_parse(["-g", "-parameters", "A.java"]), 24u16)
+    assert g_all.gen.lines && g_all.gen.source && g_all.gen.vars && g_all.gen.params
+
+    let g_none = typed_build(typed_edge_parse(["-g:none", "A.java"]), 24u16)
+    assert !g_none.gen.lines && !g_none.gen.source && !g_none.gen.vars
+
+    let g_lines = typed_build(typed_edge_parse(["-g:lines", "A.java"]), 24u16)
+    assert g_lines.gen.lines && !g_lines.gen.source && !g_lines.gen.vars
+
+    let g_source = typed_build(typed_edge_parse(["-g:source", "A.java"]), 24u16)
+    assert !g_source.gen.lines && g_source.gen.source && !g_source.gen.vars
+
+    let g_vars = typed_build(typed_edge_parse(["-g:vars", "A.java"]), 24u16)
+    assert !g_vars.gen.lines && !g_vars.gen.source && g_vars.gen.vars
+
+    let g_ls = typed_build(typed_edge_parse(["-g:lines,source", "A.java"]), 24u16)
+    assert g_ls.gen.lines && g_ls.gen.source && !g_ls.gen.vars
+}
+
+test "typed path, label, empty-mark, and TypedKeep helpers handle edge cases" {
+    assert at_dir("", "a/B.java") == "a/B.java"
+    assert at_dir("", "/abs/B.java") == "/abs/B.java"
+    assert at_dir("root", "a/B.java") == "root/a/B.java"
+    assert at_dir("root/", "a/B.java") == "root/a/B.java"
+    assert at_dir("root", "/abs/B.java") == "/abs/B.java"
+    assert at_dir("root/", "/abs/B.java") == "/abs/B.java"
+    assert at_dir("/", "a.java") == "/a.java"
+    assert at_dir("", "") == ""
+
+    assert last_part("a/b/Main.java") == "Main.java"
+    assert last_part("Main.java") == "Main.java"
+    assert last_part("/Main.java") == "Main.java"
+    assert last_part("a/b/") == ""
+    assert last_part("") == ""
+
+    let none_out = default_opts()
+    assert typed_label(none_out, "") == "0:|0:|0:"
+    let dir_out = default_opts()
+    dir_out.output_dir = .Some("out/classes")
+    assert typed_label(dir_out, "") == "0:|0:|1:11:out/classes"
+    let jar_out = default_opts()
+    jar_out.output_jar = .Some("out/app.jar")
+    assert typed_label(jar_out, "") == "0:|1:11:out/app.jar|0:"
+    let both_out = default_opts()
+    both_out.output_dir = .Some("out/classes")
+    both_out.output_jar = .Some("out/app.jar")
+    assert typed_label(both_out, "") == "0:|1:11:out/app.jar|1:11:out/classes"
+    assert typed_label(both_out, "sb/") == "2:sb|1:11:out/app.jar|1:11:out/classes"
+
+    let no_marks: Vec<Vec<u8>> = []
+    let empty_mark: Vec<u8> = []
+    assert !has_empty(no_marks)
+    assert !has_empty([edge_bytes1(1u8), edge_bytes1(2u8)])
+    assert has_empty([empty_mark.clone(), edge_bytes1(1u8)])
+    assert has_empty([edge_bytes1(1u8), empty_mark.clone()])
+    assert has_empty([edge_bytes1(1u8), empty_mark.clone(), edge_bytes1(2u8)])
+
+    let keep = TypedKeep.new()
+    assert keep.most == TYPED_KEEP_BYTES
+    assert keep.jars_opened() == 0u64
+    assert keep.stats.read == 0u64 && keep.stats.compiled == 0u64 && keep.stats.reused == 0u64 && keep.stats.fresh == 0u64
+    let small_keep = TypedKeep.new(4096u64)
+    assert small_keep.most == 4096u64
+    assert small_keep.jars_opened() == 0u64
+}
+
+test "runs_of merges small neighbours, orders largest first, and breaks ties by index" {
+    let empty_jobs: Vec<Job> = []
+    assert runs_of(empty_jobs).len() == 0u64
+
+    let single = runs_of([edge_make_job(0u64, 123u64)])
+    assert single.len() == 1u64
+    assert single[0].from == 0u64 && single[0].to == 1u64 && single[0].size == 123u64
+
+    // All zero-size jobs merge into one run (most == 0, 0 + 0 <= 0).
+    let zeros = runs_of([edge_make_job(0u64, 0u64), edge_make_job(1u64, 0u64), edge_make_job(2u64, 0u64)])
+    assert zeros.len() == 1u64
+    assert zeros[0].from == 0u64 && zeros[0].to == 3u64 && zeros[0].size == 0u64
+
+    // total = 3200 -> most = 100.
+    // [10, 20, 30] -> size 60 (from 0..3)
+    // [200]        -> size 200 (from 3..4)
+    // [2890]       -> size 2890 (from 4..5)
+    // [40, 10]     -> size 50 (from 5..7)
+    let mixed = runs_of([
+        edge_make_job(0u64, 10u64),
+        edge_make_job(1u64, 20u64),
+        edge_make_job(2u64, 30u64),
+        edge_make_job(3u64, 200u64),
+        edge_make_job(4u64, 2890u64),
+        edge_make_job(5u64, 40u64),
+        edge_make_job(6u64, 10u64),
+    ])
+    assert mixed.len() == 4u64
+    assert mixed[0].from == 4u64 && mixed[0].to == 5u64 && mixed[0].size == 2890u64
+    assert mixed[1].from == 3u64 && mixed[1].to == 4u64 && mixed[1].size == 200u64
+    assert mixed[2].from == 0u64 && mixed[2].to == 3u64 && mixed[2].size == 60u64
+    assert mixed[3].from == 5u64 && mixed[3].to == 7u64 && mixed[3].size == 50u64
+
+    // Equal-size runs keep ascending `from` order.
+    let tied = runs_of([edge_make_job(0u64, 50u64), edge_make_job(1u64, 50u64), edge_make_job(2u64, 50u64)])
+    assert tied.len() == 3u64
+    assert tied[0].from == 0u64 && tied[1].from == 1u64 && tied[2].from == 2u64
+}
+
+test "jar_of builds empty, full, and header-stripped jars cleanly" {
+    let empty_classes: Vec<(str, Vec<u8>)> = []
+    let empty_jar = jar_of(empty_classes, false)
+    assert redeye.classfile.list_jar_entries(empty_jar.view_of()).len() == 0u64
+
+    let unit = redeye.emit.parse_java(
+        "package demo;\npublic class Sample {\n    public static final int K = 7;\n    public static int inc(int x) { int y = x + 1; return y; }\n}\n"
+    )
+    let cls = redeye.emit.emit_class(unit, 61u16)
+    let full_jar = jar_of([("demo/Sample.class", cls.clone())], false)
+    let full_entries = redeye.classfile.list_jar_entries(full_jar.view_of())
+    assert full_entries.len() == 1u64
+    assert full_entries[0].name == "demo/Sample.class"
+    match redeye.classfile.read_jar_entry_bytes(full_jar.view_of(), full_entries[0]) {
+        .Some(bytes) => assert bytes == cls
+        .None => assert false
+    }
+
+    let hdr_jar = jar_of([("demo/Sample.class", cls.clone())], true)
+    let hdr_entries = redeye.classfile.list_jar_entries(hdr_jar.view_of())
+    assert hdr_entries.len() == 1u64
+    assert hdr_entries[0].name == "demo/Sample.class"
+    match redeye.classfile.read_jar_entry_bytes(hdr_jar.view_of(), hdr_entries[0]) {
+        .Some(bytes) => {
+            assert bytes.len() > 0u64 && bytes.len() < cls.len()
+            match redeye.classfile.read_class(bytes.view_of()) {
+                .Some(ci) => {
+                    assert ci.this_class == "demo/Sample"
+                    assert ci.major_version == 61u16
+                    assert ci.fields.len() == 1u64
+                    assert ci.methods.len() >= 1u64
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+}
+
+test "router predicates: tier_name, is_native_processor, and is_native_plugin edge cases" {
+    assert tier_name(.Hottest) == "Hottest"
+    assert tier_name(.Hot) == "Hot"
+    assert tier_name(.Hotish) == "Hotish"
+    assert tier_name(.Normal) == "Normal"
+
+    assert is_native_processor("lombok.launch.AnnotationProcessorHider$$AnnotationProcessor")
+    assert is_native_processor("lombok.core.AnnotationProcessor")
+    assert is_native_processor("lombok.javac.apt.LombokProcessor")
+    assert is_native_processor("  lombok.core.AnnotationProcessor  ")
+    assert is_native_processor("lombok.custom.Proc")
+    assert !is_native_processor("com.example.lombok.Fake")
+    assert !is_native_processor("lombok")
+    assert !is_native_processor("LOMBOK.core.AnnotationProcessor")
+    assert !is_native_processor("dagger.internal.codegen.ComponentProcessor")
+    assert !is_native_processor("")
+    assert !is_native_processor("   ")
+
+    assert is_native_plugin("ErrorProne")
+    assert is_native_plugin("  ErrorProne  ")
+    assert is_native_plugin("ErrorProne -Xep:NullAway:ERROR")
+    assert is_native_plugin("  ErrorProne -XepAllDisabledChecksAsWarnings")
+    assert is_native_plugin("com.google.errorprone.ErrorProneJavacPlugin")
+    assert !is_native_plugin("ErrorProneExtra")
+    assert !is_native_plugin("errorprone")
+    assert !is_native_plugin("com.google.errorprone")
+    assert !is_native_plugin("CustomPlugin")
+    assert !is_native_plugin("")
+    assert !is_native_plugin("   ")
+}
+
+test "choose_tier routing edge cases: precedence, -proc modes, processor_path, and plugin short names" {
+    // Exotic plugin overrides -proc:none, non-native AP, and native plugins; reason uses trimmed first token only.
+    let (t_exotic, r_exotic) = choose_tier(typed_edge_parse([
+        "-proc:none",
+        "-processor", "dagger.internal.codegen.ComponentProcessor",
+        "-Xplugin:   MyPlugin --strict=true",
+        "A.java",
+    ]))
+    assert t_exotic is .Normal
+    assert r_exotic.contains("'MyPlugin'")
+    assert !r_exotic.contains("--strict=true")
+
+    // -proc:only with no processors or processor_path stays Hottest; with Lombok -> Hot; with Dagger -> Hotish.
+    let (t_only_empty, _) = choose_tier(typed_edge_parse(["-proc:only", "A.java"]))
+    assert t_only_empty is .Hottest
+    let (t_only_lombok, _) = choose_tier(typed_edge_parse(["-proc:only", "-processor", "lombok.core.AnnotationProcessor", "A.java"]))
+    assert t_only_lombok is .Hot
+    let (t_only_dagger, _) = choose_tier(typed_edge_parse(["-proc:only", "-processor", "dagger.internal.codegen.ComponentProcessor", "A.java"]))
+    assert t_only_dagger is .Hotish
+
+    // -proc:none disables both Lombok and non-native processor_path, but not native plugins.
+    let (t_none_lombok, _) = choose_tier(typed_edge_parse(["-proc:none", "-processor", "lombok.core.AnnotationProcessor", "A.java"]))
+    assert t_none_lombok is .Hottest
+    let (t_none_pp, _) = choose_tier(typed_edge_parse(["-proc:none", "-processorpath", "ap/dagger.jar", "A.java"]))
+    assert t_none_pp is .Hottest
+    let (t_none_lombok_jar, _) = choose_tier(typed_edge_parse(["-proc:none", "-processorpath", "ap/lombok.jar", "A.java"]))
+    assert t_none_lombok_jar is .Hottest
+    let (t_none_ep, r_none_ep) = choose_tier(typed_edge_parse(["-proc:none", "-Xplugin:ErrorProne", "A.java"]))
+    assert t_none_ep is .Hot
+    assert r_none_ep.contains("ErrorProne")
+
+    // Implicit processor_path discovery: case-insensitive lombok jar -> Hot; mixed jars -> Hotish.
+    let (t_lombok_jar, r_lombok_jar) = choose_tier(typed_edge_parse(["-processorpath", "lib/LOMBOK-1.18.30.jar", "A.java"]))
+    assert t_lombok_jar is .Hot
+    assert r_lombok_jar.contains("Lombok")
+    let (t_mixed_jar, r_mixed_jar) = choose_tier(typed_edge_parse(["-processorpath", "lib/lombok.jar:lib/mapstruct.jar", "A.java"]))
+    assert t_mixed_jar is .Hotish
+    assert r_mixed_jar.contains("processor path")
+
+    // Explicit -processor list overrides -processorpath implicit discovery.
+    let (t_exp_lombok, _) = choose_tier(typed_edge_parse([
+        "-processor", "lombok.core.AnnotationProcessor",
+        "-processorpath", "lib/mapstruct.jar",
+        "A.java",
+    ]))
+    assert t_exp_lombok is .Hot
+    let (t_exp_other, r_exp_other) = choose_tier(typed_edge_parse([
+        "-processor", "com.example.CustomAP",
+        "-processorpath", "lib/lombok.jar",
+        "A.java",
+    ]))
+    assert t_exp_other is .Hotish
+    assert r_exp_other.contains("com.example.CustomAP")
+
+    // Native ErrorProne combined with non-native AP or non-native processor_path falls back to Hotish.
+    let (t_ep_ap, r_ep_ap) = choose_tier(typed_edge_parse([
+        "-Xplugin:com.google.errorprone.ErrorProneJavacPlugin",
+        "-processor", "com.example.CustomAP",
+        "A.java",
+    ]))
+    assert t_ep_ap is .Hotish
+    assert r_ep_ap.contains("com.example.CustomAP")
+
+    let (t_ep_pp, _) = choose_tier(typed_edge_parse([
+        "-Xplugin:ErrorProne",
+        "-processorpath", "lib/immutables.jar",
+        "A.java",
+    ]))
+    assert t_ep_pp is .Hotish
+
+    // Multiple native processors and multiple native plugins stay Hot.
+    let (t_multi_hot, r_multi_hot) = choose_tier(typed_edge_parse([
+        "-processor", "lombok.core.AnnotationProcessor,lombok.javac.apt.LombokProcessor",
+        "-Xplugin:ErrorProne",
+        "-Xplugin:com.google.errorprone.ErrorProneJavacPlugin",
+        "A.java",
+    ]))
+    assert t_multi_hot is .Hot
+    assert r_multi_hot.contains("Lombok") && r_multi_hot.contains("ErrorProne")
+}
+
+test "format_tier_explanation reflects all tiers and effective major versions" {
+    let m_hot = format_tier_explanation(typed_edge_parse(["-source", "1.8", "-target", "1.8", "-processor", "lombok.core.AnnotationProcessor", "A.java"]))
+    assert m_hot.contains("tier=Hot ")
+    assert m_hot.contains("major=52 ")
+    assert m_hot.contains("Lombok")
+
+    let m_hotish = format_tier_explanation(typed_edge_parse(["--release", "17", "-processor", "com.example.Proc", "A.java"]))
+    assert m_hotish.contains("tier=Hotish ")
+    assert m_hotish.contains("major=61 ")
+    assert m_hotish.contains("com.example.Proc")
+
+    let m_normal = format_tier_explanation(typed_edge_parse(["-Xplugin:MyAstPlugin --flag", "A.java"]))
+    assert m_normal.contains("tier=Normal ")
+    assert m_normal.contains("major=65 ")
+    assert m_normal.contains("MyAstPlugin")
+}

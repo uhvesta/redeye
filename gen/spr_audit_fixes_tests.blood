@@ -1,0 +1,382 @@
+/// Pure cached unit tests for gen/switch.blood, gen/pattern.blood, and gen/record.blood audit fixes (W1-W8).
+namespace redeye.gen
+
+priv const SPR_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() { }
+    public boolean equals(Object o) { return false; }
+    public int hashCode() { return 0; }
+    public String toString() { return ""; }
+}
+public final class String {
+    public int length() { return 0; }
+}
+public final class Class<T> { }
+public interface Cloneable { }
+public interface Comparable<T> { int compareTo(T o); }
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, java.io.Serializable {
+    protected Enum(String name, int ordinal) { }
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+    public static <T extends Enum<T>> T valueOf(Class<T> type, String name) { return null; }
+}
+public abstract class Record { protected Record() { } }
+public class Throwable { public Throwable() { } public String toString() { return ""; } }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class IncompatibleClassChangeError extends RuntimeException { public IncompatibleClassChangeError() { } }
+public class MatchException extends RuntimeException { public MatchException(String msg, Throwable cause) { } }
+public abstract class Number { }
+public final class Integer extends Number { public static Integer valueOf(int i) { return null; } }
+"#
+
+priv const SPR_IO: str = r#"package java.io;
+public interface Serializable { }
+"#
+
+priv const SPR_UTIL: str = r#"package java.util;
+public final class Objects { public static <T> T requireNonNull(T obj) { return obj; } }
+"#
+
+priv fn spr_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn spr_world(text: str, major: u16) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 67u16 { 23 } else if major >= 65u16 { 21 } else { 17 }
+    spr_put(mut w, "/jdk/src/java/lang/Lang.java", SPR_LANG)
+    spr_put(mut w, "/jdk/src/java/io/Serializable.java", SPR_IO)
+    spr_put(mut w, "/jdk/src/java/util/Objects.java", SPR_UTIL)
+    spr_put(mut w, "/w/T.java", text)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn spr_compile(text: str, major: u16, javac: u16) -> Result<Vec<ClassOut>, str> { provide { langserve.Never } {
+    let (w, fid) = spr_world(text, major)
+    if fid == langserve.NONE { return .Err("no file") }
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.javac = javac
+    if !g.file(mut q, d.cx(), mut a, major, "T.java") { return .Err(g.why.clone()) }
+    .Ok(g.out)
+} }
+
+priv fn spr_expect_err(r: Result<Vec<ClassOut>, str>, want: str) {
+    match r {
+        .Err(msg) => { assert msg == want },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn spr_expect_ok(r: Result<Vec<ClassOut>, str>, name: str) -> Vec<u8> {
+    match r {
+        .Ok(outs) => {
+            for o in outs { if o.name == name { return o.bytes.clone() } }
+            assert false
+            []
+        }
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn spr_hex(bytes: Vec<u8>) -> str {
+    let hex = std.bytes.Bytes.new()
+    for x in bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex.view_of())
+}
+
+priv fn spr_u16(b: Vec<u8>, at: u64) -> u16 { (b[at].to_u16() << 8u16) | b[at + 1].to_u16() }
+
+priv fn spr_u32(b: Vec<u8>, at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+priv fn spr_method_code(b: Vec<u8>, target: str) -> Vec<u8> {
+    let cp_count = spr_u16(b, 8).to_u64()
+    let utf8: Vec<str> = [""]
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < cp_count {
+        let tag = b[p]
+        p += 1
+        utf8.push("")
+        if tag == 1u8 {
+            let n = spr_u16(b, p).to_u64()
+            p += 2
+            let sb: Vec<u8> = []
+            for k in p..(p + n) { sb.push(b[k]) }
+            utf8[i] = std.text.from_utf8_lossy(sb.view_of())
+            p += n
+        } else if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            p += 2
+        } else if tag == 15u8 {
+            p += 3
+        } else if tag == 5u8 || tag == 6u8 {
+            p += 8
+            utf8.push("")
+            i += 1
+        } else {
+            p += 4
+        }
+        i += 1
+    }
+    p += 6
+    let ifc = spr_u16(b, p).to_u64()
+    p += 2 + ifc * 2
+    let fc = spr_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..fc {
+        let ac = spr_u16(b, p + 6).to_u64()
+        p += 8
+        for _ in 0..ac {
+            let al = spr_u32(b, p + 2).to_u64()
+            p += 6 + al
+        }
+    }
+    let mc = spr_u16(b, p).to_u64()
+    p += 2
+    for _ in 0..mc {
+        let name = utf8[spr_u16(b, p + 2).to_u64()].clone()
+        let ac = spr_u16(b, p + 6).to_u64()
+        p += 8
+        for _ in 0..ac {
+            let an = utf8[spr_u16(b, p).to_u64()].clone()
+            let al = spr_u32(b, p + 2).to_u64()
+            if name == target && an == "Code" {
+                let cl = spr_u32(b, p + 10).to_u64()
+                let code: Vec<u8> = []
+                for k in (p + 14)..(p + 14 + cl) { code.push(b[k]) }
+                return code
+            }
+            p += 6 + al
+        }
+    }
+    []
+}
+
+priv fn spr_permits_next(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let d = langserve.Doc.open(0u32, .Java, bytes.clone())
+    let cx = d.cx()
+    let k: u64 = 0
+    while k < cx.toks.len() {
+        let t = cx.toks[k]
+        if t.kind == langserve.T_IDENT && (t.h == langserve.hash_str("class") || t.h == langserve.hash_str("interface")) { break }
+        k += 1
+    }
+    let name_tok = (k + 1).to_u32()
+    let end = body_at(cx, name_tok)
+    let p = find_permits(cx, name_tok, end)
+    if p >= end || p + 1 >= cx.toks.len() { return "" }
+    let tok = cx.toks[p + 1]
+    let out: Vec<u8> = []
+    for idx in tok.at.to_u64()..tok.end.to_u64() { out.push(bytes[idx]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn spr_find_kind(a: langserve.JAttr, kind: u8) -> u32 {
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == kind { return i.to_u32() }
+    }
+    langserve.NONE
+}
+
+// W2: const_told excludes both None and Unknown while accepting real constants.
+test "gen/spr_w2_const_told" {
+    assert !const_told(.None)
+    assert !const_told(.Unknown)
+    assert const_told(.Int(1i32))
+    assert const_told(.Char(65u16))
+    assert const_told(.Bool(true))
+    assert const_told(.Str("x"))
+}
+
+// W1: switch expression with try (result != NONE) and subtype/generic arms on javac 24 and 25.
+test "gen/spr_w1_yield_switch_try_and_subtypes" {
+    let src_try = r#"class T {
+    static String f(int k) {
+        return switch (k) {
+            case 1 -> {
+                try { yield "a"; } catch (RuntimeException e) { yield "b"; }
+            }
+            default -> "c";
+        };
+    }
+}
+"#
+    let c24 = spr_expect_ok(spr_compile(src_try, 65u16, 24u16), "T")
+    let c25 = spr_expect_ok(spr_compile(src_try, 65u16, 25u16), "T")
+    assert spr_method_code(c24, "f").len() > 0
+    assert spr_method_code(c25, "f").len() > 0
+
+    let src_var = r#"class T {
+    static <U extends java.io.Serializable> U f(int k, U a, U b) {
+        return switch (k) {
+            case 1 -> a;
+            default -> b;
+        };
+    }
+}
+"#
+    let v24 = spr_method_code(spr_expect_ok(spr_compile(src_var, 65u16, 24u16), "T"), "f")
+    let v25 = spr_method_code(spr_expect_ok(spr_compile(src_var, 65u16, 25u16), "T"), "f")
+    assert v24.len() == v25.len() + 6
+    assert spr_hex(v24).contains("c000")
+    assert !spr_hex(v25).contains("c000")
+
+    let src_sub = r#"class T {
+    static Object f(int k, String s, Integer i) {
+        return switch (k) {
+            case 1 -> s;
+            default -> i;
+        };
+    }
+}
+"#
+    let s25 = spr_method_code(spr_expect_ok(spr_compile(src_sub, 65u16, 25u16), "T"), "f")
+    assert s25.len() > 0
+    assert !spr_hex(s25).contains("c000")
+}
+
+// W4: open switch rejects null selector cleanly on both Java 21 (65) and Java 23 (67).
+test "gen/spr_w4_open_switch_null_selector_refused" {
+    let src = r#"class T {
+    static int f() {
+        return switch (null) {
+            case String s -> 1;
+            default -> 0;
+        };
+    }
+}
+"#
+    spr_expect_err(spr_compile(src, 65u16, 21u16), "pattern")
+    spr_expect_err(spr_compile(src, 67u16, 23u16), "pattern")
+}
+
+// W5: missing component slot in comp_inits refuses instead of loading slot 0 (this).
+test "gen/spr_w5_comp_inits_missing_slot_refused" { provide { langserve.Never } {
+    let (w, fid) = spr_world("record R(int x) { }\n", 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let g = Gen.new()
+    g.cls = g.w.begin(65u16, 0x0010u16, "R", "java/lang/Object")
+    let dk = g.w.cp.sym("()V")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: false, owner: g.cls, desc: dk, major: 65u16, fat: false })
+    g.comps.push(Comp { f: langserve.Ref { file: fid, sym: 0u32 }, a: 0u32, t: 0u32, get: langserve.Ref { file: fid, sym: 1u32 }, made: true })
+    g.comp_inits(mut q)
+    assert g.why == "record component slot not certain"
+} }
+
+// W5: missing pattern slot in load_subject and missing rec_slot in take_apart refuse cleanly.
+test "gen/spr_w5_pattern_missing_slots_refused" { provide { langserve.Never } {
+    let src = "class T { record P(int x) { } static int f(Object o) { if (o instanceof P(int x)) { return x; } return 0; } }\n"
+    let (w, fid) = spr_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src.clone()))
+    let cx = d.cx()
+    let pat_id = spr_find_kind(a, langserve.J_PAT)
+    let rec_id = spr_find_kind(a, langserve.J_RECPAT)
+    assert pat_id != langserve.NONE
+    assert rec_id != langserve.NONE
+
+    let g1 = Gen.new()
+    g1.file_id = fid
+    g1.lines = line_starts(std.bytes.of_str(src.clone()))
+    g1.cls = g1.w.begin(65u16, 0x0010u16, "T", "java/lang/Object")
+    let dk1 = g1.w.cp.sym("()V")
+    g1.m.begin(mut g1.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g1.cls, desc: dk1, major: 65u16, fat: false })
+    let open = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: q.java_lang_j("Object"), last_all: 0 }
+    g1.load_subject(mut q, cx, mut a, pat_id, open)
+    assert g1.why == "pattern without a variable"
+
+    let g2 = Gen.new()
+    g2.file_id = fid
+    g2.lines = line_starts(std.bytes.of_str(src))
+    g2.cls = g2.w.begin(65u16, 0x0010u16, "T", "java/lang/Object")
+    let dk2 = g2.w.cp.sym("()V")
+    g2.m.begin(mut g2.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g2.cls, desc: dk2, major: 65u16, fat: false })
+    let pn = a.c.tree.node(pat_id)
+    g2.slots.insert(local_at(cx, pn.t), 1u32)
+    let no: u32 = 0u32
+    g2.take_apart(mut q, cx, mut a, rec_id, 0, mut no)
+    assert g2.why == "record pattern slot not certain"
+} }
+
+// W6: Gen.component refuses non-JK_INST pattern types instead of calling sym(r).
+test "gen/spr_w6_component_non_inst_refused" { provide { langserve.Never } {
+    let src = "class T { static void f(Object o) { if (o instanceof int x) { } } }\n"
+    let (w, fid) = spr_world(src, 65u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(src.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(src.clone()))
+    let pat_id = spr_find_kind(a, langserve.J_PAT)
+    assert pat_id != langserve.NONE
+    let g = Gen.new()
+    g.file_id = fid
+    g.lines = line_starts(std.bytes.of_str(src))
+    let (r, t) = g.component(mut q, d.cx(), mut a, pat_id, 0)
+    assert r.file == langserve.NONE
+    assert r.sym == langserve.NONE
+    assert t == langserve.JT_UNK
+    assert g.why == "record not certain"
+} }
+
+// W7: find_permits tracks parens and angles nesting, and permitted refuses unresolved TY_INST and empty entries.
+test "gen/spr_w7_find_permits_and_permitted_validation" {
+    assert spr_permits_next("class Foo extends @Ann(permits = 1) Base { }") == ""
+    assert spr_permits_next("class Foo(int permits) extends Base { }") == ""
+    assert spr_permits_next("class Foo(int permits) permits Sub { }") == "Sub"
+    assert spr_permits_next("class Foo extends Outer<A, @Ann(permits) B>.Inner permits Sub { }") == "Sub"
+    assert spr_permits_next("class Foo extends com.permits.Base permits Sub { }") == "Sub"
+    assert spr_permits_next("sealed interface I permits com.foo.Sub { }") == "com"
+
+    spr_expect_err(spr_compile("sealed class S permits Missing { }", 61u16, 21u16), "permitted class not certain")
+    spr_expect_err(spr_compile("sealed class S permits A, { } final class A extends S { }", 61u16, 21u16), "permitted class not certain")
+    let ok = spr_expect_ok(spr_compile("sealed class S permits A { } final class A extends S { }", 61u16, 21u16), "S")
+    assert ok.len() > 0
+}
+
+// W8: open_ask refuses JT_NULL and JT_UNK selectors before building an invokedynamic descriptor.
+test "gen/spr_w8_open_ask_refuses_null_and_unk" { provide { langserve.Never } {
+    let (w, fid) = spr_world("class T { }\n", 67u16)
+    assert fid != langserve.NONE
+    let q = langserve.Q.new(w)
+
+    let g1 = Gen.new()
+    g1.cls = g1.w.begin(67u16, 0x0010u16, "T", "java/lang/Object")
+    let dk1 = g1.w.cp.sym("()V")
+    g1.m.begin(mut g1.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g1.cls, desc: dk1, major: 67u16, fat: false })
+    let o1 = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: langserve.JT_NULL, last_all: 0 }
+    g1.open_ask(mut q, [], mut o1)
+    assert g1.why == "open switch selector not certain"
+
+    let g2 = Gen.new()
+    g2.cls = g2.w.begin(67u16, 0x0010u16, "T", "java/lang/Object")
+    let dk2 = g2.w.cp.sym("()V")
+    g2.m.begin(mut g2.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g2.cls, desc: dk2, major: 67u16, fat: false })
+    let o2 = Open { subject: 0u32, from: 0u32, again: 0u32, restarts: false, of: langserve.JT_UNK, last_all: 0 }
+    g2.open_ask(mut q, [], mut o2)
+    assert g2.why == "open switch selector not certain"
+} }
+
+// W3/W8: generic record emits valid class bytes through record_methods and record_attr.
+test "gen/spr_w3_w8_generic_record_compiles" {
+    let src = "record Box<T>(T value) { }\n"
+    let b = spr_expect_ok(spr_compile(src, 61u16, 21u16), "Box")
+    assert b.len() > 0
+}

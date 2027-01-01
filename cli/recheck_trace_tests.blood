@@ -1,0 +1,142 @@
+namespace redeye
+
+test "recheck_trace_parse accepts only trimmed 1" {
+    assert recheck_trace_parse(.Some("1"))
+    assert recheck_trace_parse(.Some(" 1 "))
+    assert recheck_trace_parse(.Some("1\n"))
+    assert recheck_trace_parse(.Some("\t1\r\n"))
+
+    assert !recheck_trace_parse(.None)
+    assert !recheck_trace_parse(.Some(""))
+    assert !recheck_trace_parse(.Some("   "))
+    assert !recheck_trace_parse(.Some("0"))
+    assert !recheck_trace_parse(.Some("2"))
+    assert !recheck_trace_parse(.Some("true"))
+    assert !recheck_trace_parse(.Some("yes"))
+    assert !recheck_trace_parse(.Some("10"))
+}
+
+test "RecheckRound is a zero-cost no-op when disabled" {
+    let r = RecheckRound.new(false, 1u32, 100u64)
+    let ks: Vec<u64> = [10u64, 20u64]
+    let ws: Vec<langserve.Want> = [.Class(30u64)]
+    r.record_keys(ks.view_of(), .Check, "A.java")
+    r.record_wants(ws.view_of(), .Generate, "B.java")
+    r.set_loaded(5u64)
+
+    assert r.retried == 0u64
+    assert r.check_retries == 0u64
+    assert r.gen_retries == 0u64
+    assert r.loaded == 0u64
+    assert r.unique_wants() == 0u64
+    assert r.keys().len() == 0u64
+
+    let names: Map<u64, str> = Map.new()
+    assert r.format("app", names) == ""
+}
+
+test "RecheckRound returns empty string when enabled with no retries" {
+    let r = RecheckRound.new(true, 0u32, 42u64)
+    let empty_ks: Vec<u64> = []
+    let empty_ws: Vec<langserve.Want> = []
+    r.record_keys(empty_ks.view_of(), .Check, "A.java")
+    r.record_wants(empty_ws.view_of(), .Generate, "B.java")
+    r.set_loaded(0u64)
+
+    assert r.retried == 0u64
+    assert r.unique_wants() == 0u64
+    let names: Map<u64, str> = Map.new()
+    assert r.format("app", names) == ""
+}
+
+test "RecheckRound aggregates check vs generate origins and deduplicates per file" {
+    let r = RecheckRound.new(true, 1u32, 5u64)
+    let k_obj: u64 = 1u64
+    let k_ser: u64 = 2u64
+    let k_inner: u64 = 3u64
+
+    let f1: Vec<u64> = [k_obj, k_obj, k_inner]
+    let f2: Vec<u64> = [k_obj]
+    let f3: Vec<u64> = [k_ser, k_obj]
+    r.record_keys(f1.view_of(), .Check, "First.java")
+    r.record_keys(f2.view_of(), .Generate, "Second.java")
+    r.record_keys(f3.view_of(), .Check, "Third.java")
+    r.set_loaded(3u64)
+
+    assert r.retried == 3u64
+    assert r.check_retries == 2u64
+    assert r.gen_retries == 1u64
+    assert r.unique_wants() == 3u64
+    assert r.keys().len() == 3u64
+
+    let names: Map<u64, str> = Map.new()
+    names.insert(k_obj, "java/lang/Object")
+    names.insert(k_ser, "java/io/Serializable")
+    names.insert(k_inner, "pkg/Outer$$Inner")
+
+    let got = r.format("demo", names)
+    let want = "[redeye:recheck] target=demo round=1 jobs=5 retried=3 check=2 gen=1 unique_wants=3 loaded=3\n  java/lang/Object count=3 (check=2 gen=1) sample=First.java\n  java/io/Serializable count=1 (check=1 gen=0) sample=Third.java\n  pkg/Outer$$Inner count=1 (check=1 gen=0) sample=First.java"
+    assert got == want
+}
+
+test "RecheckRound.record_wants filters Class wants and keeps non-class retries" {
+    let r = RecheckRound.new(true, 2u32, 4u64)
+    let asks_a: Vec<langserve.Want> = [.Jars, .Class(77u64), .Class(77u64), .Class(88u64)]
+    let asks_b: Vec<langserve.Want> = [.Jars]
+    r.record_wants(asks_a.view_of(), .Check, "A.java")
+    r.record_wants(asks_b.view_of(), .Generate, "B.java")
+    r.set_loaded(2u64)
+
+    assert r.retried == 2u64
+    assert r.check_retries == 1u64
+    assert r.gen_retries == 1u64
+    assert r.unique_wants() == 2u64
+
+    let names: Map<u64, str> = Map.new()
+    names.insert(77u64, "com/example/Foo")
+    names.insert(88u64, "com/example/Bar")
+
+    let got = r.format("", names)
+    let want = "[redeye:recheck] round=2 jobs=4 retried=2 check=1 gen=1 unique_wants=2 loaded=2\n  com/example/Bar count=1 (check=1 gen=0) sample=A.java\n  com/example/Foo count=1 (check=1 gen=0) sample=A.java"
+    assert got == want
+}
+
+test "RecheckRound.format respects max_wants cap and zero means unlimited" {
+    let r = RecheckRound.new(true, 1u32, 10u64)
+    let f1: Vec<u64> = [10u64, 20u64, 30u64, 40u64]
+    let f2: Vec<u64> = [30u64, 20u64]
+    let f3: Vec<u64> = [30u64]
+    r.record_keys(f1.view_of(), .Check, "One.java")
+    r.record_keys(f2.view_of(), .Check, "Two.java")
+    r.record_keys(f3.view_of(), .Generate, "Three.java")
+    r.set_loaded(4u64)
+
+    let names: Map<u64, str> = Map.new()
+    names.insert(10u64, "p/D")
+    names.insert(20u64, "p/B")
+    names.insert(30u64, "p/C")
+    names.insert(40u64, "p/A")
+
+    let capped = r.format("cap", names, 2u64)
+    let want_capped = "[redeye:recheck] target=cap round=1 jobs=10 retried=3 check=2 gen=1 unique_wants=4 loaded=4\n  p/C count=3 (check=2 gen=1) sample=One.java\n  p/B count=2 (check=2 gen=0) sample=One.java\n  ... (+2 more)"
+    assert capped == want_capped
+
+    let full = r.format("cap", names, 0u64)
+    let want_full = "[redeye:recheck] target=cap round=1 jobs=10 retried=3 check=2 gen=1 unique_wants=4 loaded=4\n  p/C count=3 (check=2 gen=1) sample=One.java\n  p/B count=2 (check=2 gen=0) sample=One.java\n  p/A count=1 (check=1 gen=0) sample=One.java\n  p/D count=1 (check=1 gen=0) sample=One.java"
+    assert full == want_full
+}
+
+test "RecheckRound.format handles missing, empty, and unresolved names without sample_file" {
+    let r = RecheckRound.new(true, 3u32, 2u64)
+    let f1: Vec<u64> = [9u64, 5u64, 7u64]
+    r.record_keys(f1.view_of(), .Generate, "")
+
+    let names: Map<u64, str> = Map.new()
+    names.insert(9u64, "")
+    names.insert(5u64, "<missing>")
+    // Key 7 is intentionally omitted from `names`.
+
+    let got = r.format("miss", names)
+    let want = "[redeye:recheck] target=miss round=3 jobs=2 retried=1 check=0 gen=1 unique_wants=3 loaded=0\n  <missing> count=1 (check=0 gen=1)\n  <missing> count=1 (check=0 gen=1)\n  <unresolved> count=1 (check=0 gen=1)"
+    assert got == want
+}

@@ -239,6 +239,9 @@ fn Gen.hoisted_stmt(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     true
 }
 
+/// Whether a constant-evaluation result has a known value (neither `None` nor `Unknown`).
+fn const_told(c: langserve.JConst) -> bool { !(c is .None) && !(c is .Unknown) }
+
 /// `x instanceof T t`: tests, then sets `t`. The slot in which `x` is kept is still in use after.
 fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>) -> Cond needs { langserve.Stop } {
     let none = Cond { op: redeye.classfile.OP_IFNE, t: 0u32, f: 0u32 }
@@ -256,26 +259,33 @@ fn Gen.match_type(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if a.c.tree.node(e).k == langserve.J_NAME { plain = q.jattr_name(cx, mut a, e).k == langserve.JN_LOCAL }
     let kept = g.m.next_local()
     // javac keeps a constant too, but goes on with the constant.
-    if !(q.jattr_const(cx, mut a, e) is .None) { g.line(cx, n.t); let v = g.vtype(mut q, from); let s = g.m.new_local(v); g.secret(cx, n, s, "", ""); g.expr(mut q, cx, mut a, e, from); g.m.store(s); plain = true }
+    if const_told(q.jattr_const(cx, mut a, e)) { g.line(cx, n.t); let v = g.vtype(mut q, from); let s = g.m.new_local(v); g.secret(cx, n, s, "", ""); g.expr(mut q, cx, mut a, e, from); if !g.why.is_empty() { return none }; g.m.store(s); plain = true }
     if !plain {
         // It is kept as what the erased code gives, which may be less than its type.
         let v = g.vtype(mut q, from)
         let _ = g.m.new_local(v)
         g.secret(cx, n, kept, "", "")
         g.line(cx, n.t)
+        let was_loose = g.loose
         g.loose = true
         let own = g.value(mut q, cx, mut a, e)
-        g.loose = false
+        g.loose = was_loose
+        if !g.why.is_empty() { return none }
+        if own == langserve.JT_UNK || !is_ref(own) { g.no(cx, n, "pattern"); return none }
         if own != from { g.m.end_scopes(kept); from = own; let w = g.vtype(mut q, own); let _ = g.m.new_local(w) }
         g.m.store(kept)
         g.m.load(kept)
-    } else { g.expr(mut q, cx, mut a, e, from) }
+    } else {
+        g.expr(mut q, cx, mut a, e, from)
+        if !g.why.is_empty() { return none }
+    }
     let k = g.w.cp.k_class(g.cname(mut q, t))
+    if !g.why.is_empty() { return none }
     g.m.instance_of(mut g.w.cp, k)
     let no = g.m.branch(redeye.classfile.OP_IFEQ)
     if !is_unnamed_pat(cx, p) {
         g.line(cx, p.a)
-        if plain { g.expr(mut q, cx, mut a, e, from) } else { g.m.load(kept) }
+        if plain { g.expr(mut q, cx, mut a, e, from); if !g.why.is_empty() { return none } } else { g.m.load(kept) }
         if q.java_goes_j(t, from) != 1u8 { g.m.checkcast(mut g.w.cp, k) }
         g.m.store(slot)
         g.take_apart(mut q, cx, mut a, ks[1], 0, mut no)
@@ -349,8 +359,10 @@ fn Gen.take_apart(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
         if slot == langserve.NONE { g.no(cx, pn, "pattern without a variable"); return }
         let pt = g.part_type(mut q, cx, mut a, p)
         if !g.why.is_empty() { return }
+        let rec_slot = g.rec_slots.lookup(t.0) ?? { g.no(cx, a.c.tree.node(t.0), "record pattern slot not certain"); return }
+        if rec_slot == langserve.NONE { g.no(cx, a.c.tree.node(t.0), "record pattern slot not certain"); return }
         g.line(cx, a.c.tree.node(t.0).a)
-        g.m.load(g.rec_slots.lookup(t.0) ?? 0u32)
+        g.m.load(rec_slot)
         let ct = g.call_part(mut q, cx, mut a, t.0, t.1)
         if !g.why.is_empty() { return }
         let v = g.vtype(mut q, ct)
@@ -393,24 +405,25 @@ fn Gen.component(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let rt = g.type_of(mut q, cx, mut a, a.c.tree.kid(n, 0))
     if !g.why.is_empty() { return none }
     let x = q.jt.nodes[rt.to_u64()]
+    if x.k != langserve.JK_INST || x.file == langserve.NONE || x.sym == langserve.NONE { g.no(cx, n, "record not certain"); return none }
     let r = langserve.Ref { file: x.file, sym: x.sym }
     let comps: Vec<langserve.Ref> = []
-    if x.k == langserve.JK_INST { for i in 0..q.w.x.files[r.file.to_u64()].file.syms.len() {
-        let y = q.w.x.files[r.file.to_u64()].file.syms[i]
-        if y.parent == r.sym && y.kind == langserve.K_FIELD && y.flags & langserve.S_STATIC == 0u16 { comps.push(langserve.Ref { file: r.file, sym: i.to_u32() }) }
-    } }
-    if q.w.x.sym(r).flags & langserve.S_RECORD == 0u16 || comps.len() + 1 != n.n.to_u64() { g.no(cx, n, "record not certain"); return none }
+    for si in 0..q.w.x.files[r.file.to_u64()].file.syms.len() {
+        let y = q.w.x.files[r.file.to_u64()].file.syms[si]
+        if y.parent == r.sym && y.kind == langserve.K_FIELD && y.flags & langserve.S_STATIC == 0u16 { comps.push(langserve.Ref { file: r.file, sym: si.to_u32() }) }
+    }
+    if q.w.x.sym(r).flags & langserve.S_RECORD == 0u16 || comps.len() + 1 != n.n.to_u64() || i >= comps.len() { g.no(cx, n, "record not certain"); return none }
     let ty = q.java_sig(comps[i])
     let ct = erased(mut q, ty)
     let e = ty.clone()
     while e.is_b("array") && e.args.len() == 1 { let x = e.args[0].clone(); e = x }
     if e.k == langserve.TY_VAR {
         let args = g.record_args(mut q, cx, mut a, id, r) ?? { g.no(cx, n, "component of a variable type"); return none }
-        let i = e.ptr.to_u64()
-        if e.r != r || i >= args.len() { g.no(cx, n, "component of a variable type"); return none }
+        let idx = e.ptr.to_u64()
+        if e.r != r || idx >= args.len() { g.no(cx, n, "component of a variable type"); return none }
         // Nothing more than its bound is known of a parameter without an argument, or of `? super T`.
-        if args[i].known() && args[i].w != langserve.W_SUPER {
-            args[i].w = 0u8
+        if args[idx].known() && args[idx].w != langserve.W_SUPER {
+            args[idx].w = 0u8
             let t = erased(mut q, langserve.java_subst(ty, r, args.view_of()))
             if t == langserve.JT_UNK { g.no(cx, n, "component type not certain"); return none }
             if q.java_goes_j(t, ct) != 1u8 {
@@ -433,7 +446,9 @@ fn Gen.record_args(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
     let m = langserve.Ty {}
     if u.k == langserve.J_RECPAT {
         let rt = g.type_of(mut q, cx, mut a, a.c.tree.kid(u, 0))
+        if !g.why.is_empty() { return .None }
         let x = q.jt.nodes[rt.to_u64()]
+        if x.k != langserve.JK_INST || x.file == langserve.NONE || x.sym == langserve.NONE { return .None }
         let w = langserve.Ref { file: x.file, sym: x.sym }
         let nth: u64 = 0
         for i in 1..u.n.to_u64() { if a.c.tree.kid(u, i) == id { nth = i - 1 } }
@@ -652,10 +667,12 @@ fn Gen.enum_desc(mut g: Gen, mut q: langserve.Q, t: u32, name: str) -> u32 needs
 /// Stores the subject and where to start.
 fn Gen.open_subject(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, t: u32, nulls: bool, mut o: Open) needs { langserve.Stop } {
     g.expr(mut q, cx, mut a, a.c.tree.kid(n, 0), t)
+    if !g.why.is_empty() { return }
     if !nulls { g.m.emit(redeye.classfile.OP_DUP); g.line(cx, n.a + 1u32); g.non_null_call() }
     // Until release 23 under javac 23+, `typeSwitch` takes `Object` (including for enums); before javac 23 enums keep `enumSwitch` and locals keep `t`.
     let enum_typed = enum_of(q, t) is .Some(_) && !g.pattern_switch_erased_subject()
     o.of = if g.w.major_version() < 67u16 && !enum_typed { q.java_lang_j("Object") } else { t }
+    if o.of == langserve.JT_UNK || o.of == langserve.JT_NULL || !is_ref(o.of) { g.no(cx, n, "pattern"); return }
     let sub_t = if g.pattern_switch_erased_subject() { o.of } else { t }
     o.subject = g.m.new_local(g.vtype(mut q, sub_t))
     g.secret(cx, n, o.subject, "", "")
@@ -668,6 +685,8 @@ fn Gen.open_subject(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
 
 /// Asks for the number of the first label from `from` on that fits.
 fn Gen.open_ask(mut g: Gen, mut q: langserve.Q, args: Vec<u32>, mut o: Open) needs { langserve.Stop } {
+    let od = desc(mut q, o.of)
+    if od.is_empty() { if g.why.is_empty() { g.why = "open switch selector not certain" }; return }
     o.again = g.m.entry_point()
     g.m.load(o.subject)
     g.m.load(o.from)
@@ -676,7 +695,7 @@ fn Gen.open_ask(mut g: Gen, mut q: langserve.Q, args: Vec<u32>, mut o: Open) nee
     let h = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, h0)
     let b = g.w.cp.bootstrap(h, args.view_of())
     let nk = g.w.cp.sym(name)
-    let dk = g.w.cp.sym("(${desc(mut q, o.of)}I)I")
+    let dk = g.w.cp.sym("(${od}I)I")
     let k = g.w.cp.k_invoke_dynamic(b, nk, dk)
     if g.m.is_alive() { g.indy = true }
     g.m.invoke_dynamic(mut g.w.cp, k)
@@ -686,9 +705,16 @@ fn Gen.open_ask(mut g: Gen, mut q: langserve.Q, args: Vec<u32>, mut o: Open) nee
 fn Gen.load_subject(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, p: u32, o: Open) needs { langserve.Stop } {
     if is_unnamed_pat(cx, a.c.tree.node(p)) { return }
     let t = g.type_of(mut q, cx, mut a, a.c.tree.kid(a.c.tree.node(p), 0))
+    if !g.why.is_empty() { return }
+    let slot = g.pattern_slot(cx, a, p)
+    if slot == langserve.NONE { g.no(cx, a.c.tree.node(p), "pattern without a variable"); return }
     g.m.load(o.subject)
-    if q.java_goes_j(t, o.of) != 1u8 { let k = g.w.cp.k_class(g.cname(mut q, t)); g.m.checkcast(mut g.w.cp, k) }
-    g.m.store(g.pattern_slot(cx, a, p))
+    if q.java_goes_j(t, o.of) != 1u8 {
+        let k = g.w.cp.k_class(g.cname(mut q, t))
+        if !g.why.is_empty() { return }
+        g.m.checkcast(mut g.w.cp, k)
+    }
+    g.m.store(slot)
 }
 
 /// Whether case `c` has a pattern among its labels.
@@ -752,7 +778,9 @@ fn Gen.case_head(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let l = a.c.tree.node(a.c.tree.kid(c, j))
         if l.k != langserve.J_PAT && l.k != langserve.J_RECPAT { continue }
         g.load_subject(mut q, cx, mut a, a.c.tree.kid(c, j), o)
+        if !g.why.is_empty() { return }
         g.take_apart(mut q, cx, mut a, a.c.tree.kid(c, j), 0, mut no)
+        if !g.why.is_empty() { return }
     }
     if !g.why.is_empty() { return }
     if !g.guarded(mut q, cx, mut a, c) {

@@ -4,6 +4,10 @@ namespace redeye.gen
 /// Sentinel in `Lam.caps` for capturing an inner-class constructor's enclosing-instance parameter (`this$N`).
 const CAP_OUTER: u32 = langserve.NONE
 
+/// Whether a constant-expression evaluation produced a known value (neither `.None` nor `.Unknown`).
+/// Matches `langserve.JConst.told`, which is not `pub` in the pinned `langserve` revision.
+fn const_known(c: langserve.JConst) -> bool { !(c is .None) && !(c is .Unknown) }
+
 /// A method made from a lambda, or from a method reference that no handle can stand for.
 struct Lam { node: u32, name: str, bare: bool, caps: Vec<u32>, d: str }
 
@@ -68,6 +72,7 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
                 if r.k == langserve.JR_CTOR { for l in g.caps_of(mut q, cx, mut a, r.site.r) { caps.push(l) } }
             }
             u = g.uses(mut q, cx, mut a, id, caps)
+            if !g.why.is_empty() { return }
             if u.out {
                 let pos = u.seen.len()
                 for i in 0..pos { if !u.seen.contains(caps[i]) { g.no(cx, n, "order of captured variables"); return } }
@@ -99,9 +104,9 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     for p in s.params { g.note_type(mut q, p) }
     let ins: Vec<u32> = []
     if n.k == langserve.J_MREF { let r = q.jattr_mref(cx, mut a, id); ins = g.mref_in(mut q, cx, mut a, id, r, s) } else { for p in s.params { let t = erased(mut q, p); ins.push(t) } }
-    for t in ins { if t == langserve.JT_UNK { g.no(cx, n, "function type not certain"); return }; d.push(desc(mut q, t)) }
+    for t in ins { if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, n, "function type not certain"); return }; d.push(desc(mut q, t)) }
     let rt = erased(mut q, s.ret)
-    if rt == langserve.JT_UNK { g.no(cx, n, "function type not certain"); return }
+    if rt == langserve.JT_UNK || rt == langserve.JT_NULL { g.no(cx, n, "function type not certain"); return }
     d.push(")")
     d.push(desc(mut q, rt))
     g.lams[at].bare = !u.me
@@ -218,7 +223,20 @@ fn Gen.use_ref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 }
 
 fn Gen.use_super(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, mut u: Uses) needs { langserve.Stop } {
-    if super_of(mut q, cx, mut a, n) is .Some(x) { if q.w.x.sym(x).kind != langserve.K_INTERFACE { let t = q.jt.inst(x, 0, 0); g.use_inst(mut q, t, true, mut u); return } }
+    let ks = kids(a, n)
+    if ks.len() > 0 {
+        let s = a.c.tree.node(ks[0])
+        if s.k == langserve.J_SUPER && s.n > 0u32 {
+            let t = q.jattr_ty(cx, mut a, a.c.tree.kid(s, 0))
+            if (t.k == langserve.TY_TYPE || t.k == langserve.TY_INST) && t.r.sym != langserve.NONE {
+                if q.w.x.sym(t.r).kind != langserve.K_INTERFACE { let jt = q.jt.inst(t.r, 0, 0); g.use_inst(mut q, jt, true, mut u); return }
+                u.me = true
+                return
+            }
+            g.no(cx, n, "qualified super in constructor lambda not certain")
+            return
+        }
+    }
     u.me = true
 }
 
@@ -251,7 +269,7 @@ fn Gen.use_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         if n.f & langserve.JF_BODY != 0u8 { made = g.declared(cx, a.c.tree.node(ks[ks.len() - 1]).a) } else { let c = q.jattr_call(cx, mut a, id); if c.k != langserve.JM_NONE && c.site.k == langserve.TY_INST { made = c.site.r } }
         if made.sym != langserve.NONE && n.f & langserve.JF_RECV == 0u8 { g.use_new(mut q, made, mut u) }
     }
-    for k in ks { let kn = a.c.tree.node(k).k; if kn != langserve.J_BODY && kn != langserve.J_SUPER { g.use_code(mut q, cx, mut a, k, caps, mut u) } }
+    for k in ks { let kn = a.c.tree.node(k).k; if kn != langserve.J_BODY && kn != langserve.J_SUPER { g.use_code(mut q, cx, mut a, k, caps, mut u); if !g.why.is_empty() { return } } }
     if !u.out && made.sym != langserve.NONE { for l in g.caps_of(mut q, cx, mut a, made) { if caps.contains(l) && !u.seen.contains(l) { u.seen.push(l) } } }
 }
 
@@ -259,6 +277,7 @@ fn Gen.use_code(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
 fn Gen.metafactory(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, s: langserve.JSam, handle: u32, carried: str) -> u32 needs { langserve.Stop } {
     let o = g.shape(mut q, cx, mut a, id, s) ?? return langserve.JT_VOID
     let k = g.maker(mut q, cx, a.c.tree.node(id), s, o, handle, carried)
+    if !g.why.is_empty() { return langserve.JT_VOID }
     if g.m.is_alive() { g.indy = true }
     g.m.invoke_dynamic(mut g.w.cp, k)
     o.t
@@ -279,11 +298,12 @@ fn Gen.lambda(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         if r.k == langserve.JR_BOUND {
             let e = a.c.tree.kid(n, 0)
             let t = g.type_of(mut q, cx, mut a, e)
+            if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, n, "method reference receiver not certain"); return langserve.JT_VOID }
             let head = g.head_spot(mut q, cx, mut a, e, t)
             g.line(cx, head)
             g.expr(mut q, cx, mut a, e, t)
             if !g.why.is_empty() { return langserve.JT_VOID }
-            let known = !(q.jattr_const(cx, mut a, e) is .None)
+            let known = const_known(q.jattr_const(cx, mut a, e))
             let k = a.c.tree.node(e).k
             // Here parentheses count.
             if !known && k != langserve.J_THIS && k != langserve.J_NEW { g.not_null_at(cx, spot(cx, a, e)) }
@@ -332,12 +352,19 @@ fn Gen.mref(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     if r.k == langserve.JR_BOUND {
         let e = a.c.tree.kid(n, 0)
         let t = g.type_of(mut q, cx, mut a, e)
+        if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, n, "method reference receiver not certain"); return langserve.JT_VOID }
         g.expr(mut q, cx, mut a, e, t)
         if !g.why.is_empty() { return langserve.JT_VOID }
         let seen = seen_as(mut q, r.site, r.r)
-        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR { t = erased(mut q, seen); g.cast_to(mut q, t) }
-        if q.jattr_const(cx, mut a, e) is .None { g.check_null(mut q, cx, mut a, e) }
+        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR {
+            t = erased(mut q, seen)
+            if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, n, "method reference receiver not certain"); return langserve.JT_VOID }
+            g.cast_to(mut q, t)
+            r.site = seen
+        }
+        if !const_known(q.jattr_const(cx, mut a, e)) { g.check_null(mut q, cx, mut a, e) }
         carried = desc(mut q, t)
+        if carried.is_empty() { g.no(cx, n, "method reference receiver not certain"); return langserve.JT_VOID }
     }
     let h = g.handle(mut q, cx, mut a, id) ?? return langserve.JT_VOID
     g.metafactory(mut q, cx, mut a, id, s, h.h, carried)
@@ -359,19 +386,30 @@ fn Gen.handle(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     let r = q.jattr_mref(cx, mut a, id)
     if r.k == langserve.JR_BOUND && r.site.k == langserve.TY_VAR { let seen = seen_as(mut q, r.site, r.r); if seen.k != langserve.TY_VAR { r.site = seen } }
     let st = erased(mut q, r.site)
-    if st == langserve.JT_UNK { g.no(cx, n, "method reference not certain"); return .None }
+    if st == langserve.JT_UNK || st == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return .None }
     let sn = q.jt.nodes[st.to_u64()]
     let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
     let y = q.w.x.sym(r.r)
     let made = langserve.is_type_kind(y.kind)
-    let d = if made {
-        let o = "("
-        for p in r.params { let e = erased(mut q, p); o.push(desc(mut q, e)) }
-        o.push(")")
+    let d = ""
+    if made {
+        d.push("(")
+        for p in r.params {
+            let e = erased(mut q, p)
+            if e == langserve.JT_UNK || e == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return .None }
+            let pd = desc(mut q, e)
+            if pd.is_empty() { g.no(cx, n, "method reference not certain"); return .None }
+            d.push(pd)
+        }
+        d.push(")")
         let e = erased(mut q, r.ret)
-        o.push(desc(mut q, e))
-        o
-    } else { q.jattr_method_desc(r.r) ?? "" }
+        if e == langserve.JT_UNK || e == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return .None }
+        let rd = desc(mut q, e)
+        if rd.is_empty() { g.no(cx, n, "method reference not certain"); return .None }
+        d.push(rd)
+    } else {
+        d = q.jattr_method_desc(r.r) ?? ""
+    }
     if d.is_empty() { g.no(cx, n, "method reference not certain"); return .None }
     let owner = if made || r.k == langserve.JR_CTOR { g.cname(mut q, st) } else { let h = erased(mut q, inst(home_of(q, r.r))); g.cname(mut q, h) }
     if !made && r.k != langserve.JR_CTOR {
@@ -485,8 +523,10 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let n = a.c.tree.node(id)
     let r = q.jattr_mref(cx, mut a, id)
     let st = erased(mut q, r.site)
+    if st == langserve.JT_UNK || st == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return }
     let from: Vec<u32> = []
     from = g.mref_in(mut q, cx, mut a, id, r, s)
+    for ft in from { if ft == langserve.JT_UNK || ft == langserve.JT_NULL { g.no(cx, n, "function type not certain"); return } }
     let slot = at
     if g.opts.vars {
         let on = r.k == langserve.JR_UNBOUND || r.k == langserve.JR_BOUND
@@ -518,16 +558,22 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     else if r.k == langserve.JR_UNBOUND || r.k == langserve.JR_BOUND {
         let e = a.c.tree.kid(n, 0)
-        if r.k == langserve.JR_BOUND && !(q.jattr_const(cx, mut a, e) is .None) { g.expr(mut q, cx, mut a, e, from[0]) } else { g.m.load(slot) }
+        if r.k == langserve.JR_BOUND && const_known(q.jattr_const(cx, mut a, e)) { g.expr(mut q, cx, mut a, e, from[0]) } else { g.m.load(slot) }
         slot += 1u32
         g.coerce(mut q, cx, n, from[0], st)
         i = 1
         let seen = seen_as(mut q, r.site, r.r)
-        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR { st = erased(mut q, seen); g.cast_to(mut q, st); r.site = seen }
+        if r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR {
+            st = erased(mut q, seen)
+            if st == langserve.JT_UNK || st == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return }
+            g.cast_to(mut q, st)
+            r.site = seen
+        }
     }
     let fixed = if r.spread { r.params.len() - 1 } else { r.params.len() }
     for j in 0..fixed {
         let t = erased(mut q, r.params[j])
+        if t == langserve.JT_UNK || t == langserve.JT_NULL { g.no(cx, n, "method reference not certain"); return }
         g.m.load(slot)
         slot += redeye.classfile.v_width(g.m.local_type(slot))
         let k = i - (from.len() - s.params.len())
@@ -569,9 +615,13 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let clone = r.r.sym == langserve.NONE || sn.k == langserve.JK_ARRAY && q.w.x.name(r.r) == "clone"
         let o = if clone { g.w.cp.k_class(g.cname(mut q, st)) } else { g.owner(mut q, r.site, r.r) }
         let nk = g.w.cp.sym(if clone { "clone" } else { q.w.x.name(r.r) })
-        let dk = g.w.cp.sym(if clone { "()Ljava/lang/Object;" } else { q.jattr_method_desc(r.r) ?? "" })
+        let ds = if clone { "()Ljava/lang/Object;" } else { q.jattr_method_desc(r.r) ?? "" }
+        if ds.is_empty() { g.no(cx, n, "method reference not certain"); return }
+        let dk = g.w.cp.sym(ds)
         let k = if iface { g.interface_method(mut q, id, r.r, o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
-        g.m.invoke(mut g.w.cp, if r.k == langserve.JR_STATIC { redeye.classfile.OP_INVOKESTATIC } else if r.k == langserve.JR_SUPER { redeye.classfile.OP_INVOKESPECIAL } else if iface { redeye.classfile.OP_INVOKEINTERFACE } else { redeye.classfile.OP_INVOKEVIRTUAL }, k)
+        let mine = !clone && r.r.file == g.this_ref.file && q.w.x.sym(r.r).parent == g.this_ref.sym && q.w.x.sym(r.r).flags & langserve.S_PRIVATE != 0u16
+        let op = if r.k == langserve.JR_STATIC { redeye.classfile.OP_INVOKESTATIC } else if r.k == langserve.JR_SUPER || mine && g.w.major_version() < 55u16 { redeye.classfile.OP_INVOKESPECIAL } else if iface { redeye.classfile.OP_INVOKEINTERFACE } else { redeye.classfile.OP_INVOKEVIRTUAL }
+        g.m.invoke(mut g.w.cp, op, k)
         raw = if clone { erased(mut q, q.java_lang("Object")) } else { erased(mut q, r.ret) }
     }
     let t = g.ret

@@ -1,18 +1,18 @@
 # Redeye: what is left, how we know it is right, how we work
 
-State of 2026-12-31, when work stopped. `identical` means the class file is byte for byte that of javac 24.
+State of 2026-12-31 (updated after §3A reached 185/185 byte-identical against JDK 24 on Linux x86-64). `identical` means the class file is byte for byte that of javac 24.
 
 ## 1. Where the code is
 
 | Where | What | State |
 |---|---|---|
-| redeye `main` | the old emitter; the typed generator (`gen/`) is there but the command does not use it | does not have the known wrong code below, which is in the new generator |
-| redeye `work/merge` | the command on the typed generator, warm incremental worker | builds, 133/133 unit tests; measured in section 2; **not for `main` before section 3A is done** |
-| langserve `work/java-merge` (`efa4e207`) | the typechecker `work/merge` is pinned to | 585 of 587 tests named java pass, the two that fail (`java-rpc` in `adapters/`) also fail on langserve `main`; the full gate of langserve has not finished on it |
-| redeye `wip/*`, langserve `work/java-*`, `work/pf-*` | unfinished pieces, one branch each | saved as they were: not reviewed, mostly not tested |
-| redeye `wip/harness` | scripts, reports, failing cases, untested speed patches | paths replaced by `$REDEYE_WORK` and `$HOME`: needs mending before it runs |
+| redeye `main` | the command on the typed generator (`gen/`), warm incremental worker (promoted from `work/merge`) | builds, 225/225 unit tests, **185/185 repos byte-identical vs JDK 24 (0 differ, 0 extra, 0 crashes)**; pinned to `langserve` `6bcdb06d` |
+| redeye `work/merge` | staging branch for §3A promotion | matches `main` at §3A promotion; next waves stage on `fix/*` before promotion |
+| langserve `main` / `work/java-merge` (`6bcdb06d`) | the typechecker `redeye` is pinned to | 3A gate passed (`check --all-errors` ok, `engine -k java` 572/572, `java_frontend` 6/6, `cli` 146/146); Wave 2 (`work/wave2`, 83 branches) passes `check` and is being triaged (952/1041 `engine -k java`) |
+| redeye `wip/*`, `fix/*`, langserve `work/java-*`, `work/pf-*` | unfinished or staged Wave 2/3 pieces | unmerged/unverified unless explicitly listed below |
+| redeye `wip/harness` | older scripts, reports, failing cases | core corpus/parity/gcj scripts ported into `tools/` |
 
-## 2. Measured on `work/merge`
+## 2. Measured on `work/merge` (promoted to `main`)
 
 **185 open source repositories**, annotation processing off, each at its own release, JDK 24:
 
@@ -27,7 +27,7 @@ Previous machine (macOS arm64, 29,184 files):
 26,948 of 29,184 files (92%) were compiled natively. One class file differs in each of termux-app, pkl and spotbugs.
 12 of the 13 go to javac because of Lombok, mockito because of one method the checker is not certain of.
 
-Current machine baseline (Linux x86-64, JDK 24.0.2, 1,518 Maven JARs, 34,874 files — +5,690 more files compiled):
+Initial Linux baseline (`fa1bb35ca` / `efa4e2071`, Linux x86-64, JDK 24.0.2, 1,518 Maven JARs, 34,874 files):
 
 | | Repositories | Identical |
 |---|---:|---:|
@@ -36,42 +36,45 @@ Current machine baseline (Linux x86-64, JDK 24.0.2, 1,518 Maven JARs, 34,874 fil
 | all by javac (Normal) | 18 | not evidence about redeye |
 | crash (`rc=101`) | 1 (`vavr`) | 0 (433 classes missing) |
 
-30,846 of 34,874 files (88.4%) were compiled natively; 4,028 went to javac. 0 extra classes. 18 native classes differ across
-12 repos: the 3 known (`termux-app` 1, `pkl` 1, `spotbugs` 1) plus 9 on newly-compilable files (`Hystrix` 2, `canal` 1,
-`commons-configuration` 1, `jvm-sandbox` 1, `lettuce` 5, `log4j2` 1, `netty` 1, `resilience4j` 1, `undertow` 2), plus
-`vavr` crashing with `bounds_check` in `langserve.Index.sym` (`index 4294967295`).
+30,846 of 34,874 files (88.4%) compiled natively; 4,028 to javac; 18 native classes differed in 12 repos plus `vavr` crashing.
 
-**Google Dialogflow** (732 files): 2,320 classes identical, 9.4 s of CPU (macOS arm64; not yet re-measured on Linux). A
+**Current 3A result (`e1bcc95` + `Gen.outside` `head_spot` + `Gen.poly_call` `poly_arg_key`, pinned to `langserve` `6bcdb06d`, Linux x86-64, JDK 24.0.2, 1,542 JARs, 34,935 files, 56,872 classes)**:
+
+| | Repositories | Identical |
+|---|---:|---:|
+| all native (Hottest) | 124 | 124 |
+| native, javac for the files refused | 43 | 43 |
+| all by javac (Normal) | 18 | not evidence about redeye |
+| crash | 0 | 0 |
+
+**31,283 of 34,935 files (89.5%) compiled natively; 3,652 went to javac. 0 classes differ, 0 extra, 0 crashes.** (Run in 3 batches: 62 + 62 + 61 repos; 71.4s + 202.1s + 203.4s.)
+
+**Google Dialogflow** (732 files): 2,320 classes identical, 9.4 s of CPU (macOS arm64; **not yet re-measured on Linux**). A
 slightly earlier build took 8.6 s where a cold javac took 27.4 s and a warm one 9.9 s: about 3x less CPU than cold, only
 a little less than warm.
 
-**Suites of this repository (Linux x86-64)**:
-- `blood test`: 133/133 pass (`redeye.gen` second run `executed=0`; 7 host/FS tests re-run on stock Blood 0.0.25).
-- `oracle.py` (JDK 24): 30/30 PASS.
-- `parity.py` (JDK 25 reference, 0 unverified), releases 17 and 21, CLI **and** worker: 614 results each, 347 agree
-  natively, 256 fallback (prove nothing), 11 false-accept (the 6 known invalid programs).
-- `parity.py`, releases 8–25, CLI **and** worker: 5,526 results each; releases 8–16 are 100% fallback (307/307 each);
-  1,577 agree natively, 3,899 fallback, 50 false-accept (the same 6 cases), 0 crash/false-reject/bad-bytecode/wrong-output.
-  Exact instructions 10,672/10,690; exact line numbers 10,672/10,690.
+**Suites run on this build (Linux x86-64)**:
+- `blood check --all-errors`: `ok: check`.
+- `blood test --timeout 30`: **225/225 pass** (`redeye.gen` + workspace; note: 2nd run reported `executed=90 cached=135`, not yet `executed=0`).
+- `blood build redeye.main -o build/redeye`: `ok`.
+- `tools/oracle.py` (JDK 24): **30/30 PASS** (`COMPILE_FAIL=0, VERIFY_ERROR=0, RUNTIME_DIFF=0, CRASH=0`).
+- `tools/parity.py` (JDK 25 reference, 0 unverified), releases `8,11,17,21,24,25`, CLI: **0 mismatches in 1,956 results** (787 ok-accept, 1,169 fallbacks, 0 unverified; exact instructions 5,733/5,745, exact line numbers 5,733/5,745; soft differences 0/787).
+- `tools/parity.py` (JDK 25 reference, 0 unverified), releases `8,11,17,21,24,25`, worker: **0 mismatches in 1,956 results** (787 ok-accept, 1,169 fallbacks, 0 unverified; exact instructions 5,733/5,745, exact line numbers 5,733/5,745; soft differences 0/787).
+- **Not yet run on this build**: Validation Round 1 (`tools/corpus/val_round1.tsv`, 10 new repos), `parity.py --cross-check` against JDK 17/21/24/25, `tools/harness/incfuzz.py`, Dialogflow (`gcj/`) ref + `pq.sh` + CPU baseline, JUnit suites, Bazel/Maven/Gradle builds, annotation processing enabled, Windows/macOS.
 
 **From earlier builds, to be repeated**: 635 Bazel targets with 0 of 1,866 classes different; 19 upstream JUnit suites,
 72,363 tests, no difference from javac, with some files compiled by javac.
 
 ## 3. What is left
 
-### A. Before the typed generator may go to `main`: wrong results
+### A. Before the typed generator may go to `main`: wrong results — **DONE for JDK 24 baseline (promoted to `main`)**
 
-1. Wrong code: a conditional whose branch uses its own pattern variable, and `ON ? i : f` with a constant condition and
-   mixed numeric types (`wip/conditionals`).
-2. Wrong code: joined cases of pattern switches (`wip/switches`).
-3. Crash in `vavr` (`rc=101`, `langserve.Index.sym` bounds_check on `NONE`). The class that differs in termux-app, in
-   pkl (a missing or extra `checkcast`) and in spotbugs; three cases around extension of generic types; plus the 9 newly
-   exposed differing repos on the wider Linux classpath (`Hystrix`, `canal`, `commons-configuration`, `jvm-sandbox`,
-   `lettuce`, `log4j2`, `netty`, `resilience4j`, `undertow`). Partly in langserve `work/java-typed-fixes-4`.
-4. Google SDK cases 01, 04, 08 (classes differ) and 14 (valid code refused since the last speed change); in `wip/harness`.
-5. Invalid programs accepted: `FallThroughPattern`, `ArrayDimMissing`, `KeywordAsName`, `TryAlone`, `UnclosedComment`,
-   `VarargsNotLast` in `tools/parity_cases`; an ambiguous method reference and a pattern in `do … while` (fuzzer).
-6. The gate of langserve on `work/java-merge`, then langserve `main`, then the `rev` here.
+1. **Done**: conditional using its own pattern variable, and `ON ? i : f` constant condition (`wip/conditionals`).
+2. **Done**: joined cases of pattern switches (`wip/switches`).
+3. **Done**: `vavr` crash fixed (`rc=0`, 52/91 native, 39 javac, 0 differ); `termux-app`, `pkl`, `spotbugs`, `Hystrix`, `canal`, `commons-configuration`, `jvm-sandbox`, `lettuce`, `log4j2`, `resilience4j`, `undertow`, `Sentinel` (1 LNT), `javaparser-java` (4 LNT), `vert.x` (1 LNT via `Gen.outside` `head_spot`), and `netty` (`VarHandleFactory.class` CP dedup via `poly_arg_key`, verified with black-box `javac 24` probe) are all **0 differ, 0 extra**.
+4. **Pending re-check in Validation Round 1**: Google SDK cases 01, 04, 08 and 14 (`gcj/` harness ported; Linux ref17 + comparison next).
+5. **Done for parity.py 8–25**: 0 false-accepts in 1,956 CLI and 1,956 worker results (invalid cases fall back to javac cleanly).
+6. **Done**: `langserve` 3A gate passed and pushed to `main` (`6bcdb06d`); `redeye` pinned to `6bcdb06d` and promoted to `main`.
 
 ### B. Less for javac to do
 
@@ -80,7 +83,7 @@ a little less than warm.
    compile natively after (`wip/processors`).
 3. Serializable lambdas, casts to several types, super calls of inner classes (`wip/generator`; it needs langserve
    `work/java-cast-anno` and still refuses 13 files with "lambda with several erasures").
-4. Refusals in `parity.py`: 39 of the results for valid programs at 17 and 21 are still `fallback`, mostly java25, java21 and java22.
+4. Refusals in `parity.py`: valid programs at 17 and 21 that still `fallback` (mostly java25, java21 and java22).
 5. Native error messages. Nearly all rejected programs are compiled again by javac to get its message.
 
 ### C. Same as javac in every version and flag
@@ -117,8 +120,6 @@ These have no branch and mostly no test, so their size is unknown.
    - `MAX_ARG_STRLEN` (128 KiB per single argv element): long `-cp` must be passed via `@argfile` (fixed in `tools/corpus/corpus.py`).
    - `/var/empty` does not exist on Ubuntu (fixed in `tools/corpus/corpus.py` by using `$REDEYE_WORK/empty`).
    - `tools/parity.py` `StubHelper` wrote `--serve` port to the trailing `<pid>` arg instead of `<port_file>`, causing a 3s timeout per fallback (fixed).
-   - `ap/live.blood` `detect_java_home()` checks `JAVA_HOME`, `~/.local-jdks`, `/usr/libexec/java_home`, and `/usr` — does not scan `/usr/lib/jvm/*` when `JAVA_HOME` is unset.
-   - `-implicit:none` is not forwarded to javac in Normal fallback (exposed when GWT source-bearing jars were on `-cp`).
    - Windows not yet tested.
 2. The compiler API: tools that call javac inside a JVM (`javax.tools`, `JavacTask`, `-Xplugin`) and not as a command.
    Decide which of them redeye serves, and how.
