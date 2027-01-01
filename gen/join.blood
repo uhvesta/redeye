@@ -80,6 +80,12 @@ fn has_guard(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, c: la
 
 fn case_body_at(c: langserve.JNode) -> u64 { c.x.to_u64() + (if c.f & langserve.JF_GUARD != 0u8 { 1 } else { 0 }) }
 
+/// Pattern variables introduced in `c`'s `when` guard and unblocked body (excluding its case labels).
+fn case_inner_binds(a: langserve.JAttr, c: langserve.JNode, mut out: Vec<u32>) {
+    if c.f & langserve.JF_GUARD != 0u8 { binds(a, a.c.tree.kid(c, c.x.to_u64()), mut out) }
+    for j in case_body_at(c)..c.n.to_u64() { binds(a, a.c.tree.kid(c, j), mut out) }
+}
+
 /// The place in the tree at which javac joins the cases `ks[1..]`: where it last added a jump or took a record apart.
 fn join_spot(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>, what: u8) -> u32 needs { langserve.Stop } {
     let c = a.c.tree.node(ks[ks.len() - 1])
@@ -243,11 +249,17 @@ fn Gen.ask_part(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         let no: u32 = 0u32
         g.take_apart(mut q, cx, mut a, label_of(a, cs[r.0]), i + 1, mut no)
         let c = a.c.tree.node(cs[r.0])
+        let case_first = g.m.next_local()
+        let case_vs: Vec<u32> = []
+        case_inner_binds(a, c, mut case_vs)
+        for v in case_vs { g.bind(mut q, cx, mut a, v) }
+        if !g.why.is_empty() { return }
         let _ = g.or_on(mut q, cx, mut a, c, no, step)
         let was = g.hoisted
         g.hoisted = true
         g.case_body(mut q, cx, mut a, c, what, me)
         g.hoisted = was
+        g.m.end_scopes(case_first)
         if !g.why.is_empty() { return }
     }
     if is_ref(ct) { g.m.switch_case(id, -1i32) }

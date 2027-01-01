@@ -1,0 +1,397 @@
+/// Pure cached unit tests for the non-overlapping `gen/` tail-audit fixes (`SIG-M2`, `SIG-M3`, `LVL-M1..M3`, `HOM-M1..M3`, `MET-H1`, `MET-M1`).
+namespace redeye.gen
+
+priv fn gtf_compile(src: str, major: u16, level: u16) -> Result<Vec<ClassOut>, str> {
+    gen_compile_full([("T.java", src)], [], major, Opts { level })
+}
+
+priv fn gtf_compile_extra(src: str, extra: [(str, str)], major: u16, level: u16) -> Result<Vec<ClassOut>, str> {
+    gen_compile_full([("T.java", src)], extra, major, Opts { level })
+}
+
+priv fn gtf_is_ok(res: Result<Vec<ClassOut>, str>) -> bool {
+    res is .Ok(_)
+}
+
+priv fn gtf_err_contains(res: Result<Vec<ClassOut>, str>, needle: str) -> bool {
+    match res {
+        .Err(e) => e.contains(needle),
+        .Ok(_) => false,
+    }
+}
+
+/// Parses the class-constant entries of a compiled class file in constant-pool order.
+priv fn gtf_cp_classes(classes: Vec<ClassOut>, cls: str) -> Vec<str> {
+    let bytes_opt: Option<Vec<u8>> = .None
+    for c in classes {
+        if c.name == cls { bytes_opt = .Some(c.bytes.clone()); break }
+    }
+    let bytes_vec = bytes_opt ?? return []
+    let bytes = bytes_vec.view_of()
+    let cur = DisCur { pos: 8 } // skip magic + minor + major
+    let cp_count = d_u2(bytes, mut cur).to_u64()
+    let utf8: Vec<str> = Vec.with_capacity(cp_count)
+    let cls_idx: Vec<u16> = Vec.with_capacity(cp_count)
+    utf8.push("")
+    cls_idx.push(0u16)
+    let idx: u64 = 1
+    while idx < cp_count {
+        let tag = d_u1(bytes, mut cur)
+        if tag == 1u8 {
+            let len = d_u2(bytes, mut cur).to_u64()
+            let s = std.text.from_utf8_lossy(bytes[cur.pos..cur.pos + len])
+            cur.pos += len
+            utf8.push(s)
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            cur.pos += 4
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 5u8 || tag == 6u8 {
+            cur.pos += 8
+            utf8.push("")
+            utf8.push("")
+            cls_idx.push(0u16)
+            cls_idx.push(0u16)
+            idx += 2
+        } else if tag == 7u8 {
+            let name_i = d_u2(bytes, mut cur)
+            utf8.push("")
+            cls_idx.push(name_i)
+            idx += 1
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            cur.pos += 2
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 15u8 {
+            cur.pos += 3
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else {
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for k in 1..cls_idx.len() {
+        let ni = cls_idx[k].to_u64()
+        if ni > 0 && ni < utf8.len() { out.push(utf8[ni].clone()) }
+    }
+    out
+}
+
+priv fn gtf_index_of(xs: Vec<str>, needle: str) -> i64 {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn gtf_world(src: str) -> langserve.World {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 21
+    let scratch = langserve.Scratch.new()
+    for s in core_stubs() {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    let bytes = std.bytes.of_str(src)
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put("/w/T.java", move parsed, false, .Some(move bytes), 0, 0)
+    w
+}
+
+test "gen/sig_m2_partial_type_args_refused_without_panic" {
+    provide { langserve.Never } {
+        let w = gtf_world("class Box<A, B> {}")
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? return
+        let box_r = q.java_class("Box", fid)
+        let str_r = q.java_class("java.lang.String", fid)
+        assert box_r.sym != langserve.NONE
+        assert str_r.sym != langserve.NONE
+        let partial = langserve.Ty { k: langserve.TY_INST, r: box_r, args: [langserve.Ty { k: langserve.TY_INST, r: str_r }] }
+        let out = ""
+        assert !sig_class(mut q, partial, mut out)
+        let full = langserve.Ty { k: langserve.TY_INST, r: box_r, args: [langserve.Ty { k: langserve.TY_INST, r: str_r }, langserve.Ty { k: langserve.TY_INST, r: str_r }] }
+        let ok_out = ""
+        assert sig_class(mut q, full, mut ok_out)
+        assert ok_out == "Box<Ljava/lang/String;Ljava/lang/String;>"
+    }
+}
+
+test "gen/sig_m3_intersection_refused_in_sig_of" {
+    provide { langserve.Never } {
+        let w = gtf_world("class T {}")
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? return
+        let cmp_r = q.java_class("java.lang.Comparable", fid)
+        let ser_r = q.java_class("java.io.Serializable", fid)
+        let str_r = q.java_class("java.lang.String", fid)
+        assert cmp_r.sym != langserve.NONE
+        assert ser_r.sym != langserve.NONE
+        assert str_r.sym != langserve.NONE
+        let cmp_str = langserve.Ty { k: langserve.TY_INST, r: cmp_r, args: [langserve.Ty { k: langserve.TY_INST, r: str_r }] }
+        let ser_ty = langserve.Ty { k: langserve.TY_INST, r: ser_r }
+        let inter = langserve.Ty.of("&", [cmp_str, ser_ty])
+        assert is_generic(inter.clone())
+        let out = ""
+        assert !sig_of(mut q, inter, mut out)
+    }
+}
+
+test "gen/lvl_m1_annotated_var_refused_below_level" {
+    let ann_local = r#"
+@interface A {}
+class T {
+    static int f() {
+        @A var x = 1;
+        return x;
+    }
+}
+"#
+    assert gtf_err_contains(gtf_compile(ann_local.clone(), 65u16, 52u16), "newer than the source level")
+    assert gtf_err_contains(gtf_compile(ann_local.clone(), 65u16, 53u16), "newer than the source level")
+    assert gtf_is_ok(gtf_compile(ann_local, 65u16, 54u16))
+
+    let ann_lambda = r#"
+@interface A {}
+interface Fn { int apply(int x); }
+class T {
+    static Fn f() {
+        return (@A var x) -> x;
+    }
+}
+"#
+    assert gtf_err_contains(gtf_compile(ann_lambda.clone(), 65u16, 54u16), "newer than the source level")
+    assert gtf_is_ok(gtf_compile(ann_lambda, 65u16, 55u16))
+}
+
+test "gen/lvl_m2_switch_expr_throw_only_colon_cases_refused_below_14" {
+    let throw_switch_expr = r#"
+class T {
+    static int f(int x) {
+        return switch (x) {
+            case 1: throw new RuntimeException();
+            default: throw new RuntimeException();
+        };
+    }
+}
+"#
+    assert gtf_err_contains(gtf_compile(throw_switch_expr.clone(), 65u16, 52u16), "newer than the source level")
+    assert gtf_err_contains(gtf_compile(throw_switch_expr.clone(), 65u16, 57u16), "newer than the source level")
+    assert gtf_is_ok(gtf_compile(throw_switch_expr, 65u16, 58u16))
+
+    let cond_switch_expr = r#"
+class T {
+    static int f(int x) {
+        if (switch (x) { case 1: throw new RuntimeException(); default: throw new RuntimeException(); }) {
+            return 1;
+        }
+        return 0;
+    }
+}
+"#
+    assert gtf_err_contains(gtf_compile(cond_switch_expr, 65u16, 57u16), "newer than the source level")
+
+    let stmt_switches = r#"
+class T {
+    static int f(int x, boolean b) {
+        if (b) switch (x) { case 1: return 1; default: break; }
+        for (int i = 0; i < 1; i++) switch (i) { case 0: break; }
+        while (b) switch (x) { default: return 2; }
+        do switch (x) { default: break; } while (false);
+        lbl: switch (x) { case 2: break lbl; default: break; }
+        return 0;
+    }
+}
+"#
+    assert gtf_is_ok(gtf_compile(stmt_switches, 65u16, 52u16))
+}
+
+test "gen/lvl_m3_qualified_super_after_stmt_refused_below_25" {
+    let late_qual_super = r#"
+class Outer { class Inner {} }
+class Sub extends Outer.Inner {
+    Sub(Outer o) {
+        int x = 1;
+        o.super();
+    }
+}
+"#
+    assert gtf_err_contains(gtf_compile(late_qual_super.clone(), 69u16, 52u16), "constructor call after a statement")
+    assert gtf_err_contains(gtf_compile(late_qual_super.clone(), 69u16, 68u16), "constructor call after a statement")
+    assert gtf_is_ok(gtf_compile(late_qual_super, 69u16, 69u16))
+
+    let first_qual_super = r#"
+class Outer { class Inner {} }
+class Sub extends Outer.Inner {
+    Sub(Outer o) {
+        o.super();
+    }
+}
+"#
+    assert gtf_is_ok(gtf_compile(first_qual_super, 65u16, 52u16))
+}
+
+test "gen/hom_m1_non_static_final_const_enters_owner" {
+    let src = r#"
+class A { static final int K = 1; }
+class T {
+    final int X = A.K;
+}
+"#
+    let cs = gtf_compile(src, 65u16, 65u16)
+    match cs {
+        .Ok(out) => {
+            let cp = gtf_cp_classes(out, "T")
+            assert gtf_index_of(cp, "A") >= 0
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
+
+test "gen/hom_m2_selects_keeps_evaluated_lhs_and_cond_order" {
+    let src_all = r#"
+class A { static final boolean FALSE = false; }
+class B { static final boolean TRUE = true; }
+class C { static final boolean BOOL = false; }
+class T {
+    static final boolean X = (A.FALSE || B.TRUE) && C.BOOL;
+}
+"#
+    match gtf_compile(src_all, 65u16, 65u16) {
+        .Ok(out) => {
+            let cp = gtf_cp_classes(out, "T")
+            let ia = gtf_index_of(cp, "A")
+            let ib = gtf_index_of(cp, "B")
+            let ic = gtf_index_of(cp, "C")
+            assert ia >= 0 && ib >= 0 && ic >= 0
+            assert ia < ib && ib < ic
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+
+    let src_short = r#"
+class A { static final boolean TRUE = true; }
+class B { static final boolean TRUE = true; }
+class C { static final boolean BOOL = false; }
+class T {
+    static final boolean X = (A.TRUE || B.TRUE) && C.BOOL;
+}
+"#
+    match gtf_compile(src_short, 65u16, 65u16) {
+        .Ok(out) => {
+            let cp = gtf_cp_classes(out, "T")
+            let ia = gtf_index_of(cp, "A")
+            let ic = gtf_index_of(cp, "C")
+            assert ia >= 0 && ic >= 0 && ia < ic
+            assert gtf_index_of(cp, "B") < 0
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+
+    let src_cond = r#"
+class A { static final boolean TRUE = true; }
+class B { static final int K = 1; }
+class C { static final int K = 2; }
+class T {
+    static final int X = A.TRUE ? B.K : C.K;
+}
+"#
+    match gtf_compile(src_cond, 65u16, 65u16) {
+        .Ok(out) => {
+            let cp = gtf_cp_classes(out, "T")
+            let ia = gtf_index_of(cp, "A")
+            let ib = gtf_index_of(cp, "B")
+            assert ia >= 0 && ib >= 0 && ia < ib
+            assert gtf_index_of(cp, "C") < 0
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
+
+test "gen/hom_m3_early_selects_folds_null_eq_null" {
+    let src = r#"
+class B { static final boolean BOOL = true; }
+class C { static final boolean BOOL = false; }
+class T {
+    static void f() {
+        if ((null == null) ? B.BOOL : C.BOOL) {}
+    }
+}
+"#
+    match gtf_compile(src, 65u16, 65u16) {
+        .Ok(out) => {
+            let cp = gtf_cp_classes(out, "T")
+            assert gtf_index_of(cp, "B") >= 0
+            assert gtf_index_of(cp, "C") < 0
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
+
+test "gen/met_h1_join_guards_non_object_vtypes" {
+    provide { langserve.Never } {
+        let w = gtf_world("class T {}")
+        let q = langserve.Q.new(w)
+        let g = Gen.new()
+        let obj = g.w.cp.v_class(std.bytes.of_str("java/lang/Object"))
+        assert g.join(mut q, obj, redeye.classfile.V_TOP) == redeye.classfile.V_TOP
+        assert g.join(mut q, redeye.classfile.V_TOP, obj) == redeye.classfile.V_TOP
+        assert g.join(mut q, obj, redeye.classfile.V_UNINIT_THIS) == redeye.classfile.V_TOP
+        assert g.join(mut q, obj, redeye.classfile.V_UNINIT | (12u32 << 4u32)) == redeye.classfile.V_TOP
+        assert g.join(mut q, obj, redeye.classfile.V_INT) == redeye.classfile.V_TOP
+        assert g.join(mut q, redeye.classfile.V_NULL, redeye.classfile.V_INT) == redeye.classfile.V_TOP
+        assert g.join(mut q, redeye.classfile.V_NULL, redeye.classfile.V_UNINIT_THIS) == redeye.classfile.V_TOP
+        assert g.join(mut q, obj, redeye.classfile.V_NULL) == obj
+        assert g.join(mut q, redeye.classfile.V_NULL, obj) == obj
+    }
+}
+
+test "gen/met_m1_array_vs_class_join_unambiguous_cases" {
+    let extra: Vec<(str, str)> = [
+        ("java/lang/Cloneable.java", "package java.lang; public interface Cloneable {}"),
+    ]
+    let src_plain = r#"
+class Plain {}
+class T {
+    static Object f(boolean b) { return b ? new int[0] : new Plain(); }
+}
+"#
+    assert gtf_is_ok(gtf_compile_extra(src_plain, extra.clone(), 69u16, 69u16))
+
+    let src_clone = r#"
+class OnlyCloneable implements Cloneable {}
+class T {
+    static Object f(boolean b) { return b ? new int[0] : new OnlyCloneable(); }
+}
+"#
+    assert gtf_is_ok(gtf_compile_extra(src_clone, extra.clone(), 69u16, 69u16))
+
+    let src_ser = r#"
+import java.io.Serializable;
+class OnlySer implements Serializable {}
+class T {
+    static Object f(boolean b) { return b ? new int[0] : new OnlySer(); }
+}
+"#
+    assert gtf_is_ok(gtf_compile_extra(src_ser, extra.clone(), 69u16, 69u16))
+
+    let src_both = r#"
+import java.io.Serializable;
+class Both implements Cloneable, Serializable {}
+class T {
+    static Object f(boolean b) { return b ? new int[0] : new Both(); }
+}
+"#
+    assert gtf_err_contains(gtf_compile_extra(src_both, extra, 69u16, 69u16), "type of values that meet")
+}

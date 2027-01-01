@@ -1,0 +1,285 @@
+/// Pure cached unit tests for H-1, H-2, H-3, H-4, M-3, M-5, and M-6 in `gen/gen.blood` and `gen/expr.blood`.
+namespace redeye.gen
+
+priv fn gef_invoke_stubs() -> Vec<(str, str)> {
+    [
+        ("java/lang/invoke/MethodHandle.java", r#"package java.lang.invoke;
+public abstract class MethodHandle {
+    public final native Object invokeExact(Object... args) throws Throwable;
+    public final native Object invoke(Object... args) throws Throwable;
+}
+"#),
+        ("java/lang/invoke/VarHandle.java", r#"package java.lang.invoke;
+public abstract class VarHandle {
+    public final native boolean compareAndSet(Object... args);
+}
+"#),
+    ]
+}
+
+// ============================================================================
+// H-1: Gen.push_as narrowing truncation for byte / short / char under g.arm
+// ============================================================================
+
+test "gen/h1_push_as_truncates_narrowed_cond_and_switch_constants" {
+    let cs = gen_compile(r#"
+class T {
+    static final int X = 300;
+    static byte f1(boolean c) { return (byte) (c ? 300 : 20); }
+    static short f2(boolean c) { return (short) (c ? 40000 : 0); }
+    static char f3(boolean c) { return (char) (c ? (byte) -1 : 0); }
+    static byte f4(boolean c) { return (byte) (c ? X : 0); }
+    static byte f5(int k) {
+        return (byte) switch (k) {
+            case 1 -> 300;
+            default -> 20;
+        };
+    }
+}
+"#)
+    let c1 = method_code(cs, "T", "f1")
+    assert c1.contains("bipush 44")
+    assert !c1.contains("sipush 300")
+
+    let c2 = method_code(cs, "T", "f2")
+    assert c2.contains("sipush -25536")
+    assert !c2.contains("ldc 40000")
+
+    let c3 = method_code(cs, "T", "f3")
+    assert c3.contains("ldc 65535")
+    assert !c3.contains("iconst_m1")
+
+    let c4 = method_code(cs, "T", "f4")
+    assert c4.contains("bipush 44")
+    assert !c4.contains("sipush 300")
+
+    let c5 = method_code(cs, "T", "f5")
+    assert c5.contains("bipush 44")
+    assert !c5.contains("sipush 300")
+}
+
+// ============================================================================
+// H-2: Gen.poly_call ()V for discarded MethodHandle.invokeExact + clear g.dropped
+// ============================================================================
+
+test "gen/h2_poly_call_discarded_invoke_exact_emits_void_and_clears_dropped" {
+    let src = r#"import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+class T {
+    static void runVoid(MethodHandle mh) throws Throwable {
+        mh.invokeExact();
+    }
+    static Object runThenGet(MethodHandle mh) throws Throwable {
+        mh.invokeExact();
+        return mh.invokeExact();
+    }
+    static void dropCas(VarHandle vh, Object a, Object b, Object c) {
+        vh.compareAndSet(a, b, c);
+    }
+}
+"#
+    let cs = gen_compile_stubs(src, gef_invoke_stubs())
+    assert method_code(cs, "T", "runVoid") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/invoke/MethodHandle.invokeExact:()V",
+        "4: return",
+    ], "\n")
+    assert method_code(cs, "T", "runThenGet") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/invoke/MethodHandle.invokeExact:()V",
+        "4: aload_0",
+        "5: invokevirtual java/lang/invoke/MethodHandle.invokeExact:()Ljava/lang/Object;",
+        "8: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "dropCas") == std.text.join([
+        "0: aload_0",
+        "1: aload_1",
+        "2: aload_2",
+        "3: aload_3",
+        "4: invokevirtual java/lang/invoke/VarHandle.compareAndSet:(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z",
+        "7: pop",
+        "8: return",
+    ], "\n")
+}
+
+// ============================================================================
+// H-3: Gen.expr narrowing erasure checkcast to own for non-Object supertype
+// ============================================================================
+
+test "gen/h3_expr_casts_to_own_for_non_object_supertype_target" {
+    let src = r#"import java.util.List;
+class T {
+    static CharSequence asCs(List<String> ls) { return ls.get(0); }
+    static Object asObj(List<String> ls) { return ls.get(0); }
+}
+"#
+    let cs = gen_compile_stubs(src, iter_stubs())
+    assert method_code(cs, "T", "asCs") == std.text.join([
+        "0: aload_0",
+        "1: iconst_0",
+        "2: invokeinterface java/util/List.get:(I)Ljava/lang/Object; 2",
+        "7: checkcast java/lang/String",
+        "10: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "asObj") == std.text.join([
+        "0: aload_0",
+        "1: iconst_0",
+        "2: invokeinterface java/util/List.get:(I)Ljava/lang/Object; 2",
+        "7: areturn",
+    ], "\n")
+}
+
+// ============================================================================
+// H-4: JT_UNK / JT_VOID / JT_NULL refusal guards
+// ============================================================================
+
+test "gen/h4_coerce_refuses_jt_unk" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        let q = langserve.Q.new(w)
+        let empty_u8: Vec<u8> = []
+        let toks: Vec<langserve.Tok> = [langserve.Tok { at: 0u32, end: 0u32, h: 0u32, kind: 0u8, flags: 0u8 }]
+        let empty_loc: Vec<langserve.Local> = []
+        let empty_u32: Vec<u32> = []
+        let cx = langserve.Cx { src: empty_u8.view_of(), toks: toks.view_of(), locals: empty_loc.view_of(), order: empty_u32.view_of(), file: 0u32, lang: .Java, owner: langserve.NONE, env: langserve.Env {} }
+        let n = langserve.JNode { k: langserve.J_LIT, a: 0u32 }
+
+        let g1 = Gen.new()
+        g1.lines = [0u32]
+        let owner1 = g1.w.cp.k_class("T")
+        let dk1 = g1.w.cp.sym("()V")
+        g1.m.begin(mut g1.w.cp, redeye.classfile.MethodShape { is_static: true, owner: owner1, desc: dk1, major: 65u16 })
+        g1.coerce(mut q, cx, n, langserve.JT_UNK, langserve.JT_INT)
+        assert !g1.why.is_empty()
+
+        let g2 = Gen.new()
+        g2.lines = [0u32]
+        let owner2 = g2.w.cp.k_class("T")
+        let dk2 = g2.w.cp.sym("()V")
+        g2.m.begin(mut g2.w.cp, redeye.classfile.MethodShape { is_static: true, owner: owner2, desc: dk2, major: 65u16 })
+        g2.coerce(mut q, cx, n, langserve.JT_INT, langserve.JT_UNK)
+        assert !g2.why.is_empty()
+
+        let g3 = Gen.new()
+        g3.lines = [0u32]
+        let owner3 = g3.w.cp.k_class("T")
+        let dk3 = g3.w.cp.sym("()V")
+        g3.m.begin(mut g3.w.cp, redeye.classfile.MethodShape { is_static: true, owner: owner3, desc: dk3, major: 65u16 })
+        g3.coerce(mut q, cx, n, langserve.JT_UNK, langserve.JT_UNK)
+        assert !g3.why.is_empty()
+    }
+}
+
+test "gen/h4_load_elem_and_array_op_refuse_unknown_void_null" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        let q = langserve.Q.new(w)
+
+        for bad in [langserve.JT_UNK, langserve.JT_VOID, langserve.JT_NULL] {
+            let g1 = Gen.new()
+            let owner1 = g1.w.cp.k_class("T")
+            let dk1 = g1.w.cp.sym("()V")
+            g1.m.begin(mut g1.w.cp, redeye.classfile.MethodShape { is_static: true, owner: owner1, desc: dk1, major: 65u16 })
+            let before1 = g1.m.pc()
+            let r = g1.load_elem(bad)
+            assert r == langserve.JT_VOID
+            assert !g1.why.is_empty()
+            assert g1.m.pc() == before1
+
+            let g2 = Gen.new()
+            let owner2 = g2.w.cp.k_class("T")
+            let dk2 = g2.w.cp.sym("()V")
+            g2.m.begin(mut g2.w.cp, redeye.classfile.MethodShape { is_static: true, owner: owner2, desc: dk2, major: 65u16 })
+            let before2 = g2.m.pc()
+            g2.array_op(mut q, bad)
+            assert !g2.why.is_empty()
+            assert g2.m.pc() == before2
+        }
+    }
+}
+
+// ============================================================================
+// M-3: Gen.clinit omits ACC_STRICT (0x0800) for major >= 61
+// ============================================================================
+
+test "gen/m3_clinit_omits_acc_strict_for_java_17_plus" {
+    let src = r#"
+strictfp class T {
+    static int x = init();
+    static int init() { return 1; }
+}
+"#
+    let cs17 = gen_compile_opts(src, [], 61u16, Opts {})
+    let m17 = find_method(find_parsed(cs17, "T"), "<clinit>", "()V")
+    assert (m17.flags & 0x0008u16) != 0u16
+    assert (m17.flags & 0x0800u16) == 0u16
+
+    let cs16 = gen_compile_opts(src, [], 60u16, Opts {})
+    let m16 = find_method(find_parsed(cs16, "T"), "<clinit>", "()V")
+    assert (m16.flags & 0x0008u16) != 0u16
+    assert (m16.flags & 0x0800u16) != 0u16
+}
+
+// ============================================================================
+// M-5: Gen.prim omits redundant i2s for byte -> short
+// ============================================================================
+
+test "gen/m5_prim_omits_i2s_for_byte_to_short" {
+    let cs = gen_compile(r#"
+class T {
+    static short b2s(byte b) { return b; }
+    static char b2c(byte b) { return (char) b; }
+    static short c2s(char c) { return (short) c; }
+}
+"#)
+    assert method_code(cs, "T", "b2s") == std.text.join([
+        "0: iload_0",
+        "1: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "b2c") == std.text.join([
+        "0: iload_0",
+        "1: i2c",
+        "2: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "c2s") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: ireturn",
+    ], "\n")
+}
+
+// ============================================================================
+// M-6: Gen.file clears g.drops before compiling
+// ============================================================================
+
+test "gen/m6_gen_file_clears_drops" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        w.root = "/w"
+        w.closed = true
+        w.proj.java_home = "/jdk"
+        w.proj.sure = 1u16 << langserve.Lang.Java.id()
+        w.proj.jdk_ver = 24
+        let scratch = langserve.Scratch.new()
+        for s in core_stubs() {
+            let bytes = std.bytes.of_str(s.1)
+            let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+            let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+        }
+        let src_s = "class T { static int f() { return 1; } }\n"
+        let src_b = std.bytes.of_str(src_s)
+        let parsed = langserve.parse(.Java, src_b.view_of(), false, mut scratch)
+        let _ = w.x.put("/w/T.java", move parsed, false, .Some(move src_b), 0, 0)
+        let q = langserve.Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let src = std.bytes.of_str(src_s)
+        let a = langserve.JAttr.open(fid, src.clone())
+        let d = langserve.Doc.open(fid, .Java, src.clone())
+        let g = Gen.new()
+        let stale = "stale()Z"
+        g.drops.insert(stale.clone(), 999u32)
+        assert g.drops.lookup(stale) is .Some(_)
+        assert g.file(mut q, d.cx(), mut a, JAVA_24, "T.java")
+        assert g.drops.lookup(stale) is .None
+    }
+}

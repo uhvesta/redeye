@@ -1,0 +1,239 @@
+/// Pure cached unit tests for M-1 (JLS 5.1.3 narrowing conversions for `.Long`/`.Float`/`.Double`
+/// constants in `Gen.push`, including conditional/`switch` arms under `g.arm`).
+namespace redeye.gen
+
+priv fn m1_push(c: langserve.JConst, want: u32) -> (bool, str) {
+    let g = Gen.new()
+    let _ = g.w.begin(65u16, 0x0021u16, "T", "java/lang/Object")
+    let (desc, ret_op) = if want == langserve.JT_LONG { ("()J", redeye.classfile.OP_LRETURN) }
+        else if want == langserve.JT_FLOAT { ("()F", redeye.classfile.OP_FRETURN) }
+        else if want == langserve.JT_DOUBLE { ("()D", redeye.classfile.OP_DRETURN) }
+        else if is_intlike(want) { ("()I", redeye.classfile.OP_IRETURN) }
+        else { ("()V", redeye.classfile.OP_RETURN) }
+    let nk = g.w.cp.sym("m")
+    let dk = g.w.cp.sym(desc)
+    g.w.begin_method(0x0009u16, nk, dk)
+    let owner = g.w.cp.k_class("T")
+    g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner, desc: dk, major: 65u16 })
+    let ok = g.push(c, want)
+    if !ok { return (false, "") }
+    g.m.emit(ret_op)
+    assert g.m.finish(mut g.w.cp, mut g.w.methods, redeye.classfile.DebugTables { lines: false, vars: false }) is .Ok(())
+    g.w.end_method()
+    match g.w.finish() {
+        .Ok(bytes) => {
+            let pc = read_class(bytes.view_of())
+            let m = find_method(pc, "m", desc)
+            (true, std.text.join(m.code, "\n"))
+        }
+        .Err(_) => { assert false; (false, "") }
+    }
+}
+
+test "gen/m1_f64_to_i64_and_i32_jls_5_1_3_boundaries" {
+    let long_max = 9223372036854775807i64
+    let long_min = -9223372036854775807i64 - 1i64
+    let int_max = 2147483647i32
+    let int_min = -2147483647i32 - 1i32
+
+    // NaN forms (canonical qNaN, payload qNaN, negative qNaN, sNaN) -> 0
+    for bits in [0x7ff8000000000000u64, 0x7ff8000000000001u64, 0xfff8000000000000u64, 0x7ff0000000000001u64] {
+        let x = f64.from_bits(bits)
+        assert f64_to_i64(x) == 0i64
+        assert f64_to_i32(x) == 0i32
+    }
+
+    // +/-Infinity -> MAX / MIN
+    let pos_inf = f64.from_bits(0x7ff0000000000000u64)
+    let neg_inf = f64.from_bits(0xfff0000000000000u64)
+    assert f64_to_i64(pos_inf) == long_max
+    assert f64_to_i64(neg_inf) == long_min
+    assert f64_to_i32(pos_inf) == int_max
+    assert f64_to_i32(neg_inf) == int_min
+
+    // Long boundaries
+    let e20: f64 = 1.0e20
+    let neg_e20: f64 = -1.0e20
+    assert f64_to_i64(9223372036854775808.0f64) == long_max
+    assert f64_to_i64(9223372036854774784.0f64) == 9223372036854774784i64
+    assert f64_to_i64(-9223372036854775808.0f64) == long_min
+    assert f64_to_i64(-9223372036854774784.0f64) == -9223372036854774784i64
+    assert f64_to_i64(e20) == long_max
+    assert f64_to_i64(neg_e20) == long_min
+
+    // Integer boundaries
+    let e10: f64 = 1.0e10
+    let neg_e10: f64 = -1.0e10
+    assert f64_to_i32(2147483647.0f64) == int_max
+    assert f64_to_i32(2147483647.9f64) == int_max
+    assert f64_to_i32(2147483648.0f64) == int_max
+    assert f64_to_i32(2147483646.9f64) == 2147483646i32
+    assert f64_to_i32(-2147483648.0f64) == int_min
+    assert f64_to_i32(-2147483648.9f64) == int_min
+    assert f64_to_i32(-2147483649.0f64) == int_min
+    assert f64_to_i32(-2147483647.9f64) == -2147483647i32
+    assert f64_to_i32(e10) == int_max
+    assert f64_to_i32(neg_e10) == int_min
+
+    // Zeros and truncation toward zero
+    assert f64_to_i64(0.0f64) == 0i64
+    assert f64_to_i64(f64.from_bits(0x8000000000000000u64)) == 0i64
+    assert f64_to_i64(0.9f64) == 0i64
+    assert f64_to_i64(-0.9f64) == 0i64
+    assert f64_to_i64(1.5f64) == 1i64
+    assert f64_to_i64(-1.5f64) == -1i64
+
+    assert f64_to_i32(0.0f64) == 0i32
+    assert f64_to_i32(f64.from_bits(0x8000000000000000u64)) == 0i32
+    assert f64_to_i32(0.9f64) == 0i32
+    assert f64_to_i32(-0.9f64) == 0i32
+    assert f64_to_i32(1.5f64) == 1i32
+    assert f64_to_i32(-1.5f64) == -1i32
+}
+
+test "gen/m1_push_narrows_long_float_double_constants" {
+    // Long -> int / byte / short / char (discards high bits per JLS 5.1.3)
+    let r_li = m1_push(.Long(10000000000i64), langserve.JT_INT)
+    assert r_li.0 && r_li.1 == "0: ldc 1410065408\n2: ireturn"
+    let r_lb = m1_push(.Long(10000000000i64), langserve.JT_BYTE)
+    assert r_lb.0 && r_lb.1 == "0: iconst_0\n1: ireturn"
+    let r_ls = m1_push(.Long(10000000000i64), langserve.JT_SHORT)
+    assert r_ls.0 && r_ls.1 == "0: sipush -7168\n3: ireturn"
+    let r_lc = m1_push(.Long(10000000000i64), langserve.JT_CHAR)
+    assert r_lc.0 && r_lc.1 == "0: ldc 58368\n2: ireturn"
+    let r_lneg_c = m1_push(.Long(-1i64), langserve.JT_CHAR)
+    assert r_lneg_c.0 && r_lneg_c.1 == "0: ldc 65535\n2: ireturn"
+    let r_l_bool = m1_push(.Long(1i64), langserve.JT_BOOL)
+    assert !r_l_bool.0
+    let r_l_unk = m1_push(.Long(1i64), langserve.JT_UNK)
+    assert !r_l_unk.0
+
+    // Float -> int / byte / short / char / long (NaN, +/-Inf, out-of-range, normal)
+    let f15: f32 = 1.5
+    let f_25: f32 = -2.5
+    let f10: f32 = 1.0
+    let r_fi = m1_push(.Float(f15.to_bits()), langserve.JT_INT)
+    assert r_fi.0 && r_fi.1 == "0: iconst_1\n1: ireturn"
+    let r_fi_neg = m1_push(.Float(f_25.to_bits()), langserve.JT_INT)
+    assert r_fi_neg.0 && r_fi_neg.1 == "0: bipush -2\n2: ireturn"
+    let r_fi_nan = m1_push(.Float(0x7fc00001u32), langserve.JT_INT)
+    assert r_fi_nan.0 && r_fi_nan.1 == "0: iconst_0\n1: ireturn"
+    let r_fi_pinf = m1_push(.Float(0x7f800000u32), langserve.JT_INT)
+    assert r_fi_pinf.0 && r_fi_pinf.1 == "0: ldc 2147483647\n2: ireturn"
+    let r_fi_ninf = m1_push(.Float(0xff800000u32), langserve.JT_INT)
+    assert r_fi_ninf.0 && r_fi_ninf.1 == "0: ldc -2147483648\n2: ireturn"
+    let r_fl_pinf = m1_push(.Float(0x7f800000u32), langserve.JT_LONG)
+    assert r_fl_pinf.0 && r_fl_pinf.1 == "0: ldc2_w 9223372036854775807L\n3: lreturn"
+    let r_fl_ninf = m1_push(.Float(0xff800000u32), langserve.JT_LONG)
+    assert r_fl_ninf.0 && r_fl_ninf.1 == "0: ldc2_w -9223372036854775808L\n3: lreturn"
+    let r_fl_nan = m1_push(.Float(0x7fc00000u32), langserve.JT_LONG)
+    assert r_fl_nan.0 && r_fl_nan.1 == "0: lconst_0\n1: lreturn"
+    let r_f_bool = m1_push(.Float(f10.to_bits()), langserve.JT_BOOL)
+    assert !r_f_bool.0
+
+    // Double -> float / long / int / byte / short / char
+    // Two-step JLS 5.1.3: 1e10 -> int(0x7fffffff) -> byte(-1) / short(-1) / char(65535)
+    let e10: f64 = 1.0e10
+    let neg_e10: f64 = -1.0e10
+    let e100: f64 = 1.0e100
+    let r_df = m1_push(.Double((1.5f64).to_bits()), langserve.JT_FLOAT)
+    assert r_df.0 && r_df.1 == "0: ldc float(0x3fc00000)\n2: freturn"
+    let r_df_ovf = m1_push(.Double(e100.to_bits()), langserve.JT_FLOAT)
+    assert r_df_ovf.0 && r_df_ovf.1 == "0: ldc float(0x7f800000)\n2: freturn"
+    let r_df_nan = m1_push(.Double(0x7ff8000000000001u64), langserve.JT_FLOAT)
+    assert r_df_nan.0 && r_df_nan.1 == "0: ldc float(0x7fc00000)\n2: freturn"
+    let r_df_nzero = m1_push(.Double(0x8000000000000000u64), langserve.JT_FLOAT)
+    assert r_df_nzero.0 && r_df_nzero.1 == "0: ldc float(0x80000000)\n2: freturn"
+    let r_dl = m1_push(.Double((2.5f64).to_bits()), langserve.JT_LONG)
+    assert r_dl.0 && r_dl.1 == "0: ldc2_w 2L\n3: lreturn"
+    let r_dl_pinf = m1_push(.Double(0x7ff0000000000000u64), langserve.JT_LONG)
+    assert r_dl_pinf.0 && r_dl_pinf.1 == "0: ldc2_w 9223372036854775807L\n3: lreturn"
+    let r_dl_ninf = m1_push(.Double(0xfff0000000000000u64), langserve.JT_LONG)
+    assert r_dl_ninf.0 && r_dl_ninf.1 == "0: ldc2_w -9223372036854775808L\n3: lreturn"
+    let r_dl_nan = m1_push(.Double(0x7ff8000000000000u64), langserve.JT_LONG)
+    assert r_dl_nan.0 && r_dl_nan.1 == "0: lconst_0\n1: lreturn"
+    let r_db_hi = m1_push(.Double(e10.to_bits()), langserve.JT_BYTE)
+    assert r_db_hi.0 && r_db_hi.1 == "0: iconst_m1\n1: ireturn"
+    let r_db_lo = m1_push(.Double(neg_e10.to_bits()), langserve.JT_BYTE)
+    assert r_db_lo.0 && r_db_lo.1 == "0: iconst_0\n1: ireturn"
+    let r_ds_hi = m1_push(.Double(e10.to_bits()), langserve.JT_SHORT)
+    assert r_ds_hi.0 && r_ds_hi.1 == "0: iconst_m1\n1: ireturn"
+    let r_ds_lo = m1_push(.Double(neg_e10.to_bits()), langserve.JT_SHORT)
+    assert r_ds_lo.0 && r_ds_lo.1 == "0: iconst_0\n1: ireturn"
+    let r_dc_hi = m1_push(.Double(e10.to_bits()), langserve.JT_CHAR)
+    assert r_dc_hi.0 && r_dc_hi.1 == "0: ldc 65535\n2: ireturn"
+    let r_dc_lo = m1_push(.Double(neg_e10.to_bits()), langserve.JT_CHAR)
+    assert r_dc_lo.0 && r_dc_lo.1 == "0: iconst_0\n1: ireturn"
+    let r_d_bool = m1_push(.Double((1.0f64).to_bits()), langserve.JT_BOOL)
+    assert !r_d_bool.0
+    let r_d_void = m1_push(.Double((1.0f64).to_bits()), langserve.JT_VOID)
+    assert !r_d_void.0
+}
+
+test "gen/m1_narrowing_casts_of_cond_and_switch_constant_arms" {
+    let cs = gen_compile(r#"
+class T {
+    static final double D = 1.5;
+    static final long L = 10L;
+    static int f1(boolean c) { return (int) (c ? 1.5f : 2.5d); }
+    static int f2(boolean c) { return (int) (c ? 10L : 20L); }
+    static float f3(boolean c) { return (float) (c ? 1.5 : 2.5); }
+    static long f4(boolean c) { return (long) (c ? 1.5 : 2.5); }
+    static int f5(int k) {
+        return (int) switch (k) {
+            case 1 -> 1.5;
+            default -> 2.5;
+        };
+    }
+    static byte f6(boolean c) { return (byte) (c ? 1e10 : -1e10); }
+    static short f7(boolean c) { return (short) (c ? 1e10 : -1e10); }
+    static char f8(boolean c) { return (char) (c ? 1e10 : -1e10); }
+    static int f9(boolean c) { return (int) (c ? (0.0 / 0.0) : (1.0 / 0.0)); }
+    static long f10(boolean c) { return (long) (c ? (0.0 / 0.0) : (-1.0 / 0.0)); }
+    static int f11(boolean c) { return (int) (c ? D : L); }
+}
+"#)
+    let c1 = method_code(cs, "T", "f1")
+    assert c1.contains("iconst_1")
+    assert c1.contains("iconst_2")
+
+    let c2 = method_code(cs, "T", "f2")
+    assert c2.contains("bipush 10")
+    assert c2.contains("bipush 20")
+
+    let c3 = method_code(cs, "T", "f3")
+    assert c3.contains("ldc float(0x3fc00000)")
+    assert c3.contains("ldc float(0x40200000)")
+
+    let c4 = method_code(cs, "T", "f4")
+    assert c4.contains("lconst_1")
+    assert c4.contains("ldc2_w 2L")
+
+    let c5 = method_code(cs, "T", "f5")
+    assert c5.contains("iconst_1")
+    assert c5.contains("iconst_2")
+
+    let c6 = method_code(cs, "T", "f6")
+    assert c6.contains("iconst_m1")
+    assert c6.contains("iconst_0")
+
+    let c7 = method_code(cs, "T", "f7")
+    assert c7.contains("iconst_m1")
+    assert c7.contains("iconst_0")
+
+    let c8 = method_code(cs, "T", "f8")
+    assert c8.contains("ldc 65535")
+    assert c8.contains("iconst_0")
+
+    let c9 = method_code(cs, "T", "f9")
+    assert c9.contains("iconst_0")
+    assert c9.contains("ldc 2147483647")
+
+    let c10 = method_code(cs, "T", "f10")
+    assert c10.contains("lconst_0")
+    assert c10.contains("ldc2_w -9223372036854775808L")
+
+    let c11 = method_code(cs, "T", "f11")
+    assert c11.contains("iconst_1")
+    assert c11.contains("bipush 10")
+}

@@ -28,7 +28,7 @@ fn Gen.has_member(mut g: Gen, mut q: langserve.Q, site: langserve.Ty, r: langser
 /// Enters the classes of the constants in constant `id`, in the order written.
 fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let ids: Vec<u32> = []
-    selects(mut q, cx, mut a, id, true, mut ids)
+    selects(mut q, cx, mut a, id, true, false, mut ids)
     for i in ids {
         // `homes` has placed the simple names of other classes.
         if a.c.tree.node(i).k == langserve.J_NAME {
@@ -42,7 +42,7 @@ fn Gen.constant_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
 /// The same for a part of a condition that decides nothing: only this class, when `id` names a constant of its own.
 fn Gen.own_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let ids: Vec<u32> = []
-    selects(mut q, cx, mut a, id, true, mut ids)
+    selects(mut q, cx, mut a, id, true, false, mut ids)
     for i in ids {
         if a.c.tree.node(i).k != langserve.J_NAME { continue }
         let r = q.jattr_name(cx, mut a, i)
@@ -51,23 +51,31 @@ fn Gen.own_home(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
 }
 
 /// The outermost `x.y` of `id`, in the order written; simple names too with `names`.
-/// Only what decides a constant condition counts, and for `? :` the branch taken: `early` sees to the condition.
-fn selects(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, names: bool, mut out: Vec<u32>) needs { langserve.Stop } {
+/// Only what decides a constant condition counts, and for `? :` the branch taken (plus the condition unless `from_early`
+/// has already walked it, and folding `null == null` when `from_early`).
+fn selects(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, names: bool, from_early: bool, mut out: Vec<u32>) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_FIELD || names && n.k == langserve.J_NAME { out.push(id); return }
-    if n.k == langserve.J_CAST { selects(mut q, cx, mut a, a.c.tree.kid(n, n.n.to_u64() - 1), names, mut out); return }
+    if n.k == langserve.J_CAST { selects(mut q, cx, mut a, a.c.tree.kid(n, n.n.to_u64() - 1), names, from_early, mut out); return }
     let and = n.k == langserve.J_BIN && n.x == langserve.pk("&&")
     if and || n.k == langserve.J_BIN && n.x == langserve.pk("||") || n.k == langserve.J_COND {
-        if settled(mut q, cx, mut a, a.c.tree.kid(n, 0)) is .Some(v) {
-            if n.k != langserve.J_COND { selects(mut q, cx, mut a, a.c.tree.kid(n, if v == and { 1 } else { 0 }), names, mut out); return }
-            selects(mut q, cx, mut a, a.c.tree.kid(n, if v { 1 } else { 2 }), names, mut out)
+        let k0 = a.c.tree.kid(n, 0)
+        let val = if n.k == langserve.J_COND && from_early { chosen(mut q, cx, mut a, k0) } else { settled(mut q, cx, mut a, k0) }
+        if val is .Some(v) {
+            if n.k != langserve.J_COND {
+                selects(mut q, cx, mut a, k0, names, from_early, mut out)
+                if v == and { selects(mut q, cx, mut a, a.c.tree.kid(n, 1), names, from_early, mut out) }
+                return
+            }
+            if !from_early { selects(mut q, cx, mut a, k0, names, from_early, mut out) }
+            selects(mut q, cx, mut a, a.c.tree.kid(n, if v { 1 } else { 2 }), names, from_early, mut out)
             return
         }
     }
-    for i in 0..n.n.to_u64() { selects(mut q, cx, mut a, a.c.tree.kid(n, i), names, mut out) }
+    for i in 0..n.n.to_u64() { selects(mut q, cx, mut a, a.c.tree.kid(n, i), names, from_early, mut out) }
 }
 
-/// Enters what comes first: the qualified constants of static constant fields, then what `early` finds, last first.
+/// Enters what comes first: the qualified constants of final constant fields, then what `early` finds, last first.
 fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, ks: Vec<u32>) needs { langserve.Stop } {
     let quals: Vec<u32> = []
     for k in ks {
@@ -75,7 +83,7 @@ fn Gen.homes(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
         if c.k != langserve.J_FIELDS { continue }
         let vs = kids(a, c)
         let mods = written_mods(cx, c.a, a.c.tree.node(vs[0]).a)
-        if g.c.kind != langserve.K_INTERFACE && mods & 0x0018u16 != 0x0018u16 { continue }
+        if g.c.kind != langserve.K_INTERFACE && mods & 0x0010u16 == 0u16 { continue }
         for i in 1..vs.len() {
             let v = a.c.tree.node(vs[i])
             if v.n > 0u32 && !(q.jattr_field_const(g.declared(cx, v.t)) is .None) { quals.push(a.c.tree.kid(v, 0)) }
@@ -141,7 +149,7 @@ fn Gen.early(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
             }
             if v is .None { return }
             let ids: Vec<u32> = []
-            selects(mut q, cx, mut a, c, true, mut ids)
+            selects(mut q, cx, mut a, c, true, true, mut ids)
             for i in ids {
                 let r = q.jattr_name(cx, mut a, i)
                 if a.c.tree.node(i).k == langserve.J_FIELD || r.k == langserve.JN_FIELD && g.has_member(mut q, r.site, r.r) { out.push(i) }
