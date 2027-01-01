@@ -1,0 +1,148 @@
+/// Pure cached unit tests for JEP 512 compact-source stem validation, level gating, and
+/// root-child guards (`gen/jep512.blood`, `gen/level.blood`).
+namespace redeye.gen
+
+priv fn j512_expect_some(got: Option<str>, want: str) {
+    match got {
+        .Some(s) => assert s == want,
+        .None => assert false,
+    }
+}
+
+priv fn j512_expect_none(got: Option<str>) {
+    match got {
+        .Some(_) => assert false,
+        .None => {}
+    }
+}
+
+test "gen/jep512_is_valid_implicit_stem" {
+    assert is_valid_implicit_stem("CompactSource")
+    assert is_valid_implicit_stem("Main")
+    assert is_valid_implicit_stem("a")
+    assert is_valid_implicit_stem("A1")
+    assert is_valid_implicit_stem("_Main")
+    assert is_valid_implicit_stem("$$Main")
+    assert is_valid_implicit_stem("foo$$bar_2")
+    assert is_valid_implicit_stem("module")
+    assert is_valid_implicit_stem("open")
+
+    // Empty, bad characters, leading digit, non-ASCII (deferred).
+    assert !is_valid_implicit_stem("")
+    assert !is_valid_implicit_stem("bad-name")
+    assert !is_valid_implicit_stem("bad.name")
+    assert !is_valid_implicit_stem("bad name")
+    assert !is_valid_implicit_stem("1Main")
+    assert !is_valid_implicit_stem("a/b")
+    assert !is_valid_implicit_stem("a\\b")
+
+    // Reserved underscore (JLS 3.9), keywords, boolean/null literals, restricted type names (JLS 3.8).
+    assert !is_valid_implicit_stem("_")
+    assert !is_valid_implicit_stem("class")
+    assert !is_valid_implicit_stem("void")
+    assert !is_valid_implicit_stem("int")
+    assert !is_valid_implicit_stem("true")
+    assert !is_valid_implicit_stem("false")
+    assert !is_valid_implicit_stem("null")
+    assert !is_valid_implicit_stem("var")
+    assert !is_valid_implicit_stem("yield")
+    assert !is_valid_implicit_stem("record")
+    assert !is_valid_implicit_stem("sealed")
+    assert !is_valid_implicit_stem("permits")
+}
+
+test "gen/jep512_compact_source_stem_and_class_bytes_name" {
+    assert compact_source_stem("CompactSource.java") == "CompactSource"
+    assert compact_source_stem("tools/parity_cases/java25/CompactSource.java") == "CompactSource"
+    assert compact_source_stem("dir\\sub\\Hello.java") == "Hello"
+    assert compact_source_stem(".java") == ""
+    assert compact_source_stem("CompactSource") == ""
+    assert compact_source_stem("CompactSource.JAVA") == ""
+    assert compact_source_stem("CompactSource.txt") == ""
+
+    j512_expect_some(compact_class_bytes_name("CompactSource.java"), "CompactSource")
+    j512_expect_some(compact_class_bytes_name("dir/sub/Hello_2.java"), "Hello_2")
+    j512_expect_some(compact_class_bytes_name("dir\\$$Main.java"), "$$Main")
+
+    j512_expect_none(compact_class_bytes_name(""))
+    j512_expect_none(compact_class_bytes_name(".java"))
+    j512_expect_none(compact_class_bytes_name("CompactSource"))
+    j512_expect_none(compact_class_bytes_name("CompactSource.JAVA"))
+    j512_expect_none(compact_class_bytes_name("bad-name.java"))
+    j512_expect_none(compact_class_bytes_name("class.java"))
+    j512_expect_none(compact_class_bytes_name("_.java"))
+    j512_expect_none(compact_class_bytes_name("record.java"))
+    j512_expect_none(compact_class_bytes_name("var.java"))
+    j512_expect_none(compact_class_bytes_name("123.java"))
+}
+
+test "gen/jep512_level_and_root_kid_guards" {
+    assert !is_compact_level_ok(52u16)
+    assert !is_compact_level_ok(65u16)
+    assert !is_compact_level_ok(68u16)
+    assert is_compact_level_ok(69u16)
+    assert is_compact_level_ok(70u16)
+
+    assert is_compact_root_kid_ok(langserve.J_CLASS)
+    assert is_compact_root_kid_ok(langserve.J_EMPTY)
+    assert is_compact_root_kid_ok(langserve.J_FIELDS)
+    assert is_compact_root_kid_ok(langserve.J_METHOD)
+    assert !is_compact_root_kid_ok(langserve.J_INIT)
+
+    assert !is_implicit_cls_ref(NOWHERE)
+    assert !is_implicit_cls_ref(langserve.Ref { file: langserve.NONE, sym: IMPLICIT_CLS })
+    assert !is_implicit_cls_ref(langserve.Ref { file: 0u32, sym: langserve.NONE })
+    assert !is_implicit_cls_ref(langserve.Ref { file: 0u32, sym: 0u32 })
+    assert is_implicit_cls_ref(langserve.Ref { file: 0u32, sym: IMPLICIT_CLS })
+    assert IMPLICIT_CLS != langserve.NONE
+}
+
+priv fn j512_put(mut w: langserve.World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let scratch = langserve.Scratch.new()
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn j512_run_file(text: str, major: u16, level: u16) -> (bool, str) { provide { langserve.Never } {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = if major >= 69u16 { 25 } else { 24 }
+    j512_put(mut w, "/w/Compact.java", text.clone())
+    let q = langserve.Q.new(w)
+    let fid = q.w.x.find("/w/Compact.java") ?? return (false, "no file")
+    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(text.clone()))
+    let a = langserve.JAttr.open(fid, std.bytes.of_str(text))
+    let g = Gen.new()
+    g.opts.level = level
+    let ok = g.file(mut q, d.cx(), mut a, major, "Compact.java")
+    (ok, g.why.clone())
+} }
+
+test "gen/jep512_is_compact_tree_and_level_refusal" {
+    let normal_src = "class T { void main() {} }"
+    let a_normal = langserve.JAttr.open(0u32, std.bytes.of_str(normal_src))
+    assert !is_compact_tree(a_normal)
+
+    let compact_src = "int n = 1; void main() {}"
+    let a_compact = langserve.JAttr.open(0u32, std.bytes.of_str(compact_src.clone()))
+    assert is_compact_tree(a_compact)
+
+    // Strictly refused below Java 25 (major 68), and when opts.level overrides major 69 to 68.
+    let (ok68, why68) = j512_run_file(compact_src.clone(), 68u16, 0u16)
+    assert !ok68
+    assert why68 == "compact source file"
+
+    let (ok_ov, why_ov) = j512_run_file(compact_src.clone(), 69u16, 68u16)
+    assert !ok_ov
+    assert why_ov == "compact source file"
+
+    // At level 69, Gen.no_newer allows it through; until Wave 4 wires langserve attribution
+    // and synthetic class emission, Gen.classes still refuses with "top-level declaration".
+    let (ok69, why69) = j512_run_file(compact_src, 69u16, 0u16)
+    assert !ok69
+    assert why69 == "top-level declaration"
+}
