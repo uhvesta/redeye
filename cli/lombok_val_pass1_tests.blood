@@ -1,0 +1,238 @@
+/// Unit tests for pass-1 `lombok.val` `ValSite` extraction and offset shifting in `cli/lombok.blood`.
+namespace redeye
+
+fn val_slice(s: str, a: u32, b: u32) -> str {
+    s[a.to_u64()..b.to_u64()].clone()
+}
+
+fn val_name_at(s: str, at: u32) -> str {
+    let i = at.to_u64()
+    let bs = std.bytes.of_str(s)
+    let j = i
+    while j < bs.len() {
+        let c = bs[j]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 36u8
+        if !ok { break }
+        j += 1u64
+    }
+    s[i..j].clone()
+}
+
+fn val_make_order(edits: Vec<LEdit>) -> Vec<(u64, u64)> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..edits.len() { order.push((edits[i].at, i)) }
+    order.sort()
+    order
+}
+
+test "val pass-1: local, foreach, try-resource, and final flags" {
+    let src = "import lombok.val;\nclass A {\n    void f(java.util.List<String> xs) throws Exception {\n        val a = 1;\n        final val b = \"hi\";\n        lombok.val c = 2L;\n        for (val x : xs) {}\n        for (final lombok.val y : xs) {}\n        try (val r = new java.io.StringReader(\"ok\")) {}\n        try (final lombok.val s = new java.io.StringReader(\"ok\")) {}\n    }\n}\n"
+    let u = unlombok(src)
+    assert u.left == ""
+    assert u.blur == ""
+    assert u.text == src
+    assert u.val_sites.len() == 7u64
+
+    assert u.val_sites[0].kind == VAL_LOCAL
+    assert !u.val_sites[0].has_final
+    assert val_slice(u.text, u.val_sites[0].type_at, u.val_sites[0].type_end) == "val"
+    assert val_name_at(u.text, u.val_sites[0].name_at) == "a"
+
+    assert u.val_sites[1].kind == VAL_LOCAL
+    assert u.val_sites[1].has_final
+    assert val_slice(u.text, u.val_sites[1].type_at, u.val_sites[1].type_end) == "val"
+    assert val_name_at(u.text, u.val_sites[1].name_at) == "b"
+
+    assert u.val_sites[2].kind == VAL_LOCAL
+    assert !u.val_sites[2].has_final
+    assert val_slice(u.text, u.val_sites[2].type_at, u.val_sites[2].type_end) == "lombok.val"
+    assert val_name_at(u.text, u.val_sites[2].name_at) == "c"
+
+    assert u.val_sites[3].kind == VAL_FOREACH
+    assert !u.val_sites[3].has_final
+    assert val_slice(u.text, u.val_sites[3].type_at, u.val_sites[3].type_end) == "val"
+    assert val_name_at(u.text, u.val_sites[3].name_at) == "x"
+
+    assert u.val_sites[4].kind == VAL_FOREACH
+    assert u.val_sites[4].has_final
+    assert val_slice(u.text, u.val_sites[4].type_at, u.val_sites[4].type_end) == "lombok.val"
+    assert val_name_at(u.text, u.val_sites[4].name_at) == "y"
+
+    assert u.val_sites[5].kind == VAL_TRY_RES
+    assert !u.val_sites[5].has_final
+    assert val_slice(u.text, u.val_sites[5].type_at, u.val_sites[5].type_end) == "val"
+    assert val_name_at(u.text, u.val_sites[5].name_at) == "r"
+
+    assert u.val_sites[6].kind == VAL_TRY_RES
+    assert u.val_sites[6].has_final
+    assert val_slice(u.text, u.val_sites[6].type_at, u.val_sites[6].type_end) == "lombok.val"
+    assert val_name_at(u.text, u.val_sites[6].name_at) == "s"
+}
+
+test "val pass-1: leading annotations and multiline qualified spans" {
+    let ann_src = "import lombok.*;\nclass A {\n    void f() {\n        @SuppressWarnings(\"unchecked\") val a = 1;\n        final @Deprecated lombok.\n        val b = 2;\n        @Deprecated final lombok.\r\n        val c = 3;\n    }\n}\n"
+    let u = unlombok(ann_src)
+    assert u.left == ""
+    assert u.blur == ""
+    assert u.val_sites.len() == 3u64
+
+    assert !u.val_sites[0].has_final
+    assert val_slice(u.text, u.val_sites[0].type_at, u.val_sites[0].type_end) == "val"
+    assert val_name_at(u.text, u.val_sites[0].name_at) == "a"
+
+    assert u.val_sites[1].has_final
+    assert val_slice(u.text, u.val_sites[1].type_at, u.val_sites[1].type_end) == "lombok.\n        val"
+    assert val_name_at(u.text, u.val_sites[1].name_at) == "b"
+
+    assert u.val_sites[2].has_final
+    assert val_slice(u.text, u.val_sites[2].type_at, u.val_sites[2].type_end) == "lombok.\r\n        val"
+    assert val_name_at(u.text, u.val_sites[2].name_at) == "c"
+
+    // Verify direct composition with build_val_replacement + rewrite_val_sites.
+    let reps: Vec<(u32, u32, str)> = [
+        build_val_replacement(u.val_sites[0], "int"),
+        build_val_replacement(u.val_sites[1], "int"),
+        build_val_replacement(u.val_sites[2], "int"),
+    ]
+    let got = rewrite_val_sites(u.text, reps) ?? { assert false; "" }
+    assert got.contains("@SuppressWarnings(\"unchecked\") final int a = 1;")
+    assert got.contains("final @Deprecated int\n b = 2;")
+    assert got.contains("@Deprecated final int\r\n c = 3;")
+}
+
+test "val pass-1: offsets shift past @Synchronized, @Cleanup, and @FieldDefaults edits" {
+    let sync_src = "import lombok.*;\nclass A {\n    @Synchronized\n    int f() {\n        val x = 1;\n        return x;\n    }\n}\n"
+    let su = unlombok(sync_src)
+    assert su.left == ""
+    assert su.blur == ""
+    assert su.val_sites.len() == 1u64
+    assert val_slice(su.text, su.val_sites[0].type_at, su.val_sites[0].type_end) == "val"
+    assert val_name_at(su.text, su.val_sites[0].name_at) == "x"
+    let rewritten_sync = rewrite_val_sites(su.text, [build_val_replacement(su.val_sites[0], "int")]) ?? { assert false; "" }
+    assert rewritten_sync.contains("synchronized (this.$$lock) {\n        final int x = 1;")
+
+    let clean_src = "import lombok.*;\nclass A {\n    void f(java.io.Closeable c) throws Exception {\n        @Cleanup java.io.Closeable cc = c;\n        val y = 2;\n    }\n}\n"
+    let cu = unlombok(clean_src)
+    assert cu.left == ""
+    assert cu.blur == ""
+    assert cu.val_sites.len() == 1u64
+    assert val_slice(cu.text, cu.val_sites[0].type_at, cu.val_sites[0].type_end) == "val"
+    assert val_name_at(cu.text, cu.val_sites[0].name_at) == "y"
+    let rewritten_clean = rewrite_val_sites(cu.text, [build_val_replacement(cu.val_sites[0], "int")]) ?? { assert false; "" }
+    assert rewritten_clean.contains("try {\n        final int y = 2;")
+
+    let fd_src = "import lombok.*;\nimport lombok.experimental.FieldDefaults;\n@FieldDefaults(makeFinal = true, level = AccessLevel.PRIVATE)\nclass A {\n    int f;\n    void g() {\n        val z = f;\n    }\n}\n"
+    let fu = unlombok(fd_src)
+    assert fu.left == ""
+    assert fu.blur == ""
+    assert fu.val_sites.len() == 1u64
+    assert val_slice(fu.text, fu.val_sites[0].type_at, fu.val_sites[0].type_end) == "val"
+    assert val_name_at(fu.text, fu.val_sites[0].name_at) == "z"
+}
+
+test "val pass-1: structural, comment, position, and var refusals stay isolated" {
+    let cases: [str; 17] = [
+        "import lombok.*;\nclass A { void f() { val x; } }",
+        "import lombok.*;\nclass A { void f() { val x = 1, y = 2; } }",
+        "import lombok.*;\nclass A { void f() { val x[] = null; } }",
+        "import lombok.*;\nclass A { void f(Iterable<String> xs) { for (val x[] : xs) {} } }",
+        "import lombok.*;\nclass A { void f() { val[] x = null; } }",
+        "class A { void f() { lombok.val[] x = null; } }",
+        "import lombok.*;\nclass A { void f() { val @Deprecated [] x = null; } }",
+        "class A { void f() { lombok.val<String> x = null; } }",
+        "import lombok.*;\nclass A { void f() { val<String> x = null; } }",
+        "import lombok.*;\nclass A { void f() { for (val i = 0; i < 2; i++) {} } }",
+        "class A { lombok.val f; }",
+        "class A { lombok.val[] f; }",
+        "class A { void f(lombok.val x) {} }",
+        "class A { lombok.val f() { return null; } }",
+        "class A { void f() { try {} catch (lombok.val e) {} } }",
+        "class A { void f() { lombok /* c */ .\nval x = 1; } }",
+        "class A { void f() { lombok // c\n.val x = 1; } }",
+    ]
+    for src in cases {
+        let u = unlombok(src)
+        assert u.left != ""
+        assert u.blur == ""
+        assert u.val_sites.len() == 0u64
+    }
+
+    let ev = unlombok("import lombok.experimental.val;\nclass A { void f() { val x = 1; } }")
+    assert ev.left == "lombok.experimental.val"
+    assert ev.blur == ""
+    assert ev.val_sites.len() == 0u64
+
+    let decl_lombok = unlombok("import lombok.*;\nclass A { class lombok { } void f() { lombok.val x = 1; } }")
+    assert decl_lombok.left == "lombok.val"
+    assert decl_lombok.blur == ""
+    assert decl_lombok.val_sites.len() == 0u64
+}
+
+test "val pass-1: shadowing by types and type parameters, unused imports, and array uses" {
+    let clean_empty: [str; 10] = [
+        "import lombok.val;\nclass A { void f() {} }",
+        "import lombok.*;\nclass A { void f() { Object val = null; } }",
+        "import lombok.*;\nclass A { void f(int[] val) { val[0] = 1; } }",
+        "import lombok.*;\nclass A { class val {} void f() { val x = 1; } }",
+        "import lombok.*;\nimport other.val;\nclass A { void f() { val x = 1; } }",
+        "import static lombok.val;\nclass A { void f() { val x = 1; } }",
+        "import lombok.*;\nclass A<val> { void f() { val x = 1; } }",
+        "import lombok.*;\nclass Outer<val> { class Inner { void f() { val x = 1; } } }",
+        "import lombok.*;\nclass A { <val> void f() { val x = 1; } }",
+        "import lombok.*;\nclass A { <T extends Comparable<T>, val> void f() { val x = 1; } }",
+    ]
+    for src in clean_empty {
+        let u = unlombok(src)
+        assert u.left == ""
+        assert u.blur == ""
+        assert u.val_sites.len() == 0u64
+    }
+
+    // Sibling method without <val> is NOT shadowed.
+    let sib = unlombok("import lombok.*;\nclass A { <val> void f() { val a = 1; } void g() { val b = 2; } }")
+    assert sib.left == ""
+    assert sib.blur == ""
+    assert sib.val_sites.len() == 1u64
+    assert val_name_at(sib.text, sib.val_sites[0].name_at) == "b"
+
+    // Static nested class, static method, local class in static method, and interface do NOT inherit outer <val>.
+    let not_shadowed: [str; 4] = [
+        "import lombok.*;\nclass Outer<val> { static class S { void f() { val x = 1; } } }",
+        "import lombok.*;\nclass Outer<val> { static void f() { val x = 1; } }",
+        "import lombok.*;\nclass Outer<val> { static void f() { class Local { void g() { val x = 1; } } } }",
+        "import lombok.*;\nclass Outer<val> { interface I { default void f() { val x = 1; } } }",
+    ]
+    for src in not_shadowed {
+        let u = unlombok(src)
+        assert u.left == ""
+        assert u.blur == ""
+        assert u.val_sites.len() == 1u64
+        assert val_name_at(u.text, u.val_sites[0].name_at) == "x"
+    }
+}
+
+test "val pass-1: shift_offset and shift_span edge cases" {
+    let edits: Vec<LEdit> = [
+        LEdit { at: 5u64, cut: 0u64, text: "XX", line: 0u32 },
+        LEdit { at: 5u64, cut: 0u64, text: "Y", line: 0u32 },
+        LEdit { at: 10u64, cut: 4u64, text: "Z", line: 0u32 },
+    ]
+    let order = val_make_order(edits)
+
+    // Before/at/after insertions and cuts.
+    assert shift_offset(edits, order, 4u32, true) is .Some(4u32)
+    assert shift_offset(edits, order, 5u32, true) is .Some(8u32)
+    assert shift_offset(edits, order, 5u32, false) is .Some(5u32)
+    assert shift_offset(edits, order, 10u32, true) is .None
+    assert shift_offset(edits, order, 10u32, false) is .Some(13u32)
+    assert shift_offset(edits, order, 12u32, false) is .None
+    assert shift_offset(edits, order, 14u32, true) is .Some(14u32)
+
+    // Span shifting rejects empty/inverted spans, internal insertions, and overlapping cuts.
+    assert shift_span(edits, order, (6u32, 6u32)) is .None
+    assert shift_span(edits, order, (8u32, 6u32)) is .None
+    assert shift_span(edits, order, (4u32, 6u32)) is .None
+    assert shift_span(edits, order, (9u32, 11u32)) is .None
+    assert shift_span(edits, order, (5u32, 10u32)) is .Some((8u32, 13u32))
+    assert shift_span(edits, order, (14u32, 18u32)) is .Some((14u32, 18u32))
+}
