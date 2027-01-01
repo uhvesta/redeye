@@ -47,6 +47,32 @@ def verdict(r) -> int | str:
     return 0 if r.returncode == 0 else m[1] if m else r.stderr[-200:]
 
 
+def format_worker_failure(
+    prefix: str,
+    resp=None,
+    stderr_tail: str = "",
+    stderr_path: str = "",
+) -> str:
+    """Build a concise diagnostic message including worker output and stderr tail."""
+    lines = [prefix]
+    out = getattr(resp, "output", "") if resp is not None else ""
+    if out:
+        out_tail = "\n".join(out.strip().splitlines()[-40:])
+        if out_tail:
+            lines.append("--- worker output ---")
+            lines.append(out_tail)
+    tail = stderr_tail.strip()
+    if tail:
+        label = (
+            f"--- worker stderr tail ({stderr_path}) ---"
+            if stderr_path
+            else "--- worker stderr tail ---"
+        )
+        lines.append(label)
+        lines.append(tail)
+    return "\n".join(lines)
+
+
 def main() -> None:
     if len(sys.argv) < 4:
         sys.exit(f"usage: {sys.argv[0]} EXE TARGET EDITS [SEED]")
@@ -56,6 +82,19 @@ def main() -> None:
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else 1
     rng = random.Random(seed)
     b.ENV["REDEYE_JAVAC"] = os.environ.get("FUZZ_JAVAC", "off")
+    print(
+        b.format_jdk_banner(
+            b.J24_PATH,
+            b.J24_SOURCE,
+            tool="incfuzz.py",
+            work=b.WORK,
+            cp_file=b.CP_FILE,
+            fuzz_javac=b.ENV["REDEYE_JAVAC"],
+            env_cp_explicit=bool(os.environ.get("REDEYE_CP")),
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
 
     os.makedirs(b.W, exist_ok=True)
     worker = None
@@ -63,7 +102,10 @@ def main() -> None:
     kinds: collections.Counter[str] = collections.Counter()
     share: list[tuple[bool, int]] = []
     try:
-        t = b.bazel_target(name, b.W)
+        try:
+            t = b.bazel_target(name, b.W)
+        except FileNotFoundError as exc:
+            sys.exit(f"incfuzz.py: {exc}")
         worker = b.Worker(exe)
         orig = {p: open(p, encoding="utf-8", newline="").read() for p in t.src}
         cur = dict(orig)
@@ -231,7 +273,19 @@ def main() -> None:
         c_jar = os.path.join(b.W, "c.jar")
         was = None
         wtxt: dict[str, str] = {}
-        worker.run(t, w_jar)
+        warmup_resp = worker.run(t, w_jar)[2]
+        if warmup_resp.exit_code != 0:
+            print(
+                format_worker_failure(
+                    f"incfuzz.py: initial warm-up compile failed for {name} "
+                    f"(exit_code={warmup_resp.exit_code})",
+                    resp=warmup_resp,
+                    stderr_tail=worker.stderr_tail(),
+                    stderr_path=worker.stderr_path,
+                ),
+                file=sys.stderr,
+            )
+            sys.exit(1)
         t0 = time.time()
         for i in range(num_edits):
             k0 = []
@@ -303,6 +357,19 @@ def main() -> None:
                 "files compiled in builds that passed: median",
                 vals[len(vals) // 2], "mean", sum(vals) / len(vals), "of", len(t.src),
             )
+    except Exception as exc:
+        if worker is not None:
+            tail = worker.stderr_tail()
+            if tail and "worker stderr tail" not in str(exc):
+                print(
+                    format_worker_failure(
+                        f"incfuzz.py: worker error ({type(exc).__name__}): {exc}",
+                        stderr_tail=tail,
+                        stderr_path=worker.stderr_path,
+                    ),
+                    file=sys.stderr,
+                )
+        raise
     finally:
         if worker is not None:
             worker.close()
