@@ -284,9 +284,13 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.attn = false
     m.alive = true
     m.frame_due = false
+    m.own = NOWHERE
+    m.left = 0u32
+    m.left_at = NOWHERE
     m.fat = shape.fat
     m.is_init = shape.is_init
     m.line_due = 0u32
+    m.idle = false
     m.waiting = 0u32
     m.fixed = NOWHERE; m.held = NOWHERE
     m.landed = NOWHERE
@@ -438,7 +442,7 @@ pub fn MethodBuilder.mark_line(mut m: MethodBuilder) {
 /// The last line given for a pc counts, and a line that goes on has one entry.
 priv fn MethodBuilder.record_line(mut m: MethodBuilder, number: u32) {
     let pc = m.here()
-    if pc > 0xFFFFu32 || number > 0xFFFFu32 {
+    if pc >= 0xFFFFu32 || number > 0xFFFFu32 {
         return
     }
     let line = number
@@ -866,7 +870,14 @@ priv fn family(v: u32) -> u32 {
 @inline
 priv fn MethodBuilder.local_insn(mut m: MethodBuilder, op: u8, op0: u8, v: u32, slot: u32) {
     let f = family(v)
-    if slot + v_width(v) > m.max_locals { m.max_locals = slot + v_width(v) }
+    let end = slot + v_width(v)
+    if end > m.max_locals {
+        m.max_locals = end
+    }
+    if end > 0xFFFFu32 {
+        m.fail(.TooManyLocals)
+        return
+    }
     if slot < 4u32 {
         m.code.push_byte((op0.to_u32() + f * 4u32 + slot).to_u8())
     } else if slot < 256u32 {
@@ -936,6 +947,10 @@ pub fn MethodBuilder.iinc(mut m: MethodBuilder, mut cp: ConstPool, slot: u32, by
     let v = m.locals[slot.to_u64()]
     if v != V_INT {
         m.fail(if v == V_TOP { .UndefinedLocal } else { .OperandType })
+        return
+    }
+    if slot >= 0xFFFFu32 {
+        m.fail(.TooManyLocals)
         return
     }
     if slot < 256u32 && by >= -128 && by <= 127 {
@@ -1767,6 +1782,7 @@ pub fn MethodBuilder.entry_handler(mut m: MethodBuilder, state: u32, v: u32) -> 
     m.depth = 0u32
     m.push(v)
     m.enter()
+    m.landed = pc
     m.capture_frame()
     let last = m.frames.len() - 1
     m.frames[last].guards = m.snaps[state.to_u64()].pc
@@ -1926,6 +1942,12 @@ pub fn MethodBuilder.switch_begin(mut m: MethodBuilder, keys: [i32]) -> u32 {
     let span = high.to_i64() - low.to_i64() + 1i64
     // Fits javac 24's choice on both sides of the limit, for 1 to 250 keys.
     sw.is_table = n > 0 && span <= 5i64 * n.to_i64() - 10i64
+    // A tableswitch (> 0xFFFF / 4 entries) or lookupswitch (> 0xFFFF / 8 pairs) exceeds 65535 bytes alone.
+    if (sw.is_table && span > 16383i64) || (!sw.is_table && n > 8191) {
+        m.fail(.CodeTooLarge)
+        m.switches.push(sw)
+        return id
+    }
     sw.at = m.here()
     sw.low = low
     m.code.push_byte(if sw.is_table { OP_TABLESWITCH } else { OP_LOOKUPSWITCH })
@@ -2106,14 +2128,32 @@ pub fn MethodBuilder.finish(mut m: MethodBuilder, mut cp: ConstPool, mut out: Bl
 }
 
 priv fn MethodBuilder.check_complete(mut m: MethodBuilder, cp: ConstPool) {
+    let end = m.here()
+    if m.code.len() == 0 {
+        m.fail(.FallsOffEnd)
+    }
     if m.code.len() > 0xFFFF {
         // Wide jumps would not help.
         if m.first_fault is .None || (m.first_fault is .Some(e) && e.fault == .NeedsWideJumps) {
-            m.first_fault = .Some(AsmError { fault: .CodeTooLarge, pc: m.here() })
+            m.first_fault = .Some(AsmError { fault: .CodeTooLarge, pc: end })
         }
     }
-    if m.is_alive() || m.landed == m.here() {
+    if m.is_alive() || m.landed == end {
         m.fail(.FallsOffEnd)
+    }
+    let n_frames = m.frames.len()
+    if n_frames > 0 && m.frames[n_frames - 1].pc >= end {
+        m.fail(.FallsOffEnd)
+    }
+    let bad_handler = false
+    for i in 0..m.catches.len() {
+        if m.catches[i].handler >= end {
+            bad_handler = true
+            break
+        }
+    }
+    if bad_handler {
+        m.fail(.BadRange)
     }
     if m.open_jumps != 0u32 || m.open_switches != 0u32 {
         m.fail(.UnresolvedJump)
@@ -2121,7 +2161,10 @@ priv fn MethodBuilder.check_complete(mut m: MethodBuilder, cp: ConstPool) {
     if m.max_depth > 0xFFFFu32 {
         m.fail(.TooMuchStack)
     }
-    if m.catches.len() > 0xFFFF || m.ranges.len() > 0xFFFF {
+    if m.max_locals > 0xFFFFu32 {
+        m.fail(.TooManyLocals)
+    }
+    if m.catches.len() > 0xFFFF || m.ranges.len() > 0xFFFF || m.frames.len() > 0xFFFF || m.lines.len() > 0xFFFF {
         m.fail(.TableTooLarge)
     }
     if cp.fault is .Some(f) {
@@ -2133,6 +2176,12 @@ priv fn MethodBuilder.check_complete(mut m: MethodBuilder, cp: ConstPool) {
 /// `RuntimeVisibleTypeAnnotations`. End it with `close_code`.
 pub fn MethodBuilder.finish_open(mut m: MethodBuilder, mut cp: ConstPool, mut out: Blob, debug: DebugTables) -> Result<(), AsmError> {
     let end = m.here()
+    // Drop any line number at or past code_length (e.g. mark_line followed by mark_dead).
+    let ln = m.lines.len()
+    while ln > 0 && (m.lines[ln - 1] >> 16u32) >= end {
+        ln = ln - 1
+    }
+    m.lines.truncate(ln)
     for s in 0..m.seen.len() {
         if m.seen[s] != V_TOP {
             m.close_range(s, end)
