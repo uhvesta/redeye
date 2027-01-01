@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # pq.sh EXE...: instructions (1e9 when perf is available), CPU seconds, peak RSS,
 # and class-file byte equality against javac references on corpus targets
-# (and Dialogflow when $REDEYE_WORK/gcj/ is present).
+# (and Dialogflow when $GCJ_DIR / $REDEYE_WORK/gcj is present).
 #
 # Environment variables:
 #   REDEYE_WORK  Work directory (default: $HOME/redeye-work)
+#   GCJ_DIR      Google Cloud Java harness directory (default: $REDEYE_WORK/gcj)
 #   JAVA_HOME    JDK to use (default: auto-detect JDK 24, then any JDK on disk/PATH)
-#   PQ_REPOS     Space-separated corpus repo names
+#   PQ_REPOS     Space-separated corpus repo names (set to "" for Dialogflow only)
 #                (default: "jackson-databind commons-collections jsoup gson netty commons-io")
 #   PQ_TIMER     Measurement backend: auto | perf | gtime | bsdtime | py (default: auto)
 
@@ -20,37 +21,52 @@ fi
 WORK="${REDEYE_WORK:-$HOME/redeye-work}"
 
 detect_java_home() {
+    # Explicit JAVA_HOME wins (e.g. JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+    # when comparing --release 17 against JDK 17's own javac instead of JDK 24).
+    # Otherwise prefer JDK 24, then the newest installed JDK, then javac on PATH.
     if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
         printf '%s\n' "$JAVA_HOME"
         return 0
     fi
-    local cand
-    for cand in \
-        "$HOME"/.local-jdks/*/Contents/Home \
-        "$HOME"/.local-jdks/*/*/Contents/Home \
-        "$HOME"/.local-jdks/* \
-        /Library/Java/JavaVirtualMachines/*/Contents/Home \
-        /usr/lib/jvm/*; do
-        if [ -f "$cand/release" ] && [ -x "$cand/bin/javac" ]; then
-            if grep -q '^JAVA_VERSION="24' "$cand/release" 2>/dev/null; then
-                printf '%s\n' "$cand"
-                return 0
-            fi
-        fi
-    done
-    for cand in \
-        "$HOME"/.local-jdks/*/Contents/Home \
-        "$HOME"/.local-jdks/*/*/Contents/Home \
-        "$HOME"/.local-jdks/* \
-        /Library/Java/JavaVirtualMachines/*/Contents/Home \
-        /usr/lib/jvm/*; do
-        if [ -f "$cand/release" ] && [ -x "$cand/bin/javac" ]; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
-    if command -v javac >/dev/null 2>&1; then
-        python3 -I -c 'import os,shutil,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("javac")))))'
+    local picked
+    picked="$(python3 -I - <<'PY'
+import glob, os, pathlib, re, shutil
+pats = [
+    "~/.local-jdks/*/Contents/Home",
+    "~/.local-jdks/*/*/Contents/Home",
+    "~/.local-jdks/*",
+    "/Library/Java/JavaVirtualMachines/*/Contents/Home",
+    "/usr/lib/jvm/*",
+]
+found = []
+for pat in pats:
+    for h in sorted(glob.glob(os.path.expanduser(pat))):
+        p = pathlib.Path(h)
+        rel = p / "release"
+        if not rel.is_file() or not (p / "bin" / "javac").exists():
+            continue
+        m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
+        if not m:
+            continue
+        parts = re.findall(r"\d+", m.group(1))
+        if not parts:
+            continue
+        ver = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+        if ver == 24:
+            print(p)
+            raise SystemExit(0)
+        found.append((ver, p))
+if found:
+    found.sort(key=lambda x: x[0], reverse=True)
+    print(found[0][1])
+    raise SystemExit(0)
+javac = shutil.which("javac")
+if javac:
+    print(pathlib.Path(javac).resolve().parent.parent)
+PY
+)"
+    if [ -n "$picked" ]; then
+        printf '%s\n' "$picked"
         return 0
     fi
     echo "pq.sh: could not locate JDK (set JAVA_HOME)" >&2
@@ -73,9 +89,31 @@ if [ "$TIMER" = "auto" ]; then
     fi
 fi
 
+case "$TIMER" in
+    perf|gtime|bsdtime|py) ;;
+    *)
+        echo "pq.sh: unknown PQ_TIMER='$TIMER' (expected: auto | perf | gtime | bsdtime | py)" >&2
+        exit 2
+        ;;
+esac
+
 mkdir -p "$WORK"
-OUT="$(mktemp -d "${WORK}/pq.XXXXXX")"
-trap 'rm -rf "$OUT"' EXIT
+WORK_CLEAN="${WORK%/}"
+OUT="$(mktemp -d "${WORK_CLEAN}/pq.XXXXXX")"
+validate_out() {
+    local d="${1:-}"
+    [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    case "$d" in
+        "${WORK_CLEAN}"/pq.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+cleanup() {
+    if validate_out "${OUT:-}"; then
+        rm -rf -- "$OUT"
+    fi
+}
+trap cleanup EXIT
 
 one() {
     local exe="$1"
@@ -85,7 +123,11 @@ one() {
     local ref="$5"
     local rel="${6:-17}"
 
-    rm -rf "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
+    if ! validate_out "${OUT:-}"; then
+        echo "pq.sh: refusing to clean unsafe temp dir: ${OUT:-}" >&2
+        return 1
+    fi
+    rm -rf -- "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
     mkdir -p "$OUT/o"
 
     local exe_abs
@@ -108,8 +150,11 @@ cp_arg_path = os.path.join(out, "cp.arg")
 
 cmd = [exe, "--verbose", "-nowarn", "-proc:none", "--release", rel]
 if os.path.isfile(cp_file):
-    cp_val = open(cp_file, encoding="utf-8").read().strip().replace("\n", "")
+    with open(cp_file, encoding="utf-8") as fh:
+        cp_val = fh.read().strip().replace("\r", "").replace("\n", "")
     if cp_val:
+        if any(ch in cp_val for ch in (" ", "\t", '"', "'", "\\")):
+            cp_val = '"' + cp_val.replace("\\", "\\\\").replace('"', '\\"') + '"'
         with open(cp_arg_path, "w", encoding="utf-8") as fh:
             fh.write("-cp\n" + cp_val + "\n")
         cmd.append("@" + cp_arg_path)
@@ -207,9 +252,10 @@ print(
 PY
 }
 
-REPOS="${PQ_REPOS:-jackson-databind commons-collections jsoup gson netty commons-io}"
-GCJ_REF="$WORK/gcj/ref17"
-DF_CP="$WORK/gcj/prof/df.cp"
+REPOS="${PQ_REPOS-jackson-databind commons-collections jsoup gson netty commons-io}"
+GCJ_DIR_PATH="${GCJ_DIR:-$WORK/gcj}"
+GCJ_REF="$GCJ_DIR_PATH/ref17"
+DF_CP="$GCJ_DIR_PATH/prof/df.cp"
 DF_FILES="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.files"
 DF_JAR="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.jar"
 CORPUS_CP="$WORK/corpus/cp"
