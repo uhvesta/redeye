@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # pq.sh EXE...: instructions (1e9 when perf is available), CPU seconds, peak RSS,
 # and class-file byte equality against javac references on corpus targets
-# (and Dialogflow when $REDEYE_WORK/gcj/ is present).
+# (and Dialogflow when $GCJ_DIR / $REDEYE_WORK/gcj is present).
 #
 # Environment variables:
 #   REDEYE_WORK  Work directory (default: $HOME/redeye-work)
+#   GCJ_DIR      Google Cloud Java harness directory (default: $REDEYE_WORK/gcj)
 #   JAVA_HOME    JDK to use (default: auto-detect JDK 24, then any JDK on disk/PATH)
-#   PQ_REPOS     Space-separated corpus repo names
+#   PQ_REPOS     Space-separated corpus repo names (set to "" for Dialogflow only)
 #                (default: "jackson-databind commons-collections jsoup gson netty commons-io")
 #   PQ_TIMER     Measurement backend: auto | perf | gtime | bsdtime | py (default: auto)
 
@@ -88,9 +89,31 @@ if [ "$TIMER" = "auto" ]; then
     fi
 fi
 
+case "$TIMER" in
+    perf|gtime|bsdtime|py) ;;
+    *)
+        echo "pq.sh: unknown PQ_TIMER='$TIMER' (expected: auto | perf | gtime | bsdtime | py)" >&2
+        exit 2
+        ;;
+esac
+
 mkdir -p "$WORK"
-OUT="$(mktemp -d "${WORK}/pq.XXXXXX")"
-trap 'rm -rf "$OUT"' EXIT
+WORK_CLEAN="${WORK%/}"
+OUT="$(mktemp -d "${WORK_CLEAN}/pq.XXXXXX")"
+validate_out() {
+    local d="${1:-}"
+    [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    case "$d" in
+        "${WORK_CLEAN}"/pq.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+cleanup() {
+    if validate_out "${OUT:-}"; then
+        rm -rf -- "$OUT"
+    fi
+}
+trap cleanup EXIT
 
 one() {
     local exe="$1"
@@ -100,7 +123,11 @@ one() {
     local ref="$5"
     local rel="${6:-17}"
 
-    rm -rf "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
+    if ! validate_out "${OUT:-}"; then
+        echo "pq.sh: refusing to clean unsafe temp dir: ${OUT:-}" >&2
+        return 1
+    fi
+    rm -rf -- "$OUT/o" "$OUT/log" "$OUT/stat" "$OUT/cp.arg"
     mkdir -p "$OUT/o"
 
     local exe_abs
@@ -123,7 +150,8 @@ cp_arg_path = os.path.join(out, "cp.arg")
 
 cmd = [exe, "--verbose", "-nowarn", "-proc:none", "--release", rel]
 if os.path.isfile(cp_file):
-    cp_val = open(cp_file, encoding="utf-8").read().strip().replace("\n", "")
+    with open(cp_file, encoding="utf-8") as fh:
+        cp_val = fh.read().strip().replace("\r", "").replace("\n", "")
     if cp_val:
         if any(ch in cp_val for ch in (" ", "\t", '"', "'", "\\")):
             cp_val = '"' + cp_val.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -224,7 +252,7 @@ print(
 PY
 }
 
-REPOS="${PQ_REPOS:-jackson-databind commons-collections jsoup gson netty commons-io}"
+REPOS="${PQ_REPOS-jackson-databind commons-collections jsoup gson netty commons-io}"
 GCJ_DIR_PATH="${GCJ_DIR:-$WORK/gcj}"
 GCJ_REF="$GCJ_DIR_PATH/ref17"
 DF_CP="$GCJ_DIR_PATH/prof/df.cp"

@@ -6,9 +6,10 @@ gcj_work_dir() {
 }
 
 gcj_root_dir() {
-    local work
+    local work raw
     work="$(gcj_work_dir)"
-    printf '%s\n' "${GCJ_DIR:-$work/gcj}"
+    raw="${GCJ_DIR:-$work/gcj}"
+    python3 -I -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$raw"
 }
 
 gcj_repo_dir() {
@@ -100,7 +101,7 @@ gcj_write_cp_argfile() {
     python3 -I - "$argfile" "$cp_file" "$empty_dir" <<'PY'
 import pathlib, sys
 argfile, cp_file, empty_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
-cp = cp_file.read_text(encoding="utf-8").strip().replace("\n", "")
+cp = cp_file.read_text(encoding="utf-8").strip().replace("\r", "").replace("\n", "")
 if not cp:
     empty_dir.mkdir(parents=True, exist_ok=True)
     cp = str(empty_dir)
