@@ -1,0 +1,185 @@
+/// Pure cached unit tests for `poly_arg_key`, `Gen.poly_call`, parenthesized dropped
+/// `MethodHandle.invokeExact`, and void expression lambda `MethodHandle.invokeExact` fixes.
+namespace redeye.gen
+
+priv fn pof_invoke_stubs() -> Vec<(str, str)> {
+    [
+        ("java/lang/invoke/MethodHandle.java", r#"package java.lang.invoke;
+public abstract class MethodHandle {
+    public final native Object invokeExact(Object... args) throws Throwable;
+    public final native Object invoke(Object... args) throws Throwable;
+}
+"#),
+        ("java/lang/invoke/VarHandle.java", r#"package java.lang.invoke;
+public abstract class VarHandle {
+    public final native void set(Object... args);
+    public final native Object get(Object... args);
+    public final native boolean compareAndSet(Object... args);
+}
+"#),
+    ]
+}
+
+priv fn pof_count_methodrefs(cs: Vec<ClassOut>, cls: str, owner: str, name: str, descriptor: str) -> u32 {
+    let raw: Vec<u8> = []
+    for c in cs {
+        if c.name == cls { raw = c.bytes.clone() }
+    }
+    assert raw.len() > 0
+    let cf = redeye.classfile.read_class(raw.view_of()) ?? { assert false; return 0u32 }
+    let count: u32 = 0u32
+    for e in cf.cp {
+        if e is .Methodref(c_idx, nat_idx) {
+            if cf.cp[c_idx.to_u64()] is .Class(cn_idx) {
+                if cf.cp[cn_idx.to_u64()] is .Utf8(oc) && oc == owner {
+                    if cf.cp[nat_idx.to_u64()] is .NameAndType(n_idx, d_idx) {
+                        if cf.cp[n_idx.to_u64()] is .Utf8(mn) && mn == name {
+                            if cf.cp[d_idx.to_u64()] is .Utf8(md) && md == descriptor {
+                                count += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+test "gen/poly_arg_key_distinguishes_declaring_ref_and_index" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        let q = langserve.Q.new(w)
+        let tv_a = langserve.Ty { k: langserve.TY_VAR, r: langserve.Ref { file: 0u32, sym: 10u32 }, name: "T", ptr: 0u8 }
+        let tv_a_dup = langserve.Ty { k: langserve.TY_VAR, r: langserve.Ref { file: 0u32, sym: 10u32 }, name: "T", ptr: 0u8 }
+        let tv_b = langserve.Ty { k: langserve.TY_VAR, r: langserve.Ref { file: 0u32, sym: 20u32 }, name: "T", ptr: 0u8 }
+        let tv_c = langserve.Ty { k: langserve.TY_VAR, r: langserve.Ref { file: 0u32, sym: 10u32 }, name: "T", ptr: 1u8 }
+
+        let ka = ""
+        let ka_dup = ""
+        let kb = ""
+        let kc = ""
+        assert poly_arg_key(mut q, tv_a, mut ka)
+        assert poly_arg_key(mut q, tv_a_dup, mut ka_dup)
+        assert poly_arg_key(mut q, tv_b, mut kb)
+        assert poly_arg_key(mut q, tv_c, mut kc)
+        assert ka == ka_dup
+        assert ka != kb
+        assert ka != kc
+        assert kb != kc
+    }
+}
+
+test "gen/poly_arg_key_leaves_buffer_clean_on_failure" {
+    provide { langserve.Never } {
+        let w = langserve.World.new()
+        let q = langserve.Q.new(w)
+        let empty_var = langserve.Ty { k: langserve.TY_VAR, name: "" }
+        let args1: Vec<langserve.Ty> = [empty_var]
+        let arr1 = langserve.Ty { k: langserve.TY_BUILTIN, name: "array", args: args1 }
+        let args2: Vec<langserve.Ty> = [arr1.clone()]
+        let arr2 = langserve.Ty { k: langserve.TY_BUILTIN, name: "array", args: args2 }
+
+        let buf1 = "("
+        assert !poly_arg_key(mut q, arr1, mut buf1)
+        assert buf1 == "("
+
+        let buf2 = "("
+        assert !poly_arg_key(mut q, arr2, mut buf2)
+        assert buf2 == "("
+    }
+}
+
+test "gen/poly_call_same_named_tvars_across_class_and_methods_do_not_collide" {
+    let src = r#"import java.lang.invoke.VarHandle;
+class T<U> {
+    void fromClass(VarHandle vh, U u, U[] ua) {
+        vh.set(u);
+        vh.set(ua);
+    }
+    <U> void m1(VarHandle vh, U u, U[] ua) {
+        vh.set(u);
+        vh.set(u);
+        vh.set(ua);
+    }
+    <U> void m2(VarHandle vh, U u, U[] ua) {
+        vh.set(u);
+        vh.set(ua);
+    }
+}
+"#
+    let cs = gen_compile_stubs(src, pof_invoke_stubs())
+    // Class U, m1's U (called twice -> deduplicated), and m2's U produce 3 distinct Methodrefs.
+    assert pof_count_methodrefs(cs.clone(), "T", "java/lang/invoke/VarHandle", "set", "(Ljava/lang/Object;)V") == 3u32
+    assert pof_count_methodrefs(cs, "T", "java/lang/invoke/VarHandle", "set", "([Ljava/lang/Object;)V") == 3u32
+}
+
+test "gen/poly_call_cas_dropped_then_returned_is_order_independent" {
+    let src_rd = r#"import java.lang.invoke.VarHandle;
+class T {
+    static boolean f(VarHandle vh, Object a, Object b, Object c) {
+        boolean r1 = vh.compareAndSet(a, b, c);
+        vh.compareAndSet(a, b, c);
+        boolean r2 = vh.compareAndSet(a, b, c);
+        return r1 && r2;
+    }
+}
+"#
+    let src_dr = r#"import java.lang.invoke.VarHandle;
+class T {
+    static boolean f(VarHandle vh, Object a, Object b, Object c) {
+        vh.compareAndSet(a, b, c);
+        boolean r1 = vh.compareAndSet(a, b, c);
+        boolean r2 = vh.compareAndSet(a, b, c);
+        return r1 && r2;
+    }
+}
+"#
+    let src_ddr = r#"import java.lang.invoke.VarHandle;
+class T {
+    static boolean f(VarHandle vh, Object a, Object b, Object c) {
+        vh.compareAndSet(a, b, c);
+        vh.compareAndSet(a, b, c);
+        return vh.compareAndSet(a, b, c);
+    }
+}
+"#
+    let desc = "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z"
+    let cs_rd = gen_compile_stubs(src_rd, pof_invoke_stubs())
+    let cs_dr = gen_compile_stubs(src_dr, pof_invoke_stubs())
+    let cs_ddr = gen_compile_stubs(src_ddr, pof_invoke_stubs())
+    assert pof_count_methodrefs(cs_rd, "T", "java/lang/invoke/VarHandle", "compareAndSet", desc) == 2u32
+    assert pof_count_methodrefs(cs_dr, "T", "java/lang/invoke/VarHandle", "compareAndSet", desc) == 2u32
+    assert pof_count_methodrefs(cs_ddr, "T", "java/lang/invoke/VarHandle", "compareAndSet", desc) == 3u32
+}
+
+test "gen/poly_call_parenthesized_stmt_and_void_lambda_emit_void_desc" {
+    let src = r#"import java.lang.invoke.MethodHandle;
+class T {
+    interface Action {
+        void run() throws Throwable;
+    }
+    static void parenStmt(MethodHandle mh, Object x) throws Throwable {
+        (mh.invokeExact(x));
+    }
+    static void doubleParenStmt(MethodHandle mh, Object x) throws Throwable {
+        ((mh.invokeExact(x)));
+    }
+    static Action voidLam(MethodHandle mh, Object x) {
+        return () -> mh.invokeExact(x);
+    }
+}
+"#
+    let cs = gen_compile_stubs(src, pof_invoke_stubs())
+    let c1 = method_code(cs.clone(), "T", "parenStmt")
+    assert c1.contains("invokevirtual java/lang/invoke/MethodHandle.invokeExact:(Ljava/lang/Object;)V")
+    assert !c1.contains("pop")
+
+    let c2 = method_code(cs.clone(), "T", "doubleParenStmt")
+    assert c2.contains("invokevirtual java/lang/invoke/MethodHandle.invokeExact:(Ljava/lang/Object;)V")
+    assert !c2.contains("pop")
+
+    let cl = method_code(cs, "T", "lambda$$voidLam$$0")
+    assert cl.contains("invokevirtual java/lang/invoke/MethodHandle.invokeExact:(Ljava/lang/Object;)V")
+    assert !cl.contains("pop")
+}
