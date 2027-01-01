@@ -1,0 +1,117 @@
+namespace redeye
+
+// ============================================================================
+// Pure Cached Native Tests for WC-12 / WC-13 TypedKeep Key & Digest Commits
+// ============================================================================
+
+priv fn tkf_bytes1(b: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(b)
+    v
+}
+
+priv fn tkf_opts(output_jar: Option<str>, output_dir: Option<str>) -> CompileOpts {
+    let opts = default_opts()
+    if output_jar is .Some(j) { opts.output_jar = .Some(j.clone()) }
+    if output_dir is .Some(d) { opts.output_dir = .Some(d.clone()) }
+    opts
+}
+
+priv fn tkf_source(name: str, digest: Vec<u8>, stale: bool) -> Source {
+    Source {
+        path: name.clone(),
+        name: name.clone(),
+        digest: digest.clone(),
+        fid: 0u32,
+        shape: Shape.none(),
+        stale,
+        why: "",
+        classes: Vec.new(),
+    }
+}
+
+test "typed_label separates sandbox_dir values and normalizes trailing slashes" {
+    let jar_only = tkf_opts(.Some("out.jar"), .None)
+    assert typed_label(jar_only, "sb1") != typed_label(jar_only, "sb2")
+    assert typed_label(jar_only, "sb1") == typed_label(jar_only, "sb1/")
+    assert typed_label(jar_only, "sb1") == typed_label(jar_only, "sb1//")
+    assert typed_label(jar_only, "") != typed_label(jar_only, "/")
+    assert typed_label(jar_only, "/") == typed_label(jar_only, "//")
+}
+
+test "typed_label separates output_dir when output_jar is also set" {
+    let jar_only = tkf_opts(.Some("out.jar"), .None)
+    let jar_dir1 = tkf_opts(.Some("out.jar"), .Some("classes1"))
+    let jar_dir2 = tkf_opts(.Some("out.jar"), .Some("classes2"))
+    let dir_only = tkf_opts(.None, .Some("out.jar"))
+    assert typed_label(jar_only, "sb") != typed_label(jar_dir1, "sb")
+    assert typed_label(jar_dir1, "sb") != typed_label(jar_dir2, "sb")
+    assert typed_label(jar_only, "sb") != typed_label(dir_only, "sb")
+}
+
+test "typed_label length-prefixes components to prevent delimiter collisions" {
+    let a = tkf_opts(.Some("b|c"), .None)
+    let b = tkf_opts(.Some("c"), .None)
+    assert typed_label(a, "x") != typed_label(b, "x|b")
+
+    let empty_jar = tkf_opts(.Some(""), .None)
+    let no_out = tkf_opts(.None, .None)
+    assert typed_label(empty_jar, "") != typed_label(no_out, "")
+}
+
+test "typed_label distinguishes absolute output_jar across sandboxes" {
+    let abs_jar = tkf_opts(.Some("/abs/out.jar"), .None)
+    assert typed_label(abs_jar, "sb1") != typed_label(abs_jar, "sb2")
+}
+
+test "is_typed_success treats Refused as failure and other outcomes as success" {
+    let ok_classes: TypedOutcome = .Classes(Vec.new())
+    let ok_partly: TypedOutcome = .Partly(TypedPart { classes: Vec.new(), left: Vec.new(), with: Vec.new(), why: "unsupported" })
+    let ok_joined: TypedOutcome = .Joined(Vec.new(), 1u64, "note")
+    let refused: TypedOutcome = .Refused("compile error")
+    assert is_typed_success(ok_classes)
+    assert is_typed_success(ok_partly)
+    assert is_typed_success(ok_joined)
+    assert !is_typed_success(refused)
+}
+
+test "commit_digests commits staged digests only on success" {
+    let files: Vec<Source> = Vec.new()
+    files.push(tkf_source("A.java", tkf_bytes1(1u8), false))
+    files.push(tkf_source("B.java", tkf_bytes1(2u8), false))
+    let pending: Vec<(u64, Vec<u8>)> = Vec.new()
+    pending.push((0u64, tkf_bytes1(9u8)))
+    commit_digests(mut files, pending, true)
+    assert files[0].digest == tkf_bytes1(9u8)
+    assert files[1].digest == tkf_bytes1(2u8)
+}
+
+test "commit_digests clears staged digests on refusal without touching unstaged files" {
+    let files: Vec<Source> = Vec.new()
+    files.push(tkf_source("A.java", tkf_bytes1(1u8), true))
+    files.push(tkf_source("B.java", tkf_bytes1(2u8), false))
+    let pending: Vec<(u64, Vec<u8>)> = Vec.new()
+    pending.push((0u64, tkf_bytes1(9u8)))
+    commit_digests(mut files, pending, false)
+    assert files[0].digest.len() == 0u64
+    assert files[1].digest == tkf_bytes1(2u8)
+}
+
+test "commit_digests ignores out-of-range indices and preserves empty staged digest" {
+    let files: Vec<Source> = Vec.new()
+    files.push(tkf_source("A.java", tkf_bytes1(1u8), false))
+    let pending: Vec<(u64, Vec<u8>)> = Vec.new()
+    pending.push((0u64, Vec.new()))
+    pending.push((99u64, tkf_bytes1(5u8)))
+    commit_digests(mut files, pending, true)
+    assert files[0].digest.len() == 0u64
+}
+
+test "clear_all_digests clears every source digest on fresh compile refusal" {
+    let files: Vec<Source> = Vec.new()
+    files.push(tkf_source("A.java", tkf_bytes1(1u8), true))
+    files.push(tkf_source("B.java", tkf_bytes1(2u8), false))
+    clear_all_digests(mut files)
+    assert files[0].digest.len() == 0u64
+    assert files[1].digest.len() == 0u64
+}

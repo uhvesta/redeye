@@ -215,7 +215,12 @@ pub fn compile_typed(mut keep: TypedKeep, label: str, opts: str, java_home: str,
     match move known {
         .Some(o) => { out = o.again(mut keep, mut jdk, build, at); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
         .None => match Target.fresh(mut keep, mut jdk, move all, move marks, at, cp) {
-            .Ok(o) => { out = o.compile(mut keep, mut jdk, build); o.used = keep.now; keep.targets.insert(label.clone(), move o) }
+            .Ok(o) => {
+                out = o.compile(mut keep, mut jdk, build)
+                if !is_typed_success(out) { clear_all_digests(mut o.files) }
+                o.used = keep.now
+                keep.targets.insert(label.clone(), move o)
+            }
             .Err(why) => { out = .Refused(why) }
         }
     }
@@ -299,13 +304,19 @@ fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, 
     }
     // Text that does not parse says little of what will be there: it is left for javac to complain of, and nothing is touched.
     for e in new { if e.2.broken { return .Refused("${t.files[e.0].path}: syntax") } }
-    for a in ask { t.files[a.0].digest = a.1.digest.clone() }
+    let pending: Vec<(u64, Vec<u8>)> = Vec.with_capacity(ask.len())
+    for a in ask { pending.push((a.0, a.1.digest.clone())) }
     if new.len() > 0u64 {
         let reach = Reach.new()
         for e in new { reach.edit(t.files[e.0].shape, e.2) }
         if !reach.none() && t.tangled() { reach.whole = true }
         // Another top-level type can hide one of a jar, and be found where nothing was.
-        if reach.whole { return t.anew(mut keep, mut jdk, build, new) }
+        if reach.whole {
+            let out = t.anew(mut keep, mut jdk, build, new)
+            let ok = is_typed_success(out)
+            commit_digests(mut t.files, pending, ok)
+            return out
+        }
         let patch: Vec<(u32, Vec<u8>)> = []
         let was: Vec<Shape> = []
         for e in move new {
@@ -327,7 +338,35 @@ fn Target.again(mut t: Target, mut keep: TypedKeep, mut jdk: java_frontend.Jdk, 
             if hit is .Some(v) { for i in v { t.stale(i) } } else { for i in 0..t.files.len() { t.stale(i) } }
         }
     }
-    t.compile(mut keep, mut jdk, build)
+    let out = t.compile(mut keep, mut jdk, build)
+    let ok = is_typed_success(out)
+    commit_digests(mut t.files, pending, ok)
+    out
+}
+
+fn is_typed_success(out: TypedOutcome) -> bool {
+    !(out is .Refused(_))
+}
+
+/// Commits staged digests only after a successful compile. On refusal, clears
+/// the staged files' digests so a later retry or revert re-reads against `t.ws`
+/// instead of trusting a mismatched cached digest.
+fn commit_digests(mut files: Vec<Source>, pending: Vec<(u64, Vec<u8>)>, succeeded: bool) {
+    for p in pending {
+        let idx = p.0
+        if idx >= files.len() { continue }
+        if succeeded {
+            files[idx].digest = p.1.clone()
+        } else {
+            files[idx].digest = Vec.new()
+        }
+    }
+}
+
+fn clear_all_digests(mut files: Vec<Source>) {
+    for i in 0..files.len() {
+        files[i].digest = Vec.new()
+    }
 }
 
 fn Target.stale(mut t: Target, i: u64) {
@@ -581,14 +620,26 @@ pub fn compile_typed_request(mut keep: TypedKeep, opts: CompileOpts, java_home: 
     let facts = "${build.library} ${build.major} ${g.params} ${g.vars} ${g.lines} ${g.source} ${g.simple} ${g.own_jdk} ${g.level} $headers$imp"
     for x in opts.extra_flags { facts.push(" $x") }
     for x in opts.xlint { facts.push(" $x") }
-    compile_typed(mut keep, typed_label(opts), facts, java_home, text, build, at, cp)
+    compile_typed(mut keep, typed_label(opts, dir), facts, java_home, text, build, at, cp)
 }
 
-/// What tells one target from another: where its output goes.
-fn typed_label(opts: CompileOpts) -> str {
-    if opts.output_jar is .Some(p) { return p.clone() }
-    if opts.output_dir is .Some(p) { return p.clone() }
-    ""
+fn strip_trailing_slashes(dir: str) -> str {
+    let out = dir.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+fn typed_opt_part(v: Option<str>) -> str {
+    if v is .Some(p) { return "1:${p.len()}:$p" }
+    "0:"
+}
+
+/// What tells one target from another: its sandbox directory and where its output goes.
+fn typed_label(opts: CompileOpts, dir: str) -> str {
+    let d = strip_trailing_slashes(dir)
+    "${d.len()}:$d|${typed_opt_part(opts.output_jar)}|${typed_opt_part(opts.output_dir)}"
 }
 
 fn at_dir(dir: str, path: str) -> str {
@@ -651,7 +702,7 @@ pub fn compile_request(mut keep: TypedKeep, opts: CompileOpts, java_home: str, d
     if rc == 0 { collect_class_files(out, "", mut theirs) }
     let _ = try std.sys.Fs.remove_tree(tmp)
     if rc != 0 { return .Refused(part.why) }
-    let _ = keep.targets.modify(typed_label(opts), { mut t => t.theirs = .Some((theirs.clone(), said.clone())) })
+    let _ = keep.targets.modify(typed_label(opts, dir), { mut t => t.theirs = .Some((theirs.clone(), said.clone())) })
     let all = part.classes
     let ours: Set<str> = Set.new()
     for c in all { ours.insert(c.0.clone()) }
