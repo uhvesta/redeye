@@ -68,11 +68,12 @@ test "jdk_feature_version parses release files, legacy 1.x, suffixes, and reject
     assert jdk_feature_version("JAVA_VERSION=\"1000\"") is .None
 }
 
-test "compared matches exact validated release range 17..=25" {
+test "compared matches exact admitted release range 8..=25" {
     assert !compared(0u16)
-    assert !compared(8u16)
-    assert !compared(11u16)
-    assert !compared(16u16)
+    assert !compared(7u16)
+    assert compared(8u16)
+    assert compared(11u16)
+    assert compared(16u16)
     assert compared(17u16)
     assert compared(18u16)
     assert compared(21u16)
@@ -87,10 +88,20 @@ test "harmless option predicate handles encoding case, required values, and exac
     assert harmless("-encoding", .Some("UTF-8"))
     assert harmless("-encoding", .Some("utf8"))
     assert harmless("-encoding", .Some("Utf8"))
-    assert !harmless("-encoding", .Some("ISO-8859-1"))
-    assert !harmless("-encoding", .Some("ASCII"))
+    assert harmless("-encoding", .Some("ISO-8859-1"))
+    assert harmless("-encoding", .Some("ASCII"))
+    assert !harmless("-encoding", .Some("GBK"))
     assert !harmless("-encoding", .Some(""))
     assert !harmless("-encoding", .None)
+
+    assert harmless("-deprecation", .None)
+    assert harmless("-Akey=val", .None)
+    assert harmless("-XprintRounds", .None)
+    assert harmless("-XprintProcessorInfo", .None)
+    assert harmless("--system", .Some("jdk21"))
+    assert !harmless("--system", .Some("none"))
+    assert !harmless("--system", .Some(""))
+    assert !harmless("--system", .None)
 
     for opt in ["-Xmaxerrs", "-Xmaxwarns"] {
         assert harmless(opt, .Some("0"))
@@ -168,20 +179,25 @@ test "extra_value returns last matching value and handles dangling flags" {
 }
 
 test "typed_options_refused enforces full refusal matrix and precedence" {
-    // Module path (-p and --module-path)
+    // Module path (-p) when no earlier refusal applies; -proc:only precedes paths_refused.
     assert edge_refused_reason(typed_edge_parse(["-p", "mods", "--release", "21", "A.java"]), 24u16) == "module path"
-    assert edge_refused_reason(typed_edge_parse(["--module-path=mods", "-proc:only", "-Werror", "A.java"]), 24u16) == "module path"
+    assert edge_refused_reason(typed_edge_parse(["--module-path=mods", "-proc:only", "-Werror", "A.java"]), 24u16) == "-proc:only"
 
     // -proc:only precedes -Werror and -Xlint
     assert edge_refused_reason(typed_edge_parse(["-proc:only", "-Werror", "-Xlint:all", "A.java"]), 24u16) == "-proc:only"
 
-    // -Werror precedes -Xlint
-    assert edge_refused_reason(typed_edge_parse(["-Werror", "-Xlint:all", "A.java"]), 24u16) == "-Werror"
+    // -Werror is handled natively with supported lint categories; unsupported -Xlint still refuses.
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Werror", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Werror", "-Xlint:deprecation,unchecked,rawtypes", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["-Werror", "-Xlint:all", "A.java"]), 24u16) is .Some(_)
 
-    // -Xlint matrix
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint", "A.java"]), 24u16) == "-Xlint:all"
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:unchecked", "A.java"]), 24u16) == "-Xlint:unchecked"
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:-serial,rawtypes", "A.java"]), 24u16) == "-Xlint:rawtypes"
+    // -Xlint matrix: native categories accepted; unsupported/conflicting categories refused.
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Xlint", "A.java"]), 24u16) is .Some(_)
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:all", "-Xlint:none", "A.java"]), 24u16) == "-Xlint:all with -Xlint:none"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:serial", "A.java"]), 24u16) == "-Xlint:serial"
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-Xlint:-serial,options", "A.java"]), 24u16) == "-Xlint:options"
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Xlint:unchecked", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-Xlint:-serial,rawtypes", "A.java"]), 24u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-Xlint:none,-deprecation", "-d", "out", "A.java"]), 24u16) is .None
 
     // Bazel metadata flags are stripped before harmlessness checks.
@@ -217,8 +233,25 @@ test "typed_options_refused enforces full refusal matrix and precedence" {
         assert typed_options_refused(typed_edge_parse(args), 24u16) is .None
     }
 
-    // Dangling value-taking flags and unsupported extra flags are refused.
-    for bad_flag in ["-encoding", "-Xmaxerrs", "-Xmaxwarns", "-sourcepath", "--source-path", "-h", "--enable-preview", "-Xprint"] {
+    // Dangling value-taking flags fail parse_flags before reaching typed_options_refused;
+    // when injected directly into extra_flags, lint_ask catches -Xmaxwarns, extract_module_plan
+    // catches -sourcepath/--source-path, and harmless catches the rest.
+    for dangling_flag in ["-encoding", "-Xmaxerrs", "-Xmaxwarns", "-sourcepath", "--source-path", "-h"] {
+        let args = edge_plain_args()
+        args.push(dangling_flag.clone())
+        assert parse_flags(args) is .Err(_)
+
+        let raw = default_opts()
+        raw.extra_flags = [dangling_flag.clone()]
+        if dangling_flag == "-Xmaxwarns" {
+            assert edge_refused_reason(raw, 24u16) == "-Xmaxwarns"
+        } else if dangling_flag == "-sourcepath" || dangling_flag == "--source-path" {
+            assert edge_refused_reason(raw, 24u16).contains("--source-path requires an argument")
+        } else {
+            assert edge_refused_reason(raw, 24u16) == "option $dangling_flag"
+        }
+    }
+    for bad_flag in ["--enable-preview", "-Xprint"] {
         let args = edge_plain_args()
         args.push(bad_flag.clone())
         assert edge_refused_reason(typed_edge_parse(args), 24u16) == "option $bad_flag"
@@ -229,38 +262,59 @@ test "typed_options_refused enforces full refusal matrix and precedence" {
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:vars", "A.java"]), 24u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:source", "A.java"]), 24u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-g:lines,vars,source", "A.java"]), 24u16) is .None
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-g:lines,bad", "A.java"]), 24u16) == "-g:lines,bad"
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-g:", "A.java"]), 24u16) == "-g:"
+    assert parse_flags(["--release", "17", "-g:lines,bad", "A.java"]) is .Err(_)
+    assert parse_flags(["--release", "17", "-g:", "A.java"]) is .Err(_)
+    let bad_debug = default_opts()
+    bad_debug.debug_info = .Custom("lines,bad")
+    assert edge_refused_reason(bad_debug, 24u16) == "-g:lines,bad"
 
     // --release combined with -source or -target
     assert edge_refused_reason(typed_edge_parse(["--release", "17", "-source", "17", "A.java"]), 24u16) == "-source or -target with --release"
     assert edge_refused_reason(typed_edge_parse(["--release", "17", "-target", "17", "A.java"]), 24u16) == "-source or -target with --release"
     assert edge_refused_reason(typed_edge_parse(["--release", "17", "-source", "17", "-target", "17", "A.java"]), 24u16) == "-source or -target with --release"
 
-    // Version ordering and comparison checks
+    // Version ordering, -source warning gate, and JDK floor checks
     assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "17", "A.java"]), 24u16) == "-target is older than -source"
     assert edge_refused_reason(typed_edge_parse(["-source", "25", "A.java"]), 24u16) == "-target is older than -source"
-    assert edge_refused_reason(typed_edge_parse(["-source", "11", "-target", "11", "A.java"]), 24u16) == "-source 11 has not been compared with javac yet"
-    assert edge_refused_reason(typed_edge_parse(["-source", "16", "-target", "17", "A.java"]), 24u16) == "-source 16 has not been compared with javac yet"
-    assert edge_refused_reason(default_opts(), 11u16) == "-source 11 has not been compared with javac yet"
-    assert typed_options_refused(default_opts(), 17u16) is .None
+    assert edge_refused_reason(typed_edge_parse(["-source", "11", "-target", "11", "A.java"]), 24u16) == "-source 11 without --release has a warning"
+    assert edge_refused_reason(typed_edge_parse(["-source", "16", "-target", "17", "A.java"]), 24u16) == "-source 16 without --release has a warning"
+    assert typed_options_refused(typed_edge_parse(["-source", "11", "-target", "11", "-nowarn", "A.java"]), 24u16) is .None
+    assert typed_options_refused(typed_edge_parse(["-source", "16", "-target", "17", "-Xlint:-options", "A.java"]), 24u16) is .None
+    let uncompared_src = default_opts()
+    uncompared_src.source_ver = .Some(7u16)
+    uncompared_src.target_ver = .Some(7u16)
+    uncompared_src.nowarn = true
+    assert edge_refused_reason(uncompared_src, 24u16) == "-source 7 has not been compared with javac yet"
+    assert edge_refused_reason(default_opts(), 11u16) == "the javac of JDK 11 has not been matched yet"
+    assert edge_refused_reason(default_opts(), 17u16) == "the javac of JDK 17 has not been matched yet"
+    assert edge_refused_reason(default_opts(), 21u16) == "the javac of JDK 21 has not been matched yet"
+    assert typed_options_refused(default_opts(), 22u16) is .None
     assert typed_options_refused(default_opts(), 24u16) is .None
 
-    // Annotation processor discovery boundary at JDK 23
-    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 22u16) == "annotation processors may be on the class path"
+    // Option check allows JDK 22 with -cp; jar inspection in compile_typed_request uses
+    // processors_run and implicit_processors_refused for JDK < 23 implicit discovery.
+    assert edge_refused_reason(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 21u16) == "the javac of JDK 21 has not been matched yet"
+    assert typed_options_refused(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 22u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-cp", "a.jar", "-proc:none", "A.java"]), 22u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "A.java"]), 22u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 23u16) is .None
+    let implicit_ap = Processing { found_any: true }
+    assert implicit_processors_refused(implicit_ap, typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 22u16)
+    assert !processors_run(typed_edge_parse(["--release", "17", "-cp", "a.jar", "-proc:none", "A.java"]), 22u16)
+    assert !implicit_processors_refused(implicit_ap, typed_edge_parse(["--release", "17", "-cp", "a.jar", "A.java"]), 23u16)
 
     // Release newer than JDK and uncompared release target
     assert edge_refused_reason(typed_edge_parse(["--release", "25", "A.java"]), 24u16) == "release 25 is newer than the JDK"
-    assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "25", "A.java"]), 24u16) == "release 25 is newer than the JDK"
+    assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "25", "A.java"]), 24u16) == "-source 21 without --release has a warning"
+    assert edge_refused_reason(typed_edge_parse(["-source", "21", "-target", "25", "-nowarn", "A.java"]), 24u16) == "release 25 is newer than the JDK"
     assert typed_options_refused(typed_edge_parse(["--release", "24", "A.java"]), 24u16) is .None
     assert typed_options_refused(typed_edge_parse(["--release", "25", "A.java"]), 25u16) is .None
 
     let future_target = default_opts()
     future_target.source_ver = .Some(17u16)
     future_target.target_ver = .Some(26u16)
+    assert edge_refused_reason(future_target.clone(), 27u16) == "-source 17 without --release has a warning"
+    future_target.nowarn = true
     assert edge_refused_reason(future_target, 27u16) == "release 26 has not been compared with javac yet"
 }
 
@@ -563,6 +617,6 @@ test "format_tier_explanation reflects all tiers and effective major versions" {
 
     let m_normal = format_tier_explanation(typed_edge_parse(["-Xplugin:MyAstPlugin --flag", "A.java"]))
     assert m_normal.contains("tier=Normal ")
-    assert m_normal.contains("major=65 ")
+    assert !m_normal.contains("major=")
     assert m_normal.contains("MyAstPlugin")
 }
