@@ -20,37 +20,52 @@ fi
 WORK="${REDEYE_WORK:-$HOME/redeye-work}"
 
 detect_java_home() {
+    # Explicit JAVA_HOME wins (e.g. JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+    # when comparing --release 17 against JDK 17's own javac instead of JDK 24).
+    # Otherwise prefer JDK 24, then the newest installed JDK, then javac on PATH.
     if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
         printf '%s\n' "$JAVA_HOME"
         return 0
     fi
-    local cand
-    for cand in \
-        "$HOME"/.local-jdks/*/Contents/Home \
-        "$HOME"/.local-jdks/*/*/Contents/Home \
-        "$HOME"/.local-jdks/* \
-        /Library/Java/JavaVirtualMachines/*/Contents/Home \
-        /usr/lib/jvm/*; do
-        if [ -f "$cand/release" ] && [ -x "$cand/bin/javac" ]; then
-            if grep -q '^JAVA_VERSION="24' "$cand/release" 2>/dev/null; then
-                printf '%s\n' "$cand"
-                return 0
-            fi
-        fi
-    done
-    for cand in \
-        "$HOME"/.local-jdks/*/Contents/Home \
-        "$HOME"/.local-jdks/*/*/Contents/Home \
-        "$HOME"/.local-jdks/* \
-        /Library/Java/JavaVirtualMachines/*/Contents/Home \
-        /usr/lib/jvm/*; do
-        if [ -f "$cand/release" ] && [ -x "$cand/bin/javac" ]; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
-    if command -v javac >/dev/null 2>&1; then
-        python3 -I -c 'import os,shutil,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("javac")))))'
+    local picked
+    picked="$(python3 -I - <<'PY'
+import glob, os, pathlib, re, shutil
+pats = [
+    "~/.local-jdks/*/Contents/Home",
+    "~/.local-jdks/*/*/Contents/Home",
+    "~/.local-jdks/*",
+    "/Library/Java/JavaVirtualMachines/*/Contents/Home",
+    "/usr/lib/jvm/*",
+]
+found = []
+for pat in pats:
+    for h in sorted(glob.glob(os.path.expanduser(pat))):
+        p = pathlib.Path(h)
+        rel = p / "release"
+        if not rel.is_file() or not (p / "bin" / "javac").exists():
+            continue
+        m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
+        if not m:
+            continue
+        parts = re.findall(r"\d+", m.group(1))
+        if not parts:
+            continue
+        ver = int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+        if ver == 24:
+            print(p)
+            raise SystemExit(0)
+        found.append((ver, p))
+if found:
+    found.sort(key=lambda x: x[0], reverse=True)
+    print(found[0][1])
+    raise SystemExit(0)
+javac = shutil.which("javac")
+if javac:
+    print(pathlib.Path(javac).resolve().parent.parent)
+PY
+)"
+    if [ -n "$picked" ]; then
+        printf '%s\n' "$picked"
         return 0
     fi
     echo "pq.sh: could not locate JDK (set JAVA_HOME)" >&2
@@ -110,6 +125,8 @@ cmd = [exe, "--verbose", "-nowarn", "-proc:none", "--release", rel]
 if os.path.isfile(cp_file):
     cp_val = open(cp_file, encoding="utf-8").read().strip().replace("\n", "")
     if cp_val:
+        if any(ch in cp_val for ch in (" ", "\t", '"', "'", "\\")):
+            cp_val = '"' + cp_val.replace("\\", "\\\\").replace('"', '\\"') + '"'
         with open(cp_arg_path, "w", encoding="utf-8") as fh:
             fh.write("-cp\n" + cp_val + "\n")
         cmd.append("@" + cp_arg_path)
@@ -208,8 +225,9 @@ PY
 }
 
 REPOS="${PQ_REPOS:-jackson-databind commons-collections jsoup gson netty commons-io}"
-GCJ_REF="$WORK/gcj/ref17"
-DF_CP="$WORK/gcj/prof/df.cp"
+GCJ_DIR_PATH="${GCJ_DIR:-$WORK/gcj}"
+GCJ_REF="$GCJ_DIR_PATH/ref17"
+DF_CP="$GCJ_DIR_PATH/prof/df.cp"
 DF_FILES="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.files"
 DF_JAR="$GCJ_REF/java-dialogflow__proto-google-cloud-dialogflow-v2.jar"
 CORPUS_CP="$WORK/corpus/cp"

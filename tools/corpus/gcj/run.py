@@ -16,7 +16,7 @@ _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import detect_java_home, gcj_dir, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
+from common import check_gp_cp_limit, detect_java_home, gcj_dir, repo_dir, timed_run, write_cp_argfile, write_files_argfile  # noqa: E402
 
 G = str(gcj_dir())
 REPO = str(repo_dir())
@@ -201,7 +201,10 @@ def one(m, rels=None, rdrels=None):
             g8 = o + "/gp"
             shutil.rmtree(g8, ignore_errors=True)
             rl = [os.path.relpath(x, G) for x in srcs]
-            grc, gerr, gt, gso = timed([G + "/gp-f", J, cp, str(r), g8] + rl, G)
+            # External gp-f has no verified @argfile support; cp is a single argv element.
+            gp_exe = os.environ.get("GP", G + "/gp-f")
+            check_gp_cp_limit(cp, gp_exe)
+            grc, gerr, gt, gso = timed([gp_exe, J, cp, str(r), g8] + rl, G)
             RF = [re.match(r"REFUSED (.*?\.java): (.*)", l) for l in (gso + gerr).splitlines()]
             q["refused"] = [(x[1].replace("repo/" + m + "/", ""), x[2]) for x in RF if x]
             q["gp"] = dict(

@@ -34,6 +34,8 @@ for c in "$@"; do
         jr=0
         "$J/bin/javac" -nowarn -proc:none --release "$r" "@$T/$c/cp.arg" -d "$a" "${fs[@]}" > "$T/$c/javac$r.log" 2>&1 || jr=$?
         gr=0
+        # External gp-f has no verified @argfile support; cp is passed as a single argv element.
+        gcj_check_gp_cp_limit "$cp" "$GP"
         "$GP" "$J" "$cp" "$r" "$b" "${fs[@]}" > "$T/$c/gp$r.log" 2>&1 || gr=$?
         jerr="$(grep -m1 error "$T/$c/javac$r.log" | sed 's/.*error: //' || true)"
         gerr="$(grep -vE '^COMPILED' "$T/$c/gp$r.log" | sed "s|$G/cases/||" | cut -c1-200 | head -3 | tr '\n' ';' || true)"
