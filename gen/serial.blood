@@ -1,0 +1,338 @@
+/// Function objects that more than `metafactory` has to make: they can be written out, are of several types, or are called
+/// through several erasures.
+namespace redeye.gen
+
+/// What a function object is an instance of, `t` with method `m` first, and the other erasures it is called through.
+struct Shape { t: u32, m: langserve.Ref, marks: Vec<u32>, serial: bool, calls: Vec<str> }
+
+/// What a function object calls.
+struct Handle { kind: u8, h: u32, owner: str, name: str, d: str }
+
+const SERIAL: str = "java/io/Serializable"
+const WRITTEN: str = "java/lang/invoke/SerializedLambda"
+
+fn Gen.shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, s: langserve.JSam) -> Option<Shape> needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let types: Vec<langserve.Ty> = []
+    let at = id
+    let up = g.up[id.to_u64()]
+    while up != langserve.NONE && (a.c.tree.node(up).k == langserve.J_PAREN || a.c.tree.node(up).k == langserve.J_COND && a.c.tree.kid(a.c.tree.node(up), 0) != at) { at = up; up = g.up[up.to_u64()] }
+    if up != langserve.NONE && a.c.tree.node(up).k == langserve.J_CAST && a.c.tree.node(up).x > 1u32 {
+        let c = a.c.tree.node(up)
+        for i in 0..c.x.to_u64() { let t = q.jattr_ty(cx, mut a, a.c.tree.kid(c, i)); if t.k == langserve.TY_TYPE { t.k = langserve.TY_INST }; types.push(t) }
+    } else { types.push(s.target.clone()) }
+    let found: Vec<(langserve.Ref, u32)> = []
+    let of: Option<langserve.Ty> = .None
+    let m = s.m
+    for t in types {
+        if t.k != langserve.TY_INST { g.no(cx, n, "function type not certain"); return .None }
+        if q.java_sam(t) is .Some(f) { if of is .Some(_) { g.no(cx, n, "lambda of several function types"); return .None }; of = .Some(t.clone()); m = f.r }
+    }
+    let main = of ?? { g.no(cx, n, "function type not certain"); return .None }
+    if !callers(mut q, main, main.r, m, s.params.view_of(), mut found) { g.no(cx, n, "lambda with several erasures"); return .None }
+    if found.len() == 0 { g.no(cx, n, "function type not certain"); return .None }
+    // Among override-equivalent declarations, javac picks the one with the most specific instantiated return type
+    // (breaking ties by reverse `extends` order), and bridges every other distinct erased descriptor in order.
+    let best: u64 = 0
+    for idx in 1..found.len() {
+        let (ir, br) = (found[idx].1, found[best].1)
+        if ir != br && ir != langserve.JT_UNK && br != langserve.JT_UNK && is_ref(ir) && is_ref(br) && q.java_goes_j(br, ir) == 1u8 { best = idx }
+    }
+    let best_m = found[best].0
+    let own = q.jt.inst(home_of(q, best_m), 0, 0)
+    let o = Shape { t: if types.len() > 1 { own } else { erased(mut q, main) }, m: best_m, marks: [], serial: false, calls: [] }
+    let first = q.jattr_method_desc(o.m) ?? ""
+    if first.is_empty() { g.no(cx, n, "function type not certain"); return .None }
+    let seen: Vec<str> = [first]
+    for idx in 0..found.len() {
+        if idx == best { continue }
+        let bd = q.jattr_method_desc(found[idx].0) ?? ""
+        if bd.is_empty() { g.no(cx, n, "lambda with several erasures"); return .None }
+        if !seen.contains(bd) { seen.push(bd.clone()); o.calls.push(bd) }
+    }
+    for t in types {
+        let e = erased(mut q, t)
+        let written = q.jattr_binary(t.r) == SERIAL
+        let ups: Vec<langserve.Ref> = [t.r]
+        bridge_order(mut q, t.r, mut ups)
+        for u in ups { if q.jattr_binary(u) == SERIAL { o.serial = true } }
+        if types.len() > 1 && e != o.t && !written { o.marks.push(e) }
+    }
+    .Some(o)
+}
+
+/// Returns the erased return type of method `zr` declared in `r` when viewed as a member of `target`, or `JT_UNK`.
+fn erased_ret_in(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, zr: langserve.Ref) -> u32 needs { langserve.Stop } {
+    let up = q.java_as(target, r) ?? return langserve.JT_UNK
+    if up.args.len() != q.java_arity(r) { return langserve.JT_UNK }
+    let ret = q.java_sig(zr)
+    erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
+}
+
+/// Adds the declarations of abstract method `m` in the types of interface `r` that none of the others there overrides, the
+/// last type first. False when a type has several that may be meant or matching is ambiguous or raw/uncertain.
+fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>) -> bool needs { langserve.Stop } {
+    for o in out { let oh = home_of(q, o.0); if q.java_is_sub(oh, r) { return true } }
+    let yh = q.w.x.sym(m).h
+    let d = q.jattr_method_desc(m) ?? ""
+    let own: Vec<(langserve.Ref, u32)> = []
+    let fsyms = q.w.x.files[r.file.to_u64()].file.syms.len()
+    for i in 0..fsyms {
+        let z = q.w.x.files[r.file.to_u64()].file.syms[i]
+        if z.parent != r.sym || z.h != yh || z.kind != langserve.K_METHOD || z.flags & (langserve.S_STATIC | langserve.S_PRIVATE | langserve.S_BODY) != 0u16 { continue }
+        let zr = langserve.Ref { file: r.file, sym: i.to_u32() }
+        if same(zr, m) {
+            let ir = erased_ret_in(mut q, target, r, zr)
+            own = [(zr, ir)]
+            break
+        }
+        let ps = q.java_params_of(zr)
+        if ps.len() != params.len() { continue }
+        let up = q.java_as(target, r) ?? return false
+        if up.args.len() != q.java_arity(r) { return false }
+        let fit = true
+        for j in 0..ps.len() {
+            let sp = if up.args.len() > 0 { langserve.java_subst(ps[j], r, up.args.view_of()) } else { ps[j].clone() }
+            let ep = erased(mut q, sp)
+            let tp = erased(mut q, params[j])
+            if ep == langserve.JT_UNK || tp == langserve.JT_UNK { return false }
+            if ep != tp { fit = false; break }
+        }
+        if !fit { continue }
+        let ret = q.java_sig(zr)
+        let ir = erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
+        own.push((zr, ir))
+    }
+    if own.len() > 1 {
+        // The others are overloads.
+        let like: Vec<(langserve.Ref, u32)> = []
+        for o in own { if (q.jattr_method_desc(o.0) ?? "") == d { like.push(o) } }
+        if like.len() != 1 { return false }
+        own = like
+    }
+    if own.len() == 1 { out.push(own[0]) }
+    let (_, ifs) = bases_of(mut q, r)
+    let k = ifs.len()
+    while k > 0 { k -= 1; if !callers(mut q, target, ifs[k], m, params, mut out) { return false } }
+    true
+}
+
+/// The constant of the call that makes the object from handle `h`; what it carries has the descriptors `carried`.
+fn Gen.maker(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNode, s: langserve.JSam, o: Shape, h: u32, carried: str) -> u32 needs { langserve.Stop } {
+    let seen = "("
+    for p in s.params { let e = erased(mut q, p); seen.push(desc(mut q, e)) }
+    seen.push(")")
+    let re = erased(mut q, s.ret)
+    seen.push(desc(mut q, re))
+    let odd = o.serial || o.marks.len() > 0 || o.calls.len() > 0
+    let to = if odd { "[Ljava/lang/Object;" } else { "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;" }
+    let f0 = g.method_const("java/lang/invoke/LambdaMetafactory", if odd { "altMetafactory" } else { "metafactory" }, "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;$to)Ljava/lang/invoke/CallSite;")
+    let f = g.w.cp.k_method_handle(redeye.classfile.REF_INVOKESTATIC, f0)
+    let k1 = g.w.cp.sym(q.jattr_method_desc(o.m) ?? "")
+    let k2 = g.w.cp.sym(seen)
+    let args: Vec<u32> = [g.w.cp.k_method_type(k1), h, g.w.cp.k_method_type(k2)]
+    if odd {
+        args.push(g.w.cp.k_int((if o.serial { 1i32 } else { 0i32 }) + (if o.marks.len() > 0 { 2i32 } else { 0i32 }) + 4i32))
+        if o.marks.len() > 0 { args.push(g.w.cp.k_int(o.marks.len().to_i32())); for m in o.marks { let c = g.cname(mut q, m); args.push(g.w.cp.k_class(c)) } }
+        args.push(g.w.cp.k_int(o.calls.len().to_i32()))
+        for d in o.calls { let k = g.w.cp.sym(d); args.push(g.w.cp.k_method_type(k)) }
+    }
+    let b = g.w.cp.bootstrap(f, args.view_of())
+    let name = g.w.cp.sym(q.w.x.name(o.m))
+    let _ = g.cname(mut q, o.t)
+    let dk = g.w.cp.sym("($carried)${desc(mut q, o.t)}")
+    g.w.cp.k_invoke_dynamic(b, name, dk)
+}
+
+/// The name of lambda `id` when it can be written out: it has a hash of where the lambda is and what it carries. Of several
+/// with the same hash each has its own number.
+fn Gen.lasting_name(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, from: str, o: Shape, caps: Vec<u32>) -> str needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let of = if n.k == langserve.J_MREF && !g.ref_name.is_empty() { g.ref_sig.clone() } else { g.lam_sig.clone() }
+    if of.is_empty() || g.lam_var == "?" { g.no(cx, n, "name of a serializable lambda"); return "" }
+    let text = "$of:${q.jattr_binary(home_of(q, o.m)).replace("/", ".")} "
+    if !g.lam_var.is_empty() { text.push("${g.lam_var}=") }
+    let whole = (0u32, cx.toks.len().to_u32())
+    if n.k == langserve.J_MREF {
+        let r = q.jattr_mref(cx, mut a, id)
+        if r.k == langserve.JR_BOUND {
+            let t = q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0))
+            for x in t.args { if x.w != 0u8 { g.no(cx, n, "name of a serializable lambda"); return "" } }
+            let p = g.placed(mut q, cx, whole, g.c.r, t) ?? { g.no(cx, n, "name of a serializable lambda"); return "" }
+            if !sig_of(mut q, p, mut text) { g.no(cx, n, "name of a serializable lambda"); return "" }
+            text.push(" rec$$,")
+        }
+    }
+    for l in caps {
+        if l == CAP_OUTER {
+            if q.java_self(g.outer_holder(q, g.c.r)).args.len() > 0 { g.no(cx, n, "name of a serializable lambda"); return "" }
+            text.push("${desc(mut q, g.c.outer)} ${g.outer_field(q, g.c.r)},")
+            continue
+        }
+        let t = q.jattr_local(cx, mut a, l)
+        let p = g.placed(mut q, cx, whole, g.c.r, t) ?? { g.no(cx, n, "name of a serializable lambda"); return "" }
+        if !sig_of(mut q, p, mut text) { g.no(cx, n, "name of a serializable lambda"); return "" }
+        text.push(if g.kept_outside(cx, a, l) { " val$$" } else { " " })
+        text.push("${local_name(cx, l)},")
+    }
+    "lambda$$$from$$${hex(java_hash(text).to_u32())}$$"
+}
+
+/// Whether variable `l` is declared outside the class being written.
+fn Gen.kept_outside(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, l: u32) -> bool {
+    let at = cx.locals[l.to_u64()].at
+    let c = a.c.tree.node(g.decl.lookup(g.c.r.sym) ?? return false)
+    at < cx.toks[c.a.to_u64()].at || at >= cx.toks[c.b.to_u64() - 1].at
+}
+
+fn hex(v: u32) -> str {
+    let o = ""
+    let (at, on) = (32u32, false)
+    while at > 0u32 {
+        at -= 4u32
+        let d = (v >> at) & 15u32
+        if d != 0u32 || on || at == 0u32 { on = true; o.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1]) }
+    }
+    o
+}
+
+/// The static method that makes the written out objects of the class again, found by the name of what they call.
+fn Gen.read_back(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, cls: langserve.JNode, major: u16) needs { langserve.Stop } {
+    if g.serials.len() == 0 { return }
+    g.in_ctor = false
+    g.in_init = false
+    g.in_static = true
+    g.in_lambda = false
+    let nk = g.w.cp.sym("$$deserializeLambda$$")
+    let dk = g.w.cp.sym("(L$WRITTEN;)Ljava/lang/Object;")
+    g.w.begin_method(0x100Au16, nk, dk)
+    // javac goes through the names in the order of a `java.util.HashMap`.
+    let serials = g.serials.clone()
+    let names: Vec<str> = []
+    for i in serials { let s = g.called(mut q, cx, mut a, i); if !g.why.is_empty() { return }; if !names.contains(s) { names.push(s) } }
+    let size: u32 = 16u32
+    while names.len().to_u32() * 4u32 > size * 3u32 { size *= 2u32 }
+    let words: Vec<(str, i32, i32)> = []
+    for b in 0u32..size { for s in names {
+        let h = java_hash(s).to_u32()
+        if (h ^ (h >> 16)) & (size - 1u32) != b { continue }
+        let hs = java_hash(s)
+        for w in words { if w.1 == hs { g.no(cx, cls, "names of serializable lambdas with one hash"); return } }
+        let idx = words.len().to_i32()
+        words.push((s.clone(), hs, idx))
+    } }
+    let tries: u8 = 0u8
+    loop {
+        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
+        g.slots.clear()
+        g.exits.clear()
+        g.show(0u32, "lambda", "L$WRITTEN;", 0u32)
+        g.line(cx, cls.a)
+        g.of_written("getImplMethodName", "Ljava/lang/String;")
+        let sv = g.w.cp.v_class("java/lang/String")
+        let slot = g.m.new_local(sv)
+        g.m.store(slot)
+        let idx = g.word_index(words, slot)
+        g.m.load(idx)
+        let keys: Vec<i32> = []
+        for w in words { keys.push(w.2) }
+        let sw = g.m.switch_begin(keys.view_of())
+        let out: u32 = 0u32
+        let ends: Vec<u32> = []
+        for w in words {
+            g.m.switch_case(sw, w.2)
+            for i in serials {
+                if g.called(mut q, cx, mut a, i) != w.0 { continue }
+                g.m.land_here(out)
+                out = g.read_one(mut q, cx, mut a, i)
+                if !g.why.is_empty() { return }
+            }
+            let j = g.m.branch(redeye.classfile.OP_GOTO)
+            out = g.m.merge_chains(out, j)
+            ends.push(out)
+            out = 0u32
+        }
+        for e in ends { out = g.m.merge_chains(out, e) }
+        g.m.land_here(out)
+        g.m.switch_end(sw)
+        g.m.end_scopes(slot)
+        let k = g.w.cp.k_class("java/lang/IllegalArgumentException")
+        g.m.new_object(mut g.w.cp, k)
+        g.m.emit(redeye.classfile.OP_DUP)
+        let t = g.w.cp.k_string(std.bytes.of_str("Invalid lambda deserialization"))
+        g.m.ldc(mut g.w.cp, t)
+        let c = g.method_const("java/lang/IllegalArgumentException", "<init>", "(Ljava/lang/String;)V")
+        g.m.invoke(mut g.w.cp, redeye.classfile.OP_INVOKESPECIAL, c)
+        g.m.emit(redeye.classfile.OP_ATHROW)
+        if g.seal(cx, cls, mut tries) { break }
+        if !g.why.is_empty() { return }
+    }
+    g.w.end_method()
+}
+
+/// Returns the object made again when what is read stands for function object `id`; else the jumps on.
+fn Gen.read_one(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let s = q.jattr_sam(cx, mut a, id)
+    let o = g.shape(mut q, cx, mut a, id, s) ?? return 0u32
+    let h = g.handle(mut q, cx, mut a, id) ?? return 0u32
+    g.of_written("getImplMethodKind", "I")
+    g.m.push_int(mut g.w.cp, h.kind.to_i32())
+    let no = g.m.branch(redeye.classfile.OP_IF_ICMPNE)
+    for t in [("getFunctionalInterfaceClass", g.cname(mut q, o.t)), ("getFunctionalInterfaceMethodName", q.w.x.name(o.m).clone()), ("getFunctionalInterfaceMethodSignature", q.jattr_method_desc(o.m) ?? ""), ("getImplClass", h.owner.clone()), ("getImplMethodSignature", h.d.clone())] {
+        g.of_written(t.0, "Ljava/lang/String;")
+        let k = g.w.cp.k_string(std.bytes.of_str(t.1))
+        g.m.ldc(mut g.w.cp, k)
+        g.virtual_("java/lang/Object", "equals", "(Ljava/lang/Object;)Z")
+        let j = g.m.branch(redeye.classfile.OP_IFEQ)
+        no = g.m.merge_chains(no, j)
+    }
+    let carried = ""
+    let i: i32 = 0i32
+    for t in g.carried_types(mut q, cx, mut a, id) {
+        let fixed = if n.k == langserve.J_MREF && i == 0i32 && q.jattr_mref(cx, mut a, id).k == langserve.JR_BOUND { q.jattr_const(cx, mut a, a.c.tree.kid(n, 0)) } else { langserve.JConst.None }
+        if fixed is .None {
+            g.m.load(0u32)
+            g.m.push_int(mut g.w.cp, i)
+            g.virtual_(WRITTEN, "getCapturedArg", "(I)Ljava/lang/Object;")
+            if is_ref(t) { if t != q.java_lang_j("Object") { g.cast_to(mut q, t) } } else { let b = boxed(mut q, t); g.cast_to(mut q, b); g.unwrap(mut q, t) }
+        } else if !g.push(fixed, t) { g.no(cx, n, "constant of another type") }
+        carried.push(desc(mut q, t))
+        i += 1i32
+    }
+    let k = g.maker(mut q, cx, n, s, o, h.h, carried)
+    g.m.invoke_dynamic(mut g.w.cp, k)
+    g.m.emit(redeye.classfile.OP_ARETURN)
+    no
+}
+
+fn Gen.of_written(mut g: Gen, name: str, d: str) {
+    g.m.load(0u32)
+    g.virtual_(WRITTEN, name, "()$d")
+}
+
+/// The name of the method that function object `id` calls.
+fn Gen.called(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> str needs { langserve.Stop } {
+    if g.lam_at.lookup(id) is .Some(i) { return g.lams[i.to_u64()].name.clone() }
+    let h = g.handle(mut q, cx, mut a, id) ?? return ""
+    h.name
+}
+
+/// The types of what function object `id` carries.
+fn Gen.carried_types(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> Vec<u32> needs { langserve.Stop } {
+    let n = a.c.tree.node(id)
+    let out: Vec<u32> = []
+    let at = g.lam_at.lookup(id)
+    if at is .Some(i) && !g.lams[i.to_u64()].bare { out.push(q.jt.inst(g.c.r, 0, 0)) }
+    if n.k == langserve.J_MREF {
+        let r = q.jattr_mref(cx, mut a, id)
+        if r.k == langserve.JR_BOUND {
+            let t = g.type_of(mut q, cx, mut a, a.c.tree.kid(n, 0))
+            let seen = seen_as(mut q, r.site, r.r)
+            if at is .None && r.site.k == langserve.TY_VAR && seen.k != langserve.TY_VAR { t = erased(mut q, seen) }
+            out.push(t)
+        }
+    }
+    if at is .Some(i) { let caps = g.lams[i.to_u64()].caps.clone(); for l in caps { out.push(g.local_type(mut q, cx, mut a, l)) } }
+    out
+}

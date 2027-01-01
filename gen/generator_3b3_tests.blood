@@ -1,0 +1,224 @@
+/// Pure in-memory codegen unit tests for 3B.3:
+/// serializable lambdas (`altMetafactory`, `$deserializeLambda$`),
+/// multi-type intersection casts (`cast_all`), inner-class `super` / inherited-member
+/// lambdas, `L_LOST` anonymous classes in constructor `this(...)` args, and catch type annotations.
+///
+/// Note: cast-target annotations with arguments (e.g. `(@T(1) Object) x`) are covered by
+/// `tools/parity_cases/java14/CastAnnotations.java` once `langserve` is bumped to `94132663`.
+namespace redeye.gen
+
+priv fn g3b3_anno_stubs() -> Vec<(str, str)> {
+    [
+        ("java/lang/annotation/Annotation.java", r#"package java.lang.annotation;
+public interface Annotation {
+    Class<? extends Annotation> annotationType();
+}
+"#),
+        ("java/lang/annotation/ElementType.java", r#"package java.lang.annotation;
+public enum ElementType {
+    TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE,
+    ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE, MODULE, RECORD_COMPONENT
+}
+"#),
+        ("java/lang/annotation/RetentionPolicy.java", r#"package java.lang.annotation;
+public enum RetentionPolicy {
+    SOURCE, CLASS, RUNTIME
+}
+"#),
+        ("java/lang/annotation/Retention.java", r#"package java.lang.annotation;
+public @interface Retention {
+    RetentionPolicy value();
+}
+"#),
+        ("java/lang/annotation/Target.java", r#"package java.lang.annotation;
+public @interface Target {
+    ElementType[] value();
+}
+"#),
+    ]
+}
+
+priv fn g3b3_find_bytes(outs: Vec<ClassOut>, name: str) -> Vec<u8> {
+    for o in outs { if o.name == name { return o.bytes.clone() } }
+    assert false
+    []
+}
+
+priv fn g3b3_bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > bytes.len() { return false }
+    for i in 0..(bytes.len() - n.len() + 1) {
+        let ok = true
+        for j in 0..n.len() {
+            if bytes[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn g3b3_hex(bytes: Vec<u8>) -> str {
+    let hex = std.bytes.Bytes.new()
+    for x in bytes { hex.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex.view_of())
+}
+
+priv fn g3b3_find_lambda(classes: Vec<ClassOut>, cls: str, prefix: str, suffix: str) -> str {
+    let pc = find_parsed(classes, cls)
+    for m in pc.methods {
+        if m.name.starts_with(prefix) && m.name.ends_with(suffix) { return m.name.clone() }
+    }
+    assert false
+    ""
+}
+
+test "gen/g3b3_serializable_lambda_alt_metafactory_and_deserialize" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    static Runnable f() {
+        return (Runnable & Serializable) () -> {};
+    }
+}
+"#, func_stubs())
+    let lname = g3b3_find_lambda(cs.clone(), "T", "lambda$$f$$", "$$1")
+    assert lname.len() >= 12
+    assert method_code(cs.clone(), "T", "f") == std.text.join([
+        "0: invokedynamic bsm#0:run:()Ljava/lang/Runnable;",
+        "5: checkcast java/io/Serializable",
+        "8: checkcast java/lang/Runnable",
+        "11: areturn",
+    ], "\n")
+    assert class_bsms(cs.clone(), "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()V, invokeStatic T.$lname:()V, ()V, 5, 0]"
+    assert class_methods(cs.clone(), "T").contains("$$deserializeLambda$$(Ljava/lang/invoke/SerializedLambda;)Ljava/lang/Object;")
+    let raw = g3b3_find_bytes(cs, "T")
+    assert g3b3_bytes_contain(raw.clone(), "java/lang/invoke/SerializedLambda")
+    assert g3b3_bytes_contain(raw.clone(), "getImplMethodName")
+    assert g3b3_bytes_contain(raw.clone(), "getImplMethodKind")
+    assert g3b3_bytes_contain(raw.clone(), "getFunctionalInterfaceClass")
+    assert g3b3_bytes_contain(raw.clone(), "getFunctionalInterfaceMethodName")
+    assert g3b3_bytes_contain(raw.clone(), "getFunctionalInterfaceMethodSignature")
+    assert g3b3_bytes_contain(raw.clone(), "getImplClass")
+    assert g3b3_bytes_contain(raw.clone(), "getImplMethodSignature")
+    assert g3b3_bytes_contain(raw, "Invalid lambda deserialization")
+}
+
+test "gen/g3b3_serializable_lambda_with_marker_and_captures" {
+    let cs = gen_compile_stubs(r#"
+import java.io.Serializable;
+class T {
+    interface Base { void run(); }
+    interface Sub extends Base {}
+    interface M {}
+    static Object f(int k) {
+        return (Sub & M & Serializable) () -> { int y = k; };
+    }
+}
+"#, concat_stubs([func_stubs(), box_stubs()]))
+    let lname = g3b3_find_lambda(cs.clone(), "T", "lambda$$f$$", "$$1")
+    assert lname.len() >= 12
+    assert method_code(cs.clone(), "T", "f") == std.text.join([
+        "0: iload_0",
+        "1: invokedynamic bsm#0:run:(I)LT$$Base;",
+        "6: checkcast T$$M",
+        "9: checkcast java/io/Serializable",
+        "12: checkcast T$$Sub",
+        "15: areturn",
+    ], "\n")
+    assert class_bsms(cs.clone(), "T") == "invokeStatic java/lang/invoke/LambdaMetafactory.altMetafactory:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [()V, invokeStatic T.$lname:(I)V, ()V, 7, 2, T$$Sub, T$$M, 0]"
+    let deser = method_code(cs.clone(), "T", "$$deserializeLambda$$")
+    assert deser.contains("invokevirtual java/lang/invoke/SerializedLambda.getCapturedArg:(I)Ljava/lang/Object;")
+    assert deser.contains("checkcast java/lang/Integer")
+    assert deser.contains("invokevirtual java/lang/Integer.intValue:()I")
+}
+
+test "gen/g3b3_intersection_cast_object_goal_order" {
+    let cs = gen_compile(r#"
+class T {
+    interface A {}
+    interface B {}
+    static B asB(Object o) { return (A & B) o; }
+    static Object asObj(Object o) { return (A & B) o; }
+}
+"#)
+    assert method_code(cs.clone(), "T", "asB") == std.text.join([
+        "0: aload_0",
+        "1: checkcast T$$A",
+        "4: checkcast T$$B",
+        "7: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "asObj") == std.text.join([
+        "0: aload_0",
+        "1: checkcast T$$B",
+        "4: checkcast T$$A",
+        "7: areturn",
+    ], "\n")
+}
+
+test "gen/g3b3_lambda_in_super_of_inner_uses_outer" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    int f;
+    class Base { Base(Runnable r) {} }
+    class In extends Base {
+        In() { super(() -> { int x = f; }); }
+    }
+}
+"#, func_stubs())
+    let pc = find_parsed(cs.clone(), "T$$In")
+    let lm = find_method(pc, "lambda$$new$$0", "(LT;)V")
+    assert lm.flags & 0x0008u16 != 0u16
+    assert method_code(cs.clone(), "T$$In", "<init>").contains("invokedynamic bsm#0:run:(LT;)Ljava/lang/Runnable;")
+    assert class_bsms(cs, "T$$In").contains("invokeStatic T$$In.lambda$$new$$0:(LT;)V")
+}
+
+test "gen/g3b3_lambda_in_inner_ctor_inherited_member" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    class Base { int b; }
+    class In extends Base {
+        Runnable r;
+        In() { r = () -> { int x = b; }; }
+    }
+}
+"#, func_stubs())
+    let pc = find_parsed(cs.clone(), "T$$In")
+    let lm = find_method(pc, "lambda$$new$$0", "()V")
+    assert lm.flags & 0x0008u16 == 0u16
+    assert class_bsms(cs, "T$$In").contains("invokeVirtual T$$In.lambda$$new$$0:()V")
+}
+
+test "gen/g3b3_anon_in_this_args_of_generic" {
+    let cs = gen_compile_opts(r#"
+class T<X> {
+    T() { this(new Object() { class P { P p; } P q; }); }
+    T(Object o) {}
+}
+"#, [], 61u16, Opts {})
+    assert class_methods(cs.clone(), "T$$1").contains("<init>()V")
+    assert !class_fields(cs.clone(), "T$$1").contains("this$$0")
+    assert class_methods(cs.clone(), "T$$1$$P").contains("<init>(LT$$1;)V")
+    assert class_fields(cs, "T$$1$$P").contains("this$$1:LT$$1;")
+}
+
+test "gen/g3b3_catch_type_annotation" {
+    let cs = gen_compile_stubs(r#"
+import java.lang.annotation.*;
+class T {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    @interface A {}
+    int f() {
+        try {
+            return 1;
+        } catch (@A RuntimeException e) {
+            return 2;
+        }
+    }
+}
+"#, concat_stubs([enum_stubs(), g3b3_anno_stubs()]))
+    let raw = g3b3_find_bytes(cs, "T")
+    assert g3b3_bytes_contain(raw.clone(), "RuntimeVisibleTypeAnnotations")
+    // num_annotations=1 (0001), target_type=TA_CATCH (42), exception_table_index=0 (0000), path_length=0 (00)
+    assert g3b3_hex(raw).contains("000142000000")
+}
