@@ -331,58 +331,86 @@ priv fn sort_str_vec(xs: Vec<str>) -> Vec<str> {
     out
 }
 
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+}
+
+priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    acc = fnv1a_byte(acc, (v & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 8) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 16) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 24) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 32) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 40) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 48) & 255).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 56) & 255).to_u8())
+    acc
+}
+
+priv fn fnv1a_str_update(h: u64, s: str) -> u64 {
+    let acc = fnv1a_u64(h, s.len())
+    for i in 0..s.len() {
+        acc = fnv1a_byte(acc, s.byte(i))
+    }
+    acc
+}
+
 priv fn hash_cfg_bool(h: u64, v: bool) -> u64 {
-    redeye.emit.fnv1a_byte(h, if v { 1u8 } else { 0u8 })
+    fnv1a_byte(h, if v { 1u8 } else { 0u8 })
 }
 
 priv fn hash_cfg_opt_u16(h: u64, v: Option<u16>) -> u64 {
     match v {
-        .Some(x) => redeye.emit.fnv1a_u64(redeye.emit.fnv1a_byte(h, 1u8), x.to_u64()),
-        .None => redeye.emit.fnv1a_byte(h, 0u8),
+        .Some(x) => fnv1a_u64(fnv1a_byte(h, 1u8), x.to_u64()),
+        .None => fnv1a_byte(h, 0u8),
     }
 }
 
 priv fn hash_cfg_opt_str(h: u64, v: Option<str>) -> u64 {
     match v {
-        .Some(s) => redeye.emit.fnv1a_str_update(redeye.emit.fnv1a_byte(h, 1u8), s),
-        .None => redeye.emit.fnv1a_byte(h, 0u8),
+        .Some(s) => fnv1a_str_update(fnv1a_byte(h, 1u8), s),
+        .None => fnv1a_byte(h, 0u8),
     }
 }
 
 priv fn hash_cfg_str_vec(h: u64, xs: Vec<str>) -> u64 {
-    let acc = redeye.emit.fnv1a_u64(h, xs.len())
+    let acc = fnv1a_u64(h, xs.len())
     for i in 0..xs.len() {
-        acc = redeye.emit.fnv1a_str_update(acc, xs[i])
+        acc = fnv1a_str_update(acc, xs[i])
     }
     acc
 }
 
 /// Deterministic fingerprint of all cache-relevant compiler options (WC-01).
 pub fn pure_config_hash(opts: CompileOpts) -> u64 {
-    let h = redeye.emit.FNV_OFFSET_BASIS
-    h = redeye.emit.fnv1a_u64(h, effective_major_version(opts).to_u64())
+    let h = FNV_OFFSET_BASIS
+    h = fnv1a_u64(h, effective_major_version(opts).to_u64())
     h = hash_cfg_opt_u16(h, opts.release)
     h = hash_cfg_opt_u16(h, opts.source_ver)
     h = hash_cfg_opt_u16(h, opts.target_ver)
     h = match opts.debug_info {
-        .Default => redeye.emit.fnv1a_byte(h, 0u8),
-        .All => redeye.emit.fnv1a_byte(h, 1u8),
-        .None => redeye.emit.fnv1a_byte(h, 2u8),
-        .Custom(s) => redeye.emit.fnv1a_str_update(redeye.emit.fnv1a_byte(h, 3u8), s),
+        .Default => fnv1a_byte(h, 0u8),
+        .All => fnv1a_byte(h, 1u8),
+        .None => fnv1a_byte(h, 2u8),
+        .Custom(s) => fnv1a_str_update(fnv1a_byte(h, 3u8), s),
     }
     h = hash_cfg_bool(h, opts.parameters)
     h = hash_cfg_bool(h, opts.nowarn)
     h = hash_cfg_bool(h, opts.werror)
     h = hash_cfg_bool(h, opts.incremental)
     h = match opts.proc_mode {
-        .Full => redeye.emit.fnv1a_byte(h, 0u8),
-        .Only => redeye.emit.fnv1a_byte(h, 1u8),
-        .None => redeye.emit.fnv1a_byte(h, 2u8),
+        .Full => fnv1a_byte(h, 0u8),
+        .Only => fnv1a_byte(h, 1u8),
+        .None => fnv1a_byte(h, 2u8),
     }
     h = match opts.implicit_mode {
-        .Default => redeye.emit.fnv1a_byte(h, 0u8),
-        .None => redeye.emit.fnv1a_byte(h, 1u8),
-        .Class => redeye.emit.fnv1a_byte(h, 2u8),
+        .Default => fnv1a_byte(h, 0u8),
+        .None => fnv1a_byte(h, 1u8),
+        .Class => fnv1a_byte(h, 2u8),
     }
     h = hash_cfg_opt_str(h, opts.output_dir)
     h = hash_cfg_opt_str(h, opts.source_out_dir)
@@ -409,40 +437,40 @@ pub fn pure_dep_digests_hash(
     src_set: Set<str>,
 ) -> Option<u64> {
     let checked = build_input_digest_map_checked(req_inputs)
-    let h = redeye.emit.FNV_OFFSET_BASIS
+    let h = FNV_OFFSET_BASIS
 
     // Every classpath, module-path, and processor-path entry must have an unambiguous digest.
-    h = redeye.emit.fnv1a_u64(h, opts.classpath.len())
+    h = fnv1a_u64(h, opts.classpath.len())
     for i in 0..opts.classpath.len() {
         let p = opts.classpath[i]
         let d = match checked.digests.lookup(p) {
             .Some(v) => v,
             .None => return .None,
         }
-        h = redeye.emit.fnv1a_str_update(h, p)
-        h = redeye.emit.fnv1a_u64(h, d)
+        h = fnv1a_str_update(h, p)
+        h = fnv1a_u64(h, d)
     }
 
-    h = redeye.emit.fnv1a_u64(h, opts.module_path.len())
+    h = fnv1a_u64(h, opts.module_path.len())
     for i in 0..opts.module_path.len() {
         let p = opts.module_path[i]
         let d = match checked.digests.lookup(p) {
             .Some(v) => v,
             .None => return .None,
         }
-        h = redeye.emit.fnv1a_str_update(h, p)
-        h = redeye.emit.fnv1a_u64(h, d)
+        h = fnv1a_str_update(h, p)
+        h = fnv1a_u64(h, d)
     }
 
-    h = redeye.emit.fnv1a_u64(h, opts.processor_path.len())
+    h = fnv1a_u64(h, opts.processor_path.len())
     for i in 0..opts.processor_path.len() {
         let p = opts.processor_path[i]
         let d = match checked.digests.lookup(p) {
             .Some(v) => v,
             .None => return .None,
         }
-        h = redeye.emit.fnv1a_str_update(h, p)
-        h = redeye.emit.fnv1a_u64(h, d)
+        h = fnv1a_str_update(h, p)
+        h = fnv1a_u64(h, d)
     }
 
     // Also include all non-source .jar entries from req_inputs (sorted for order independence).
@@ -459,15 +487,15 @@ pub fn pure_dep_digests_hash(
         }
     }
     let sorted_jars = sort_str_vec(jar_paths)
-    h = redeye.emit.fnv1a_u64(h, sorted_jars.len())
+    h = fnv1a_u64(h, sorted_jars.len())
     for i in 0..sorted_jars.len() {
         let p = sorted_jars[i]
         let d = match checked.digests.lookup(p) {
             .Some(v) => v,
             .None => return .None,
         }
-        h = redeye.emit.fnv1a_str_update(h, p)
-        h = redeye.emit.fnv1a_u64(h, d)
+        h = fnv1a_str_update(h, p)
+        h = fnv1a_u64(h, d)
     }
 
     .Some(h)
