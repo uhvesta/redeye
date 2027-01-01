@@ -130,8 +130,7 @@ fn Gen.runs(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let at = 0u32
         let nth = 0u64
         if !alone { at = depth_of(a, ts, i + 1); nth = ts[i + 1].1 }
-        if !alone && pt == last {
-            if at != slot || nth != part { g.no(cx, a.c.tree.node(cs[j]), "joined patterns of different shapes"); return out }
+        if !alone && pt == last && at == slot && nth == part {
             let k = out.len() - 1
             out[k] = (out[k].0, j + 1)
         } else { out.push((j, j + 1)) }
@@ -150,6 +149,19 @@ fn depth_of(a: langserve.JAttr, ts: Vec<(u32, u64)>, i: u64) -> u32 {
 
 fn label_of(a: langserve.JAttr, c: u32) -> u32 { a.c.tree.kid(a.c.tree.node(c), 0) }
 
+/// Whether any nested lambda, local class, or anonymous class body under `id` mentions a `J_NAME` with token hash `h`.
+/// Returns `true` conservatively if a `J_NAME` token index is missing or out of bounds.
+fn nested_uses_hash(cx: langserve.Cx, a: langserve.JAttr, id: u32, h: u32, in_nested: bool) -> bool {
+    let n = a.c.tree.node(id)
+    let nested = in_nested || n.k == langserve.J_LAMBDA || n.k == langserve.J_CLASS || n.k == langserve.J_BODY
+    if nested && n.k == langserve.J_NAME {
+        if n.t == langserve.NONE || n.t.to_u64() >= cx.toks.len { return true }
+        if cx.toks[n.t.to_u64()].h == h { return true }
+    }
+    for i in 0..n.n.to_u64() { if nested_uses_hash(cx, a, a.c.tree.kid(n, i), h, nested) { return true } }
+    false
+}
+
 /// Gives pattern `p` the variable of pattern `of`.
 fn Gen.share(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, c: u32, p: u32, of: u32) {
     let slot = g.pattern_slot(cx, a, of)
@@ -158,7 +170,7 @@ fn Gen.share(mut g: Gen, cx: langserve.Cx, a: langserve.JAttr, c: u32, p: u32, o
     let (l, m) = (local_at(cx, n.t), local_at(cx, a.c.tree.node(of).t))
     g.slots.insert(l, slot)
     // What captures it is named after the first one.
-    if local_name(cx, l) != local_name(cx, m) && (has_kind(a, c, langserve.J_LAMBDA, langserve.J_CLASS, true) || has_kind(a, c, langserve.J_BODY, langserve.J_BODY, true)) { g.no(cx, n, "joined pattern variables of different names") }
+    if local_name(cx, l) != local_name(cx, m) && nested_uses_hash(cx, a, c, cx.locals[l.to_u64()].h, false) { g.no(cx, n, "joined pattern variables of different names") }
 }
 
 /// Reserves the variables of the joined cases `cs` from test `i` on.
