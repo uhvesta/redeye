@@ -19,6 +19,7 @@ _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import common  # noqa: E402
 import mk  # noqa: E402
 
 PQ_SH = pathlib.Path(__file__).resolve().parent.parent / "pq.sh"
@@ -253,6 +254,44 @@ class TestMkBuildProfileAndMain(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("usage: mk.py", buf.getvalue())
 
+    def test_build_profile_skips_module_info_matching_run2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            g, repo = self._setup_fixture(td)
+            src_dir = repo / "grp" / "app" / "src" / "main" / "java"
+            (src_dir / "module-info.java").write_text("module grp.app {}\n", encoding="utf-8")
+            (src_dir / "package-info.java").write_text("package grp.app;\n", encoding="utf-8")
+            nested = src_dir / "sub"
+            nested.mkdir()
+            (nested / "module-info.java").write_text("module grp.sub {}\n", encoding="utf-8")
+            (nested / "C.java").write_text("class C {}\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODJARS_DIR", None)
+                files, _ = mk.build_profile("grp/app#main", "modular", g_dir=g, repo=repo)
+
+            self.assertEqual(
+                [pathlib.Path(f).name for f in files],
+                ["A.java", "B.java", "package-info.java", "C.java"],
+            )
+            written = (g / "prof" / "modular.files").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(written, files)
+
+            fake_jdk = root / "jdk"
+            _make_exec(fake_jdk / "bin" / "javac", "#!/bin/sh\nexit 0\n")
+            env = {
+                "REDEYE_WORK": str(root),
+                "GCJ_DIR": str(g),
+                "GCJ_REPO": str(repo),
+                "JAVA_HOME": str(fake_jdk),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch("shutil.rmtree"):
+                if "run2" in sys.modules:
+                    run2 = importlib.reload(sys.modules["run2"])
+                else:
+                    run2 = importlib.import_module("run2")
+                self.assertEqual(run2.sources("grp/app#main", 17), files)
+
 
 class TestRun2RefPaths(unittest.TestCase):
     def test_run2_jar_and_cpath_use_ref_release_dir(self) -> None:
@@ -282,6 +321,33 @@ class TestRun2RefPaths(unittest.TestCase):
                     run2.cpath("grp/app", 17),
                     f"{g / 'ref17' / 'grp__dep.jar'}:/ext/a.jar",
                 )
+
+
+class TestCommonWriteCpArgfile(unittest.TestCase):
+    def test_strips_cr_and_lf_from_cp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            arg_path = root / "prof" / "df.cp.arg"
+            ret = common.write_cp_argfile(arg_path, "/ext/a.jar:\r\n/ext/b.jar\r/ext/c.jar\r\n")
+            self.assertEqual(ret, f"@{arg_path}")
+            self.assertEqual(arg_path.read_bytes(), b"-cp\n/ext/a.jar:/ext/b.jar/ext/c.jar\n")
+
+    def test_strips_cr_and_lf_with_quoting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            arg_path = root / "cp.arg"
+            common.write_cp_argfile(arg_path, "/path with space/a.jar\r\n:/ext/b.jar\r")
+            self.assertEqual(arg_path.read_bytes(), b'-cp\n"/path with space/a.jar:/ext/b.jar"\n')
+
+    def test_crlf_only_falls_back_to_empty_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            arg_path = root / "cp.arg"
+            with mock.patch.dict(os.environ, {"REDEYE_WORK": str(root)}, clear=False):
+                common.write_cp_argfile(arg_path, "\r\n  \r\n")
+            expected = f"-cp\n{root / 'empty'}\n".encode("utf-8")
+            self.assertEqual(arg_path.read_bytes(), expected)
+            self.assertTrue((root / "empty").is_dir())
 
 
 class TestPqShLinux(unittest.TestCase):

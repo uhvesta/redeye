@@ -109,7 +109,10 @@ def build_profile(
     src_root = repo_path / module.split("#")[0] / p["src"]
     gen_root = resolve_gen_dir(module, g_path, release=rel)
     files = sorted(
-        os.path.join(a, f) for a, _, fs in os.walk(src_root) for f in fs if f.endswith(".java")
+        os.path.join(a, f)
+        for a, _, fs in os.walk(src_root)
+        for f in fs
+        if f.endswith(".java") and f != "module-info.java"
     ) + sorted(
         os.path.join(a, f) for a, _, fs in os.walk(gen_root) for f in fs if f.endswith(".java")
     )
