@@ -31,7 +31,7 @@ class RepoResult:
     repo: str
     rc: int | None
     tier: str
-    tier_kind: str  # "Hottest", "Mixed", or "Normal"
+    tier_kind: str  # "Hottest", "Mixed", "Normal", or "Crash"
     files: int
     classes: int
     files_native: int
@@ -170,16 +170,20 @@ def _as_opt_float(val: Any) -> float | None:
     return float(val)
 
 
-def _infer_tier_kind(row: dict[str, Any], tier: str) -> str:
+def _infer_tier_kind(row: dict[str, Any], tier: str, *, is_crash: bool = False) -> str:
     if row.get("hottest") is True:
         return "Hottest"
     if row.get("mixed") is True:
         return "Mixed"
     if row.get("normal") is True:
         return "Normal"
-    if tier == "Hottest":
+    if is_crash:
+        return "Crash"
+    parts = [p.strip() for p in tier.split(",") if p.strip()]
+    last_tier = parts[-1] if parts else ""
+    if last_tier == "Hottest":
         return "Hottest"
-    if tier.startswith("Hottest+"):
+    if last_tier.startswith("Hottest+"):
         return "Mixed"
     return "Normal"
 
@@ -225,8 +229,9 @@ def _normalize_row(raw: Any, source: str) -> RepoResult:
         rc = None
     else:
         rc = _as_int(raw["rc"], 0)
+    is_crash = timed_out or rc != 0
     tier = str(raw.get("tier") or "")
-    tier_kind = _infer_tier_kind(raw, tier)
+    tier_kind = _infer_tier_kind(raw, tier, is_crash=is_crash)
 
     raw_files = raw.get("files")
     if raw_files is None:
@@ -245,10 +250,12 @@ def _normalize_row(raw: Any, source: str) -> RepoResult:
     diff_classes = tuple(str(x) for x in (raw.get("diff_classes") or ()))
     extra_classes = tuple(str(x) for x in (raw.get("extra_classes") or ()))
 
-    if "identical" in raw and isinstance(raw["identical"], bool):
+    if is_crash:
+        identical = False
+    elif "identical" in raw and isinstance(raw["identical"], bool):
         identical = raw["identical"]
     else:
-        identical = (not timed_out) and rc == 0 and differ == 0 and extra == 0
+        identical = differ == 0 and extra == 0
 
     secs = _as_opt_float(raw.get("secs"))
     cpu_raw = raw.get("cpu_s") if "cpu_s" in raw else raw.get("cpu_secs")
