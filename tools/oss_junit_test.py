@@ -136,8 +136,13 @@ def _jdk_major(jdk: Path) -> Optional[int]:
     rel = jdk / "release"
     if not rel.is_file():
         return None
-    m = re.search(r'^JAVA_VERSION="(\d+)', rel.read_text(errors="replace"), re.M)
-    return int(m.group(1)) if m else None
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(errors="replace"), re.M)
+    if not m:
+        return None
+    parts = re.findall(r"\d+", m.group(1))
+    if not parts:
+        return None
+    return int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
 
 
 def detect_jdk() -> Path:
@@ -151,6 +156,7 @@ def detect_jdk() -> Path:
     pats = [
         "~/.local-jdks/*/Contents/Home",
         "~/.local-jdks/*/*/Contents/Home",
+        "~/.local-jdks/*/*",
         "~/.local-jdks/*",
         "/Library/Java/JavaVirtualMachines/*/Contents/Home",
         "/usr/lib/jvm/*",
@@ -874,8 +880,17 @@ def last_tier(output: str) -> tuple[str, str]:
 
 
 def quote_arg(s: str) -> str:
-    if any(ch in s for ch in (" ", "\t", '"', "'", "\\")):
-        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if not s:
+        return '""'
+    if s.startswith("@") or any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in s):
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\f", "\\f")
+        )
+        return f'"{escaped}"'
     return s
 
 
@@ -1389,8 +1404,12 @@ def do_repo(b: Builder, name: str, redeye: Optional[Path]) -> Row:
         def find(tmp: Path) -> None:
             (tmp / "in").write_text("\n".join(cands) + "\n")
             cp = os.pathsep.join(map(str, [helper, main, tests, *t.main_cp, *t.test_cp, *launcher]))
+            (tmp / "java.args").write_text(
+                "\n".join(quote_arg(x) for x in ["-cp", cp, "OssTestRunner"]) + "\n",
+                encoding="utf-8",
+            )
             try:
-                r = subprocess.run([b.jdk / "bin/java", "-cp", cp, "OssTestRunner", "discover", t.mode, tmp / "in", tmp / "out"],
+                r = subprocess.run([b.jdk / "bin/java", f"@{tmp / 'java.args'}", "discover", t.mode, tmp / "in", tmp / "out"],
                                    capture_output=True, text=True, timeout=b.a.javac_timeout)
             except subprocess.TimeoutExpired as e:
                 raise Setup(f"test discovery timed out after {b.a.javac_timeout:.0f} s") from e

@@ -17,6 +17,10 @@ mkdir -p "$G/prof"
 rm -rf "$O"
 gcj_write_cp_argfile "$CP_ARG" "$G/prof/df.cp"
 
+if [ -e "$EXE" ]; then
+    EXE="$(python3 -I -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$EXE")"
+fi
+
 cd "$G"
 REDEYE_TRACE=1 "$EXE" --verbose -nowarn -proc:none --release 17 "@$CP_ARG" -d "$O" "@$G/ref17/$N.files" 2>&1 \
     | grep -E 'tier=[A-Z][a-z]*$|Normal|native=' | head -5 || true

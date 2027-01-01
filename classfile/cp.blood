@@ -171,6 +171,9 @@ pub struct ConstPool {
     priv boots: Vec<u32>,
     /// Parsed method descriptors: `[argument words, parameter count, result, parameters...]`.
     pub sigs: Vec<u32>,
+    priv k_code: u32,
+    priv k_lnt: u32,
+    priv k_smt: u32,
     pub fault: Option<AsmFault>,
 }
 
@@ -185,6 +188,9 @@ pub fn ConstPool.new() -> ConstPool {
         boot_specs: [],
         boots: [],
         sigs: [],
+        k_code: 0u32,
+        k_lnt: 0u32,
+        k_smt: 0u32,
         fault: .None,
     }
     cp.seed()
@@ -204,8 +210,35 @@ pub fn ConstPool.clear(mut cp: ConstPool) {
     cp.boot_specs.clear()
     cp.boots.clear()
     cp.sigs.clear()
+    cp.k_code = 0u32
+    cp.k_lnt = 0u32
+    cp.k_smt = 0u32
     cp.fault = .None
     cp.seed()
+}
+
+@inline
+pub fn ConstPool.attr_code(mut cp: ConstPool) -> u32 {
+    if cp.k_code == 0u32 {
+        cp.k_code = cp.sym("Code")
+    }
+    cp.k_code
+}
+
+@inline
+pub fn ConstPool.attr_lnt(mut cp: ConstPool) -> u32 {
+    if cp.k_lnt == 0u32 {
+        cp.k_lnt = cp.sym("LineNumberTable")
+    }
+    cp.k_lnt
+}
+
+@inline
+pub fn ConstPool.attr_smt(mut cp: ConstPool) -> u32 {
+    if cp.k_smt == 0u32 {
+        cp.k_smt = cp.sym("StackMapTable")
+    }
+    cp.k_smt
 }
 
 priv fn ConstPool.seed(mut cp: ConstPool) {
@@ -231,10 +264,9 @@ pub fn ConstPool.note(mut cp: ConstPool, fault: AsmFault) {
 
 @overflow(wrap)
 priv fn hash_operands(tag: u32, a: u32, b: u32, c: u32) -> u64 {
-    let h = (a.to_u64() | (b.to_u64() << 32u64)) * 0x9E37_79B9_7F4A_7C15u64
-    let g = (c.to_u64() | (tag.to_u64() << 32u64)) * 0xC2B2_AE3D_27D4_EB4Fu64
-    let x = (h ^ (h >> 29u64) ^ g) * 0x9FB2_1C65_1E98_DF25u64
-    x ^ (x >> 32u64)
+    let x = (a.to_u64() | (b.to_u64() << 32u64)) ^ ((c.to_u64() | (tag.to_u64() << 32u64)) * 0xC2B2_AE3D_27D4_EB4Fu64)
+    let h = (x ^ (x >> 30u64)) * 0x9FB2_1C65_1E98_DF25u64
+    h ^ (h >> 32u64)
 }
 
 priv fn ConstPool.grow(mut cp: ConstPool) {
@@ -285,69 +317,127 @@ priv fn ConstPool.node(mut cp: ConstPool, tag: u32, a: u32, b: u32, c: u32) -> u
     cp.insert(at, hash, tag, a, b, c)
 }
 
-/// The table position of the text `s` (modified UTF-8): its cell, or the empty one it belongs in.
-priv fn ConstPool.find_text(cp: ConstPool, s: [u8], hash: u64) -> u64 {
+@inline
+@overflow(wrap)
+priv fn hash_tail(s: [u8], start: u64, end: u64) -> u64 {
+    let rem = end - start
+    let tail: u64 = 0u64
+    let i = start
+    if rem >= 4 {
+        tail = std.bytes.load_u32_le(s, i).to_u64()
+        i = i + 4
+        if i + 2 <= end {
+            tail = tail | (std.bytes.load_u16_le(s, i).to_u64() << 32u64)
+            i = i + 2
+        }
+        if i < end {
+            tail = tail | (s[i].to_u64() << 48u64)
+        }
+    } else {
+        if rem >= 2 {
+            tail = std.bytes.load_u16_le(s, i).to_u64()
+            i = i + 2
+        }
+        if i < end {
+            tail = tail | (s[i].to_u64() << 16u64)
+        }
+    }
+    tail
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_finalize(h: u64) -> u64 {
+    let x = (h ^ (h >> 32u64)) * 0x9FB2_1C65_1E98_DF25u64
+    (x ^ (x >> 32u64)) & 0xFFFF_FFFFu64
+}
+
+@overflow(wrap)
+priv fn hash_text(s: [u8]) -> u64 {
+    let n = s.len()
+    let h = n * 0x9E37_79B9_7F4A_7C15u64
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(s, i)
+        h = (h ^ w) * 0x9E37_79B9_7F4A_7C15u64
+        i = i + 8
+    }
+    if i < n {
+        h = (h ^ hash_tail(s, i, n)) * 0x9E37_79B9_7F4A_7C15u64
+    }
+    hash_finalize(h)
+}
+
+@inline
+fn ConstPool.sym_mutf8_hashed(mut cp: ConstPool, s: [u8], hash: u64) -> u32 {
     let mask = cp.table.len() - 1
     let at = hash & mask
     let text: [u8] = cp.text
+    let slen = s.len()
     while true {
         let e = cp.table[at]
         if e == 0u64 {
             break
         }
         if (e >> 32u64) == hash {
-            let n = cp.nodes[e & 0xFFFF_FFFFu64]
-            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == s.len() {
+            let id = e & 0xFFFF_FFFFu64
+            let n = cp.nodes[id]
+            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == slen {
                 let from = n.a.to_u64()
-                if std.bytes.eq(text[from..from + s.len()], s) {
-                    break
+                if std.bytes.eq(text[from..from + slen], s) {
+                    return id.to_u32()
                 }
             }
         }
         at = (at + 1) & mask
     }
-    at
-}
-
-priv fn hash_text(s: [u8]) -> u64 {
-    std.hash.xxh64(s, 0u64) & 0xFFFF_FFFFu64
+    let from = cp.text.len().to_u32()
+    cp.text.push_bytes(s)
+    cp.insert(at, hash, TAG_UTF8.to_u32(), from, slen.to_u32(), 0u32)
 }
 
 /// Interns text that is already modified UTF-8.
 pub fn ConstPool.sym_mutf8(mut cp: ConstPool, s: [u8]) -> u32 {
     let hash = hash_text(s)
-    let at = cp.find_text(s, hash)
-    let e = cp.table[at]
-    if e != 0u64 {
-        return (e & 0xFFFF_FFFFu64).to_u32()
+    cp.sym_mutf8_hashed(s, hash)
+}
+
+@inline
+fn ConstPool.sym_within_hashed(mut cp: ConstPool, from: u64, to: u64, hash: u64) -> u32 {
+    let mask = cp.table.len() - 1
+    let at = hash & mask
+    let text: [u8] = cp.text
+    let slen = to - from
+    let s = text[from..to]
+    while true {
+        let e = cp.table[at]
+        if e == 0u64 {
+            break
+        }
+        if (e >> 32u64) == hash {
+            let id = e & 0xFFFF_FFFFu64
+            let n = cp.nodes[id]
+            if n.tag == TAG_UTF8.to_u32() && n.b.to_u64() == slen {
+                let nf = n.a.to_u64()
+                if std.bytes.eq(text[nf..nf + slen], s) {
+                    return id.to_u32()
+                }
+            }
+        }
+        at = (at + 1) & mask
     }
-    let from = cp.text.len().to_u32()
-    cp.text.push_bytes(s)
-    cp.insert(at, hash, TAG_UTF8.to_u32(), from, s.len().to_u32(), 0u32)
+    cp.insert(at, hash, TAG_UTF8.to_u32(), from.to_u32(), slen.to_u32(), 0u32)
 }
 
 /// Interns bytes `from..to` of `text` without copying them.
-priv fn ConstPool.sym_within(mut cp: ConstPool, from: u64, to: u64) -> u32 {
+fn ConstPool.sym_within(mut cp: ConstPool, from: u64, to: u64) -> u32 {
     let hash = hash_text(cp.text[from..to])
-    let at = cp.find_text(cp.text[from..to], hash)
-    let e = cp.table[at]
-    if e != 0u64 {
-        return (e & 0xFFFF_FFFFu64).to_u32()
-    }
-    cp.insert(at, hash, TAG_UTF8.to_u32(), from.to_u32(), (to - from).to_u32(), 0u32)
+    cp.sym_within_hashed(from, to, hash)
 }
 
-/// True when UTF-8 `s` is its own modified UTF-8: no NUL and nothing beyond the BMP.
-@overflow(wrap)
-priv fn is_plain(s: [u8]) -> bool {
-    let i: u64 = 0
-    while i + 8 <= s.len() {
-        let w = std.bytes.load_u64_le(s, i)
-        if (((w - 0x0101_0101_0101_0101u64) | w) & 0x8080_8080_8080_8080u64) != 0u64 {
-            break
-        }
-        i = i + 8
-    }
+/// True when UTF-8 `s[start..]` has no NUL and nothing beyond the BMP.
+priv fn is_plain_from(s: [u8], start: u64) -> bool {
+    let i = start
     while i < s.len() {
         let b = s[i]
         if b == 0u8 || b >= 0xF0u8 {
@@ -399,12 +489,59 @@ pub fn encode_mutf8(s: [u8]) -> Vec<u8> {
 }
 
 /// Interns text: a name, a descriptor or the characters of a string constant.
+@overflow(wrap)
 pub fn ConstPool.sym(mut cp: ConstPool, s: [u8]) -> u32 {
-    if is_plain(s) {
-        cp.sym_mutf8(s)
-    } else {
-        cp.sym_mutf8(encode_mutf8(s))
+    let n = s.len()
+    let h = n * 0x9E37_79B9_7F4A_7C15u64
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(s, i)
+        if (((w - 0x0101_0101_0101_0101u64) | w) & 0x8080_8080_8080_8080u64) != 0u64 {
+            return if is_plain_from(s, i) { cp.sym_mutf8(s) } else { cp.sym_mutf8(encode_mutf8(s)) }
+        }
+        h = (h ^ w) * 0x9E37_79B9_7F4A_7C15u64
+        i = i + 8
     }
+    let rem = n - i
+    if rem > 0 {
+        let tail: u64 = 0u64
+        let bad: u64 = 0u64
+        let j = i
+        if rem >= 4 {
+            let v4 = std.bytes.load_u32_le(s, j).to_u64()
+            bad = ((v4 - 0x0101_0101u64) | v4) & 0x8080_8080u64
+            tail = v4
+            j = j + 4
+            if j + 2 <= n {
+                let v2 = std.bytes.load_u16_le(s, j).to_u64()
+                bad = bad | (((v2 - 0x0101u64) | v2) & 0x8080u64)
+                tail = tail | (v2 << 32u64)
+                j = j + 2
+            }
+            if j < n {
+                let b = s[j].to_u64()
+                bad = bad | (((b - 1u64) | b) & 0x80u64)
+                tail = tail | (b << 48u64)
+            }
+        } else {
+            if rem >= 2 {
+                let v2 = std.bytes.load_u16_le(s, j).to_u64()
+                bad = ((v2 - 0x0101u64) | v2) & 0x8080u64
+                tail = v2
+                j = j + 2
+            }
+            if j < n {
+                let b = s[j].to_u64()
+                bad = bad | (((b - 1u64) | b) & 0x80u64)
+                tail = tail | (b << 16u64)
+            }
+        }
+        if bad != 0u64 {
+            return if is_plain_from(s, i) { cp.sym_mutf8(s) } else { cp.sym_mutf8(encode_mutf8(s)) }
+        }
+        h = (h ^ tail) * 0x9E37_79B9_7F4A_7C15u64
+    }
+    cp.sym_mutf8_hashed(s, hash_finalize(h))
 }
 
 /// Interns Java characters. Any sequence is valid, unpaired surrogates included.
@@ -454,8 +591,16 @@ pub fn ConstPool.k_class(mut cp: ConstPool, name: [u8]) -> u32 {
     cp.k_class_of(n)
 }
 
+@inline
 pub fn ConstPool.k_class_of(mut cp: ConstPool, name: u32) -> u32 {
-    cp.node(TAG_CLASS.to_u32(), name, 0u32, 0u32)
+    let k = cp.nodes[name.to_u64()].array
+    if k != 0u32 {
+        return k
+    }
+    let id = cp.nodes.len().to_u32()
+    cp.nodes.push(CpNode { tag: TAG_CLASS.to_u32(), a: name, b: 0u32, c: 0u32, slot: 0u32, memo: 0u32, array: 0u32 })
+    cp.nodes[name.to_u64()].array = id
+    id
 }
 
 pub fn ConstPool.k_string(mut cp: ConstPool, s: [u8]) -> u32 {
@@ -463,8 +608,16 @@ pub fn ConstPool.k_string(mut cp: ConstPool, s: [u8]) -> u32 {
     cp.k_string_of(n)
 }
 
+@inline
 pub fn ConstPool.k_string_of(mut cp: ConstPool, text: u32) -> u32 {
-    cp.node(TAG_STRING.to_u32(), text, 0u32, 0u32)
+    let k = cp.nodes[text.to_u64()].c
+    if k != 0u32 {
+        return k
+    }
+    let id = cp.nodes.len().to_u32()
+    cp.nodes.push(CpNode { tag: TAG_STRING.to_u32(), a: text, b: 0u32, c: 0u32, slot: 0u32, memo: 0u32, array: 0u32 })
+    cp.nodes[text.to_u64()].c = id
+    id
 }
 
 pub fn ConstPool.k_name_and_type(mut cp: ConstPool, name: u32, desc: u32) -> u32 {
@@ -580,6 +733,7 @@ pub fn ConstPool.name_of(cp: ConstPool, k: u32) -> u32 {
 }
 
 /// `(owner class, name, descriptor)` of a field, method or dynamic constant.
+@inline
 pub fn ConstPool.member_of(cp: ConstPool, k: u32) -> (u32, u32, u32) {
     let n = cp.nodes[k.to_u64()]
     let nat = cp.nodes[n.b.to_u64()]
@@ -605,46 +759,63 @@ pub fn v_is_ref(v: u32) -> bool {
     tag == V_OBJECT || tag == V_NULL
 }
 
+@inline
+@overflow(wrap)
+priv fn find_semi(text: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i + 8 <= end {
+        let w = std.bytes.load_u64_le(text, i)
+        let x = w ^ 0x3B3B_3B3B_3B3B_3B3Bu64
+        if (((x - 0x0101_0101_0101_0101u64) & (x ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & 0x8080_8080_8080_8080u64) != 0u64 {
+            break
+        }
+        i = i + 8
+    }
+    while i < end && text[i] != ';' {
+        i = i + 1
+    }
+    i
+}
+
 /// Parses one descriptor at `at` (end `end`): its verification type and the position after it.
 /// `V_TOP` when malformed.
 priv fn ConstPool.parse_type(mut cp: ConstPool, at: u64, end: u64) -> (u32, u64) {
     if at >= end {
         return (V_TOP, at)
     }
-    match cp.text[at] {
+    let text: [u8] = cp.text
+    match text[at] {
         'I' | 'Z' | 'B' | 'C' | 'S' => (V_INT, at + 1),
         'J' => (V_LONG, at + 1),
         'F' => (V_FLOAT, at + 1),
         'D' => (V_DOUBLE, at + 1),
         'V' => (V_VOID, at + 1),
         'L' => {
-            let i = at + 1
-            while i < end && cp.text[i] != ';' {
-                i = i + 1
-            }
-            if i >= end || i == at + 1 {
+            let start = at + 1
+            let i = find_semi(text, start, end)
+            if i >= end || i == start {
                 return (V_TOP, end)
             }
-            let name = cp.sym_within(at + 1, i)
+            let hash = hash_text(text[start..i])
+            let name = cp.sym_within_hashed(start, i, hash)
             (v_object(cp.k_class_of(name)), i + 1)
         }
         '[' => {
             let i = at
-            while i < end && cp.text[i] == '[' {
+            while i < end && text[i] == '[' {
                 i = i + 1
             }
-            if i >= end || cp.text[i] == 'V' {
+            if i >= end || text[i] == 'V' {
                 return (V_TOP, end)
             }
-            if cp.text[i] == 'L' {
-                while i < end && cp.text[i] != ';' {
-                    i = i + 1
-                }
+            if text[i] == 'L' {
+                i = find_semi(text, i + 1, end)
                 if i >= end {
                     return (V_TOP, end)
                 }
             }
-            let name = cp.sym_within(at, i + 1)
+            let hash = hash_text(text[at..i + 1])
+            let name = cp.sym_within_hashed(at, i + 1, hash)
             (v_object(cp.k_class_of(name)), i + 1)
         }
         _ => (V_TOP, end),
@@ -652,11 +823,18 @@ priv fn ConstPool.parse_type(mut cp: ConstPool, at: u64, end: u64) -> (u32, u64)
 }
 
 /// The verification type of a field descriptor, or `V_VOID` for `V`.
+@inline
 pub fn ConstPool.v_desc(mut cp: ConstPool, desc: u32) -> u32 {
-    let n = cp.nodes[desc.to_u64()]
-    if n.memo != 0u32 {
-        return n.memo - 1u32
+    let memo = cp.nodes[desc.to_u64()].memo
+    if memo != 0u32 {
+        return memo - 1u32
     }
+    cp.v_desc_slow(desc)
+}
+
+@inline(never)
+priv fn ConstPool.v_desc_slow(mut cp: ConstPool, desc: u32) -> u32 {
+    let n = cp.nodes[desc.to_u64()]
     let end = n.a.to_u64() + n.b.to_u64()
     let (v, after) = cp.parse_type(n.a.to_u64(), end)
     if v == V_TOP || after != end {
@@ -674,11 +852,18 @@ pub fn ConstPool.v_class(mut cp: ConstPool, name: [u8]) -> u32 {
 
 /// Where the parsed form of a method descriptor starts in `sigs`:
 /// `[argument words, parameter count, result, parameters...]`.
+@inline
 pub fn ConstPool.sig_of(mut cp: ConstPool, desc: u32) -> u64 {
-    let n = cp.nodes[desc.to_u64()]
-    if n.memo != 0u32 {
-        return n.memo.to_u64() - 1
+    let memo = cp.nodes[desc.to_u64()].memo
+    if memo != 0u32 {
+        return memo.to_u64() - 1
     }
+    cp.sig_of_slow(desc)
+}
+
+@inline(never)
+priv fn ConstPool.sig_of_slow(mut cp: ConstPool, desc: u32) -> u64 {
+    let n = cp.nodes[desc.to_u64()]
     let at = cp.sigs.len()
     cp.sigs.push(0u32)
     cp.sigs.push(0u32)
@@ -769,6 +954,7 @@ pub fn ConstPool.k_array_of(mut cp: ConstPool, class: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Gives a constant the next free slot, unless it has one. Its entry is written later, by `place`.
+@inline
 priv fn ConstPool.reserve(mut cp: ConstPool, k: u32) -> u16 {
     let id = k.to_u64()
     let slot = cp.nodes[id].slot
@@ -838,11 +1024,17 @@ priv fn ConstPool.serialize(mut cp: ConstPool, k: u32) {
 }
 
 /// The pool slot of a constant, assigned on first use.
+@inline
 pub fn ConstPool.place(mut cp: ConstPool, k: u32) -> u16 {
     let have = cp.nodes[k.to_u64()].slot
     if have != 0u32 {
         return have.to_u16()
     }
+    cp.place_slow(k)
+}
+
+@inline(never)
+priv fn ConstPool.place_slow(mut cp: ConstPool, k: u32) -> u16 {
     let slot = cp.reserve(k)
     // `slots` is the queue of a breadth first walk.
     while cp.written < cp.slots.len() {

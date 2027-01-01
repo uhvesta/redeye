@@ -14,7 +14,11 @@ fn Gen.run_last(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langser
         g.line(cx, e.close_at)
         g.close(mut q, e.res, e.res_t, e.sure)
     } else if e.last != langserve.NONE {
-        g.block(mut q, cx, mut a, a.c.tree.node(e.last))
+        if g.has_pats && g.m.stack_depth() > 0u32 && has_kind(a, e.last, langserve.J_RECPAT, langserve.J_RECPAT, false) {
+            g.no(cx, a.c.tree.node(e.last), "record pattern in a try")
+        } else {
+            g.guarded_block(mut q, cx, mut a, e.last)
+        }
     }
     while inner.len() > 0 { g.exits.push(inner[inner.len() - 1].clone()); inner.truncate(inner.len() - 1) }
     // A monitor is still guarded while it is let go.
@@ -78,7 +82,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     if start == end && res == 0 && g.m.is_alive() {
         // Nothing to guard.
         g.exits.truncate(me)
-        if last != langserve.NONE { g.block(mut q, cx, mut a, a.c.tree.node(last)) }
+        if last != langserve.NONE { g.guarded_block(mut q, cx, mut a, last) }
         return
     }
     let out = g.after_part(mut q, cx, mut a, me, body, last, n.b)
@@ -93,8 +97,9 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         let cs = kids(a, c)
         let block = a.c.tree.node(cs[cs.len() - 1])
         let kinds: Vec<u32> = []
-        for j in 0..cs.len() - 1 { let t = g.type_of(mut q, cx, mut a, cs[j]); if !g.why.is_empty() { return }; kinds.push(g.w.cp.k_class(g.cname(mut q, t))) }
-        let l = local_at(cx, c.t)
+        for j in 0..cs.len() - 1 { let t = g.type_of(mut q, cx, mut a, cs[j]); if !g.why.is_empty() { return }; kinds.push(g.class_k(mut q, t)) }
+        let l = if c.t == langserve.NONE { langserve.NONE } else { local_at(cx, c.t) }
+        if l == langserve.NONE { g.no(cx, c, "exception type not certain"); return }
         let vt = erased(mut q, q.jattr_local(cx, mut a, l))
         if vt == langserve.JT_UNK { g.no(cx, c, "exception type not certain"); return }
         let v = g.vtype(mut q, vt)
@@ -127,7 +132,7 @@ fn Gen.try_(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
         // The stretch that reaches the handler is entered once the last block is written.
         let parts = spans(start, stop, all, true)
         for s in parts { if s.1 != stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
-        g.block(mut q, cx, mut a, ln)
+        g.guarded_block(mut q, cx, mut a, last)
         for s in parts { if s.1 == stop { g.m.add_catch(mut g.w.cp, s.0, s.1, h, 0u32) } }
         if g.m.is_alive() {
             g.line(cx, ln.b - 1u32)
@@ -160,7 +165,7 @@ fn Gen.close(mut g: Gen, mut q: langserve.Q, slot: u32, t: u32, sure: bool) need
     g.m.load(slot)
     let tn = q.jt.nodes[t.to_u64()]
     let iface = tn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: tn.file, sym: tn.sym }).kind == langserve.K_INTERFACE
-    let o = g.w.cp.k_class(g.cname(mut q, t))
+    let o = g.class_k(mut q, t)
     let (nk, dk) = (g.w.cp.sym("close"), g.w.cp.sym("()V"))
     let k = if iface { g.w.cp.k_interface_method(o, nk, dk) } else { g.w.cp.k_method(o, nk, dk) }
     g.m.invoke(mut g.w.cp, if iface { redeye.classfile.OP_INVOKEINTERFACE } else { redeye.classfile.OP_INVOKEVIRTUAL }, k)
@@ -177,6 +182,13 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
     let slot: u32 = 0u32
     let t = langserve.JT_UNK
     let sure = false
+    let init_id = ks[i]
+    let line_at = r.a
+    let rec_guard = false
+    let rec_first: u32 = 0u32
+    let rec_calls: Vec<u32> = []
+    let rec_inside = g.rec_try
+    let rec_state: u32 = 0u32
     if r.k == langserve.J_LOCAL {
         let v = a.c.tree.node(a.c.tree.kid(r, 1))
         let l = local_at(cx, v.t)
@@ -187,18 +199,46 @@ fn Gen.with_resource(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
         sure = a.c.tree.node(e).k == langserve.J_NEW
         slot = g.declare(mut q, cx, mut a, v.t, t)
         g.mark_local(mut q, cx, mut a, r, local_mods(cx, r.a), v.t, slot, TA_RESOURCE)
-        g.line(cx, v.a)
-        g.expr(mut q, cx, mut a, e, t)
+        init_id = e
+        line_at = v.a
+        rec_guard = g.has_pats && g.rec_try && has_kind(a, init_id, langserve.J_RECPAT, langserve.J_RECPAT, false)
+        if rec_guard {
+            rec_first = g.m.next_local()
+            rec_calls = g.rec_calls.clone()
+            rec_state = g.open_records()
+            g.rec_try = rec_inside
+        }
+        g.line(cx, line_at)
+        g.expr(mut q, cx, mut a, init_id, t)
     } else {
         t = g.type_of(mut q, cx, mut a, ks[i])
         if !g.why.is_empty() { return }
-        g.line(cx, r.a)
-        g.expr(mut q, cx, mut a, ks[i], t)
-        slot = g.m.new_local(g.vtype(mut q, t))
-        g.secret(cx, r, slot, "", "")
+        rec_guard = g.has_pats && g.rec_try && has_kind(a, init_id, langserve.J_RECPAT, langserve.J_RECPAT, false)
+        if rec_guard {
+            slot = g.m.new_local(g.vtype(mut q, t))
+            g.secret(cx, r, slot, "", "")
+            if !g.why.is_empty() { return }
+            rec_first = g.m.next_local()
+            rec_calls = g.rec_calls.clone()
+            rec_state = g.open_records()
+            g.rec_try = rec_inside
+        }
+        g.line(cx, line_at)
+        g.expr(mut q, cx, mut a, init_id, t)
+        if !rec_guard {
+            slot = g.m.new_local(g.vtype(mut q, t))
+            g.secret(cx, r, slot, "", "")
+        }
     }
     if !g.why.is_empty() { return }
     g.m.store(slot)
+    if rec_guard {
+        g.close_records(mut q, cx, mut a, init_id, rec_state)
+        g.m.end_scopes(rec_first)
+        g.rec_calls = rec_calls
+        g.rec_try = rec_inside
+        if !g.why.is_empty() { return }
+    }
     let start = g.m.pc()
     let state = g.m.save_state()
     g.exits.push(Exit { label: 0u32, brk: 0u32, cont: 0u32, first, what: X_LAST, last: langserve.NONE, lock: langserve.NONE, gaps: [], res: slot, res_t: t, sure, close_at: body.b - 1u32 })

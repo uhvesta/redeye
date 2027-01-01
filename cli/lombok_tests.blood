@@ -58,7 +58,7 @@ test "what is not known is left" {
     assert left("class A { void f() { val x = 1; } }") != ""
     assert blur("@SuperBuilder class A { int a; }") != ""
     assert blur("@Accessors(prefix = \"m\") @Data class A { int a; }") != ""
-    assert left("@Getter(onMethod_ = @Deprecated) class A { int a; }") != ""
+    assert left("@Getter(onMethod = @__({@Deprecated})) class A { int a; }") != ""
     assert left("@EqualsAndHashCode class A extends B { int a; }") != ""
     assert blur("@Getter class A { @other.Nullable String a; }") != ""
 }
@@ -151,13 +151,18 @@ test "what Lombok warns about is native only when nobody wants to hear it" {
 }
 
 test "corpus audit: missing annotations are refused or blurred, never guessed" {
-    assert blur("class A { @Delegate Runnable r; }") != ""
+    let del = unlombok("import lombok.experimental.*;\nclass A { @Delegate Runnable r; }")
+    assert del.left == ""
+    assert del.blur == ""
+    assert del.delegates.len() == 1u64
+    assert del.delegates[0].host_class == "A"
+    assert del.delegates[0].field_name == "r"
     assert blur("@FieldNameConstants class A { int a; }") != ""
     assert blur("@StandardException class E extends Exception { }") != ""
     assert blur("@WithBy class A { int a; }") != ""
     assert blur("class A { @Locked void f() { } }") != ""
     assert left("class A { void f() { var x = 1; } }") != ""
-    assert left("@Setter(onMethod_ = @Deprecated) class A { int a; }") != ""
+    assert left("@Setter(onParam_ = @Deprecated) class A { int a; }") != ""
     assert left("@CustomLog class A { }") != ""
     assert blur("@CustomLog class A { }") == ""
     let jack = unlombok("import lombok.extern.jackson.Jacksonized;\n@Jacksonized class A { int a; }")
@@ -224,3 +229,219 @@ test "corpus audit: unsupported lombok.config keys and directives fall back" {
     assert !plain_config("import other.config\n")
     assert !plain_config("clear lombok.accessors.chain\n")
 }
+
+fn pkg_of(source: str) -> str {
+    let src = std.bytes.of_str(source)
+    let toks: Vec<langserve.Tok> = []
+    langserve.lex(.Java, src, mut toks)
+    let tree = langserve.java_tree(toks.view_of())
+    let u = Un { src: source.clone(), toks, tree, starts: [0u32], singles: Map.new(), stars: [], declared: Set.new(), edits: [], done: Set.new(), quiet: false, made: Set.new(), seen: Set.new(), cfg: LombokCfg {}, pkg: "", delegates: [], left: "", blur: "" }
+    u.package_name()
+}
+
+fn slice_u32(s: str, sp: (u32, u32)) -> str {
+    s[sp.0.to_u64()..sp.1.to_u64()].clone()
+}
+
+fn make_order(edits: Vec<LEdit>) -> Vec<(u64, u64)> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..edits.len() { order.push((edits[i].at, i)) }
+    order.sort()
+    order
+}
+
+test "delegate pass-1: package extraction handles BOM, comments, whitespace, and package-info" {
+    assert pkg_of("class A { }") == ""
+    assert pkg_of("package a;\nclass A { }") == "a"
+    assert pkg_of("\u{FEFF}package bom.pkg;\nclass A { }") == "bom/pkg"
+    assert pkg_of("/* head */ // note\n  package  com . example . demo ;\nclass A { }") == "com/example/demo"
+    assert pkg_of("@Deprecated @org.example.Meta(tags = { \"a\", \"b\" }, nested = @Inner({1, 2})) package org.example.info;\n") == "org/example/info"
+    assert pkg_of("@SuppressWarnings(\"all\") class A { }") == ""
+    assert pkg_of("@interface A { }") == ""
+    assert unlombok("class A { int x; }").delegates.len() == 0u64
+
+    let bom = unlombok("\u{FEFF}/* c */ package bom.demo;\nimport lombok.experimental.Delegate;\nclass A { @Delegate Runnable r; }")
+    assert bom.left == ""
+    assert bom.blur == ""
+    assert bom.delegates.len() == 1u64
+    assert bom.delegates[0].host_class == "bom/demo/A"
+}
+
+test "delegate pass-1: nested classes use JVM dollar names and enums are supported" {
+    let nested = unlombok("package org.example;\nimport lombok.experimental.Delegate;\nclass Outer { class Inner { static class Deep { @Delegate Runnable r; } } }")
+    assert nested.left == ""
+    assert nested.blur == ""
+    assert nested.delegates.len() == 1u64
+    assert nested.delegates[0].host_class == "org/example/Outer$$Inner$$Deep"
+    assert nested.delegates[0].field_name == "r"
+
+    let unnamed = unlombok("import lombok.experimental.Delegate;\nclass Outer { class Inner { @Delegate Runnable r; } }")
+    assert unnamed.left == ""
+    assert unnamed.delegates.len() == 1u64
+    assert unnamed.delegates[0].host_class == "Outer$$Inner"
+
+    let en = unlombok("package org.example;\nimport lombok.experimental.Delegate;\nenum E { A; @Delegate Runnable r; }")
+    assert en.left == ""
+    assert en.blur == ""
+    assert en.delegates.len() == 1u64
+    assert en.delegates[0].host_class == "org/example/E"
+    assert en.delegates[0].field_name == "r"
+}
+
+test "delegate pass-1: types and excludes store spans without .class" {
+    let src = "package org.example;\nimport lombok.experimental.Delegate;\nclass A {\n    @Delegate(types = { Foo.class, pkg.Bar.class, }, excludes = java.lang.AutoCloseable.class)\n    X x;\n}"
+    let u = unlombok(src)
+    assert u.left == ""
+    assert u.blur == ""
+    assert u.delegates.len() == 1u64
+    let d = u.delegates[0].clone()
+    assert d.host_class == "org/example/A"
+    assert d.field_name == "x"
+    assert d.ann_line == 4u32
+    assert u.text[d.ann_at.to_u64()..(d.ann_at.to_u64() + 9u64)] == "@Delegate"
+    assert u.text[d.insert_at.to_u64()..(d.insert_at.to_u64() + 1u64)] == "}"
+    assert d.type_spans.len() == 2u64
+    assert slice_u32(u.text, d.type_spans[0]) == "Foo"
+    assert slice_u32(u.text, d.type_spans[1]) == "pkg.Bar"
+    assert d.exclude_spans.len() == 1u64
+    assert slice_u32(u.text, d.exclude_spans[0]) == "java.lang.AutoCloseable"
+
+    let empty = unlombok("import lombok.experimental.Delegate;\nclass A { @Delegate(types = {}, excludes = {}) Runnable r; }")
+    assert empty.left == ""
+    assert empty.delegates.len() == 1u64
+    assert empty.delegates[0].type_spans.len() == 0u64
+    assert empty.delegates[0].exclude_spans.len() == 0u64
+
+    let single = unlombok("import lombok.experimental.Delegate;\nclass A { @Delegate(types = Foo.class) Runnable r; }")
+    assert single.left == ""
+    assert single.delegates.len() == 1u64
+    assert single.delegates[0].type_spans.len() == 1u64
+    assert slice_u32(single.text, single.delegates[0].type_spans[0]) == "Foo"
+}
+
+test "delegate pass-1: multi-declarator fields queue one PendingDelegate per declarator" {
+    let u = unlombok("package p;\nimport lombok.experimental.Delegate;\nclass A { @Delegate(types = { Foo.class }) Runnable a, b; }")
+    assert u.left == ""
+    assert u.blur == ""
+    assert u.delegates.len() == 2u64
+    assert u.delegates[0].host_class == "p/A"
+    assert u.delegates[0].field_name == "a"
+    assert u.delegates[1].host_class == "p/A"
+    assert u.delegates[1].field_name == "b"
+    assert u.delegates[0].ann_at == u.delegates[1].ann_at
+    assert u.delegates[0].ann_line == u.delegates[1].ann_line
+    assert u.delegates[0].insert_at == u.delegates[1].insert_at
+    assert slice_u32(u.text, u.delegates[0].type_spans[0]) == "Foo"
+    assert slice_u32(u.text, u.delegates[1].type_spans[0]) == "Foo"
+}
+
+test "delegate pass-1: offsets and spans shift past pass-1 edits" {
+    // End-to-end: @Value inserts "final " before class, "private final " before field type, and methods at c.end.
+    let val = unlombok("package p;\nimport lombok.Value;\nimport lombok.experimental.Delegate;\n@Value class A { @Delegate(types = { Foo.class }) Runnable r; }")
+    assert val.left == ""
+    assert val.blur == ""
+    assert val.delegates.len() == 1u64
+    let d = val.delegates[0].clone()
+    assert val.text[d.ann_at.to_u64()..(d.ann_at.to_u64() + 9u64)] == "@Delegate"
+    assert slice_u32(val.text, d.type_spans[0]) == "Foo"
+    assert val.text[d.insert_at.to_u64()..(d.insert_at.to_u64() + 1u64)] == "}"
+
+    // End-to-end: @Slf4j on enum inserts log field before @Delegate and before c.end.
+    let slf = unlombok("package p;\nimport lombok.extern.slf4j.Slf4j;\nimport lombok.experimental.Delegate;\n@Slf4j enum E { A; @Delegate Runnable r; }")
+    assert slf.left == ""
+    assert slf.blur == ""
+    assert slf.delegates.len() == 1u64
+    assert slf.text[slf.delegates[0].ann_at.to_u64()..(slf.delegates[0].ann_at.to_u64() + 9u64)] == "@Delegate"
+    assert slf.text[slf.delegates[0].insert_at.to_u64()..(slf.delegates[0].insert_at.to_u64() + 1u64)] == "}"
+
+    // Direct unit checks including enum " ;" insertion right at insert_at.
+    let enum_edits: Vec<LEdit> = [
+        LEdit { at: 0u64, cut: 0u64, text: "final ", line: 0u32 },
+        LEdit { at: 20u64, cut: 0u64, text: " ;", line: 0u32 },
+    ]
+    let enum_order = make_order(enum_edits)
+    // Right-leaning insert_at at 20 shifts past both "final " (+6) and " ;" (+2) to 28.
+    assert shift_offset(enum_edits, enum_order, 20u32, true) is .Some(28u32)
+    // Left-leaning exclusive end at 20 shifts past "final " (+6) only, staying before " ;" at 26.
+    assert shift_offset(enum_edits, enum_order, 20u32, false) is .Some(26u32)
+
+    // Negative delta replacement shifts offsets right of the cut left.
+    let cut_edits: Vec<LEdit> = [
+        LEdit { at: 5u64, cut: 5u64, text: "x", line: 0u32 },
+        LEdit { at: 15u64, cut: 0u64, text: "++", line: 0u32 },
+    ]
+    let cut_order = make_order(cut_edits)
+    assert shift_offset(cut_edits, cut_order, 12u32, true) is .Some(8u32)
+    assert shift_offset(cut_edits, cut_order, 20u32, true) is .Some(18u32)
+    // Overlapping cuts fail: interior offset and cut starting at right-leaning offset.
+    assert shift_offset(cut_edits, cut_order, 7u32, true) is .None
+    assert shift_offset(cut_edits, cut_order, 5u32, true) is .None
+    // Cut starting right at a left-leaning exclusive span end does not overlap.
+    assert shift_offset(cut_edits, cut_order, 5u32, false) is .Some(5u32)
+    // Overflow past u32::MAX fails.
+    assert shift_offset(enum_edits, enum_order, 0xFFFF_FFFFu32, true) is .None
+
+    // shift_span checks: boundary inserts allowed; interior insert, overlapping cut, and empty span rejected.
+    let span_edits: Vec<LEdit> = [
+        LEdit { at: 10u64, cut: 0u64, text: "AA", line: 0u32 },
+        LEdit { at: 15u64, cut: 0u64, text: "BB", line: 0u32 },
+    ]
+    let span_order = make_order(span_edits)
+    assert shift_span(span_edits, span_order, (10u32, 15u32)) is .Some((12u32, 17u32))
+    assert shift_span(span_edits, span_order, (10u32, 16u32)) is .None
+    assert shift_span(span_edits, span_order, (12u32, 12u32)) is .None
+    assert shift_span(cut_edits, cut_order, (10u32, 15u32)) is .Some((6u32, 11u32))
+    assert shift_span(cut_edits, cut_order, (8u32, 12u32)) is .None
+}
+
+test "delegate pass-1: local/anon classes, invalid args, and method-level @Delegate are refused or blurred" {
+    let mth = unlombok("import lombok.experimental.Delegate;\nclass A { @Delegate Runnable getR() { return null; } }")
+    assert mth.blur != ""
+    assert mth.left != ""
+    assert mth.delegates.len() == 0u64
+
+    let local = unlombok("import lombok.experimental.Delegate;\nclass A { void f() { class L { @Delegate Runnable r; } } }")
+    assert local.blur != ""
+    assert local.left != ""
+    assert local.delegates.len() == 0u64
+
+    let local_nested = unlombok("import lombok.experimental.Delegate;\nclass A { void f() { class L { class M { @Delegate Runnable r; } } } }")
+    assert local_nested.blur != ""
+    assert local_nested.left != ""
+    assert local_nested.delegates.len() == 0u64
+
+    let anon = unlombok("import lombok.experimental.Delegate;\nclass A { Object o = new Object() { @Delegate Runnable r; }; }")
+    assert anon.blur != ""
+    assert anon.left != ""
+    assert anon.delegates.len() == 0u64
+
+    let anon_member = unlombok("import lombok.experimental.Delegate;\nclass A { Object o = new Object() { class M { @Delegate Runnable r; } }; }")
+    assert anon_member.blur != ""
+    assert anon_member.left != ""
+    assert anon_member.delegates.len() == 0u64
+
+    for bad in [
+        "class A { @Delegate(foo = A.class) Runnable r; }",
+        "class A { @Delegate(A.class) Runnable r; }",
+        "class A { @Delegate(types = A.class, types = B.class) Runnable r; }",
+        "class A { @Delegate(excludes = A.class, excludes = B.class) Runnable r; }",
+        "class A { @Delegate(types = { String[].class }) Runnable r; }",
+        "class A { @Delegate(types = { int.class }) Runnable r; }",
+        "class A { @Delegate(types = { void.class }) Runnable r; }",
+        "class A { @Delegate(types = { ?.class }) Runnable r; }",
+        "class A { @Delegate(types = { A.CONST }) Runnable r; }",
+        "class A { @Delegate(types = { \"A\" }) Runnable r; }",
+        "class A { @Delegate(types = A.class.getName()) Runnable r; }",
+    ] {
+        let u = unlombok("import lombok.experimental.Delegate;\n$bad")
+        assert u.blur != ""
+        assert u.left != ""
+        assert u.delegates.len() == 0u64
+    }
+
+    // Any u.left != "" elsewhere suppresses queued delegates.
+    let mixed = unlombok("import lombok.SneakyThrows;\nimport lombok.experimental.Delegate;\nclass A { @Delegate Runnable r; @SneakyThrows void f() { } }")
+    assert mixed.left != ""
+    assert mixed.delegates.len() == 0u64
+}
+

@@ -1,0 +1,254 @@
+namespace redeye
+
+priv fn wire_test_opts() -> CompileOpts {
+    let opts = default_opts()
+    opts.release = .Some(22u16)
+    opts.output_dir = .Some("out/classes")
+    opts.source_out_dir = .Some("out/gen")
+    opts.proc_mode = .Full
+    opts.processors = ["com.example.GenProcessor"]
+    opts.processor_path = ["ap/gen.jar"]
+    opts.sources = ["src/App.java"]
+    opts
+}
+
+priv fn wire_test_ctx(enabled: bool) -> ApHalfBGateCtx {
+    ApHalfBGateCtx {
+        halfb_enabled: enabled,
+        proc_full: false,
+        found_any: true,
+        found_lombok: false,
+        found_claims_len: 1u64,
+        found_why: "",
+        source_out_dir_ok: true,
+    }
+}
+
+priv fn wire_test_gen(path: str, content: str) -> redeye.ap.GeneratedSource {
+    redeye.ap.GeneratedSource { path: path.clone(), content: content.clone() }
+}
+
+test "halfb wire gate-off falls back and preserves Hotish fallback tier" {
+    let opts = wire_test_opts()
+    let (tier, _) = choose_tier(opts)
+    assert(tier is .Hotish)
+
+    let off_ctx = wire_test_ctx(false)
+    assert(decide_hotish_dispatch(opts, 23u16, off_ctx) is .Fallback(_))
+    assert(decide_hotish_reason_kind(opts, 23u16, off_ctx) is .Some(.Disabled))
+    assert(halfb_fallback_tier(.Disabled) is .Hotish)
+}
+
+test "halfb wire gate-on dispatches eligible Hotish target and refuses unsafe cases" {
+    let opts = wire_test_opts()
+    let on_ctx = wire_test_ctx(true)
+    assert(decide_hotish_dispatch(opts, 23u16, on_ctx) is .TwoPhase)
+    assert(decide_hotish_reason_kind(opts, 23u16, on_ctx) is .None)
+    assert(halfb_fallback_tier(.HasNonSourceOutputs) is .Normal)
+    assert(halfb_fallback_tier(.NonZeroExit) is .Normal)
+    assert(halfb_fallback_tier(.NativePartly) is .Normal)
+
+    // Missing -s reports MissingSourceOutDir
+    let missing_s_ctx = wire_test_ctx(true)
+    missing_s_ctx.source_out_dir_ok = false
+    assert(decide_hotish_dispatch(opts, 23u16, missing_s_ctx) is .Fallback(_))
+    assert(decide_hotish_reason_kind(opts, 23u16, missing_s_ctx) is .Some(.MissingSourceOutDir))
+
+    // -Werror, -Xplugin, -proc:none, -proc:only, Lombok, JDK < 22 fall back cleanly
+    let werr = wire_test_opts()
+    werr.werror = true
+    assert(decide_hotish_dispatch(werr, 23u16, on_ctx) is .Fallback(_))
+
+    let plug = wire_test_opts()
+    plug.xplugins = ["ErrorProne"]
+    assert(decide_hotish_dispatch(plug, 23u16, on_ctx) is .Fallback(_))
+
+    let pnone = wire_test_opts()
+    pnone.proc_mode = .None
+    assert(decide_hotish_dispatch(pnone, 23u16, on_ctx) is .Fallback(_))
+
+    let ponly = wire_test_opts()
+    ponly.proc_mode = .Only
+    assert(decide_hotish_dispatch(ponly, 23u16, on_ctx) is .Fallback(_))
+
+    let lombok_ctx = wire_test_ctx(true)
+    lombok_ctx.found_lombok = true
+    assert(decide_hotish_dispatch(opts, 23u16, lombok_ctx) is .Fallback(_))
+
+    assert(decide_hotish_dispatch(opts, 21u16, on_ctx) is .Fallback(_))
+}
+
+test "halfb wire builds AP args, strips Phase 2 AP flags, and gates partial native results" {
+    let opts = wire_test_opts()
+    opts.extra_flags = [
+        "-Afoo=bar",
+        "--processor-module-path", "mods/ap.jar",
+        "--processor-module-path=mods/extra.jar",
+        "-encoding", "UTF-8",
+        "--target_label", "//demo:app",
+    ]
+    opts.given = [
+        "-proc:full",
+        "-processor", "com.example.GenProcessor",
+        "-processorpath", "ap/gen.jar",
+        "-s", "out/gen",
+        "-Aopt=1",
+        "-encoding", "UTF-8",
+        "--",
+        "-Anot_a_flag_after_dd",
+    ]
+
+    let ap_cli = build_halfb_ap_cli_args(opts)
+    assert(ap_cli.contains("-processor"))
+    assert(ap_cli.contains("-processorpath"))
+    assert(ap_cli.contains("-s"))
+    assert(ap_cli.contains("src/App.java"))
+
+    let stripped = strip_ap_flags_for_phase2(opts.extra_flags)
+    assert(!stripped.contains("-Afoo=bar"))
+    assert(!stripped.contains("--processor-module-path"))
+    assert(!stripped.contains("mods/ap.jar"))
+    assert(!stripped.contains("--processor-module-path=mods/extra.jar"))
+    assert(stripped.contains("-encoding"))
+    assert(stripped.contains("UTF-8"))
+
+    let p2 = build_halfb_phase2_opts(opts, ["/tmp/stage/com/example/Gen.java"])
+    assert(p2.proc_mode is .None)
+    assert(!p2.proc_full)
+    assert(p2.processors.len() == 0u64)
+    assert(p2.processor_path.len() == 0u64)
+    assert(p2.source_out_dir is .None)
+    assert(!p2.given.contains("-proc:full"))
+    assert(!p2.given.contains("-processor"))
+    assert(!p2.given.contains("-processorpath"))
+    assert(!p2.given.contains("-s"))
+    assert(!p2.given.contains("-Aopt=1"))
+    assert(p2.given.contains("-encoding"))
+    assert(p2.given.contains("UTF-8"))
+    assert(p2.given.contains("--"))
+    assert(p2.given.contains("-Anot_a_flag_after_dd"))
+    assert(p2.sources.len() == 2u64)
+    assert(p2.sources[0] == "src/App.java")
+    assert(p2.sources[1] == "/tmp/stage/com/example/Gen.java")
+
+    assert(halfb_should_accept_phase2(0u64))
+    assert(!halfb_should_accept_phase2(1u64))
+}
+
+test "halfb wire cache suffix is deterministic and order-independent over generated files" {
+    let opts = wire_test_opts()
+    let g1: Vec<redeye.ap.GeneratedSource> = [
+        wire_test_gen("com/example/A.java", "class A {}"),
+        wire_test_gen("com/example/B.java", "class B {}"),
+    ]
+    let g2: Vec<redeye.ap.GeneratedSource> = [
+        wire_test_gen("com/example/B.java", "class B {}"),
+        wire_test_gen("com/example/A.java", "class A {}"),
+    ]
+    let g3: Vec<redeye.ap.GeneratedSource> = [
+        wire_test_gen("com/example/A.java", "class A { int x; }"),
+        wire_test_gen("com/example/B.java", "class B {}"),
+    ]
+    let k1 = halfb_ap_cache_suffix(opts, 42u64, true, g1)
+    let k2 = halfb_ap_cache_suffix(opts, 42u64, true, g2)
+    let k3 = halfb_ap_cache_suffix(opts, 42u64, true, g3)
+    assert(k1 == k2)
+    assert(k1 != k3)
+}
+
+test "halfb wire codec roundtrip and AP response classification" {
+    let ap_args = redeye.ap.halfb_build_ap_args([
+        "-d", "out/classes",
+        "-s", "out/gen",
+        "-h", "out/hdr",
+        "-proc:full",
+        "-processor", "com.example.GenProcessor",
+        "src/App.java",
+    ]).value()?
+    assert(!ap_args.contains("-d"))
+    assert(!ap_args.contains("-s"))
+    assert(!ap_args.contains("-h"))
+    assert(!ap_args.contains("-proc:full"))
+    assert(ap_args[ap_args.len() - 1u64] == "-proc:only")
+
+    let req_bytes = redeye.ap.halfb_encode_op_run_ap_frame(
+        redeye.ap.HALFB_SEQ_WARM_START,
+        "/ws/proj",
+        ap_args,
+    ).value()?
+    let (req_seq, req_cwd, req_args) = redeye.ap.halfb_decode_op_run_ap_request_frame(req_bytes.view_of()).value()?
+    assert(req_seq == redeye.ap.HALFB_SEQ_WARM_START)
+    assert(req_cwd == "/ws/proj")
+    assert(req_args[req_args.len() - 1u64] == "-proc:only")
+
+    // Exit 0 with Messager note and valid generated source succeeds preserving diagnostics.
+    let ok_resp = redeye.ap.ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "Note: generated Gen.java\n",
+        generated: [wire_test_gen("com/example/Gen.java", "package com.example; class Gen {}")],
+    }
+    let ok_bytes = redeye.ap.encode_ap_run_frame(redeye.ap.HALFB_SEQ_WARM_START, ok_resp)
+    let ok_frame = redeye.ap.decode_frame(ok_bytes.view_of()).value()?
+    match redeye.ap.decode_and_classify_ap_frame(ok_frame, redeye.ap.HALFB_SEQ_WARM_START, ["src/App.java"]) {
+        .Ok(res) => {
+            assert(res.exit_code == 0)
+            assert(res.diagnostics == "Note: generated Gen.java\n")
+            assert(res.generated.len() == 1u64)
+            assert(res.generated[0].path == "com/example/Gen.java")
+        }
+        .Fallback(_, _) => assert(false)
+    }
+
+    // Wrong sequence number falls back with ProtocolError.
+    let wrong_seq_frame = redeye.ap.decode_frame(ok_bytes.view_of()).value()?
+    assert(redeye.ap.decode_and_classify_ap_frame(wrong_seq_frame, redeye.ap.HALFB_SEQ_COLD_START, ["src/App.java"]) is .Fallback(.ProtocolError, _))
+
+    // Non-source output flag falls back with HasNonSourceOutputs.
+    let ns_resp = redeye.ap.ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: true,
+        diagnostics: "",
+        generated: [],
+    }
+    assert(redeye.ap.classify_ap_run_reply(ns_resp, ["src/App.java"]) is .Fallback(.HasNonSourceOutputs, _))
+
+    // Non-zero exit falls back with NonZeroExit preserving diagnostics.
+    let nz_resp = redeye.ap.ApRunResult {
+        exit_code: 1,
+        has_non_source_outputs: false,
+        diagnostics: "src/App.java:1: error: boom\n",
+        generated: [],
+    }
+    match redeye.ap.classify_ap_run_reply(nz_resp, ["src/App.java"]) {
+        .Fallback(.NonZeroExit, diag) => assert(diag == "src/App.java:1: error: boom\n")
+        _ => assert(false)
+    }
+
+    // Generated source colliding with original source falls back with InvalidGeneratedPath.
+    let coll_resp = redeye.ap.ApRunResult {
+        exit_code: 0,
+        has_non_source_outputs: false,
+        diagnostics: "",
+        generated: [wire_test_gen("src/App.java", "class App {}")],
+    }
+    assert(redeye.ap.classify_ap_run_reply(coll_resp, ["src/App.java"]) is .Fallback(.InvalidGeneratedPath, _))
+}
+
+test "embedded RedeyeHelper.java dispatches OP_RUN_AP to ApHalfBHandler logic separately from fallback" {
+    let src = redeye.ap.redeye_helper_java_source()
+    assert(!src.contains("opcode == OP_RUN_JAVAC_FALLBACK || opcode == OP_RUN_AP"))
+    assert(src.contains("} else if (opcode == OP_RUN_JAVAC_FALLBACK) {"))
+    assert(src.contains("} else if (opcode == OP_RUN_AP) {"))
+    assert(src.contains("respPayload = handleApPayload(payload);"))
+    assert(src.contains("StandardLocation.SOURCE_OUTPUT"))
+    assert(src.contains("StandardLocation.CLASS_OUTPUT"))
+    assert(src.contains("AP_FLAG_NON_SOURCE_OUTPUT"))
+    assert(src.contains("AP_MAX_GENERATED_BYTES"))
+    assert(src.contains("CodingErrorAction.REPORT"))
+    assert(src.contains("resolveArgsForCwd(cwd, args, false)"))
+    assert(src.contains("fm.close();"))
+    assert(src.contains("deleteTreeQuietly(apOutDir);"))
+    assert(src.contains("deleteTreeQuietly(apGenDir);"))
+    assert(src.contains("if (createOutDir && \"-d\".equals(a)) { new File(value).mkdirs(); }"))
+}

@@ -94,7 +94,7 @@ def jdkok(s, v=24):
         return (not lo or v > num(lo) or (v == num(lo) and s[0] == "[")) and (
             not hi or v < num(hi) or (v == num(hi) and s[-1] == "]")
         )
-    return s == "24" or s == "1.24"
+    return s == str(v) or s == f"1.{v}"
 
 
 class Pom:
@@ -337,6 +337,16 @@ def classpath(e, scopes=("compile", "provided", "system")):
     return [d for d in out.values() if d["scope"] in scopes], miss
 
 
+def _parse_release(raw):
+    if not raw:
+        return None
+    s = raw.strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)*", s):
+        return None
+    parts = s.split(".")
+    return int(parts[1]) if parts[0] == "1" and len(parts) > 1 else int(parts[0])
+
+
 def release(e):
     r = (
         e.props.get("maven.compiler.release")
@@ -354,10 +364,14 @@ def release(e):
                         or T(pl, "configuration/source")
                     )
                     if c:
-                        r = interp(c, e.props)
-                        how = "plugin"
-                        return int(r.split(".")[-1]), how
-    return (int(interp(r, e.props).split(".")[-1]), how) if r else (8, "none")
+                        parsed = _parse_release(interp(c, e.props))
+                        if parsed is not None:
+                            return parsed, "plugin"
+    if r:
+        parsed = _parse_release(interp(r, e.props))
+        if parsed is not None:
+            return parsed, how
+    return 8, "none"
 
 
 def procpaths(e):

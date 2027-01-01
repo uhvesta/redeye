@@ -1,0 +1,114 @@
+/// Opt-in missing-class preload/retry diagnostics (`REDEYE_TRACE_WANTS=1`).
+///
+/// Formats `(round, binary_name)` entries returned by
+/// `langserve.Workspace.java_want_report`, where round 1 is the initial preload
+/// call and rounds >= 2 are retry rounds.
+namespace redeye
+
+/// Parses the raw value of `REDEYE_TRACE_WANTS`, matching `REDEYE_TRACE` in `main.blood`.
+pub fn want_trace_parse(raw: Option<str>) -> bool {
+    if raw is .Some(v) {
+        return std.text.trim(v) == "1"
+    }
+    false
+}
+
+/// Returns true when `REDEYE_TRACE_WANTS=1` is set in the environment.
+pub fn want_trace_enabled() -> bool needs { std.sys.Env } {
+    want_trace_parse(std.sys.Env.var("REDEYE_TRACE_WANTS"))
+}
+
+priv fn want_round_kind(round: u32) -> str {
+    if round == 1u32 {
+        "preload"
+    } else if round >= 2u32 {
+        "retry"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn want_display_name(name: str) -> str {
+    if name == "" { "<unknown>" } else { name.clone() }
+}
+
+/// Formats `(round, binary_name)` entries into a deterministic multi-line report.
+///
+/// `max_per_round` caps the number of distinct class names listed per round
+/// (`0` lists all entries). Returns an empty string when `entries` is empty.
+pub fn format_want_report(label: str, entries: Vec<(u32, str)>, max_per_round: u64 = 32u64) -> str {
+    if entries.len() == 0u64 {
+        return ""
+    }
+    let sorted: Vec<(u32, str)> = Vec.with_capacity(entries.len())
+    let preload: u64 = 0u64
+    let retry: u64 = 0u64
+    let max_round: u32 = 0u32
+    for e in entries {
+        if e.0 == 1u32 {
+            preload += 1u64
+        } else if e.0 >= 2u32 {
+            retry += 1u64
+        }
+        if e.0 > max_round {
+            max_round = e.0
+        }
+        sorted.push((e.0, want_display_name(e.1.clone())))
+    }
+    sorted.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+
+    let out = if label == "" {
+        "[redeye:wants] total=${sorted.len()} preload=$preload retry=$retry rounds=$max_round"
+    } else {
+        "[redeye:wants] target=$label total=${sorted.len()} preload=$preload retry=$retry rounds=$max_round"
+    }
+
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let round = sorted[i].0
+        let j = i
+        while j < sorted.len() && sorted[j].0 == round {
+            j += 1u64
+        }
+        let round_total = j - i
+        out.push("\n  round=$round (${want_round_kind(round)}) count=$round_total")
+
+        let shown: u64 = 0u64
+        let suppressed: u64 = 0u64
+        let k = i
+        while k < j {
+            let name = sorted[k].1.clone()
+            let m = k + 1u64
+            while m < j && sorted[m].1 == name {
+                m += 1u64
+            }
+            let dup = m - k
+            if max_per_round == 0u64 || shown < max_per_round {
+                if dup > 1u64 {
+                    out.push("\n    $name (x$dup)")
+                } else {
+                    out.push("\n    $name")
+                }
+                shown += 1u64
+            } else {
+                suppressed += dup
+            }
+            k = m
+        }
+        if suppressed > 0u64 {
+            out.push("\n    ... (+$suppressed more)")
+        }
+        i = j
+    }
+    out
+}
+
+/// Emits the formatted want-trace report to stderr when `entries` is non-empty.
+pub fn emit_want_report(label: str, entries: Vec<(u32, str)>, max_per_round: u64 = 32u64) needs { std.sys.Stdio } {
+    let text = format_want_report(label, entries, max_per_round)
+    if text != "" {
+        std.sys.Stdio.eprintln(text)
+    }
+}

@@ -14,17 +14,92 @@ struct Peek { r: Anew, super: str, flags: u64, ifaces: Vec<str>, methods: Vec<Pe
 
 struct PeekMethod { name: str, desc: str, flags: u64, code: Vec<u8> }
 
+priv fn has_span(len: u64, pos: u64, need: u64) -> bool {
+    pos <= len && len - pos >= need
+}
+
+priv fn read_pool_checked(mut r: Anew) -> bool {
+    if !has_span(r.c.len(), 8, 2) { return false }
+    let n = b2(r.c, 8)
+    if n == 0 { return false }
+    while r.at.len() < n {
+        if r.end >= r.c.len() { return false }
+        r.at.push(r.end)
+        let t = r.c[r.end]
+        if t == 1u8 {
+            if !has_span(r.c.len(), r.end, 3) { return false }
+            let slen = b2(r.c, r.end + 1)
+            if !has_span(r.c.len(), r.end + 3, slen) { return false }
+            r.end += 3 + slen
+        } else if t == 7u8 || t == 8u8 || t == 16u8 || t == 19u8 || t == 20u8 {
+            if !has_span(r.c.len(), r.end, 3) { return false }
+            r.end += 3
+        } else if t == 5u8 || t == 6u8 {
+            if r.at.len() >= n || !has_span(r.c.len(), r.end, 9) { return false }
+            r.at.push(0)
+            r.end += 9
+        } else if t == 15u8 {
+            if !has_span(r.c.len(), r.end, 4) { return false }
+            r.end += 4
+        } else if t == 3u8 || t == 4u8 || t == 9u8 || t == 10u8 || t == 11u8 || t == 12u8 || t == 17u8 || t == 18u8 {
+            if !has_span(r.c.len(), r.end, 5) { return false }
+            r.end += 5
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cp_has_tag(r: Anew, idx: u64, tag: u8) -> bool {
+    idx > 0 && idx < r.at.len() && r.at[idx] != 0 && r.at[idx] < r.c.len() && r.c[r.at[idx]] == tag
+}
+
+priv fn cp_is_utf8(r: Anew, idx: u64) -> bool {
+    if !cp_has_tag(r, idx, 1u8) { return false }
+    let p = r.at[idx]
+    has_span(r.c.len(), p, 3) && has_span(r.c.len(), p + 3, b2(r.c, p + 1))
+}
+
+priv fn cp_utf8_or_none(r: Anew, idx: u64) -> Option<str> {
+    if !cp_is_utf8(r, idx) { return .None }
+    .Some(r.txt(idx))
+}
+
+priv fn cp_class_name(r: Anew, idx: u64) -> Option<str> {
+    if !cp_has_tag(r, idx, 7u8) { return .None }
+    let p = r.at[idx]
+    if !has_span(r.c.len(), p, 3) { return .None }
+    cp_utf8_or_none(r, r.a(idx))
+}
+
+priv fn cp_member_ref(r: Anew, idx: u64) -> Option<(str, str, str)> {
+    if idx == 0 || idx >= r.at.len() { return .None }
+    let p = r.at[idx]
+    if p == 0 || !has_span(r.c.len(), p, 5) { return .None }
+    let t = r.c[p]
+    if t != 10u8 && t != 11u8 { return .None }
+    let owner = cp_class_name(r, r.a(idx)) ?? return .None
+    let nt_idx = r.b(idx)
+    if !cp_has_tag(r, nt_idx, 12u8) { return .None }
+    if !has_span(r.c.len(), r.at[nt_idx], 5) { return .None }
+    let name = cp_utf8_or_none(r, r.a(nt_idx)) ?? return .None
+    let desc = cp_utf8_or_none(r, r.b(nt_idx)) ?? return .None
+    .Some((owner, name, desc))
+}
+
 fn peek(c: Vec<u8>) -> Option<Peek> {
     if c.len() < 24 || b4(c, 0) != 0xCAFEBABE { return .None }
     let r = Anew { c: c.clone(), at: [0], end: 10, pool: [], n: 1, has: Map.new(), boots: [], old: [], new: [], why: "" }
-    r.read_pool()
+    if !read_pool_checked(mut r) { return .None }
     let p = r.end
-    if p + 8 > c.len() { return .None }
+    if !has_span(c.len(), p, 8) { return .None }
     let flags = b2(c, p)
-    let sup = if b2(c, p + 4) == 0 { "" } else { r.txt(r.a(b2(c, p + 4))) }
+    let sup_idx = b2(c, p + 4)
+    let sup = if sup_idx == 0 { "" } else { cp_class_name(r, sup_idx) ?? return .None }
     let icount = b2(c, p + 6)
     p += 8
-    if p + 2 * icount > c.len() { return .None }
+    if !has_span(c.len(), p, 2 * icount) { return .None }
     let ifaces: Vec<str> = []
     for _ in 0..icount {
         let idx = b2(c, p)
@@ -38,16 +113,36 @@ fn peek(c: Vec<u8>) -> Option<Peek> {
     let annos: Vec<u8> = []
     for part_no in 0..3 {
         let count: u64 = 1
-        if part_no < 2 { count = b2(c, p); p += 2 }
+        if part_no < 2 {
+            if !has_span(c.len(), p, 2) { return .None }
+            count = b2(c, p)
+            p += 2
+        }
         for _ in 0..count {
             let m = PeekMethod { name: "", desc: "", flags: 0, code: [] }
-            if part_no < 2 { m.flags = b2(c, p); m.name = r.txt(b2(c, p + 2)); m.desc = r.txt(b2(c, p + 4)); p += 6 }
+            if part_no < 2 {
+                if !has_span(c.len(), p, 6) { return .None }
+                m.flags = b2(c, p)
+                let mname = cp_utf8_or_none(r, b2(c, p + 2)) ?? return .None
+                let mdesc = cp_utf8_or_none(r, b2(c, p + 4)) ?? return .None
+                m.name = mname
+                m.desc = mdesc
+                p += 6
+            }
+            if !has_span(c.len(), p, 2) { return .None }
             let k = b2(c, p)
             p += 2
             for _ in 0..k {
-                let name = r.txt(b2(c, p))
+                if !has_span(c.len(), p, 6) { return .None }
+                let name = cp_utf8_or_none(r, b2(c, p)) ?? return .None
                 let len = b4(c, p + 2)
-                if part_no == 1 && name == "Code" { let n = b4(c, p + 10); m.code = part(c, p + 14, p + 14 + n) }
+                if !has_span(c.len(), p + 6, len) { return .None }
+                if part_no == 1 && name == "Code" {
+                    if len < 8 || !has_span(c.len(), p + 10, 4) { return .None }
+                    let n = b4(c, p + 10)
+                    if n > len - 8 || !has_span(c.len(), p + 14, n) { return .None }
+                    m.code = part(c, p + 14, p + 14 + n)
+                }
                 if part_no == 2 && name == "RuntimeVisibleAnnotations" { annos = part(c, p + 6, p + 6 + len) }
                 p += 6 + len
             }
@@ -58,31 +153,53 @@ fn peek(c: Vec<u8>) -> Option<Peek> {
 }
 
 /// The end of the element value at `p`; the strings in it go to `out`.
-fn Peek.value(k: Peek, p: u64, mut out: Vec<str>) -> u64 {
+fn Peek.value(k: Peek, p: u64, mut out: Vec<str>) -> Option<u64> {
     let b: Vec<u8> = k.annos
+    if p >= b.len() { return .None }
     let t = b[p]
     if t == 91u8 {
+        if !has_span(b.len(), p, 3) { return .None }
         let q = p + 3
-        for _ in 0..b2(b, p + 1) { q = k.value(q, mut out) }
-        return q
+        for _ in 0..b2(b, p + 1) {
+            let next_q = k.value(q, mut out) ?? return .None
+            q = next_q
+        }
+        return .Some(q)
     }
-    if t == 64u8 { let none: Vec<str> = []; return k.pairs(p + 3, "", mut none) }
-    if t == 101u8 { out.push(k.r.txt(b2(b, p + 3))); return p + 5 }
-    if t == 99u8 || t == 115u8 { out.push(k.r.txt(b2(b, p + 1))) }
-    p + 3
+    if t == 64u8 {
+        if !has_span(b.len(), p, 3) { return .None }
+        let none: Vec<str> = []
+        return k.pairs(p + 3, "", mut none)
+    }
+    if t == 101u8 {
+        if !has_span(b.len(), p, 5) { return .None }
+        let v = cp_utf8_or_none(k.r, b2(b, p + 3)) ?? return .None
+        out.push(v)
+        return .Some(p + 5)
+    }
+    if !has_span(b.len(), p, 3) { return .None }
+    if t == 99u8 || t == 115u8 {
+        let v = cp_utf8_or_none(k.r, b2(b, p + 1)) ?? return .None
+        out.push(v)
+    }
+    .Some(p + 3)
 }
 
 /// The end of the element pairs at `p`; the strings of the one called `want` go to `out`.
-fn Peek.pairs(k: Peek, p: u64, want: str, mut out: Vec<str>) -> u64 {
+fn Peek.pairs(k: Peek, p: u64, want: str, mut out: Vec<str>) -> Option<u64> {
     let b: Vec<u8> = k.annos
+    if !has_span(b.len(), p, 2) { return .None }
     let q = p + 2
     for _ in 0..b2(b, p) {
-        let is = k.r.txt(b2(b, q)) == want
+        if !has_span(b.len(), q, 2) { return .None }
+        let name = cp_utf8_or_none(k.r, b2(b, q)) ?? return .None
+        let is = name == want
         let some: Vec<str> = []
-        q = k.value(q + 2, mut some)
+        let next_q = k.value(q + 2, mut some) ?? return .None
+        q = next_q
         if is { for x in some { out.push(x.clone()) } }
     }
-    q
+    .Some(q)
 }
 
 /// The strings of `value` in the annotation of type `ty` on the class; none when it has no such annotation.
@@ -90,9 +207,12 @@ fn Peek.says(k: Peek, ty: str) -> Option<Vec<str>> {
     if k.annos.len() < 2 { return .None }
     let p: u64 = 2
     for _ in 0..b2(k.annos, 0) {
-        let is = k.r.txt(b2(k.annos, p)) == ty
+        if !has_span(k.annos.len(), p, 2) { return .None }
+        let anno_ty = cp_utf8_or_none(k.r, b2(k.annos, p)) ?? return .None
+        let is = anno_ty == ty
         let out: Vec<str> = []
-        p = k.pairs(p + 2, "value", mut out)
+        let next_p = k.pairs(p + 2, "value", mut out) ?? return .None
+        p = next_p
         if is { return .Some(out) }
     }
     .None
@@ -163,18 +283,40 @@ fn quiet_code(jar: str, k: Peek, code: Vec<u8>, mut seen: Set<str>) -> bool need
         let o = code[i]
         // Constants, `aload_0`, `dup`, `return`.
         if o >= 1u8 && o <= 15u8 || o == 42u8 || o == 89u8 || o == 177u8 { i += 1; continue }
-        if o == 16u8 || o == 18u8 { i += 2; if o == 18u8 && !k.plain_const(code[i - 1].to_u64()) { return false }; continue }
-        if o == 17u8 { i += 3; continue }
-        if o == 19u8 || o == 20u8 { if !k.plain_const(b2(code, i + 1)) { return false }; i += 3; continue }
-        if o == 181u8 { i += 3; continue }
+        if o == 16u8 || o == 18u8 {
+            if !has_span(code.len(), i, 2) { return false }
+            if o == 18u8 && !k.plain_const(code[i + 1].to_u64()) { return false }
+            i += 2
+            continue
+        }
+        if o == 17u8 {
+            if !has_span(code.len(), i, 3) { return false }
+            i += 3
+            continue
+        }
+        if o == 19u8 || o == 20u8 {
+            if !has_span(code.len(), i, 3) { return false }
+            if !k.plain_const(b2(code, i + 1)) { return false }
+            i += 3
+            continue
+        }
+        if o == 181u8 {
+            if !has_span(code.len(), i, 3) { return false }
+            i += 3
+            continue
+        }
         // `new` names a class, and so does the constructor called on it, which is looked at there.
-        if o == 187u8 { i += 3; continue }
+        if o == 187u8 {
+            if !has_span(code.len(), i, 3) { return false }
+            i += 3
+            continue
+        }
         if o == 183u8 {
+            if !has_span(code.len(), i, 3) { return false }
             let at = b2(code, i + 1)
-            let name = k.r.txt(k.r.a(k.r.b(at)))
-            let desc = k.r.txt(k.r.b(k.r.b(at)))
+            let (owner, name, desc) = cp_member_ref(k.r, at) ?? return false
             if name != "<init>" || desc != "()V" { return false }
-            if !quiet_new(jar, k.r.txt(k.r.a(k.r.a(at))), mut seen) { return false }
+            if !quiet_new(jar, owner, mut seen) { return false }
             i += 3
             continue
         }
@@ -184,7 +326,13 @@ fn quiet_code(jar: str, k: Peek, code: Vec<u8>, mut seen: Set<str>) -> bool need
 }
 
 /// Whether entry `i` of the pool is a number or a string, so that loading it runs nothing.
-fn Peek.plain_const(k: Peek, i: u64) -> bool { let t = k.r.c[k.r.at[i]]; t >= 3u8 && t <= 6u8 || t == 8u8 }
+fn Peek.plain_const(k: Peek, i: u64) -> bool {
+    if i == 0 || i >= k.r.at.len() { return false }
+    let p = k.r.at[i]
+    if p == 0 || p >= k.r.c.len() { return false }
+    let t = k.r.c[p]
+    t >= 3u8 && t <= 6u8 || t == 8u8
+}
 
 /// Whether `k` is a public, non-interface, non-abstract class that `ServiceLoader` can instantiate.
 fn is_public_concrete(k: Peek) -> bool { (k.flags & 0x0001) != 0 && (k.flags & 0x0600) == 0 }
@@ -195,13 +343,9 @@ fn has_public_ctor(k: Peek) -> bool {
     false
 }
 
-/// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
-/// source level `source`; otherwise why it is not known.
-fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    let mr = match multi_release_entries(jar) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
+/// What processor `name` (`a.b.C`) of `jar` claims using pre-fetched multi-release entries `mr`, when all that javac asks
+/// of an idle processor is known to do nothing at source level `source`; otherwise why it is not known.
+fn claims_of_with_mr(jar: str, name: str, source: u16, mr: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     if has_versioned_class_override(mr) { return .Err("annotation processor $name is in a multi-release jar") }
     let at = name.replace(".", "/")
     let got = langserve.zip_read(jar, "$at.class") ?? return .Err("annotation processor $name cannot be read")
@@ -219,8 +363,8 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
         if m.name == "getSupportedAnnotationTypes" { return .Err("annotation processor $name computes what it claims") }
         if m.name == "getSupportedSourceVersion" && m.desc == "()Ljavax/lang/model/SourceVersion;" && m.code.len() == 4 && m.code[0] == 184u8 && m.code[3] == 176u8 {
             let c = b2(m.code, 1)
-            let n = k.r.txt(k.r.a(k.r.b(c)))
-            latest = k.r.txt(k.r.a(k.r.a(c))) == "javax/lang/model/SourceVersion" && (n == "latest" || n == "latestSupported")
+            let (owner, n, desc) = cp_member_ref(k.r, c) ?? return .Err("annotation processor $name cannot be read")
+            latest = owner == "javax/lang/model/SourceVersion" && (n == "latest" || n == "latestSupported") && desc == "()Ljavax/lang/model/SourceVersion;"
             continue
         }
         if !tried && (m.name == "init" || m.name == "getSupportedOptions" || m.name == "getSupportedSourceVersion" || m.name == "<clinit>") { return .Err("annotation processor $name has a method ${m.name}") }
@@ -237,6 +381,16 @@ fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { 
     let seen: Set<str> = Set.new()
     if !quiet_new(jar, at, mut seen) { return .Err("the constructor of annotation processor $name") }
     .Ok(claims)
+}
+
+/// What processor `name` (`a.b.C`) of `jar` claims, when all that javac asks of an idle processor is known to do nothing at
+/// source level `source`; otherwise why it is not known.
+fn claims_of(jar: str, name: str, source: u16) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let mr = match multi_release_entries(jar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    claims_of_with_mr(jar, name, source, mr)
 }
 
 /// The names in a services file.
@@ -351,12 +505,30 @@ fn is_multi_release_jar(jar: str) -> Result<bool, str> needs { std.sys.Fs } {
 /// Returns `.Err(reason)` if the manifest or directory cannot be read.
 fn multi_release_entries(jar: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     match is_multi_release_jar(jar) {
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
         .Ok(false) => return .Ok([]),
         .Ok(true) => {},
     }
     let entries = langserve.zip_list(jar, "META-INF/versions/") ?? return .Err("$jar cannot be read")
     .Ok(entries)
+}
+
+priv fn clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+/// Cached variant of `multi_release_entries`; only `.Ok(v)` results are stored in `cache`.
+fn multi_release_entries_cached(jar: str, mut cache: Map<str, Vec<str>>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if cache.lookup(jar) is .Some(v) { return .Ok(clone_strs(v)) }
+    match multi_release_entries(jar) {
+        .Ok(v) => {
+            cache.insert(jar.clone(), clone_strs(v))
+            .Ok(v)
+        },
+        .Err(e) => .Err(e),
+    }
 }
 
 /// Whether annotation claim `c` is in a JDK-reserved package namespace.
@@ -453,6 +625,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
     } }
     let exact_claims: Vec<str> = []
     let pkg_claims: Vec<str> = []
+    let mr_cache: Map<str, Vec<str>> = Map.new()
     for full in claims {
         let c = full.clone()
         let slash = std.text.find(c, "/") ?? c.len()
@@ -467,7 +640,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
             for i in 0..s.units.len() { if s.mentions(i, "Repeatable") { return "${s.units[i].path} mentions Repeatable" } }
             for jar in classpath {
                 if !(std.sys.Fs.exists(jar) ?? true) { continue }
-                let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+                let mr = match multi_release_entries_cached(jar, mut mr_cache) { .Ok(v) => v, .Err(e) => return e }
                 let prefix = "${pkg.replace(".", "/")}/"
                 for n in langserve.zip_list(jar, prefix) ?? return "$jar cannot be read" {
                     if !n.ends_with(".class") { continue }
@@ -488,7 +661,7 @@ fn claimed_in(s: java_frontend.JavaSession, claims: Vec<str>, classpath: Vec<str
         let found = false
         for jar in classpath {
             if !(std.sys.Fs.exists(jar) ?? true) { continue }
-            let mr = match multi_release_entries(jar) { .Ok(v) => v, .Err(e) => return e }
+            let mr = match multi_release_entries_cached(jar, mut mr_cache) { .Ok(v) => v, .Err(e) => return e }
             let name = c.replace(".", "/")
             loop {
                 let got = langserve.zip_read(jar, "$name.class") ?? return "$jar cannot be read"

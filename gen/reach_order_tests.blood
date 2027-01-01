@@ -1,0 +1,141 @@
+/// Pure cached unit tests for `gen/reach.blood` hotspot fixes (#8):
+/// 1. `hop_bucket_order`: O(m log m) `sort_unstable_by` descending by `code`, with exact swap-remove
+///    tie-breaking replay when duplicate codes share a bucket.
+/// 2. `Gen.number_at`: O(1) `g.hop_seen` deduplication preserving exact `access$$` numbering/order.
+/// 3. `Gen.inside_out`: O(1) `g.hop_hosts` lookup on nested hosts (Java 11+ single-pass fresh hops).
+/// 4. `Gen.marker`: lazy `g.decl_bins` cache for synthetic marker class `T$$1`.
+/// 5. `Gen.hop_methods`: O(H) `Map` bucketing preserving reverse-bucket and descending-code CP order.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test execution were
+/// not run here.
+namespace redeye.gen
+
+priv fn ro_find_bytes(cs: Vec<ClassOut>, cls: str) -> Vec<u8> {
+    for c in cs {
+        if c.name == cls { return c.bytes.clone() }
+    }
+    assert "missing class $cls" == ""
+    []
+}
+
+priv fn ro_cp_utf8_index(b: Vec<u8>, needle: str) -> u64 {
+    let want = std.bytes.of_str(needle)
+    let n = b[8].to_u64() * 256 + b[9].to_u64()
+    let (p, i): (u64, u64) = (10, 1)
+    while i < n {
+        let tag = b[p]
+        if tag == 1u8 {
+            let end = p + 3 + b[p + 1].to_u64() * 256 + b[p + 2].to_u64()
+            if end - (p + 3) == want.len() && b[p + 3..end] == want { return i }
+            p = end
+        } else {
+            p += if tag == 7u8 || tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 { 3u64 } else if tag == 15u8 { 4u64 } else if tag == 5u8 || tag == 6u8 { 9u64 } else { 5u64 }
+            if tag == 5u8 || tag == 6u8 { i += 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+test "gen/reach_hop_bucket_order_distinct_and_empty" {
+    let empty: Vec<(u32, u64)> = []
+    assert hop_bucket_order(empty).len() == 0
+    assert hop_bucket_order([(12u32, 7u64)]) == [7u64]
+    assert hop_bucket_order([(0u32, 0u64), (2u32, 1u64), (12u32, 2u64)]) == [2u64, 1u64, 0u64]
+    assert hop_bucket_order([(86u32, 10u64), (12u32, 11u64), (2u32, 12u64), (0u32, 13u64)]) == [10u64, 11u64, 12u64, 13u64]
+    assert hop_bucket_order([(4u32, 3u64), (84u32, 1u64), (0u32, 4u64), (12u32, 2u64)]) == [1u64, 2u64, 3u64, 4u64]
+}
+
+test "gen/reach_hop_bucket_order_tied_swap_remove" {
+    // Original selection loop swaps left[top] with left[left.len() - 1] and truncates:
+    // [0, 1, 2] all code 10 -> emit 0, swap in 2 => [2, 1] -> emit 2 => [1] -> emit 1.
+    assert hop_bucket_order([(10u32, 0u64), (10u32, 1u64), (10u32, 2u64)]) == [0u64, 2u64, 1u64]
+    // [(12,0), (10,1), (10,2), (10,3), (8,4)]:
+    // step 1: 0 swapped with (8,4)  => [(8,4), (10,1), (10,2), (10,3)]
+    // step 2: 1 swapped with (10,3) => [(8,4), (10,3), (10,2)]
+    // step 3: 3 swapped with (10,2) => [(8,4), (10,2)]
+    // step 4: 2 => [(8,4)]
+    // step 5: 4
+    assert hop_bucket_order([(12u32, 0u64), (10u32, 1u64), (10u32, 2u64), (10u32, 3u64), (8u32, 4u64)]) == [0u64, 1u64, 3u64, 2u64, 4u64]
+}
+
+test "gen/reach_nested_hosts_dedup_and_marker_java8" {
+    let cs = gen_compile_opts(r#"
+class T {
+    private int a;
+    private int b;
+    private T() {}
+    static class Mid {
+        private int m;
+        private Mid() {}
+        static class Leaf {
+            static int use(T t, Mid mid) {
+                int x = t.a;
+                t.a = 1;
+                t.a += 2;
+                int y = t.a;
+                int z = ++t.b;
+                int w = mid.m;
+                mid.m = z;
+                new T();
+                new Mid();
+                return x + y + z + w;
+            }
+        }
+    }
+}
+"#, [], 52u16, Opts {})
+    assert class_methods(cs, "T") == std.text.join([
+        "<init>()V",
+        "access$$000(LT;)I",
+        "access$$002(LT;I)I",
+        "access$$012(LT;I)I",
+        "access$$104(LT;)I",
+        "<init>(LT$$1;)V",
+    ], "\n")
+    assert class_methods(cs, "T$$Mid") == std.text.join([
+        "<init>()V",
+        "access$$200(LT$$Mid;)I",
+        "access$$202(LT$$Mid;I)I",
+        "<init>(LT$$1;)V",
+    ], "\n")
+    assert class_methods(cs, "T$$Mid$$Leaf") == "<init>()V\nuse(LT;LT$$Mid;)I"
+    assert find_parsed(cs, "T$$1").flags == 0x1020u16
+    // Constant pool order proves reverse-bucket emission (T.b before T.a) and descending code within T.a (12, 2, 0).
+    let t_bytes = ro_find_bytes(cs, "T")
+    let i_104 = ro_cp_utf8_index(t_bytes, "access$$104")
+    let i_012 = ro_cp_utf8_index(t_bytes, "access$$012")
+    let i_002 = ro_cp_utf8_index(t_bytes, "access$$002")
+    let i_000 = ro_cp_utf8_index(t_bytes, "access$$000")
+    assert i_104 > 0 && i_012 > 0 && i_002 > 0 && i_000 > 0
+    assert i_104 < i_012 && i_012 < i_002 && i_002 < i_000
+}
+
+test "gen/reach_nested_hosts_java11_fresh_hops" {
+    let res = gen_compile_full([
+        ("pkg1/Base.java", r#"package pkg1;
+public class Base {
+    protected int p;
+}
+"#),
+        ("pkg2/Sub.java", r#"package pkg2;
+public class Sub extends pkg1.Base {
+    static class Mid {
+        static class Leaf {
+            static int read(Sub s) { return s.p + s.p; }
+        }
+    }
+}
+"#),
+    ], [], 55u16, Opts {})
+    assert res is .Ok(_)
+    if res is .Ok(cs) {
+        assert class_methods(cs, "pkg2/Sub") == std.text.join([
+            "<init>()V",
+            "access$$000(Lpkg2/Sub;)I",
+            "access$$100(Lpkg2/Sub;)I",
+        ], "\n")
+        assert class_methods(cs, "pkg2/Sub$$Mid") == "<init>()V"
+        assert class_methods(cs, "pkg2/Sub$$Mid$$Leaf") == "<init>()V\nread(Lpkg2/Sub;)I"
+    }
+}

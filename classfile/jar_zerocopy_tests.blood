@@ -1,0 +1,256 @@
+namespace redeye.classfile
+
+priv fn jzc_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+priv fn jzc_entry_names(jar: Vec<u8>) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in list_jar_entries(jar.view_of()) {
+        names.push(e.name.clone())
+    }
+    names
+}
+
+priv fn jzc_assert_entry_bytes(jar: Vec<u8>, entry: JarEntryMeta, expected: Vec<u8>) {
+    let .Some(got) = read_jar_entry_bytes(jar.view_of(), entry) else {
+        assert false
+        return
+    }
+    assert jzc_bytes_eq(got, expected)
+}
+
+priv fn jzc_build_via_builder(classes: Vec<(str, Vec<u8>)>, with_manifest: bool) -> Vec<u8> {
+    let jb = JarBuilder.new()
+    if with_manifest {
+        jb.set_manifest("", [])
+    }
+    let i: u64 = 0u64
+    while i < classes.len() {
+        jb.add_entry(classes[i].0, classes[i].1)
+        i += 1u64
+    }
+    jb.finish()
+}
+
+priv fn jzc_build_via_builder_owned(classes: Vec<(str, Vec<u8>)>, with_manifest: bool) -> Vec<u8> {
+    let jb = JarBuilder.new()
+    if with_manifest {
+        jb.set_manifest("", [])
+    }
+    let i: u64 = 0u64
+    while i < classes.len() {
+        let data = classes[i].1.clone()
+        jb.add_entry_owned(classes[i].0, move data)
+        i += 1u64
+    }
+    jb.finish()
+}
+
+priv fn jzc_assert_equiv(classes: Vec<(str, Vec<u8>)>, with_manifest: bool) {
+    let ref_jar = jzc_build_via_builder(classes, with_manifest)
+    let owned_jar = jzc_build_via_builder_owned(classes, with_manifest)
+    let fast_jar = build_jar_from_classes(classes, with_manifest)
+    let .Ok(try_jar) = try_build_jar_from_classes(classes, with_manifest) else {
+        assert false
+        return
+    }
+    assert jzc_bytes_eq(fast_jar, ref_jar)
+    assert jzc_bytes_eq(try_jar, ref_jar)
+    assert jzc_bytes_eq(owned_jar, ref_jar)
+}
+
+test "zero-copy jar: empty list with and without manifest" {
+    let empty: Vec<(str, Vec<u8>)> = []
+    jzc_assert_equiv(empty, true)
+    jzc_assert_equiv(empty, false)
+
+    let with_mf = build_jar_from_classes(empty, true)
+    let mf_entries = list_jar_entries(with_mf.view_of())
+    assert mf_entries.len() == 1u64
+    assert mf_entries[0].name == "META-INF/MANIFEST.MF"
+    jzc_assert_entry_bytes(with_mf, mf_entries[0], std.bytes.of_str("Manifest-Version: 1.0\r\nCreated-By: redeye\r\n\r\n"))
+
+    let without_mf = build_jar_from_classes(empty, false)
+    assert without_mf.len() == 22u64
+    assert read_u4_le(without_mf, 0u64) == ZIP_EOCD_SIG
+    assert list_jar_entries(without_mf.view_of()).len() == 0u64
+}
+
+test "zero-copy jar: single class with and without manifest" {
+    let cls_bytes: Vec<u8> = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0x00u8, 0x00u8, 0x00u8, 0x41u8]
+    let classes: Vec<(str, Vec<u8>)> = [("com/example/Hello.class", cls_bytes.clone())]
+    jzc_assert_equiv(classes, true)
+    jzc_assert_equiv(classes, false)
+
+    let with_mf = build_jar_from_classes(classes, true)
+    assert jzc_entry_names(with_mf) == ["META-INF/MANIFEST.MF", "com/example/Hello.class"]
+
+    let without_mf = build_jar_from_classes(classes, false)
+    let entries = list_jar_entries(without_mf.view_of())
+    assert entries.len() == 1u64
+    assert entries[0].name == "com/example/Hello.class"
+    jzc_assert_entry_bytes(without_mf, entries[0], cls_bytes)
+}
+
+test "zero-copy jar: multiple unsorted classes with inner dollar name and empty payload" {
+    let b_z: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let b_empty: Vec<u8> = []
+    let b_inner: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x00u8, 0xFFu8]
+    let b_a = std.bytes.of_str("alpha-class-payload")
+    let classes: Vec<(str, Vec<u8>)> = [
+        ("z/Last.class", b_z.clone()),
+        ("pkg/Outer.class", b_empty.clone()),
+        ("pkg/Outer$$Inner.class", b_inner.clone()),
+        ("a/First.class", b_a.clone()),
+    ]
+    jzc_assert_equiv(classes, true)
+    jzc_assert_equiv(classes, false)
+
+    let expected_no_mf: Vec<str> = [
+        "a/First.class",
+        "pkg/Outer$$Inner.class",
+        "pkg/Outer.class",
+        "z/Last.class",
+    ]
+    let expected_with_mf: Vec<str> = [
+        "META-INF/MANIFEST.MF",
+        "a/First.class",
+        "pkg/Outer$$Inner.class",
+        "pkg/Outer.class",
+        "z/Last.class",
+    ]
+    assert jzc_entry_names(build_jar_from_classes(classes, true)) == expected_with_mf
+    assert jzc_entry_names(build_jar_from_classes(classes, false)) == expected_no_mf
+}
+
+test "zero-copy jar: duplicate paths deduplicate last-write-wins" {
+    let classes: Vec<(str, Vec<u8>)> = [
+        ("com/example/A.class", std.bytes.of_str("v1")),
+        ("com/example/B.class", std.bytes.of_str("b-only")),
+        ("com/example/A.class", std.bytes.of_str("v2-middle")),
+        ("com/example/C.class", std.bytes.of_str("c1")),
+        ("com/example/A.class", std.bytes.of_str("v3-winner")),
+        ("com/example/C.class", std.bytes.of_str("c2-winner")),
+    ]
+    jzc_assert_equiv(classes, true)
+    jzc_assert_equiv(classes, false)
+
+    let jar = build_jar_from_classes(classes, true)
+    let entries = list_jar_entries(jar.view_of())
+    assert entries.len() == 4u64
+    assert entries[0].name == "META-INF/MANIFEST.MF"
+    assert entries[1].name == "com/example/A.class"
+    assert entries[2].name == "com/example/B.class"
+    assert entries[3].name == "com/example/C.class"
+    jzc_assert_entry_bytes(jar, entries[1], std.bytes.of_str("v3-winner"))
+    jzc_assert_entry_bytes(jar, entries[2], std.bytes.of_str("b-only"))
+    jzc_assert_entry_bytes(jar, entries[3], std.bytes.of_str("c2-winner"))
+}
+
+test "zero-copy jar: custom manifest alone overrides default manifest" {
+    let custom_mf = std.bytes.of_str("Manifest-Version: 1.0\r\nMain-Class: com.example.App\r\n\r\n")
+    let classes_alone: Vec<(str, Vec<u8>)> = [
+        ("META-INF/MANIFEST.MF", custom_mf.clone()),
+    ]
+    jzc_assert_equiv(classes_alone, true)
+    jzc_assert_equiv(classes_alone, false)
+
+    let jar_alone = build_jar_from_classes(classes_alone, true)
+    let alone_entries = list_jar_entries(jar_alone.view_of())
+    assert alone_entries.len() == 1u64
+    assert alone_entries[0].name == "META-INF/MANIFEST.MF"
+    jzc_assert_entry_bytes(jar_alone, alone_entries[0], custom_mf)
+
+    // Custom manifest supplied after class entries still sorts first and overrides default.
+    let classes_with_cls: Vec<(str, Vec<u8>)> = [
+        ("a/App.class", std.bytes.of_str("app")),
+        ("META-INF/MANIFEST.MF", custom_mf.clone()),
+    ]
+    jzc_assert_equiv(classes_with_cls, true)
+    jzc_assert_equiv(classes_with_cls, false)
+
+    let jar_with_cls = build_jar_from_classes(classes_with_cls, true)
+    let entries = list_jar_entries(jar_with_cls.view_of())
+    assert entries.len() == 2u64
+    assert entries[0].name == "META-INF/MANIFEST.MF"
+    assert entries[1].name == "a/App.class"
+    jzc_assert_entry_bytes(jar_with_cls, entries[0], custom_mf)
+}
+
+test "zero-copy jar: duplicated custom manifest keeps latest write first" {
+    let mf_first = std.bytes.of_str("Manifest-Version: 1.0\r\nCustom-Key: first\r\n\r\n")
+    let mf_second = std.bytes.of_str("Manifest-Version: 1.0\r\nCustom-Key: second\r\n\r\n")
+    let classes: Vec<(str, Vec<u8>)> = [
+        ("META-INF/MANIFEST.MF", mf_first),
+        ("pkg/Foo.class", std.bytes.of_str("foo")),
+        ("META-INF/MANIFEST.MF", mf_second.clone()),
+    ]
+    jzc_assert_equiv(classes, true)
+    jzc_assert_equiv(classes, false)
+
+    let jar_with_mf = build_jar_from_classes(classes, true)
+    let entries_with = list_jar_entries(jar_with_mf.view_of())
+    assert entries_with.len() == 2u64
+    assert entries_with[0].name == "META-INF/MANIFEST.MF"
+    assert entries_with[1].name == "pkg/Foo.class"
+    jzc_assert_entry_bytes(jar_with_mf, entries_with[0], mf_second)
+
+    let jar_no_mf = build_jar_from_classes(classes, false)
+    let entries_no = list_jar_entries(jar_no_mf.view_of())
+    assert entries_no.len() == 2u64
+    assert entries_no[0].name == "META-INF/MANIFEST.MF"
+    assert entries_no[1].name == "pkg/Foo.class"
+    jzc_assert_entry_bytes(jar_no_mf, entries_no[0], mf_second)
+}
+
+test "zero-copy jar: add_entry_owned matches add_entry byte-for-byte" {
+    let p_a = std.bytes.of_str("bytes-a")
+    let p_dup_old = std.bytes.of_str("old")
+    let p_dup_new = std.bytes.of_str("new-winner")
+    let p_empty: Vec<u8> = []
+    let p_bin: Vec<u8> = [0x00u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8]
+
+    let jb_copy = JarBuilder.new()
+    jb_copy.set_manifest("com.example.Main", [("Implementation-Title", "redeye")])
+    jb_copy.add_entry("pkg/Dup.class", p_dup_old)
+    jb_copy.add_entry("pkg/Empty.class", p_empty)
+    jb_copy.add_entry("pkg/Outer$$Inner.class", p_bin)
+    jb_copy.add_entry("a/Alpha.class", p_a)
+    jb_copy.add_entry("pkg/Dup.class", p_dup_new)
+    let copy_jar = jb_copy.finish()
+
+    let jb_owned = JarBuilder.new()
+    jb_owned.set_manifest("com.example.Main", [("Implementation-Title", "redeye")])
+    let o_dup_old = p_dup_old.clone()
+    let o_empty = p_empty.clone()
+    let o_bin = p_bin.clone()
+    let o_a = p_a.clone()
+    let o_dup_new = p_dup_new.clone()
+    jb_owned.add_entry_owned("pkg/Dup.class", move o_dup_old)
+    jb_owned.add_entry_owned("pkg/Empty.class", move o_empty)
+    jb_owned.add_entry_owned("pkg/Outer$$Inner.class", move o_bin)
+    jb_owned.add_entry_owned("a/Alpha.class", move o_a)
+    jb_owned.add_entry_owned("pkg/Dup.class", move o_dup_new)
+    let owned_jar = jb_owned.finish()
+
+    assert jzc_bytes_eq(owned_jar, copy_jar)
+
+    // Without manifest as well.
+    let jb_copy_nm = JarBuilder.new()
+    jb_copy_nm.add_entry("z.class", p_a)
+    jb_copy_nm.add_entry("a.class", p_bin)
+    let copy_nm_jar = jb_copy_nm.finish()
+
+    let jb_owned_nm = JarBuilder.new()
+    let nm_a = p_a.clone()
+    let nm_bin = p_bin.clone()
+    jb_owned_nm.add_entry_owned("z.class", move nm_a)
+    jb_owned_nm.add_entry_owned("a.class", move nm_bin)
+    let owned_nm_jar = jb_owned_nm.finish()
+
+    assert jzc_bytes_eq(owned_nm_jar, copy_nm_jar)
+}

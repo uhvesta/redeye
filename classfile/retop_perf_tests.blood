@@ -1,0 +1,197 @@
+namespace redeye.classfile
+
+priv struct RpFixture {
+    cp: ConstPool,
+    m: MethodBuilder,
+    owner: u32,
+}
+
+priv fn rp_fixture(desc: str, major: u16) -> RpFixture {
+    let cp = ConstPool.new()
+    let owner = cp.k_class("T")
+    let m = MethodBuilder.new()
+    let d = cp.sym(desc)
+    m.begin(mut cp, MethodShape { is_static: true, owner: owner, desc: d, major: major })
+    RpFixture { cp: move cp, m: move m, owner: owner }
+}
+
+priv fn rp_fault_of(mut f: RpFixture) -> Option<AsmFault> {
+    let out = Blob.new()
+    if f.m.finish(mut f.cp, mut out, .{}) is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+priv fn rp_snap_top(m: MethodBuilder, snap_idx: u32) -> u32 {
+    let s = m.snaps[snap_idx.to_u64()]
+    m.snap_types[(s.at + s.n_locals + s.n_stack).to_u64() - 1]
+}
+
+test "retop deduplicates jumps sharing the same snapshot without mutating outsiders" {
+    let f = rp_fixture("(Ljava/lang/String;I)V", JAVA_21)
+    let str_cls = f.cp.k_class("java/lang/String")
+    let obj_cls = f.cp.k_class("java/lang/Object")
+    let str_v = v_object(str_cls)
+    let obj_v = v_object(obj_cls)
+
+    f.m.load(0u32)
+    f.m.emit(OP_ICONST_0)
+    let j1 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    let j2 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    let j3 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    let outside = f.m.branch(OP_IFEQ)
+
+    let old_snap = f.m.jumps[j1.to_u64()].snap
+    assert f.m.jumps[j2.to_u64()].snap == old_snap
+    assert f.m.jumps[j3.to_u64()].snap == old_snap
+    assert f.m.jumps[outside.to_u64()].snap == old_snap
+    let s_old = f.m.snaps[old_snap.to_u64()]
+    let snap_len = (s_old.n_locals + s_old.n_stack).to_u64()
+
+    let snaps_before = f.m.snaps.len()
+    let types_before = f.m.snap_types.len()
+
+    let chain = f.m.merge_chains(j1, j2)
+    chain = f.m.merge_chains(chain, j3)
+    f.m.retop(chain, obj_v)
+
+    assert f.m.snaps.len() == snaps_before + 1
+    assert f.m.snap_types.len() == types_before + snap_len
+
+    let new_snap = f.m.jumps[j1.to_u64()].snap
+    assert new_snap != old_snap
+    assert f.m.jumps[j2.to_u64()].snap == new_snap
+    assert f.m.jumps[j3.to_u64()].snap == new_snap
+    assert rp_snap_top(f.m, new_snap) == obj_v
+    assert f.m.jumps[j1.to_u64()].left == str_v
+    assert f.m.jumps[j2.to_u64()].left == str_v
+    assert f.m.jumps[j3.to_u64()].left == str_v
+
+    // Outside jump sharing the original snapshot must remain untouched.
+    assert f.m.jumps[outside.to_u64()].snap == old_snap
+    assert f.m.jumps[outside.to_u64()].left == 0u32
+    assert rp_snap_top(f.m, old_snap) == str_v
+
+    // Locals and stack shape in the deduplicated snapshot match the original.
+    let s_new = f.m.snaps[new_snap.to_u64()]
+    assert s_new.n_locals == s_old.n_locals
+    assert s_new.n_stack == s_old.n_stack
+    assert s_new.depth == s_old.depth
+    for i in 0..snap_len - 1 {
+        assert f.m.snap_types[s_new.at.to_u64() + i] == f.m.snap_types[s_old.at.to_u64() + i]
+    }
+
+    // Fallthrough pops String and returns; land outside with String, land chain with Object.
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    f.m.land_here(outside)
+    assert f.m.top() == str_v
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    f.m.land_here(chain)
+    assert f.m.top() == obj_v
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert rp_fault_of(mut f) is .None
+}
+
+test "retop caches alternating distinct shared snapshots via map fallback" {
+    let f = rp_fixture("(Ljava/lang/String;Ljava/lang/Integer;)V", JAVA_21)
+    let str_cls = f.cp.k_class("java/lang/String")
+    let int_cls = f.cp.k_class("java/lang/Integer")
+    let obj_cls = f.cp.k_class("java/lang/Object")
+    let str_v = v_object(str_cls)
+    let int_v = v_object(int_cls)
+    let obj_v = v_object(obj_cls)
+
+    // Snapshot A: String on stack.
+    f.m.load(0u32)
+    f.m.emit(OP_ICONST_0)
+    let a1 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    let a2 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_POP)
+
+    // Snapshot B: Integer on stack.
+    f.m.load(1u32)
+    f.m.emit(OP_ICONST_0)
+    let b1 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_ICONST_0)
+    let b2 = f.m.branch(OP_IFEQ)
+    f.m.emit(OP_POP)
+
+    // Snapshot C: Object already on stack (must not allocate or set left).
+    f.m.emit(OP_ACONST_NULL)
+    f.m.force_stack_top(obj_v)
+    f.m.emit(OP_ICONST_0)
+    let c1 = f.m.branch(OP_IFEQ)
+
+    let snap_a = f.m.jumps[a1.to_u64()].snap
+    let snap_b = f.m.jumps[b1.to_u64()].snap
+    let snap_c = f.m.jumps[c1.to_u64()].snap
+    assert f.m.jumps[a2.to_u64()].snap == snap_a
+    assert f.m.jumps[b2.to_u64()].snap == snap_b
+    assert snap_a != snap_b
+
+    let snaps_before = f.m.snaps.len()
+
+    // Chain order traverses a1 -> b1 -> a2 -> b2 -> c1 so both A and B hit the map cache.
+    let chain = f.m.merge_chains(a1, b1)
+    chain = f.m.merge_chains(chain, a2)
+    chain = f.m.merge_chains(chain, b2)
+    chain = f.m.merge_chains(chain, c1)
+    f.m.retop(chain, obj_v)
+
+    assert f.m.snaps.len() == snaps_before + 2
+    let new_a = f.m.jumps[a1.to_u64()].snap
+    let new_b = f.m.jumps[b1.to_u64()].snap
+    assert new_a != snap_a && new_b != snap_b && new_a != new_b
+    assert f.m.jumps[a2.to_u64()].snap == new_a
+    assert f.m.jumps[b2.to_u64()].snap == new_b
+    assert f.m.jumps[c1.to_u64()].snap == snap_c
+    assert rp_snap_top(f.m, new_a) == obj_v
+    assert rp_snap_top(f.m, new_b) == obj_v
+    assert rp_snap_top(f.m, snap_c) == obj_v
+
+    assert f.m.jumps[a1.to_u64()].left == str_v
+    assert f.m.jumps[a2.to_u64()].left == str_v
+    assert f.m.jumps[b1.to_u64()].left == int_v
+    assert f.m.jumps[b2.to_u64()].left == int_v
+    assert f.m.jumps[c1.to_u64()].left == 0u32
+
+    // Original snapshots remain intact.
+    assert rp_snap_top(f.m, snap_a) == str_v
+    assert rp_snap_top(f.m, snap_b) == int_v
+
+    f.m.land_here(chain)
+    assert f.m.top() == obj_v
+    f.m.emit(OP_POP)
+    f.m.emit(OP_RETURN)
+    assert rp_fault_of(mut f) is .None
+}
+
+test "retop handles empty chain and rejects non-ref stack top" {
+    let f = rp_fixture("()V", JAVA_21)
+    let obj_cls = f.cp.k_class("java/lang/Object")
+    let obj_v = v_object(obj_cls)
+
+    let snaps_before = f.m.snaps.len()
+    f.m.retop(0u32, obj_v)
+    assert f.m.snaps.len() == snaps_before
+
+    // Empty stack jump must fail OperandType.
+    f.m.emit(OP_ICONST_0)
+    let empty_j = f.m.branch(OP_IFEQ)
+    f.m.retop(empty_j, obj_v)
+    assert rp_fault_of(mut f) == .Some(.OperandType)
+
+    // Int on stack must fail OperandType.
+    let f2 = rp_fixture("()V", JAVA_21)
+    let obj2 = v_object(f2.cp.k_class("java/lang/Object"))
+    f2.m.emit(OP_ICONST_0)
+    f2.m.emit(OP_ICONST_0)
+    let int_j = f2.m.branch(OP_IFEQ)
+    f2.m.retop(int_j, obj2)
+    assert rp_fault_of(mut f2) == .Some(.OperandType)
+}

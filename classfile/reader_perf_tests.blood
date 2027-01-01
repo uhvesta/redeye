@@ -1,0 +1,260 @@
+namespace redeye.classfile
+
+priv fn rpt_make_class(
+    internal_name: str,
+    super_name: str,
+    access: u16,
+    ifaces: Vec<str>,
+    field_name: str,
+    field_val: i32,
+    method_name: str,
+    method_desc: str,
+) -> Vec<u8> {
+    let m = ClassModel.new(JAVA_21, access, internal_name, super_name)
+    for iface in ifaces {
+        m.interfaces.push(iface.clone())
+    }
+    if field_name != "" {
+        let val_cp = m.cp.integer(field_val)
+        m.fields.push(FieldModel {
+            access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+            name: field_name.clone(),
+            descriptor: "I",
+            attributes: [.ConstantValue(val_cp)],
+        })
+    }
+    if method_name != "" {
+        m.methods.push(MethodModel {
+            access_flags: ACC_PUBLIC,
+            name: method_name.clone(),
+            descriptor: method_desc.clone(),
+            code: .None,
+            attributes: [],
+        })
+    }
+    emit_class(mut m)
+}
+
+test "preload_classes preserves multi-source transitive closure, ordering precedence, and miss behavior" {
+    provide { std.sys.SystemFs } {
+        // Empty lazy_sources returns 0 immediately.
+        let empty_idx = ClasspathIndex.new()
+        assert empty_idx.preload_classes(["com/perf/Leaf"]) == 0u32
+        assert empty_idx.classes.len() == 0
+
+        // Jar 0: Root, IfaceA, Shadow (winner), BadEntry (malformed bytes shadowing Jar 1), Unrelated0
+        let jb0 = JarBuilder.new()
+        jb0.add_entry(
+            "com/perf/Root.class",
+            rpt_make_class("com/perf/Root", "", ACC_PUBLIC | ACC_SUPER, [], "ORIGIN", 1, "rootCall", "()V"),
+        )
+        jb0.add_entry(
+            "com/perf/IfaceA.class",
+            rpt_make_class("com/perf/IfaceA", "", ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, [], "TAG_A", 10, "aCall", "()I"),
+        )
+        jb0.add_entry(
+            "com/perf/Shadow.class",
+            rpt_make_class("com/perf/Shadow", "com/perf/Root", ACC_PUBLIC | ACC_SUPER, [], "SRC", 100, "shadowCall", "()V"),
+        )
+        jb0.add_entry("com/perf/BadEntry.class", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        jb0.add_entry(
+            "com/perf/Unrelated0.class",
+            rpt_make_class("com/perf/Unrelated0", "", ACC_PUBLIC | ACC_SUPER, [], "U", 0, "", ""),
+        )
+        let jar0 = jb0.finish()
+
+        // Jar 1: Mid -> Root, IfaceRoot, Shadow (loses to Jar 0), BadEntry (must NOT be retried after Jar 0 claims it)
+        let jb1 = JarBuilder.new()
+        jb1.add_entry(
+            "com/perf/Mid.class",
+            rpt_make_class("com/perf/Mid", "com/perf/Root", ACC_PUBLIC | ACC_SUPER, [], "TAG_MID", 20, "midCall", "(I)V"),
+        )
+        jb1.add_entry(
+            "com/perf/IfaceRoot.class",
+            rpt_make_class("com/perf/IfaceRoot", "", ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, [], "TAG_IR", 30, "irCall", "()V"),
+        )
+        jb1.add_entry(
+            "com/perf/Shadow.class",
+            rpt_make_class("com/perf/Shadow", "", ACC_PUBLIC | ACC_SUPER, [], "SRC", 200, "shadowCall", "()V"),
+        )
+        jb1.add_entry(
+            "com/perf/BadEntry.class",
+            rpt_make_class("com/perf/BadEntry", "", ACC_PUBLIC | ACC_SUPER, [], "OK", 1, "", ""),
+        )
+        let jar1 = jb1.finish()
+
+        // Jar 2: Leaf -> Mid implements IfaceA, IfaceB; IfaceB -> IfaceRoot; Preloaded (will be inserted eagerly)
+        let jb2 = JarBuilder.new()
+        jb2.add_entry(
+            "com/perf/Leaf.class",
+            rpt_make_class(
+                "com/perf/Leaf",
+                "com/perf/Mid",
+                ACC_PUBLIC | ACC_SUPER,
+                ["com/perf/IfaceA", "com/perf/IfaceB"],
+                "TAG_LEAF",
+                40,
+                "leafCall",
+                "(II)I",
+            ),
+        )
+        jb2.add_entry(
+            "com/perf/IfaceB.class",
+            rpt_make_class(
+                "com/perf/IfaceB",
+                "",
+                ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+                ["com/perf/IfaceRoot"],
+                "TAG_B",
+                50,
+                "bCall",
+                "()V",
+            ),
+        )
+        jb2.add_entry(
+            "com/perf/Preloaded.class",
+            rpt_make_class("com/perf/Preloaded", "com/perf/Unrelated0", ACC_PUBLIC | ACC_SUPER, [], "PRE", 99, "", ""),
+        )
+        let jar2 = jb2.finish()
+
+        // Insert a dummy file-backed entry with empty bytes & empty file_path (must skip without FS I/O or fallthrough).
+        let dummy_entries: Map<str, JarEntryMeta> = Map.new()
+        dummy_entries.insert("com/perf/ShadowEmpty", JarEntryMeta {
+            name: "",
+            compression_method: ZIP_METHOD_STORE,
+            crc32: 0u32,
+            compressed_size: 0u32,
+            uncompressed_size: 0u32,
+            local_header_offset: 0u32,
+        })
+        let dummy_src = LazyJarIndex {
+            file_path: "",
+            bytes: [],
+            zip_offset: 0,
+            entries: dummy_entries,
+        }
+
+        // Jar 3 has ShadowEmpty, which must NOT be loaded because dummy_src claimed it first.
+        let jb3 = JarBuilder.new()
+        jb3.add_entry(
+            "com/perf/ShadowEmpty.class",
+            rpt_make_class("com/perf/ShadowEmpty", "", ACC_PUBLIC | ACC_SUPER, [], "SE", 7, "", ""),
+        )
+        let jar3 = jb3.finish()
+
+        let idx = ClasspathIndex.new()
+        assert idx.index_jar_lazy(move jar0) == 5u32
+        assert idx.index_jar_lazy(move jar1) == 4u32
+        assert idx.index_jar_lazy(move jar2) == 3u32
+        idx.add_lazy_source(move dummy_src)
+        assert idx.index_jar_lazy(move jar3) == 1u32
+
+        // Eagerly insert Preloaded so preload_classes skips it and its Unrelated0 super.
+        idx.index_class_bytes(
+            rpt_make_class("com/perf/Preloaded", "com/perf/Unrelated0", ACC_PUBLIC | ACC_SUPER, [], "PRE", 1, "", ""),
+        )
+        assert idx.classes.len() == 1
+
+        // Request closure with duplicates, empty string, missing class, already-loaded class,
+        // shadowed valid class, malformed shadowed entry, and empty-path shadowed entry.
+        let loaded = idx.preload_classes([
+            "",
+            "com/perf/MissingA",
+            "com/perf/Leaf",
+            "com/perf/Leaf",
+            "com/perf/Preloaded",
+            "com/perf/Shadow",
+            "com/perf/BadEntry",
+            "com/perf/ShadowEmpty",
+            "com/perf/MissingB",
+        ])
+
+        // Expected newly loaded (7): Leaf, Mid, IfaceA, IfaceB, Root, IfaceRoot, Shadow.
+        // Excluded: Preloaded (already eager), Unrelated0 (never traversed),
+        //           MissingA/MissingB (absent), BadEntry (claimed by jar0, malformed),
+        //           ShadowEmpty (claimed by dummy_src, empty file_path).
+        assert loaded == 7u32
+        assert idx.classes.len() == 8
+
+        assert idx.classes.get_view("com/perf/Leaf") is .Some(_)
+        assert idx.classes.get_view("com/perf/Mid") is .Some(_)
+        assert idx.classes.get_view("com/perf/Root") is .Some(_)
+        assert idx.classes.get_view("com/perf/IfaceA") is .Some(_)
+        assert idx.classes.get_view("com/perf/IfaceB") is .Some(_)
+        assert idx.classes.get_view("com/perf/IfaceRoot") is .Some(_)
+        assert idx.classes.get_view("com/perf/Shadow") is .Some(_)
+        assert idx.classes.get_view("com/perf/Preloaded") is .Some(_)
+
+        assert idx.classes.get_view("com/perf/Unrelated0") is .None
+        assert idx.classes.get_view("com/perf/MissingA") is .None
+        assert idx.classes.get_view("com/perf/MissingB") is .None
+        assert idx.classes.get_view("com/perf/BadEntry") is .None
+        assert idx.classes.get_view("com/perf/ShadowEmpty") is .None
+
+        // Confirm jar0 won precedence for Shadow (SRC == 100, not 200).
+        assert lookup_field(idx, "com/perf/Shadow", "SRC") is .Some(sf)
+            && sf.constant_value is .Some(.Int(100))
+
+        // Confirm transitive lookups resolve from idx.classes directly.
+        let m_root = lookup_method(idx, "com/perf/Leaf", "rootCall", 0u32)
+        assert m_root.len() == 1
+        let m_ir = lookup_method(idx, "com/perf/Leaf", "irCall", 0u32)
+        assert m_ir.len() == 1
+        assert lookup_field(idx, "com/perf/Leaf", "TAG_IR") is .Some(irf)
+            && irf.constant_value is .Some(.Int(30))
+
+        // Calling preload_classes again with the same already-loaded and missing names loads 0.
+        assert idx.preload_classes(["com/perf/Leaf", "com/perf/MissingA", ""]) == 0u32
+        assert idx.classes.len() == 8
+    }
+}
+
+test "index_jar_bytes move path and lookup_method/lookup_field cursor path handle overrides, duplicates, and cycles" {
+    let jb = JarBuilder.new()
+    jb.add_entry(
+        "com/perf/I1.class",
+        rpt_make_class("com/perf/I1", "", ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, [], "SHARED", 11, "ping", "()I"),
+    )
+    jb.add_entry(
+        "com/perf/Sup.class",
+        rpt_make_class("com/perf/Sup", "", ACC_PUBLIC | ACC_SUPER, [], "SHARED", 22, "ping", "()I"),
+    )
+    // Duplicate interface entry + self-cycle test class.
+    jb.add_entry(
+        "com/perf/Sub.class",
+        rpt_make_class("com/perf/Sub", "com/perf/Sup", ACC_PUBLIC | ACC_SUPER, ["com/perf/I1", "com/perf/I1"], "ONLY_SUB", 33, "ping", "(I)I"),
+    )
+    jb.add_entry(
+        "com/perf/SelfCycle.class",
+        rpt_make_class("com/perf/SelfCycle", "com/perf/SelfCycle", ACC_PUBLIC | ACC_SUPER, ["com/perf/SelfCycle"], "CYC", 77, "loop", "()V"),
+    )
+    let jar = jb.finish()
+
+    let idx = ClasspathIndex.new()
+    index_jar_bytes(mut idx, jar)
+    assert idx.classes.len() == 4
+
+    // Sub's 1-arg overload and inherited 0-arg ping (deduplicated across I1 and Sup).
+    let p1 = lookup_method(idx, "com/perf/Sub", "ping", 1u32)
+    assert p1.len() == 1
+    assert p1[0].descriptor == "(I)I"
+    let p0 = lookup_method(idx, "com/perf/Sub", "ping", 0u32)
+    assert p0.len() == 1
+    assert p0[0].descriptor == "()I"
+
+    // JVMS §5.4.3.2: direct superinterfaces checked before direct superclass.
+    assert lookup_field(idx, "com/perf/Sub", "SHARED") is .Some(f_shared)
+        && f_shared.constant_value is .Some(.Int(11))
+    assert lookup_field(idx, "com/perf/Sub", "ONLY_SUB") is .Some(f_sub)
+        && f_sub.constant_value is .Some(.Int(33))
+    assert lookup_field(idx, "com/perf/Sub", "NOPE") is .None
+
+    // Self-cyclic class terminates cleanly in both lookup_method and lookup_field.
+    let cyc_m = lookup_method(idx, "com/perf/SelfCycle", "missing", 0u32)
+    assert cyc_m.len() == 0
+    let cyc_hit = lookup_method(idx, "com/perf/SelfCycle", "loop", 0u32)
+    assert cyc_hit.len() == 1
+    assert lookup_field(idx, "com/perf/SelfCycle", "CYC") is .Some(fc)
+        && fc.constant_value is .Some(.Int(77))
+    assert lookup_field(idx, "com/perf/SelfCycle", "missing") is .None
+}

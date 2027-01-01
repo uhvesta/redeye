@@ -1,0 +1,371 @@
+/// Pure cached unit tests for memoized `Gen.enum_open_m` and `Gen.enum_is_abstract_m`,
+/// plus per-owner `java_open_methods` / `concrete_by_h` indexing in `enum_is_abstract_open`.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test
+/// execution were not run here.
+namespace redeye.gen
+
+priv fn em_world(src: str) -> (langserve.World, u32) {
+    let w = langserve.World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    w.proj.jdk_ver = 24
+    let scratch = langserve.Scratch.new()
+    for s in core_stubs() {
+        let bytes = std.bytes.of_str(s.1)
+        let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+        let _ = w.x.put("/jdk/src/${s.0}", move parsed, true, .Some(move bytes), 0, 0)
+    }
+    let bytes = std.bytes.of_str(src)
+    let parsed = langserve.parse(.Java, bytes.view_of(), false, mut scratch)
+    let _ = w.x.put("/w/T.java", move parsed, false, .Some(move bytes), 0, 0)
+    let fid = w.x.find("/w/T.java") ?? langserve.NONE
+    (w, fid)
+}
+
+priv fn em_find_type(q: langserve.Q, fid: u32, name: str) -> langserve.Ref {
+    for i in 0..q.w.x.files[fid.to_u64()].file.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        if langserve.is_type_kind(q.w.x.sym(r).kind) && q.w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn em_u16(v: [u8], at: u64) -> u16 {
+    (v[at].to_u16() << 8) | v[at + 1].to_u16()
+}
+
+priv fn em_u32(v: [u8], at: u64) -> u32 {
+    (v[at].to_u32() << 24) | (v[at + 1].to_u32() << 16) | (v[at + 2].to_u32() << 8) | v[at + 3].to_u32()
+}
+
+priv fn em_skip_members(v: [u8], start: u64) -> u64 {
+    let count = em_u16(v, start).to_u64()
+    let at = start + 2
+    for _ in 0..count {
+        let attrs = em_u16(v, at + 6).to_u64()
+        at += 8
+        for _ in 0..attrs {
+            let len = em_u32(v, at + 2).to_u64()
+            at += 6 + len
+        }
+    }
+    at
+}
+
+priv fn em_inner_access(v: [u8], target: str) -> Option<u16> {
+    let cp_count = em_u16(v, 8).to_u64()
+    let utf8: Vec<str> = Vec.filled(cp_count, "")
+    let cls_name_idx: Vec<u16> = Vec.filled(cp_count, 0u16)
+    let at: u64 = 10
+    let slot: u64 = 1
+    while slot < cp_count {
+        let tag = v[at]
+        at += 1
+        if tag == 1u8 {
+            let len = em_u16(v, at).to_u64()
+            at += 2
+            utf8[slot] = std.text.from_utf8_lossy(v[at..at + len])
+            at += len
+            slot += 1
+        } else if tag == 7u8 {
+            cls_name_idx[slot] = em_u16(v, at)
+            at += 2
+            slot += 1
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            at += 2
+            slot += 1
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            at += 4
+            slot += 1
+        } else if tag == 5u8 || tag == 6u8 {
+            at += 8
+            slot += 2
+        } else if tag == 15u8 {
+            at += 3
+            slot += 1
+        } else {
+            return .None
+        }
+    }
+    at += 6
+    let if_count = em_u16(v, at).to_u64()
+    at += 2 + if_count * 2
+    at = em_skip_members(v, at)
+    at = em_skip_members(v, at)
+    let attrs_count = em_u16(v, at).to_u64()
+    at += 2
+    for _ in 0..attrs_count {
+        let name = utf8[em_u16(v, at).to_u64()].clone()
+        let len = em_u32(v, at + 2).to_u64()
+        let body = at + 6
+        if name == "InnerClasses" {
+            let rows = em_u16(v, body).to_u64()
+            let p = body + 2
+            for _ in 0..rows {
+                let inner_slot = em_u16(v, p).to_u64()
+                if inner_slot > 0 && inner_slot < cp_count {
+                    let ni = cls_name_idx[inner_slot].to_u64()
+                    if ni > 0 && ni < cp_count && utf8[ni] == target {
+                        return .Some(em_u16(v, p + 6))
+                    }
+                }
+                p += 8
+            }
+        }
+        at = body + len
+    }
+    .None
+}
+
+priv fn em_find_bytes(cs: Vec<ClassOut>, name: str) -> Vec<u8> {
+    for c in cs {
+        if c.name == name { return c.bytes.clone() }
+    }
+    []
+}
+
+test "gen/enum_memo_open_and_abstract_match_unmemoized" {
+    provide { langserve.Never } {
+        let src = r#"
+class T {
+    interface IBase {
+        void must();
+        default String label() { return "base"; }
+    }
+    interface IReabstract extends IBase {
+        void label();
+    }
+    interface IOverrideDefault extends IBase {
+        default void must() { }
+    }
+    interface IOtherDesc {
+        boolean equals(String s);
+    }
+
+    enum Closed { A, B }
+    enum ArgAnon {
+        A(new Object() { int v() { return 1; } });
+        final Object o;
+        ArgAnon(Object o) { this.o = o; }
+    }
+    enum OpenConcrete {
+        A { int k() { return 1; } }
+    }
+    enum DirectAbs {
+        A { public int f() { return 1; } };
+        public abstract int f();
+    }
+    enum ImplDefault implements IBase {
+        A { public void must() { } };
+        public void must() { }
+    }
+    enum ReabstractSub implements IReabstract {
+        A {
+            public void must() { }
+            public String label() { return "a"; }
+        };
+        public void must() { }
+    }
+    enum ReabstractSelf implements IBase {
+        A {
+            public void must() { }
+            public String label() { return "a"; }
+        };
+        public void must() { }
+        public abstract String label();
+    }
+    enum DefaultOverridesAbs implements IOverrideDefault {
+        A { }
+    }
+    enum EnumOverridesAbs implements IBase {
+        A { };
+        public void must() { }
+    }
+    enum DescMismatch implements IOtherDesc {
+        A { public boolean equals(String s) { return true; } }
+    }
+    static class Outer {
+        enum NestedClosed { X }
+        enum NestedConcrete {
+            X { void h() { } }
+        }
+        enum NestedAbs {
+            X { public void go() { } };
+            public abstract void go();
+        }
+    }
+}
+"#
+        let (w, fid) = em_world(src)
+        let q = langserve.Q.new(w)
+        assert fid != langserve.NONE
+        let g = Gen.new()
+        assert !g.enum_open_files.contains(fid)
+
+        let names: [(str, bool, bool); 13] = [
+            ("Closed", false, false),
+            ("ArgAnon", false, false),
+            ("OpenConcrete", true, false),
+            ("DirectAbs", true, true),
+            ("ImplDefault", true, false),
+            ("ReabstractSub", true, true),
+            ("ReabstractSelf", true, true),
+            ("DefaultOverridesAbs", true, false),
+            ("EnumOverridesAbs", true, false),
+            ("DescMismatch", true, true),
+            ("NestedClosed", false, false),
+            ("NestedConcrete", true, false),
+            ("NestedAbs", true, true),
+        ]
+        for entry in names {
+            let r = em_find_type(q, fid, entry.0)
+            assert r.sym != langserve.NONE
+            let want_open = entry.1
+            let want_abs = entry.2
+            assert enum_open(q, r) == want_open
+            assert g.enum_open_m(q, r) == want_open
+            assert g.enum_open_files.contains(fid)
+            assert g.enum_open_m(q, r) == want_open
+            assert enum_is_abstract(mut q, r) == want_abs
+            assert g.enum_is_abstract_m(mut q, r) == want_abs
+            if want_open {
+                match g.enum_abs_memo.lookup(ref_key(r)) {
+                    .Some(v) => { assert v == want_abs },
+                    .None => { assert false },
+                }
+            }
+            // Second lookup hits g.enum_abs_memo and matches.
+            assert g.enum_is_abstract_m(mut q, r) == want_abs
+        }
+    }
+}
+
+test "gen/enum_memo_skips_abs_cache_when_tired_or_doubt" {
+    provide { langserve.Never } {
+        let src = r#"
+class T {
+    interface I { void f(); }
+    enum E implements I { A { public void f() { } } }
+}
+"#
+        let (w, fid) = em_world(src)
+        let q = langserve.Q.new(w)
+        let r = em_find_type(q, fid, "E")
+        assert r.sym != langserve.NONE
+        let g = Gen.new()
+        let k = ref_key(r)
+
+        q.doubt = true
+        assert g.enum_is_abstract_m(mut q, r)
+        assert g.enum_abs_memo.lookup(k) is .None
+
+        q.doubt = false
+        q.tired = true
+        assert g.enum_is_abstract_m(mut q, r)
+        assert g.enum_abs_memo.lookup(k) is .None
+
+        q.tired = false
+        q.jt.tired = true
+        assert g.enum_is_abstract_m(mut q, r)
+        assert g.enum_abs_memo.lookup(k) is .None
+
+        q.jt.tired = false
+        assert g.enum_is_abstract_m(mut q, r)
+        match g.enum_abs_memo.lookup(k) {
+            .Some(v) => { assert v },
+            .None => { assert false },
+        }
+    }
+}
+
+test "gen/enum_memo_compiled_and_inner_classes_flags" {
+    let cs = gen_compile(r#"
+class T {
+    interface IBase {
+        void must();
+        default String label() { return "base"; }
+    }
+    interface IReabstract extends IBase {
+        void label();
+    }
+    interface IOverrideDefault extends IBase {
+        default void must() { }
+    }
+    enum Closed { A }
+    enum ConcreteOpen {
+        A { }
+    }
+    enum AbsDirect {
+        A { public void f() { } };
+        public abstract void f();
+    }
+    enum AbsReabstract implements IReabstract {
+        A {
+            public void must() { }
+            public String label() { return "x"; }
+        };
+        public void must() { }
+    }
+    enum ConcreteOverridden implements IOverrideDefault {
+        A { }
+    }
+    static class Nested {
+        enum InnerAbs {
+            A { public void go() { } };
+            public abstract void go();
+        }
+        enum InnerConcrete {
+            A { }
+        }
+    }
+}
+"#)
+    assert find_parsed(cs, "T$$Closed").flags & 0x0400u16 == 0u16
+    assert find_parsed(cs, "T$$Closed").flags & 0x0010u16 != 0u16
+    assert find_parsed(cs, "T$$ConcreteOpen").flags & 0x0400u16 == 0u16
+    assert find_parsed(cs, "T$$ConcreteOpen").flags & 0x0010u16 == 0u16
+    assert find_parsed(cs, "T$$AbsDirect").flags & 0x0400u16 != 0u16
+    assert find_parsed(cs, "T$$AbsReabstract").flags & 0x0400u16 != 0u16
+    assert find_parsed(cs, "T$$ConcreteOverridden").flags & 0x0400u16 == 0u16
+    assert find_parsed(cs, "T$$Nested$$InnerAbs").flags & 0x0400u16 != 0u16
+    assert find_parsed(cs, "T$$Nested$$InnerConcrete").flags & 0x0400u16 == 0u16
+
+    let t_bytes = em_find_bytes(cs, "T")
+    assert t_bytes.len() > 0
+    let tv = t_bytes.view_of()
+    match em_inner_access(tv, "T$$Closed") {
+        .Some(f) => { assert (f & 0x4010u16) == 0x4010u16 && (f & 0x0400u16) == 0u16 },
+        .None => { assert false },
+    }
+    match em_inner_access(tv, "T$$ConcreteOpen") {
+        .Some(f) => { assert (f & 0x4000u16) == 0x4000u16 && (f & 0x0410u16) == 0u16 },
+        .None => { assert false },
+    }
+    match em_inner_access(tv, "T$$AbsDirect") {
+        .Some(f) => { assert (f & 0x4400u16) == 0x4400u16 },
+        .None => { assert false },
+    }
+    match em_inner_access(tv, "T$$AbsReabstract") {
+        .Some(f) => { assert (f & 0x4400u16) == 0x4400u16 },
+        .None => { assert false },
+    }
+    match em_inner_access(tv, "T$$ConcreteOverridden") {
+        .Some(f) => { assert (f & 0x4000u16) == 0x4000u16 && (f & 0x0410u16) == 0u16 },
+        .None => { assert false },
+    }
+
+    let n_bytes = em_find_bytes(cs, "T$$Nested")
+    assert n_bytes.len() > 0
+    let nv = n_bytes.view_of()
+    match em_inner_access(nv, "T$$Nested$$InnerAbs") {
+        .Some(f) => { assert (f & 0x4400u16) == 0x4400u16 },
+        .None => { assert false },
+    }
+    match em_inner_access(nv, "T$$Nested$$InnerConcrete") {
+        .Some(f) => { assert (f & 0x4000u16) == 0x4000u16 && (f & 0x0410u16) == 0u16 },
+        .None => { assert false },
+    }
+}

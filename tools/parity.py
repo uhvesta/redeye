@@ -17,7 +17,7 @@ redeye a JAVA_HOME whose `java` is a stub: a request to the helper JVM comes bac
 a result is counted as `fallback`, whatever the tier lines say. --real-fallback runs those cases again with the real JDK.
 
 Results of a release that no installed JDK can compile for (25 with JDK 24) are UNVERIFIED: they are compared with
-`javac 24 --release 24 --enable-preview`, listed apart, and never counted as a pass or a failure.
+`javac <newest> --release <newest> --enable-preview`, listed apart, and never counted as a pass or a failure.
 
 Cases: tools/parity_cases/<group>/<Name>.java, or a directory <Name>/ with several files. Group javaN or javaN_topic:
 javac accepts from release N on. neg_*: javac rejects. neg_release: javac rejects at some release and accepts at 25.
@@ -86,8 +86,11 @@ def find_jdks() -> dict[int, Path]:
     javac = shutil.which("javac")
     path_home = [str(Path(javac).resolve().parent.parent)] if javac else []
     for home in [os.environ.get("JAVA_HOME", "")] + path_home + [p for q in pats for p in sorted(glob.glob(os.path.expanduser(q)))]:
-        rel = Path(home) / "release"
-        if not home or not rel.is_file() or not (Path(home) / "bin/javac").exists():
+        if not home:
+            continue
+        hp = Path(home).resolve()
+        rel = hp / "release"
+        if not rel.is_file() or not (hp / "bin/javac").exists():
             continue
         m = re.search(r'^JAVA_VERSION="([^"]+)"', rel.read_text(), re.M)
         if not m:
@@ -95,7 +98,7 @@ def find_jdks() -> dict[int, Path]:
         v = tuple(int(x) for x in re.findall(r"\d+", m[1]))
         feature = v[1] if v[0] == 1 else v[0]
         if feature not in found or found[feature][0] < v:
-            found[feature] = (v, Path(home))
+            found[feature] = (v, hp)
     return {k: found[k][1] for k in sorted(found)}
 
 
@@ -154,8 +157,8 @@ class JavaServer:
             except OSError:
                 shutil.rmtree(tmp, ignore_errors=True)
         self.cmd = [str(home / "bin/java"), "-Xverify:all", "-XX:+IgnoreUnrecognizedVMOptions", "-XX:-PrintWarnings",
-                    "-Xshare:auto", "-Xmx3g", "-XX:+UseParallelGC", "-Dfile.encoding=UTF-8", "-cp", str(self.classes),
-                    "ParityServer", str(threads)]
+                    "-Xshare:auto", "-Xmx3g", "-XX:+UseParallelGC", "-Dfile.encoding=UTF-8", "-Duser.language=en",
+                    "-cp", str(self.classes), "ParityServer", str(threads)]
         self.lock = threading.Lock()
         self.pending: dict[int, tuple[cf.Future, str, int]] = {}
         self.next = 0
@@ -533,7 +536,8 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
         elif c.group == "neg_release":
             complain(c, [RELEASES[-1]] if not g[RELEASES[-1]]["ok"] else [], "expected javac to accept")
             complain(c, real if all(g[r]["ok"] for r in real) else [], "expected javac to reject at some release")
-        elif c.group == "jdk_versions": pass
+        elif c.group in ("extremes", "jdk_versions"):
+            pass
         else:
             # not at every release: `_` was a name once
             complain(c, [r for r in real[-1:] if g[r]["ok"]], "expected javac to reject")
@@ -543,18 +547,21 @@ def check_corpus(cases, refs: References, pool) -> list[str]:
     return bad
 
 
-def cross_check(cases, refs: References, jdks, pool) -> list[str]:
-    """Compares `javac 24 --release N` with JDK N's own javac: accept/reject and line of the first error."""
-    out = []
+def cross_check(cases, refs: References, jdks, pool, out=None) -> list[str]:
+    """Compares `javac <newest> --release N` with JDK N's own javac: accept/reject and line of the first error."""
+    diffs = []
     jobs = [(c, n) for n in jdks if 8 <= n < refs.newest for c in cases]
 
     def one(job):
         c, n = job
-        key = hashlib.sha256((c.digest + str(jdks[n]) + (jdks[n] / "release").read_text()).encode()).hexdigest()[:32]
+        key = hashlib.sha256((c.digest + str(jdks[n]) + (jdks[n] / "release").read_text() + "utf8").encode()).hexdigest()[:32]
         f = refs.dir / f"{key}.own"
         if not f.exists():
             with tempfile.TemporaryDirectory(dir=CACHE) as d:
-                p = subprocess.run([str(jdks[n] / "bin/javac"), "-J-Duser.language=en", "-J-XX:TieredStopAtLevel=1", "-d", d, *map(str, c.files)], capture_output=True, text=True)
+                p = subprocess.run(
+                    [str(jdks[n] / "bin/javac"), "-J-Duser.language=en", "-J-XX:TieredStopAtLevel=1", "-encoding", "UTF-8", "-d", d, *map(str, c.files)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
             m = ERR_LINE.search(p.stderr)
             f.write_text(f"{p.returncode} {os.path.basename(m[1]) if m else ''} {m[2] if m else 0}")
         own, r = f.read_text().split(" "), refs.get(c, n)
@@ -564,9 +571,9 @@ def cross_check(cases, refs: References, jdks, pool) -> list[str]:
             return f"{c.id}@{n}: first error: JDK {n} {own[1]}:{own[2]}, --release {n} {r['errors'][0][:2]}"
     for x in pool.map(one, jobs):
         if x:
-            out.append(x)
-    print(f"cross-check with the javac of JDK {', '.join(str(n) for n in jdks if 8 <= n < refs.newest)}: {len(jobs)} compiles, {len(out)} differences")
-    return out
+            diffs.append(x)
+    print(f"cross-check with the javac of JDK {', '.join(str(n) for n in jdks if 8 <= n < refs.newest)}: {len(jobs)} compiles, {len(diffs)} differences", file=out or sys.stdout)
+    return diffs
 
 
 # ---------------------------------------------------------------- report
@@ -628,7 +635,7 @@ def table(title, results, key, order=None):
         print(f"  {k:<14}{sum(c.values()):>8}" + "".join(f"{c[x] or '.':>13}" for x in cols))
 
 
-def report(results, a):
+def report(results, a, newest):
     done = [r for r in results if not r["unverified"]]
     for mode in a.mode:
         rs = [r for r in done if r["mode"] == mode]
@@ -637,7 +644,7 @@ def report(results, a):
             table(f"{mode}, by group", rs, "group")
         u = [r for r in results if r["unverified"] and r["mode"] == mode]
         if u:
-            table(f"{mode}, UNVERIFIED releases (no JDK; compared with javac 24 --enable-preview, not counted)", u, "release")
+            table(f"{mode}, UNVERIFIED releases (no JDK; compared with javac {newest} --enable-preview, not counted)", u, "release")
     acc = [r for r in done if r["tier"] == "native" and "code" in r]
     if acc:
         s = [sum(r[k][i] for r in acc) for k in ("code", "lines") for i in (0, 1)]
@@ -750,13 +757,16 @@ def main() -> int:
             broken = check_corpus(cases, refs, pool)
             for b in broken:
                 print(f"CORPUS {b}", file=out)
+            cross_diffs = []
             if a.cross_check:
-                for x in cross_check(cases, refs, jdks, pool):
+                cross_diffs = cross_check(cases, refs, jdks, pool, out=out)
+                for x in cross_diffs:
                     print(f"  {x}", file=out)
             t1 = time.perf_counter()
-            print(f"corpus: {'BROKEN' if broken else 'as declared'}, {refs.computed} references computed, {t1 - t0:.1f}s", file=out)
+            cross_note = f", {len(cross_diffs)} cross-check diff{'s' if len(cross_diffs) != 1 else ''}" if a.cross_check else ""
+            print(f"corpus: {'BROKEN' if broken or cross_diffs else 'as declared'}, {refs.computed} references computed{cross_note}, {t1 - t0:.1f}s", file=out)
             if a.check_corpus:
-                return 2 if broken else 0
+                return 2 if broken or cross_diffs else 0
 
             if not a.exe.exists():
                 die(f"{a.exe} does not exist")
@@ -800,16 +810,22 @@ def main() -> int:
         shutil.rmtree(tmp, ignore_errors=True)
 
     if a.json:
-        blob = json.dumps({"reference": newest, "unverified": [r for r in rels if r > newest], "corpus_errors": broken, "results": results}, indent=1)
+        blob = json.dumps({
+            "reference": newest,
+            "unverified": [r for r in rels if r > newest],
+            "corpus_errors": broken,
+            "cross_check_errors": cross_diffs,
+            "results": results,
+        }, indent=1)
         print(blob) if str(a.json) == "-" else a.json.write_text(blob)
     if str(a.json) != "-":
-        report(results, a)
+        report(results, a, newest)
     failed = [r for r in results if not r["unverified"] and (r["verdict"] in FAILS or "real_fallback" in r or a.require_native and r["verdict"] == "fallback")]
     worker = drivers.get("worker")
     n = sum(not r["unverified"] for r in results)
     print(f"\n{len(failed)} mismatches in {n} results ({sum(r['verdict'] == 'fallback' for r in results if not r['unverified'])} fallbacks, "
           f"{sum(r['unverified'] for r in results)} unverified){f', worker restarted {worker.restarts} times' if worker and worker.restarts else ''}; {time.perf_counter() - t0:.1f}s", file=out)
-    return 2 if broken else 1 if failed else 0
+    return 2 if broken or cross_diffs else 1 if failed else 0
 
 
 if __name__ == "__main__":

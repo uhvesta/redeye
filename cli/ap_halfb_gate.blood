@@ -85,6 +85,8 @@ pub fn ap_halfb_implicit_refused(opts: CompileOpts, jdk_version: u16, ctx: ApHal
 /// - F8 missing or non-directory `-s` refused
 pub fn can_run_ap_two_phase(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGateCtx) -> Option<str> {
     if !ctx.halfb_enabled { return .Some("two-phase AP disabled") }
+    if opts.unsure != "" { return .Some(opts.unsure.clone()) }
+    if opts.class_names.len() > 0u64 { return .Some("class names") }
     if opts.proc_mode is .None { return .Some("-proc:none") }
     if opts.proc_mode is .Only { return .Some("-proc:only") }
     if !ap_halfb_processors_run(opts, jdk_version, ctx.proc_full) { return .Some("annotation processors do not run") }
@@ -94,7 +96,18 @@ pub fn can_run_ap_two_phase(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGat
     for x in opts.xlint {
         if x != "none" && !x.starts_with("-") { return .Some("-Xlint:$x") }
     }
+    let plan = extract_module_plan(opts)
+    if plan.error != "" { return .Some(plan.error) }
+    if module_flags_refused(opts, plan) is .Some(why) { return .Some(why) }
+    if opts.release is .Some(_) && plan.add_exports.len() > 0u64 {
+        return .Some("--add-exports with --release")
+    }
     let extra = filter_javac_extra_flags(opts.extra_flags)
+    let paths = path_opts(extra.clone())
+    // Two-phase AP handles --processor-module-path in Phase 1 and strips it before Phase 2.
+    let path_opts_check = opts.clone()
+    path_opts_check.proc_mode = .None
+    if paths_refused_for_typed(path_opts_check, paths) is .Some(why) { return .Some(why) }
     let i: u64 = 0u64
     while i < extra.len() {
         let flag = extra[i]
@@ -126,6 +139,11 @@ pub fn can_run_ap_two_phase(opts: CompileOpts, jdk_version: u16, ctx: ApHalfBGat
     let source = opts.source_ver ?? opts.release ?? jdk_version
     if source > (opts.target_ver ?? opts.release ?? jdk_version) {
         return .Some("-target is older than -source")
+    }
+    if opts.source_ver is .Some(v) {
+        if v < jdk_version && paths.system is .None && options_lint(opts) {
+            return .Some("-source $v without --release has a warning")
+        }
     }
     if !compared(source) { return .Some("-source $source has not been compared yet") }
     let release = opts.release ?? opts.target_ver ?? jdk_version

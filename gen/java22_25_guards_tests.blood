@@ -1,0 +1,142 @@
+/// Pure cached unit tests for defensive Java 22-25 guards:
+/// - `gen/flow.blood:97-98` (`catch` `local_at` `NONE` guard & unnamed `_` catch)
+/// - `gen/lambda.blood:466` (lambda param `local_at` `NONE` guard & unnamed `_` params)
+/// - `gen/gen.blood:675` (`ctor_call_at` `JF_RECV == 0u8` guard on `this(...)` vs `o.super(...)`)
+/// - `gen/level.blood:34` (parenthesized flexible constructor gate: non-top-level `super()` still refused at Java 25)
+namespace redeye.gen
+
+priv fn j22g_find_ctor_body(a: langserve.JAttr) -> u32 {
+    let count = a.c.tree.nodes.len()
+    for i in 0..count {
+        let n = a.c.tree.nodes[i]
+        if n.k == langserve.J_METHOD && (n.f & langserve.JF_CTOR) != 0u8 && (n.f & langserve.JF_BODY) != 0u8 {
+            assert n.n > 0u32
+            return a.c.tree.kid(n, (n.n - 1u32).to_u64())
+        }
+    }
+    assert false
+    langserve.NONE
+}
+
+test "gen/j22_unnamed_catch_and_level_gate" {
+    let src = r#"class T {
+    static int f(int x) {
+        try {
+            if (x < 0) throw new IllegalArgumentException("x");
+            return x;
+        } catch (IllegalArgumentException _) {
+            return 1;
+        }
+    }
+}
+"#
+    let cs = gen_compile_opts(src.clone(), [], JAVA_24, Opts {})
+    assert method_catches(cs.clone(), "T", "f").contains("java/lang/IllegalArgumentException")
+    assert method_code(cs, "T", "f").contains("ireturn")
+
+    let cs_vars = gen_compile_opts(src.clone(), [], JAVA_24, Opts { vars: true })
+    assert method_catches(cs_vars.clone(), "T", "f").contains("java/lang/IllegalArgumentException")
+    assert method_code(cs_vars, "T", "f").contains("ireturn")
+
+    match gen_compile_full([("T.java", src)], [], 65u16, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("the name _"),
+    }
+}
+
+test "gen/j22_unnamed_lambda_params_and_level_gate" {
+    let src = r#"import java.util.function.BiFunction;
+class T {
+    static Integer first(Integer a, Integer b) {
+        BiFunction<Integer, Integer, Integer> f = (x, _) -> x;
+        return f.apply(a, b);
+    }
+    static String both(Integer a, Integer b) {
+        BiFunction<Integer, Integer, String> g = (_, _) -> "both";
+        return g.apply(a, b);
+    }
+}
+"#
+    let extra = concat_stubs([box_stubs(), func_stubs()])
+    let cs = gen_compile_opts(src.clone(), extra.clone(), JAVA_24, Opts {})
+    assert class_methods(cs.clone(), "T").contains("lambda$$")
+    assert class_bsms(cs, "T").contains("LambdaMetafactory.metafactory")
+
+    let cs_vars = gen_compile_opts(src.clone(), extra.clone(), JAVA_24, Opts { vars: true })
+    assert class_methods(cs_vars.clone(), "T").contains("lambda$$")
+    assert class_bsms(cs_vars, "T").contains("LambdaMetafactory.metafactory")
+
+    match gen_compile_full([("T.java", src)], extra.view_of(), 65u16, Opts {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("the name _"),
+    }
+}
+
+test "gen/j25_ctor_call_at_recv_flag_guard" {
+    // Plain `this(1)` is recognized as delegating call at statement index 0.
+    let src_this = "class T { T() { this(1); } }"
+    let d_this = langserve.Doc.open(0u32, .Java, std.bytes.of_str(src_this))
+    let a_this = langserve.JAttr.open(0u32, std.bytes.of_str(src_this))
+    let b_id = j22g_find_ctor_body(a_this)
+    let bn = a_this.c.tree.node(b_id)
+    let got0 = ctor_call_at(d_this.cx(), a_this, bn)
+    assert got0.0 == 2u8
+    assert got0.1 == 0u64
+    assert starts_with(d_this.cx(), a_this, bn) == 2u8
+
+    // Setting `JF_RECV` on a `this(...)` call prevents `ctor_call_at` from treating it as `this(...)`.
+    let stmt_id = a_this.c.tree.kid(bn, 0u64)
+    let stmt_n = a_this.c.tree.node(stmt_id)
+    let call_id = a_this.c.tree.kid(stmt_n, 0u64)
+    let call_n = a_this.c.tree.nodes[call_id.to_u64()]
+    assert call_n.k == langserve.J_CALL
+    call_n.f = call_n.f | langserve.JF_RECV
+    a_this.c.tree.nodes[call_id.to_u64()] = call_n
+    let got1 = ctor_call_at(d_this.cx(), a_this, bn)
+    assert got1.0 == 0u8
+    assert got1.1 == 0u64
+    assert starts_with(d_this.cx(), a_this, bn) == 0u8
+
+    // Qualified `o.super()` carries `JF_RECV` and must still be recognized as `super(...)`.
+    let src_qsup = "class Sub extends Outer.Base { Sub(Outer o) { int y = 1; o.super(); } }"
+    let d_qsup = langserve.Doc.open(0u32, .Java, std.bytes.of_str(src_qsup))
+    let a_qsup = langserve.JAttr.open(0u32, std.bytes.of_str(src_qsup))
+    let qb_id = j22g_find_ctor_body(a_qsup)
+    let qbn = a_qsup.c.tree.node(qb_id)
+    let got2 = ctor_call_at(d_qsup.cx(), a_qsup, qbn)
+    assert got2.0 == 1u8
+    assert got2.1 == 1u64
+    assert starts_with(d_qsup.cx(), a_qsup, qbn) == 1u8
+}
+
+test "gen/j25_flexible_ctor_nested_block_still_refused" {
+    let nested = r#"class T {
+    static class Base { Base() {} }
+    static class Sub extends Base {
+        Sub(boolean ok) {
+            if (ok) { super(); }
+        }
+    }
+}
+"#
+    match gen_compile_full([("T.java", nested)], [], 69u16, Opts { javac: 25u16 }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("constructor call after a statement"),
+    }
+
+    let flex = r#"class T {
+    static class Base { Base(int x) {} }
+    static class Sub extends Base {
+        Sub(int y) {
+            int z = y + 1;
+            super(z);
+        }
+    }
+}
+"#
+    match gen_compile_full([("T.java", flex.clone())], [], 68u16, Opts { javac: 24u16 }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("constructor call after a statement"),
+    }
+    assert gen_compile_opts(flex, [], 69u16, Opts { javac: 25u16 }).len() > 0
+}

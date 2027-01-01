@@ -36,7 +36,12 @@ fn Gen.shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
     let best: u64 = 0
     for idx in 1..found.len() {
         let (ir, br) = (found[idx].1, found[best].1)
-        if ir != br && ir != langserve.JT_UNK && br != langserve.JT_UNK && is_ref(ir) && is_ref(br) && q.java_goes_j(br, ir) == 1u8 { best = idx }
+        if ir == langserve.JT_UNK || br == langserve.JT_UNK { g.no(cx, n, "lambda with several erasures"); return .None }
+        if ir != br && is_ref(ir) && is_ref(br) {
+            let fits = q.java_goes_j(br, ir)
+            if fits == 2u8 { g.no(cx, n, "lambda with several erasures"); return .None }
+            if fits == 1u8 { best = idx }
+        }
     }
     let best_m = found[best].0
     let own = q.jt.inst(home_of(q, best_m), 0, 0)
@@ -62,17 +67,28 @@ fn Gen.shape(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.
 }
 
 /// Returns the erased return type of method `zr` declared in `r` when viewed as a member of `target`, or `JT_UNK`.
+/// Raw supertypes (`up.args.len() == 0`) erase `zr`'s declared return type directly per JLS 4.8.
 fn erased_ret_in(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, zr: langserve.Ref) -> u32 needs { langserve.Stop } {
     let up = q.java_as(target, r) ?? return langserve.JT_UNK
-    if up.args.len() != q.java_arity(r) { return langserve.JT_UNK }
+    let arity = q.java_arity(r)
+    if up.args.len() != 0 && up.args.len() != arity { return langserve.JT_UNK }
     let ret = q.java_sig(zr)
     erased(mut q, if up.args.len() > 0 { langserve.java_subst(ret, r, up.args.view_of()) } else { ret })
 }
 
 /// Adds the declarations of abstract method `m` in the types of interface `r` that none of the others there overrides, the
-/// last type first. False when a type has several that may be meant or matching is ambiguous or raw/uncertain.
+/// last type first. False when a type has several that may be meant or matching is ambiguous or uncertain.
+/// Raw superinterfaces (`up.args.len() == 0`) match and return erased parameter/return types per JLS 4.8.
 fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>) -> bool needs { langserve.Stop } {
+    let seen: Set<u64> = Set.new()
+    callers_seen(mut q, target, r, m, params, mut out, mut seen)
+}
+
+fn callers_seen(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langserve.Ref, params: [langserve.Ty], mut out: Vec<(langserve.Ref, u32)>, mut seen: Set<u64>) -> bool needs { langserve.Stop } {
+    let rk = ref_key(r)
+    if seen.contains(rk) { return true }
     for o in out { let oh = home_of(q, o.0); if q.java_is_sub(oh, r) { return true } }
+    seen.insert(rk)
     let yh = q.w.x.sym(m).h
     let d = q.jattr_method_desc(m) ?? ""
     let own: Vec<(langserve.Ref, u32)> = []
@@ -89,7 +105,8 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
         let ps = q.java_params_of(zr)
         if ps.len() != params.len() { continue }
         let up = q.java_as(target, r) ?? return false
-        if up.args.len() != q.java_arity(r) { return false }
+        let arity = q.java_arity(r)
+        if up.args.len() != 0 && up.args.len() != arity { return false }
         let fit = true
         for j in 0..ps.len() {
             let sp = if up.args.len() > 0 { langserve.java_subst(ps[j], r, up.args.view_of()) } else { ps[j].clone() }
@@ -105,6 +122,7 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
     }
     if own.len() > 1 {
         // The others are overloads.
+        if d.is_empty() { return false }
         let like: Vec<(langserve.Ref, u32)> = []
         for o in own { if (q.jattr_method_desc(o.0) ?? "") == d { like.push(o) } }
         if like.len() != 1 { return false }
@@ -113,7 +131,7 @@ fn callers(mut q: langserve.Q, target: langserve.Ty, r: langserve.Ref, m: langse
     if own.len() == 1 { out.push(own[0]) }
     let (_, ifs) = bases_of(mut q, r)
     let k = ifs.len()
-    while k > 0 { k -= 1; if !callers(mut q, target, ifs[k], m, params, mut out) { return false } }
+    while k > 0 { k -= 1; if !callers_seen(mut q, target, ifs[k], m, params, mut out, mut seen) { return false } }
     true
 }
 
@@ -145,7 +163,7 @@ fn Gen.maker(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNod
     let args: Vec<u32> = [g.w.cp.k_method_type(k1), h, g.w.cp.k_method_type(k2)]
     if odd {
         args.push(g.w.cp.k_int((if o.serial { 1i32 } else { 0i32 }) + (if o.marks.len() > 0 { 2i32 } else { 0i32 }) + 4i32))
-        if o.marks.len() > 0 { args.push(g.w.cp.k_int(o.marks.len().to_i32())); for m in o.marks { let c = g.cname(mut q, m); args.push(g.w.cp.k_class(c)) } }
+        if o.marks.len() > 0 { args.push(g.w.cp.k_int(o.marks.len().to_i32())); for m in o.marks { args.push(g.class_k(mut q, m)) } }
         args.push(g.w.cp.k_int(o.calls.len().to_i32()))
         for d in o.calls { let k = g.w.cp.sym(d); args.push(g.w.cp.k_method_type(k)) }
     }
@@ -162,7 +180,7 @@ fn Gen.maker(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, n: langserve.JNod
 /// with the same hash each has its own number.
 fn Gen.lasting_name(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, from: str, o: Shape, caps: Vec<u32>) -> str needs { langserve.Stop } {
     let n = a.c.tree.node(id)
-    let of = if n.k == langserve.J_MREF && !g.ref_name.is_empty() { g.ref_sig.clone() } else { g.lam_sig.clone() }
+    let of = if n.k == langserve.J_MREF && g.mref_field_name() && !g.ref_name.is_empty() { g.ref_sig.clone() } else { g.lam_sig.clone() }
     if of.is_empty() || g.lam_var == "?" { g.no(cx, n, "name of a serializable lambda"); return "" }
     let text = "$of:${q.jattr_binary(home_of(q, o.m)).replace("/", ".")} "
     if !g.lam_var.is_empty() { text.push("${g.lam_var}=") }
@@ -223,18 +241,36 @@ fn Gen.read_back(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     // javac goes through the names in the order of a `java.util.HashMap`.
     let serials = g.serials.clone()
     let names: Vec<str> = []
-    for i in serials { let s = g.called(mut q, cx, mut a, i); if !g.why.is_empty() { return }; if !names.contains(s) { names.push(s) } }
+    let by_name: Map<str, Vec<u32>> = Map.new()
+    for i in serials {
+        let s = g.called(mut q, cx, mut a, i)
+        if !g.why.is_empty() { return }
+        if !by_name.contains_str(s) { names.push(s.clone()) }
+        by_name.push_entry(s, i)
+    }
     let size: u32 = 16u32
     while names.len().to_u32() * 4u32 > size * 3u32 { size *= 2u32 }
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0u32..size { buckets.push([]) }
+    let name_hashes: Vec<i32> = []
+    let seen_hashes: Set<u32> = Set.new()
+    for ni in 0..names.len() {
+        let hs = java_hash(names[ni])
+        let h = hs.to_u32()
+        if seen_hashes.contains(h) { g.no(cx, cls, "names of serializable lambdas with one hash"); return }
+        seen_hashes.insert(h)
+        name_hashes.push(hs)
+        let b = ((h ^ (h >> 16)) & (size - 1u32)).to_u64()
+        buckets[b].push(ni)
+    }
     let words: Vec<(str, i32, i32)> = []
-    for b in 0u32..size { for s in names {
-        let h = java_hash(s).to_u32()
-        if (h ^ (h >> 16)) & (size - 1u32) != b { continue }
-        let hs = java_hash(s)
-        for w in words { if w.1 == hs { g.no(cx, cls, "names of serializable lambdas with one hash"); return } }
-        let idx = words.len().to_i32()
-        words.push((s.clone(), hs, idx))
-    } }
+    for bi in 0..buckets.len() {
+        for j in 0..buckets[bi].len() {
+            let ni = buckets[bi][j]
+            let idx = words.len().to_i32()
+            words.push((names[ni].clone(), name_hashes[ni], idx))
+        }
+    }
     let tries: u8 = 0u8
     loop {
         g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: true, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
@@ -255,11 +291,13 @@ fn Gen.read_back(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let ends: Vec<u32> = []
         for w in words {
             g.m.switch_case(sw, w.2)
-            for i in serials {
-                if g.called(mut q, cx, mut a, i) != w.0 { continue }
-                g.m.land_here(out)
-                out = g.read_one(mut q, cx, mut a, i)
-                if !g.why.is_empty() { return }
+            if by_name.get_view_str(w.0) is .Some(group) {
+                for j in 0..group.len() {
+                    let i = group[j]
+                    g.m.land_here(out)
+                    out = g.read_one(mut q, cx, mut a, i)
+                    if !g.why.is_empty() { return }
+                }
             }
             let j = g.m.branch(redeye.classfile.OP_GOTO)
             out = g.m.merge_chains(out, j)

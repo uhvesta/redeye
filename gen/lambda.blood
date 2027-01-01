@@ -18,6 +18,7 @@ fn Gen.find_lambdas(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lan
     g.lam_at.clear()
     g.lam_out.clear()
     g.serials.clear()
+    if !g.has_lambdas { return }
     let counts: Map<str, u32> = Map.new()
     for k in ks {
         let c = a.c.tree.node(k)
@@ -59,6 +60,7 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     let s = langserve.JSam {}
     let serial = false
     let u = Uses { me: false, out: false, seen: [] }
+    let head = ""
     if n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF {
         s = q.jattr_sam(cx, mut a, id)
         if !s.ok { g.no(cx, n, "function type not certain"); return }
@@ -81,11 +83,15 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
                 while i > pos { caps[i] = caps[i - 1]; i -= 1 }
                 caps[pos] = CAP_OUTER
             }
-            let of = if n.k == langserve.J_MREF && !g.ref_name.is_empty() { g.ref_name.clone() } else { from.clone() }
-            let head = if serial { g.lasting_name(mut q, cx, mut a, id, of, o, caps) } else { "lambda$$$of$$" }
-            let c = counts.lookup(head) ?? if serial { 1u32 } else { 0u32 }
-            counts.insert(head.clone(), c + 1u32)
-            g.lams.push(Lam { node: id, name: "$head$c", bare: true, caps: [], d: "" })
+            let of = if n.k == langserve.J_MREF && g.mref_field_name() && !g.ref_name.is_empty() { g.ref_name.clone() } else { from.clone() }
+            head = if serial { g.lasting_name(mut q, cx, mut a, id, of, o, caps) } else { "lambda$$$of$$" }
+            let name = ""
+            if !g.lambda_post_order() {
+                let c = counts.lookup(head) ?? if serial { 1u32 } else { 0u32 }
+                counts.insert(head.clone(), c + 1u32)
+                name = "$head$c"
+            }
+            g.lams.push(Lam { node: id, name, bare: true, caps: [], d: "" })
             g.lam_at.insert(id, at.to_u32())
         }
         if !g.why.is_empty() { return }
@@ -99,6 +105,12 @@ fn Gen.lambdas_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langs
     if !g.why.is_empty() { return }
     if serial { g.serials.push(id) }
     if !made { return }
+    if g.lambda_post_order() {
+        let key = if serial { head.clone() } else { "" }
+        let c = counts.lookup(key) ?? if serial { 1u32 } else { 0u32 }
+        counts.insert(key, c + 1u32)
+        g.lams[at].name = "$head$c"
+    }
     let d = "("
     for l in caps { let t = g.local_type(mut q, cx, mut a, l); d.push(desc(mut q, t)) }
     for p in s.params { g.note_type(mut q, p) }
@@ -132,6 +144,7 @@ fn Gen.kept_as(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
 fn Gen.mref_in(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, r: langserve.JMref, s: langserve.JSam) -> Vec<u32> needs { langserve.Stop } {
     let out: Vec<u32> = []
     if r.k == langserve.JR_BOUND { out.push(g.type_of(mut q, cx, mut a, a.c.tree.kid(a.c.tree.node(id), 0))) }
+    if r.k == langserve.JR_ARRAY && g.array_mref_int() { out.push(langserve.JT_INT); return out }
     let fixed = r.params.len() + if r.k == langserve.JR_UNBOUND { 1 } else { 0 }
     for i in 0..s.params.len() { let t = erased(mut q, if r.spread && i + 1 >= fixed { r.elem } else { s.params[i] }); out.push(t) }
     out
@@ -414,7 +427,10 @@ fn Gen.handle(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     if d.is_empty() { g.no(cx, n, "method reference not certain"); return .None }
     let owner = if made || r.k == langserve.JR_CTOR { g.cname(mut q, st) } else { let h = erased(mut q, inst(home_of(q, r.r))); g.cname(mut q, h) }
     if !made && r.k != langserve.JR_CTOR {
-        if iface && home_of(q, r.r) == q.java_lang("Object").r { owner = g.cname(mut q, st) } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
+        if iface && home_of(q, r.r) == q.java_lang("Object").r {
+            if g.iface_object_virtual() { owner = "java/lang/Object"; iface = false }
+            else { owner = g.cname(mut q, st) }
+        } else { iface = q.w.x.sym(home_of(q, r.r)).kind == langserve.K_INTERFACE }
     }
     if !made { g.note_member(mut q, r.r) }
     let o = g.w.cp.k_class(owner)
@@ -440,32 +456,35 @@ fn Gen.lambda_methods(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: l
 fn Gen.lambda_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, i: u64, major: u16) needs { langserve.Stop } {
     let id = g.lams[i].node
     let n = a.c.tree.node(id)
-    let bare = g.lams[i].bare
+    let is_bare = g.lams[i].bare
     let caps = g.lams[i].caps.clone()
     let s = q.jattr_sam(cx, mut a, id)
     let nk = g.w.cp.sym(g.lams[i].name)
     let dk = g.w.cp.sym(g.lams[i].d)
     g.in_ctor = false
     g.in_init = false
-    g.in_static = bare
+    g.in_static = is_bare
     g.in_lambda = true
     g.ret = erased(mut q, s.ret)
-    g.w.begin_method((if bare { 0x100Au16 } else { 0x1002u16 }) | (if major < 61u16 && (g.c.strict || g.strict_code(cx, a, id)) { 0x0800u16 } else { 0u16 }), nk, dk)
+    g.w.begin_method((if is_bare { 0x100Au16 } else { 0x1002u16 }) | (if major < 61u16 && (g.c.strict || g.strict_code(cx, a, id)) { 0x0800u16 } else { 0u16 }), nk, dk)
     let ks = kids(a, n)
     let tries: u8 = 0u8
     loop {
-        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: bare, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
+        g.m.begin(mut g.w.cp, redeye.classfile.MethodShape { is_static: is_bare, owner: g.cls, desc: dk, major, fat: tries > 0u8 })
         g.slots.clear()
         g.exits.clear()
         g.label = 0u32
-        let at: u32 = if bare { 0u32 } else { 1u32 }
-        if !bare { g.show_this() }
+        let at: u32 = if is_bare { 0u32 } else { 1u32 }
+        if !is_bare { g.show_this() }
         for l in caps { g.slots.insert(l, at); g.show_local(mut q, cx, mut a, l, at, true); at += redeye.classfile.v_width(g.m.local_type(at)) }
         if n.k == langserve.J_MREF { g.line(cx, n.a); g.mref_body(mut q, cx, mut a, id, s, at) } else {
             for p in 0..ks.len() - 1 {
-                let l = local_at(cx, a.c.tree.node(ks[p]).t)
-                g.slots.insert(l, at)
-                g.show_local(mut q, cx, mut a, l, at, true)
+                let pt = a.c.tree.node(ks[p]).t
+                let l = if pt == langserve.NONE { langserve.NONE } else { local_at(cx, pt) }
+                if l != langserve.NONE {
+                    g.slots.insert(l, at)
+                    g.show_local(mut q, cx, mut a, l, at, true)
+                }
                 at += redeye.classfile.v_width(g.m.local_type(at))
             }
             let b = ks[ks.len() - 1]
@@ -508,7 +527,7 @@ fn Gen.lambda_method(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: la
         let fails: Vec<u32> = []
         let own = home_of(q, s.m)
         let args: Vec<langserve.Ty> = if q.java_as(on.target, own) is .Some(up) { up.args.clone() } else { [] }
-        for t in ts { let e = erased(mut q, if args.len() > 0 { langserve.java_subst(t, own, args.view_of()) } else { t.clone() }); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; let cn = g.cname(mut q, e); fails.push(g.w.cp.k_class(cn)) }
+        for t in ts { let e = erased(mut q, if args.len() > 0 { langserve.java_subst(t, own, args.view_of()) } else { t.clone() }); if e == langserve.JT_UNK { g.no(cx, n, "throws clause"); return }; fails.push(g.class_k(mut q, e)) }
         if fails.len() > 0 { g.w.methods.refs_attr(mut g.w.cp, "Exceptions", fails.view_of()) }
     }
     if n.k == langserve.J_LAMBDA { g.lambda_types(mut q, cx, mut a, n, s.params) }
@@ -549,7 +568,7 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     let i: u64 = 0
     if r.k == langserve.JR_CTOR {
-        let k = g.w.cp.k_class(g.cname(mut q, st))
+        let k = g.class_k(mut q, st)
         g.m.new_object(mut g.w.cp, k)
         g.m.emit(redeye.classfile.OP_DUP)
         if g.inner(q, r.site.r) { let ht = q.jt.inst(g.outer_holder(q, r.site.r), 0, 0); if !g.outer_of(mut q, cx, n, r.site.r, ht) { return } }
@@ -614,7 +633,8 @@ fn Gen.mref_body(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
         let sn = q.jt.nodes[st.to_u64()]
         let iface = sn.k == langserve.JK_INST && q.w.x.sym(langserve.Ref { file: sn.file, sym: sn.sym }).kind == langserve.K_INTERFACE
         let clone = r.r.sym == langserve.NONE || sn.k == langserve.JK_ARRAY && q.w.x.name(r.r) == "clone"
-        let o = if clone { g.w.cp.k_class(g.cname(mut q, st)) } else { g.owner(mut q, r.site, r.r) }
+        let o = if clone { g.class_k(mut q, st) } else { g.owner(mut q, r.site, r.r) }
+        if !clone && iface && home_of(q, r.r) == q.java_lang("Object").r && g.iface_object_virtual() { o = g.w.cp.k_class("java/lang/Object"); iface = false }
         let nk = g.w.cp.sym(if clone { "clone" } else { q.w.x.name(r.r) })
         let ds = if clone { "()Ljava/lang/Object;" } else { q.jattr_method_desc(r.r) ?? "" }
         if ds.is_empty() { g.no(cx, n, "method reference not certain"); return }

@@ -218,6 +218,12 @@ pub struct MethodBuilder {
     priv open_jumps: u32,
     priv frames: Vec<Frame>,
     priv changes: Vec<LocalChange>,
+    /// Per-slot indices into `changes` (strictly increasing), built lazily.
+    priv slot_changes: Vec<Vec<u32>>,
+    /// Number of leading entries of `changes` already indexed in `slot_changes`.
+    priv slot_changes_built: u64,
+    /// One past the highest slot with entries in `slot_changes` since `begin`.
+    priv slot_changes_hi: u64,
     priv labels: Vec<Label>,
     priv switches: Vec<Switch>,
     priv open_switches: u32,
@@ -264,6 +270,9 @@ pub fn MethodBuilder.new() -> MethodBuilder {
         open_jumps: 0u32,
         frames: Vec.with_capacity(128),
         changes: Vec.with_capacity(128),
+        slot_changes: [],
+        slot_changes_built: 0u64,
+        slot_changes_hi: 0u64,
         labels: [],
         switches: [],
         open_switches: 0u32,
@@ -309,6 +318,11 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.open_jumps = 0u32
     m.frames.clear()
     m.changes.clear()
+    for i in 0..m.slot_changes_hi {
+        m.slot_changes[i].clear()
+    }
+    m.slot_changes_built = 0u64
+    m.slot_changes_hi = 0u64
     m.labels.clear()
     m.switches.clear()
     m.open_switches = 0u32
@@ -320,22 +334,48 @@ pub fn MethodBuilder.begin(mut m: MethodBuilder, mut cp: ConstPool, shape: Metho
     m.first_fault = .None
 
     if !shape.is_static {
-        let _ = m.new_local(v_object(shape.owner))
-        m.locals[0] = if shape.is_init { V_UNINIT_THIS } else { v_object(shape.owner) }
+        let decl = v_object(shape.owner)
+        let v = if shape.is_init { V_UNINIT_THIS } else { decl }
+        m.locals.push(v)
+        m.seen.push(v)
+        m.vars.push(Variable { declared: decl, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
+        m.changes.push(LocalChange { pc: 0u32, slot: 0u32, v: v })
     }
     let sig = cp.sig_of(shape.desc)
     m.result = cp.sigs[sig + 2]
-    for i in 0..cp.sigs[sig + 1].to_u64() {
+    let n_params = cp.sigs[sig + 1].to_u64()
+    for i in 0..n_params {
         let v = cp.sigs[sig + 3 + i]
-        let slot = m.new_local(v)
-        m.locals[slot.to_u64()] = v
+        let slot = m.locals.len().to_u32()
+        m.locals.push(v)
+        m.seen.push(v)
+        m.vars.push(Variable { declared: v, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
+        m.changes.push(LocalChange { pc: 0u32, slot: slot, v: v })
+        if is_wide(v) {
+            m.locals.push(V_TOP)
+            m.seen.push(V_TOP)
+            m.vars.push(Variable { declared: V_TOP, name: 0u32, desc: 0u32, sig: 0u32, since: 0u32 })
+        }
     }
+    m.max_locals = m.locals.len().to_u32()
     if m.locals.len() > 255 {
         m.fail(.TooManyParameters)
     }
-    m.sync()
     // Snapshot 0 is the frame the method starts with.
-    let _ = m.snapshot()
+    let n = m.locals.len()
+    while n > 0 && m.locals[n - 1] == V_TOP {
+        n = n - 1
+    }
+    for i in 0..n {
+        m.snap_types.push(m.locals[i])
+    }
+    m.snaps.push(Snapshot {
+        at: 0u32,
+        n_locals: n.to_u32(),
+        n_stack: 0u32,
+        depth: 0u32,
+        pc: NOWHERE,
+    })
 }
 
 /// Records a fault at the current pc, unless there is one already.
@@ -362,6 +402,11 @@ pub fn MethodBuilder.here(m: MethodBuilder) -> u32 {
 /// Whether the next instruction is reachable. Others are dropped.
 pub fn MethodBuilder.is_alive(m: MethodBuilder) -> bool {
     m.alive || m.waiting != 0u32
+}
+
+/// Whether jumps are emitted in wide form (`goto_w`).
+pub fn MethodBuilder.is_fat(m: MethodBuilder) -> bool {
+    m.fat
 }
 
 pub fn MethodBuilder.mark_dead(mut m: MethodBuilder) {
@@ -683,20 +728,54 @@ pub fn MethodBuilder.agree(mut m: MethodBuilder, chain: u32, v: u32) {
 /// The jumps of `chain` arrive with `v` on top of the stack in place of the reference that they had there.
 pub fn MethodBuilder.retop(mut m: MethodBuilder, chain: u32, v: u32) {
     if chain == 0u32 { return }
+    let remapped: Map<u32, u32> = Map.new()
+    let last_old = NOWHERE
+    let last_new = NOWHERE
+    let has_more = false
     let j = chain
     loop {
         j = m.jumps[j.to_u64()].next
-        let s = m.snaps[m.jumps[j.to_u64()].snap.to_u64()]
+        let old_snap = m.jumps[j.to_u64()].snap
+        let s = m.snaps[old_snap.to_u64()]
         let n = (s.n_locals + s.n_stack).to_u64()
-        if s.n_stack == 0u32 || !v_is_ref(m.snap_types[s.at.to_u64() + n - 1]) { m.fail(.OperandType); return }
-        if m.snap_types[s.at.to_u64() + n - 1] != v {
-            if m.jumps[j.to_u64()].left == 0u32 { m.jumps[j.to_u64()].left = m.snap_types[s.at.to_u64() + n - 1] }
-            // Others may have the same snapshot.
-            let at = m.snap_types.len()
-            for i in 0..n - 1 { m.snap_types.push(m.snap_types[s.at.to_u64() + i]) }
-            m.snap_types.push(v)
-            m.jumps[j.to_u64()].snap = m.snaps.len().to_u32()
-            m.snaps.push(Snapshot { at: at.to_u32(), n_locals: s.n_locals, n_stack: s.n_stack, depth: s.depth, pc: s.pc })
+        if s.n_stack == 0u32 { m.fail(.OperandType); return }
+        let top = m.snap_types[s.at.to_u64() + n - 1]
+        if !v_is_ref(top) { m.fail(.OperandType); return }
+        if top != v {
+            if m.jumps[j.to_u64()].left == 0u32 { m.jumps[j.to_u64()].left = top }
+            let cached = if old_snap == last_old {
+                last_new
+            } else if has_more {
+                remapped.lookup(old_snap) ?? NOWHERE
+            } else {
+                NOWHERE
+            }
+            if cached != NOWHERE {
+                m.jumps[j.to_u64()].snap = cached
+            } else {
+                // Others may have the same snapshot.
+                let at = m.snap_types.len()
+                for i in 0..n - 1 {
+                    let t = m.snap_types[s.at.to_u64() + i]
+                    m.snap_types.push(t)
+                }
+                m.snap_types.push(v)
+                let new_snap = m.snaps.len().to_u32()
+                m.snaps.push(Snapshot { at: at.to_u32(), n_locals: s.n_locals, n_stack: s.n_stack, depth: s.depth, pc: s.pc })
+                m.jumps[j.to_u64()].snap = new_snap
+                if last_old == NOWHERE {
+                    last_old = old_snap
+                    last_new = new_snap
+                } else {
+                    if !has_more {
+                        remapped.insert(last_old, last_new)
+                        has_more = true
+                    }
+                    remapped.insert(old_snap, new_snap)
+                    last_old = old_snap
+                    last_new = new_snap
+                }
+            }
         }
         if j == chain { return }
     }
@@ -708,7 +787,7 @@ priv fn is_wide(v: u32) -> bool {
 }
 
 @inline
-priv fn MethodBuilder.push(mut m: MethodBuilder, v: u32) {
+fn MethodBuilder.push(mut m: MethodBuilder, v: u32) {
     m.stack.push(v)
     m.depth = m.depth + if is_wide(v) { 2u32 } else { 1u32 }
     if m.depth > m.max_depth {
@@ -1120,7 +1199,33 @@ pub fn MethodBuilder.field(mut m: MethodBuilder, mut cp: ConstPool, op: u8, fiel
 
 /// Pops the arguments of a method descriptor, last one first.
 @inline
-priv fn MethodBuilder.pop_arguments(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
+fn MethodBuilder.pop_arguments(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
+    let count = cp.sigs[sig + 1].to_u64()
+    if count == 0 {
+        return
+    }
+    let n = m.stack.len()
+    if n < count {
+        m.pop_arguments_slow(cp, sig)
+        return
+    }
+    let base = n - count
+    let i: u64 = 0
+    while i < count {
+        let v = m.stack[base + i]
+        let kind = cp.sigs[sig + 3 + i]
+        if ((TAKES[(kind & 15u32).to_u64()] >> (v & 15u32)) & 1u32) == 0u32 {
+            m.pop_arguments_slow(cp, sig)
+            return
+        }
+        i = i + 1
+    }
+    m.stack.truncate(base)
+    m.depth = m.depth - cp.sigs[sig]
+}
+
+@inline(never)
+priv fn MethodBuilder.pop_arguments_slow(mut m: MethodBuilder, cp: ConstPool, sig: u64) {
     let i = cp.sigs[sig + 1].to_u64()
     while i > 0 {
         i = i - 1
@@ -1820,8 +1925,9 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
         m.fail(.HandlerStack)
     }
     // The first change after `start`.
+    let n_changes = m.changes.len()
     let low: u64 = 0
-    let high = m.changes.len()
+    let high = n_changes
     while low < high {
         let mid = (low + high) / 2
         if m.changes[mid].pc <= start {
@@ -1831,43 +1937,107 @@ priv fn MethodBuilder.check_handler(mut m: MethodBuilder, start: u32, end: u32, 
         }
     }
     if frame.guards != start {
+        m.build_slot_changes()
         for s in 0..f.n_locals.to_u64() {
             let want = m.snap_types[f.at.to_u64() + s]
             if want != V_TOP && m.type_before(low, s.to_u32()) != want {
                 m.fail(.HandlerLocals)
+                return
             }
         }
     }
+    let seen: Vec<u32> = []
+    let stamp: u32 = 0u32
     let i = low
-    while i < m.changes.len() && m.changes[i].pc < end {
-        let c = m.changes[i]
-        i = i + 1
-        if c.slot < f.n_locals {
-            let want = m.snap_types[(f.at + c.slot).to_u64()]
-            if want != V_TOP && c.v != want {
-                // A later change at the same pc is the one that counts.
-                let j = i
-                while j < m.changes.len() && m.changes[j].pc == c.pc {
-                    j = j + 1
-                }
-                if m.type_before(j, c.slot) != want {
+    while i < n_changes && m.changes[i].pc < end {
+        let pc = m.changes[i].pc
+        let j = i + 1
+        while j < n_changes && m.changes[j].pc == pc {
+            j = j + 1
+        }
+        if j - i == 1 {
+            let c = m.changes[i]
+            if c.slot < f.n_locals {
+                let want = m.snap_types[(f.at + c.slot).to_u64()]
+                if want != V_TOP && c.v != want {
                     m.fail(.HandlerLocals)
+                    return
+                }
+            }
+        } else if f.n_locals > 0u32 {
+            if seen.len() == 0 {
+                seen = Vec.filled(f.n_locals.to_u64(), 0u32)
+            }
+            if stamp == 0xFFFF_FFFFu32 {
+                for s in 0..seen.len() {
+                    seen[s] = 0u32
+                }
+                stamp = 0u32
+            }
+            stamp = stamp + 1u32
+            // A later change at the same pc is the one that counts.
+            let k = j
+            while k > i {
+                k = k - 1
+                let c = m.changes[k]
+                if c.slot < f.n_locals {
+                    let s = c.slot.to_u64()
+                    if seen[s] != stamp {
+                        seen[s] = stamp
+                        let want = m.snap_types[(f.at + c.slot).to_u64()]
+                        if want != V_TOP && c.v != want {
+                            m.fail(.HandlerLocals)
+                            return
+                        }
+                    }
                 }
             }
         }
+        i = j
+    }
+}
+
+/// Indexes any new entries of `changes` into `slot_changes`.
+priv fn MethodBuilder.build_slot_changes(mut m: MethodBuilder) {
+    let n = m.changes.len()
+    while m.slot_changes_built < n {
+        let i = m.slot_changes_built
+        let s = m.changes[i].slot.to_u64()
+        while m.slot_changes.len() <= s {
+            m.slot_changes.push([])
+        }
+        m.slot_changes[s].push(i.to_u32())
+        if s + 1u64 > m.slot_changes_hi {
+            m.slot_changes_hi = s + 1u64
+        }
+        m.slot_changes_built = i + 1u64
     }
 }
 
 /// The type of a slot after the first `n` changes.
 priv fn MethodBuilder.type_before(m: MethodBuilder, n: u64, slot: u32) -> u32 {
-    let i = n
-    while i > 0 {
-        i = i - 1
-        if m.changes[i].slot == slot {
-            return m.changes[i].v
+    if n == 0u64 {
+        return V_TOP
+    }
+    let s = slot.to_u64()
+    if s >= m.slot_changes_hi {
+        return V_TOP
+    }
+    let low: u64 = 0u64
+    let high = m.slot_changes[s].len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if m.slot_changes[s][mid].to_u64() < n {
+            low = mid + 1u64
+        } else {
+            high = mid
         }
     }
-    V_TOP
+    if low == 0u64 {
+        return V_TOP
+    }
+    let idx = m.slot_changes[s][low - 1u64].to_u64()
+    m.changes[idx].v
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,7 +2362,7 @@ pub fn MethodBuilder.finish_open(mut m: MethodBuilder, mut cp: ConstPool, mut ou
     if m.first_fault is .Some(e) {
         return .Err(e)
     }
-    out.begin_attr(mut cp, "Code")
+    out.begin_attr_k(cp.attr_code())
     out.u2(m.max_depth.to_u16())
     out.u2(m.max_locals.to_u16())
     out.u4(end)
@@ -2206,7 +2376,7 @@ pub fn MethodBuilder.finish_open(mut m: MethodBuilder, mut cp: ConstPool, mut ou
     }
     out.begin_attrs()
     if debug.lines && !m.lines.is_empty() {
-        out.begin_attr(mut cp, "LineNumberTable")
+        out.begin_attr_k(cp.attr_lnt())
         out.u2(m.lines.len().to_u16())
         for l in m.lines {
             out.u4(l)
@@ -2263,7 +2433,7 @@ priv fn write_range(mut out: Blob, r: LocalRange, type_text: u32) {
 
 /// `StackMapTable` (JVMS §4.7.4). Each frame is told by its difference from the one before.
 priv fn MethodBuilder.write_frames(m: MethodBuilder, mut cp: ConstPool, mut out: Blob) {
-    out.begin_attr(mut cp, "StackMapTable")
+    out.begin_attr_k(cp.attr_smt())
     out.u2(m.frames.len().to_u16())
     let before = m.snaps[0]
     // The first offset counts from pc 0, later ones from the pc after the last frame's.
