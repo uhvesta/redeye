@@ -1,0 +1,218 @@
+/// Pure unit tests for `@Builder(setterPrefix = ...)` and `@Accessors(makeFinal = true|false)`.
+namespace redeye
+
+fn gaps_run(java: str) -> Unlombok {
+    unlombok("import lombok.*;\nimport lombok.experimental.*;\n$java")
+}
+
+test "builder setterPrefix helper validates Java identifier prefixes and names methods" {
+    assert valid_ident_prefix("")
+    assert valid_ident_prefix("with")
+    assert valid_ident_prefix("set_")
+    assert valid_ident_prefix("$$p1")
+    assert !valid_ident_prefix("1with")
+    assert !valid_ident_prefix("with-x")
+    assert !valid_ident_prefix("with x")
+    assert !valid_ident_prefix("with.")
+
+    assert builder_setter_name("", "name") == "name"
+    assert builder_setter_name("with", "name") == "withName"
+    assert builder_setter_name("with", "isOk") == "withIsOk"
+    assert builder_setter_name("set", "a") == "setA"
+    assert builder_setter_name("$$", "x") == "$$X"
+}
+
+test "Builder setterPrefix on class, toBuilder, empty prefix, and Builder.Default" {
+    let cls = gaps_run("@Builder(setterPrefix = \"with\") class A { int count; boolean isOk; }")
+    assert cls.left == ""
+    assert cls.blur == ""
+    assert cls.text.contains("public A.ABuilder withCount(final int count) { this.count = count; return this; }")
+    assert cls.text.contains("public A.ABuilder withIsOk(final boolean isOk) { this.isOk = isOk; return this; }")
+    assert cls.text.contains("public A build() { return new A(this.count, this.isOk); }")
+
+    let tb = gaps_run("@Builder(setterPrefix = \"with\", toBuilder = true) class A { int a; String b; }")
+    assert tb.left == ""
+    assert tb.blur == ""
+    assert tb.text.contains("public A.ABuilder withA(final int a)")
+    assert tb.text.contains("public A.ABuilder withB(final String b)")
+    assert tb.text.contains("public A.ABuilder toBuilder() { return new A.ABuilder().withA(this.a).withB(this.b); }")
+
+    let empty = gaps_run("@Builder(setterPrefix = \"\") class A { int x; }")
+    assert empty.left == ""
+    assert empty.blur == ""
+    assert empty.text.contains("public A.ABuilder x(final int x)")
+
+    let def = gaps_run("@Builder(setterPrefix = \"set\") class A { @Builder.Default int n = 42; }")
+    assert def.left == ""
+    assert def.blur == ""
+    assert def.text.contains("public A.ABuilder setN(final int n) { this.n$$value = n; n$$set = true; return this; }")
+    assert def.text.contains("private static int $$default$$n() { return 42; }")
+}
+
+test "Builder setterPrefix with Singular keeps clear method unprefixed" {
+    let list_u = gaps_run("@Builder(setterPrefix = \"with\") class A { @Singular java.util.List<String> tags; }")
+    assert list_u.left == ""
+    assert list_u.blur == ""
+    assert list_u.text.contains("public A.ABuilder withTag(final String tag)")
+    assert list_u.text.contains("public A.ABuilder withTags(final java.util.Collection<? extends String> tags)")
+    assert list_u.text.contains("public A.ABuilder clearTags()")
+    assert !list_u.text.contains("withClearTags")
+
+    let set_u = gaps_run("@Builder(setterPrefix = \"add\") class A { @Singular java.util.Set<String> names; }")
+    assert set_u.left == ""
+    assert set_u.blur == ""
+    assert set_u.text.contains("public A.ABuilder addName(final String name)")
+    assert set_u.text.contains("public A.ABuilder addNames(final java.util.Collection<? extends String> names)")
+    assert set_u.text.contains("public A.ABuilder clearNames()")
+
+    let map_u = gaps_run("@Builder(setterPrefix = \"put\") class A { @Singular(\"entry\") java.util.Map<String, Integer> scores; }")
+    assert map_u.left == ""
+    assert map_u.blur == ""
+    assert map_u.text.contains("public A.ABuilder putEntry(final String entryKey, final Integer entryValue)")
+    assert map_u.text.contains("public A.ABuilder putScores(final java.util.Map<? extends String, ? extends Integer> scores)")
+    assert map_u.text.contains("public A.ABuilder clearScores()")
+}
+
+test "Builder setterPrefix on static method and constructor" {
+    let m = gaps_run("class A { @Builder(setterPrefix = \"with\", access = AccessLevel.PROTECTED) static A create(int x, String y) { return null; } }")
+    assert m.left == ""
+    assert m.blur == ""
+    assert m.text.contains("protected A.ABuilder withX(final int x)")
+    assert m.text.contains("protected A.ABuilder withY(final String y)")
+
+    let c = gaps_run("class A { @Builder(setterPrefix = \"set\") A(int x) { } }")
+    assert c.left == ""
+    assert c.blur == ""
+    assert c.text.contains("public A.ABuilder setX(final int x)")
+}
+
+test "Builder setterPrefix blurs invalid, duplicate, non-literal, and colliding prefixes" {
+    let bad_digit = gaps_run("@Builder(setterPrefix = \"1x\") class A { int a; }")
+    assert bad_digit.left != ""
+    assert bad_digit.blur != ""
+
+    let bad_dash = gaps_run("@Builder(setterPrefix = \"with-\") class A { int a; }")
+    assert bad_dash.left != ""
+    assert bad_dash.blur != ""
+
+    let bad_space = gaps_run("@Builder(setterPrefix = \"with x\") class A { int a; }")
+    assert bad_space.left != ""
+    assert bad_space.blur != ""
+
+    let bad_esc = gaps_run("@Builder(setterPrefix = \"a\\\\b\") class A { int a; }")
+    assert bad_esc.left != ""
+    assert bad_esc.blur != ""
+
+    let bad_const = gaps_run("@Builder(setterPrefix = PREFIX) class A { static final String PREFIX = \"with\"; int a; }")
+    assert bad_const.left != ""
+    assert bad_const.blur != ""
+
+    let dup = gaps_run("@Builder(setterPrefix = \"with\", setterPrefix = \"set\") class A { int a; }")
+    assert dup.left != ""
+    assert dup.blur != ""
+
+    let hit_build = gaps_run("@Builder(setterPrefix = \"bui\", buildMethodName = \"buiLd\") class A { int ld; }")
+    assert hit_build.left != ""
+    assert hit_build.blur != ""
+
+    let hit_tostr = gaps_run("@Builder(setterPrefix = \"to\") class A { String string; }")
+    assert hit_tostr.left != ""
+    assert hit_tostr.blur != ""
+
+    let hit_pair = gaps_run("@Builder(setterPrefix = \"with\") class A { int x; int X; }")
+    assert hit_pair.left != ""
+    assert hit_pair.blur != ""
+
+    let hit_m_pair = gaps_run("class A { @Builder(setterPrefix = \"with\") static A make(int x, int X) { return null; } }")
+    assert hit_m_pair.left != ""
+    assert hit_m_pair.blur != ""
+
+    let hit_clear = gaps_run("@Builder(setterPrefix = \"clear\") class A { @Singular java.util.List<String> tags; }")
+    assert hit_clear.left != ""
+    assert hit_clear.blur != ""
+}
+
+test "Accessors makeFinal marks getters, setters, withers, and lazy getters final" {
+    let basic = gaps_run("@Accessors(makeFinal = true) @Getter @Setter @With class A { int x; A(int x) { } }")
+    assert basic.left == ""
+    assert basic.blur == ""
+    assert basic.text.contains("public final int getX() { return this.x; }")
+    assert basic.text.contains("public final void setX(final int x) { this.x = x; }")
+    assert basic.text.contains("public final A withX(final int x) { return this.x == x ? this : new A(x); }")
+
+    let pkg = gaps_run("@Accessors(makeFinal = true) class A { @Getter(AccessLevel.PACKAGE) @Setter(AccessLevel.PACKAGE) int x; }")
+    assert pkg.left == ""
+    assert pkg.blur == ""
+    assert pkg.text.contains("@lombok.Generated final int getX()")
+    assert pkg.text.contains("@lombok.Generated final void setX(final int x)")
+
+    let chain_fluent = gaps_run("@Accessors(fluent = true, makeFinal = true) @Getter @Setter class A { int x; }")
+    assert chain_fluent.left == ""
+    assert chain_fluent.blur == ""
+    assert chain_fluent.text.contains("public final int x() { return this.x; }")
+    assert chain_fluent.text.contains("public final A x(final int x) { this.x = x; return this; }")
+
+    let lazy = gaps_run("@Accessors(makeFinal = true) class A { @Getter(lazy = true) private final int x = 1; }")
+    assert lazy.left == ""
+    assert lazy.blur == ""
+    assert lazy.text.contains("@lombok.Generated public final int getX()")
+
+    let data = gaps_run("@Accessors(makeFinal = true) @Data class A { int x; }")
+    assert data.left == ""
+    assert data.blur == ""
+    assert data.text.contains("public final int getX()")
+    assert data.text.contains("public final void setX(")
+    assert data.text.contains("public boolean equals(")
+    assert data.text.contains("public int hashCode()")
+    assert data.text.contains("public java.lang.String toString()")
+    assert !data.text.contains("public final boolean equals(")
+    assert !data.text.contains("public final int hashCode()")
+    assert !data.text.contains("public final java.lang.String toString()")
+}
+
+test "Accessors makeFinal cascades from outer class and allows field override" {
+    let over = gaps_run("@Accessors(fluent = true, makeFinal = true) @Getter @Setter class A { int keep; @Accessors(makeFinal = false) int open; }")
+    assert over.left == ""
+    assert over.blur == ""
+    assert over.text.contains("public final int keep()")
+    assert over.text.contains("public final A keep(final int keep)")
+    assert over.text.contains("@lombok.Generated public int open()")
+    assert over.text.contains("@lombok.Generated public A open(final int open)")
+
+    let single = gaps_run("@Getter class A { @Accessors(makeFinal = true) int a; int b; }")
+    assert single.left == ""
+    assert single.blur == ""
+    assert single.text.contains("public final int getA()")
+    assert single.text.contains("@lombok.Generated public int getB()")
+
+    let nested = gaps_run("@Accessors(makeFinal = true) class Outer { @Getter class Inner { int x; } }")
+    assert nested.left == ""
+    assert nested.blur == ""
+    assert nested.text.contains("public final int getX()")
+}
+
+test "Accessors makeFinal refuses static accessors cleanly and blurs invalid args" {
+    let st_g = gaps_run("@Accessors(makeFinal = true) class A { @Getter static int x; }")
+    assert st_g.left != ""
+    assert st_g.blur == ""
+
+    let st_s = gaps_run("@Accessors(makeFinal = true) class A { @Setter static int x; }")
+    assert st_s.left != ""
+    assert st_s.blur == ""
+
+    let st_lazy = gaps_run("@Accessors(makeFinal = true) class A { @Getter(lazy = true) private static final int x = 1; }")
+    assert st_lazy.left != ""
+    assert st_lazy.blur == ""
+
+    let bad_val = gaps_run("@Accessors(makeFinal = FLAG) @Getter class A { static final boolean FLAG = true; int x; }")
+    assert bad_val.left != ""
+    assert bad_val.blur != ""
+
+    let dup_mf = gaps_run("@Accessors(makeFinal = true, makeFinal = false) @Getter class A { int x; }")
+    assert dup_mf.left != ""
+    assert dup_mf.blur != ""
+
+    let with_prefix = gaps_run("@Accessors(makeFinal = true, prefix = \"m\") @Getter class A { int mX; }")
+    assert with_prefix.left != ""
+    assert with_prefix.blur != ""
+}
