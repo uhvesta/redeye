@@ -34,10 +34,15 @@ pub struct WorkerHandleResult {
 // ----------------------------------------------------------------------------
 
 priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(src.len())
-    for b in src {
-        out.push(b)
+    src.clone()
+}
+
+priv fn vec_from_slice(bytes: [u8]) -> Vec<u8> {
+    if bytes.len == 0u64 {
+        return Vec.new()
     }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    out.push_bytes(bytes)
     out
 }
 
@@ -970,12 +975,14 @@ pub fn run_worker_stream_pure(
 ) -> (Vec<u8>, Vec<WorkerHandleResult>) {
     let out_stream: Vec<u8> = Vec.new()
     let results: Vec<WorkerHandleResult> = Vec.new()
+    let in_view = in_stream.view_of()
     let pos: u64 = 0
-    while pos < in_stream.len() {
-        match redeye.worker.read_delimited(in_stream, pos) {
-            .Some((payload, next_pos)) => {
-                pos = next_pos
-                let res = match redeye.worker.decode_work_request(payload) {
+    while pos < in_view.len {
+        match redeye.worker.read_delimited_span(in_view, pos) {
+            .Some((start, end)) => {
+                pos = end
+                let slice = in_view[start..end]
+                let res = match redeye.worker.decode_work_request_slice(slice) {
                     .Some(req) => handle_work_request_pure(
                         mut cache,
                         req,
@@ -983,15 +990,13 @@ pub fn run_worker_stream_pure(
                         source_resolver,
                     ),
                     .None => make_error_result(
-                        redeye.worker.extract_work_request_id(payload),
+                        redeye.worker.extract_work_request_id(vec_from_slice(slice)),
                         1,
                         "failed to decode WorkRequest protobuf",
                     ),
                 }
                 let wire = redeye.worker.encode_work_response_delimited(res.response)
-                for b in wire {
-                    out_stream.push(b)
-                }
+                out_stream.push_bytes(wire.view_of())
                 results.push(res)
             },
             .None => break,
@@ -1435,11 +1440,7 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
     }
     let rem = buf.len() - from
     let out: Vec<u8> = Vec.with_capacity(rem)
-    let i = from
-    while i < buf.len() {
-        out.push(buf[i])
-        i += 1
-    }
+    out.push_bytes(buf.view_of()[from..buf.len()])
     out
 }
 
@@ -1450,22 +1451,31 @@ priv fn shift_buf(buf: Vec<u8>, from: u64) -> Vec<u8> {
 pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs { std.sys.Host, std.tasks.Tasks } {
     let state = WorkerLoopState.new()
     let in_buf: Vec<u8> = Vec.new()
+    let read_pos: u64 = 0u64
     let chunk = std.bytes.Bytes.new()
 
     loop {
         // Drain all complete length-delimited frames already buffered
         let progressed = true
-        while progressed && in_buf.len() > 0 {
-            match redeye.worker.read_delimited(in_buf, 0) {
-                .Some((payload, next_pos)) => {
-                    in_buf = shift_buf(in_buf, next_pos)
-                    let resp = match redeye.worker.decode_work_request(payload) {
-                        .Some(req) => handle_work_request_fs(mut cache, mut state, req),
-                        .None => redeye.worker.WorkResponse {
-                            exit_code: 1,
-                            output: "redeye: failed to decode WorkRequest protobuf\n",
-                            request_id: redeye.worker.extract_work_request_id(payload),
-                            was_cancelled: false,
+        while progressed && read_pos < in_buf.len() {
+            let span = redeye.worker.read_delimited_span(in_buf.view_of(), read_pos)
+            match span {
+                .Some((start, end)) => {
+                    let decoded = redeye.worker.decode_work_request_slice(in_buf.view_of()[start..end])
+                    let resp = match decoded {
+                        .Some(req) => {
+                            read_pos = end
+                            handle_work_request_fs(mut cache, mut state, req)
+                        },
+                        .None => {
+                            let bad_id = redeye.worker.extract_work_request_id(vec_from_slice(in_buf.view_of()[start..end]))
+                            read_pos = end
+                            redeye.worker.WorkResponse {
+                                exit_code: 1,
+                                output: "redeye: failed to decode WorkRequest protobuf\n",
+                                request_id: bad_id,
+                                was_cancelled: false,
+                            }
                         },
                     }
                     let wire = redeye.worker.encode_work_response_delimited(resp)
@@ -1475,27 +1485,42 @@ pub fn run_persistent_worker(mut cache: redeye.worker.TargetCache) -> i32 needs 
                     }
                 },
                 .None => {
-                    // Guard against corrupt varint prefix (>= 10 bytes with no terminator)
-                    if in_buf.len() >= 10 && redeye.worker.decode_varint_u64(in_buf, 0) is .None {
-                        return 1
+                    // Reject oversized frame lengths and corrupt varint prefixes (>= 10 bytes)
+                    // without buffering indefinitely.
+                    match redeye.worker.decode_varint_slice(in_buf.view_of(), read_pos) {
+                        .Some((frame_len, _)) => {
+                            if frame_len > redeye.worker.DEFAULT_MAX_FRAME_LEN {
+                                return 1
+                            }
+                        },
+                        .None => {
+                            if in_buf.len() - read_pos >= 10u64 {
+                                return 1
+                            }
+                        },
                     }
                     progressed = false
                 },
             }
+        }
+        if read_pos >= in_buf.len() {
+            in_buf.clear()
+            read_pos = 0u64
+        } else if read_pos >= 4096u64 && read_pos >= in_buf.len() - read_pos {
+            in_buf = shift_buf(in_buf, read_pos)
+            read_pos = 0u64
         }
 
         // Block waiting for the next chunk from stdin
         chunk.clear()
         let n = std.sys.Stdio.read_in(mut chunk) ?? 0
         if n == 0 {
+            if read_pos < in_buf.len() {
+                return 1
+            }
             break
         }
-        let view_bytes = chunk.view_of()
-        let ci: u64 = 0
-        while ci < view_bytes.len() {
-            in_buf.push(view_bytes[ci])
-            ci += 1
-        }
+        in_buf.push_bytes(chunk.view_of())
     }
 
     0
