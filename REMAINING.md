@@ -55,12 +55,18 @@ a little less than warm.
 
 **Suites run on this build (Linux x86-64)**:
 - `blood check --all-errors`: `ok: check`.
-- `blood test --timeout 30`: **225/225 pass** (`redeye.gen` + workspace; note: 2nd run reported `executed=90 cached=135`, not yet `executed=0`).
+- `blood test --timeout 30`: **228/228 pass** (`redeye.gen` + workspace; note: 2nd run reported `executed=93 cached=135`, not yet `executed=0`).
 - `blood build redeye.main -o build/redeye`: `ok`.
 - `tools/oracle.py` (JDK 24): **30/30 PASS** (`COMPILE_FAIL=0, VERIFY_ERROR=0, RUNTIME_DIFF=0, CRASH=0`).
 - `tools/parity.py` (JDK 25 reference, 0 unverified), releases `8,11,17,21,24,25`, CLI: **0 mismatches in 1,956 results** (787 ok-accept, 1,169 fallbacks, 0 unverified; exact instructions 5,733/5,745, exact line numbers 5,733/5,745; soft differences 0/787).
 - `tools/parity.py` (JDK 25 reference, 0 unverified), releases `8,11,17,21,24,25`, worker: **0 mismatches in 1,956 results** (787 ok-accept, 1,169 fallbacks, 0 unverified; exact instructions 5,733/5,745, exact line numbers 5,733/5,745; soft differences 0/787).
-- **Not yet run on this build**: Validation Round 1 (`tools/corpus/val_round1.tsv`, 10 new repos), `parity.py --cross-check` against JDK 17/21/24/25, `tools/harness/incfuzz.py`, Dialogflow (`gcj/`) ref + `pq.sh` + CPU baseline, JUnit suites, Bazel/Maven/Gradle builds, annotation processing enabled, Windows/macOS.
+- `tools/parity.py --cross-check` (JDK 17/21/24/25), CLI: **0 mismatches in 1,304 results** (787 ok-accept, 517 fallbacks, 0 unverified).
+- `tools/parity.py --strict --code -v` (JDK 17/21/24/25), CLI: **12 mismatches in 1,312 results** (`Ternaries`, `WideJumps`, `WideJumpsTry` across 17/21/24/25; exact instructions 5,973/5,985, exact line numbers 5,973/5,985; soft 0/795).
+- **Validation Round 1 (`tools/corpus/val_round1.tsv`, 10 unseen repos)**:
+  - **6/10 0 differ**: `eclipse-collections`, **`grpc-java` (464/464 Hottest, `differ=0 extra=0` after `encloses` forwarding-bridge fix)**, `reactor-core`, `streamex`, `thrift`, `tink-java`.
+  - **`helidon`**: **40 -> 13 -> 1 differ** (1,307 native / 8 javac; only remaining differ is `io/helidon/common/GenericType.class`, where `create(instance.getClass())` hits a `langserve` overload-inference bug picking `create(Class<N>)` instead of `create(Type)`).
+  - **`junit-framework`**, **`jetty`**, **`protobuf`**: root-caused in `langserve` (fixes prepared on `langserve` Val 1 / Wave 2B branches, pending gate & pin bump).
+- **Not yet run on this build**: full `val_round1.tsv` re-run after `langserve` bump, `val_round2.tsv`, `tools/harness/incfuzz.py`, Dialogflow (`gcj/`) ref + `pq.sh` + CPU baseline, JUnit suites, Bazel/Maven/Gradle builds, annotation processing enabled, Windows/macOS.
 
 **From earlier builds, to be repeated**: 635 Bazel targets with 0 of 1,866 classes different; 19 upstream JUnit suites,
 72,363 tests, no difference from javac, with some files compiled by javac.
