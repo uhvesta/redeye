@@ -1,0 +1,329 @@
+namespace redeye.worker
+
+test "normalize_dep_path collapses dots, double slashes, parent segments, and backslashes" {
+    assert(normalize_dep_path("") == "")
+    assert(normalize_dep_path(".") == ".")
+    assert(normalize_dep_path("./.") == ".")
+    assert(normalize_dep_path("./foo.jar") == "foo.jar")
+    assert(normalize_dep_path("foo.jar") == "foo.jar")
+    assert(normalize_dep_path("deps//a/./b/../c.jar") == "deps/a/c.jar")
+    assert(normalize_dep_path("/a/b/../c.jar") == "/a/c.jar")
+    assert(normalize_dep_path("/../foo.jar") == "/foo.jar")
+    assert(normalize_dep_path("/") == "/")
+    assert(normalize_dep_path("///") == "/")
+    assert(normalize_dep_path("../deps/a.jar") == "../deps/a.jar")
+    assert(normalize_dep_path("a/../../b.jar") == "../b.jar")
+    assert(normalize_dep_path("deps\\sub\\lib.jar") == "deps/sub/lib.jar")
+    assert(normalize_dep_path("C:\\deps\\..\\lib.jar") == "C:/lib.jar")
+    assert(normalize_dep_path("C:\\..\\lib.jar") == "C:/lib.jar")
+    assert(normalize_dep_path("deps/My Lib.jar") == "deps/My Lib.jar")
+    assert(normalize_dep_path("deps/lib.jar/") == "deps/lib.jar")
+}
+
+test "is_jar_path is ASCII case-insensitive" {
+    assert(is_jar_path(".jar"))
+    assert(is_jar_path("a.jar"))
+    assert(is_jar_path("a.JAR"))
+    assert(is_jar_path("a.Jar"))
+    assert(is_jar_path("deps/lib.jAr"))
+    assert(!is_jar_path("a.zip"))
+    assert(!is_jar_path("jar"))
+    assert(!is_jar_path("a.jar.bak"))
+    assert(!is_jar_path(""))
+}
+
+test "sanitize_rule_label and extract_rule_label never emit default sentinel" {
+    assert(sanitize_rule_label("") == "")
+    assert(sanitize_rule_label("   ") == "")
+    assert(sanitize_rule_label("<default>") == "")
+    assert(sanitize_rule_label("  <default>  ") == "")
+    assert(sanitize_rule_label("//java/app:lib") == "//java/app:lib")
+
+    let f1: Vec<str> = Vec.new()
+    f1.push("-Xlint:all")
+    f1.push("--target_label=//pkg:a")
+    assert(extract_rule_label(f1) == "//pkg:a")
+
+    let f2: Vec<str> = Vec.new()
+    f2.push("--rule_label=//pkg:b")
+    assert(extract_rule_label(f2) == "//pkg:b")
+
+    let f3: Vec<str> = Vec.new()
+    f3.push("--target_label")
+    f3.push("//pkg:c")
+    assert(extract_rule_label(f3) == "//pkg:c")
+
+    let f4: Vec<str> = Vec.new()
+    f4.push("--rule_label")
+    f4.push("<default>")
+    assert(extract_rule_label(f4) == "")
+
+    let f5: Vec<str> = Vec.new()
+    f5.push("-g")
+    assert(extract_rule_label(f5) == "")
+
+    let f6: Vec<str> = Vec.new()
+    f6.push("--target_label")
+    assert(extract_rule_label(f6) == "")
+}
+
+test "split_path_list handles Unix colons and Windows semicolons" {
+    let unix_parts = split_path_list("a.jar:b.jar::  c.jar :", false)
+    assert(unix_parts.len() == 3u64)
+    assert(unix_parts[0] == "a.jar")
+    assert(unix_parts[1] == "b.jar")
+    assert(unix_parts[2] == "c.jar")
+
+    // On Unix, strict POSIX semantics split "a:/b" into relative "a" and absolute "/b"
+    let posix_abs = split_path_list("a:/b", false)
+    assert(posix_abs.len() == 2u64)
+    assert(posix_abs[0] == "a")
+    assert(posix_abs[1] == "/b")
+
+    // On Windows, drive-letter colons are preserved when splitting on ';'
+    let win_parts = split_path_list("C:\\a.jar;D:/b.jar;;  E:\\c.jar ;", true)
+    assert(win_parts.len() == 3u64)
+    assert(win_parts[0] == "C:\\a.jar")
+    assert(win_parts[1] == "D:/b.jar")
+    assert(win_parts[2] == "E:\\c.jar")
+
+    assert(split_path_list("", false).len() == 0u64)
+}
+
+test "split_path_list_escaped handles escaped colons and rejects dangling backslash" {
+    let escaped_unix = match split_path_list_escaped("dir/a\\:b.jar:deps/c.jar", PATH_SEP_UNIX) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); return },
+    }
+    assert(escaped_unix.len() == 2u64)
+    assert(escaped_unix[0] == "dir/a:b.jar")
+    assert(escaped_unix[1] == "deps/c.jar")
+
+    let escaped_bs = match split_path_list_escaped("dir/a\\\\:deps/b.jar", PATH_SEP_UNIX) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); return },
+    }
+    assert(escaped_bs.len() == 2u64)
+    assert(escaped_bs[0] == "dir/a\\")
+    assert(escaped_bs[1] == "deps/b.jar")
+
+    let win_escaped = match split_path_list_escaped("C:\\foo\\bar.jar;D:\\baz.jar", PATH_SEP_WINDOWS) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); return },
+    }
+    assert(win_escaped.len() == 2u64)
+    assert(win_escaped[0] == "C:\\foo\\bar.jar")
+    assert(win_escaped[1] == "D:\\baz.jar")
+
+    assert(split_path_list_escaped("dir/a\\", PATH_SEP_UNIX) is .Err(_))
+}
+
+test "join_path_list_checked and validate_path_entries reject embedded delimiters" {
+    let ok_unix_entries: Vec<str> = Vec.new()
+    ok_unix_entries.push("a.jar")
+    ok_unix_entries.push("  ")
+    ok_unix_entries.push("b.jar")
+    let joined_unix = match join_path_list_checked(ok_unix_entries, false) {
+        .Ok(s) => s,
+        .Err(_) => { assert(false); return },
+    }
+    assert(joined_unix == "a.jar:b.jar")
+    assert(validate_path_entries(ok_unix_entries, false) is .Ok(_))
+
+    let bad_unix_entries: Vec<str> = Vec.new()
+    bad_unix_entries.push("dir/a:b.jar")
+    assert(join_path_list_checked(bad_unix_entries, false) is .Err(_))
+    assert(validate_path_entries(bad_unix_entries, false) is .Err(_))
+
+    let ok_win_entries: Vec<str> = Vec.new()
+    ok_win_entries.push("C:\\a.jar")
+    ok_win_entries.push("D:\\b.jar")
+    let joined_win = match join_path_list_checked(ok_win_entries, true) {
+        .Ok(s) => s,
+        .Err(_) => { assert(false); return },
+    }
+    assert(joined_win == "C:\\a.jar;D:\\b.jar")
+
+    let bad_win_entries: Vec<str> = Vec.new()
+    bad_win_entries.push("dir\\a;b.jar")
+    assert(join_path_list_checked(bad_win_entries, true) is .Err(_))
+    assert(validate_path_entries(bad_win_entries, true) is .Err(_))
+}
+
+test "classify_jdeps separates EXPLICIT, IMPLICIT, and UNUSED and excludes processor jars" {
+    let direct: Vec<str> = Vec.new()
+    direct.push("./deps/used.jar")
+    direct.push("deps/unused.jar")
+    direct.push("ap/proc.jar")
+
+    let cp: Vec<str> = Vec.new()
+    cp.push("deps/used.jar")
+    cp.push("deps/unused.jar")
+    cp.push("deps/trans_used.jar")
+    cp.push("deps/trans_untouched.jar")
+
+    let mods: Vec<str> = Vec.new()
+    mods.push("mods/mod_used.jar")
+    mods.push("mods/mod_untouched.jar")
+
+    let procs: Vec<str> = Vec.new()
+    procs.push("./ap/proc.jar")
+    procs.push("ap/lombok.jar")
+
+    let inps: Vec<str> = Vec.new()
+    inps.push("ap/lombok.jar")
+    inps.push("deps/runtime.jar")
+    inps.push("deps/extra.JAR")
+    inps.push("src/App.java")
+
+    let used: Vec<str> = Vec.new()
+    used.push("deps/./used.jar")
+    used.push("deps/trans_used.jar")
+    used.push("mods/mod_used.jar")
+    used.push("deps/extra.JAR")
+    used.push("ap/lombok.jar")
+    used.push("deps/manifest_ref.jar")
+
+    let deps = classify_jdeps(JdepsInputs {
+        direct_deps: direct,
+        classpath: cp,
+        module_path: mods,
+        processor_path: procs,
+        input_paths: inps,
+        used_jars: used,
+        usage_tracked: true,
+        rule_label: "//java/com/example:app",
+        success: true,
+    })
+
+    assert(deps.len() == 6u64)
+    assert(deps[0].path == "deps/used.jar")
+    assert(deps[0].kind == JDEPS_EXPLICIT)
+    assert(deps[1].path == "deps/unused.jar")
+    assert(deps[1].kind == JDEPS_UNUSED)
+    assert(deps[2].path == "deps/trans_used.jar")
+    assert(deps[2].kind == JDEPS_IMPLICIT)
+    assert(deps[3].path == "mods/mod_used.jar")
+    assert(deps[3].kind == JDEPS_IMPLICIT)
+    assert(deps[4].path == "deps/extra.JAR")
+    assert(deps[4].kind == JDEPS_IMPLICIT)
+    assert(deps[5].path == "deps/manifest_ref.jar")
+    assert(deps[5].kind == JDEPS_IMPLICIT)
+}
+
+test "classify_jdeps deduplicates normalized paths and includes module_path without direct_deps" {
+    let cp: Vec<str> = Vec.new()
+    cp.push("./deps/a.jar")
+    cp.push("deps/./a.jar")
+    cp.push("deps/b.jar")
+
+    let mods: Vec<str> = Vec.new()
+    mods.push("mods/m1.jar")
+    mods.push("mods/m2.jar")
+
+    let procs: Vec<str> = Vec.new()
+    procs.push("ap/p.jar")
+
+    let inps: Vec<str> = Vec.new()
+    inps.push("deps/unused_input.jar")
+    inps.push("ap/p.jar")
+
+    let used: Vec<str> = Vec.new()
+    used.push("deps/a.jar")
+    used.push("mods/m1.jar")
+
+    let deps = classify_jdeps(JdepsInputs {
+        direct_deps: Vec.new(),
+        classpath: cp,
+        module_path: mods,
+        processor_path: procs,
+        input_paths: inps,
+        used_jars: used,
+        usage_tracked: true,
+        rule_label: "",
+        success: true,
+    })
+
+    assert(deps.len() == 4u64)
+    assert(deps[0].path == "deps/a.jar")
+    assert(deps[0].kind == JDEPS_EXPLICIT)
+    assert(deps[1].path == "deps/b.jar")
+    assert(deps[1].kind == JDEPS_UNUSED)
+    assert(deps[2].path == "mods/m1.jar")
+    assert(deps[2].kind == JDEPS_EXPLICIT)
+    assert(deps[3].path == "mods/m2.jar")
+    assert(deps[3].kind == JDEPS_UNUSED)
+}
+
+test "classify_jdeps untracked fallback avoids false IMPLICIT entries and excludes processors" {
+    let cp: Vec<str> = Vec.new()
+    cp.push("./deps/a.jar")
+    cp.push("deps/a.jar")
+
+    let mods: Vec<str> = Vec.new()
+    mods.push("mods/m.jar")
+
+    let procs: Vec<str> = Vec.new()
+    procs.push("ap/p.jar")
+
+    let inps: Vec<str> = Vec.new()
+    inps.push("deps/runtime.jar")
+    inps.push("deps/other.jar")
+    inps.push("ap/p.jar")
+
+    let deps = classify_jdeps(JdepsInputs {
+        direct_deps: Vec.new(),
+        classpath: cp,
+        module_path: mods,
+        processor_path: procs,
+        input_paths: inps,
+        used_jars: Vec.new(),
+        usage_tracked: false,
+        rule_label: "",
+        success: true,
+    })
+
+    assert(deps.len() == 2u64)
+    assert(deps[0].path == "deps/a.jar")
+    assert(deps[0].kind == JDEPS_EXPLICIT)
+    assert(deps[1].path == "mods/m.jar")
+    assert(deps[1].kind == JDEPS_EXPLICIT)
+}
+
+test "encode_classified_jdeps propagates success flag and sanitizes rule_label" {
+    let cp_fail: Vec<str> = Vec.new()
+    cp_fail.push("./deps/core.jar")
+    let wire_fail = encode_classified_jdeps(JdepsInputs {
+        direct_deps: Vec.new(),
+        classpath: cp_fail,
+        module_path: Vec.new(),
+        processor_path: Vec.new(),
+        input_paths: Vec.new(),
+        used_jars: Vec.new(),
+        usage_tracked: false,
+        rule_label: "<default>",
+        success: false,
+    })
+    let dec_fail = decode_jdeps(wire_fail).get()?
+    assert(!dec_fail.success)
+    assert(dec_fail.rule_label == "")
+    assert(dec_fail.deps.len() == 1u64)
+    assert(dec_fail.deps[0].path == "deps/core.jar")
+
+    let cp_ok: Vec<str> = Vec.new()
+    cp_ok.push("deps/core.jar")
+    let wire_ok = encode_classified_jdeps(JdepsInputs {
+        direct_deps: Vec.new(),
+        classpath: cp_ok,
+        module_path: Vec.new(),
+        processor_path: Vec.new(),
+        input_paths: Vec.new(),
+        used_jars: Vec.new(),
+        usage_tracked: false,
+        rule_label: "//java/app:lib",
+        success: true,
+    })
+    let dec_ok = decode_jdeps(wire_ok).get()?
+    assert(dec_ok.success)
+    assert(dec_ok.rule_label == "//java/app:lib")
+}
