@@ -555,31 +555,57 @@ fn bases_of(mut q: langserve.Q, r: langserve.Ref) -> (Option<langserve.Ref>, Vec
     (if up is .None { .Some(object) } else { up }, ifs)
 }
 
+fn ref_key(r: langserve.Ref) -> u64 {
+    (r.file.to_u64() << 32) | r.sym.to_u64()
+}
+
+fn add_once_seen(r: langserve.Ref, mut out: Vec<langserve.Ref>, mut seen: Set<u64>) -> bool {
+    let k = ref_key(r)
+    if seen.contains(k) { return false }
+    seen.insert(k)
+    out.push(r)
+    true
+}
+
 /// The types above `r` in the order javac makes bridges for them: each superclass with its interfaces, then the
 /// interfaces of `r`.
 fn bridge_order(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let seen: Set<u64> = Set.new()
+    for o in out { seen.insert(ref_key(o)) }
+    bridge_order_seen(mut q, r, mut out, mut seen)
+}
+
+fn bridge_order_seen(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>, mut seen: Set<u64>) needs { langserve.Stop } {
     let (up, ifs) = bases_of(mut q, r)
-    if up is .Some(b) { add_once(b, mut out); bridge_order_ifaces_last(mut q, b, mut out) }
-    for b in ifs { add_once(b, mut out); bridge_order(mut q, b, mut out) }
+    if up is .Some(b) { if add_once_seen(b, mut out, mut seen) { bridge_order_ifaces_last_seen(mut q, b, mut out, mut seen) } }
+    for b in ifs { if add_once_seen(b, mut out, mut seen) { bridge_order_seen(mut q, b, mut out, mut seen) } }
 }
 
 /// The other source files that declare a type above one of file `fid`.
 pub fn files_above(mut q: langserve.Q, fid: u32) -> Vec<u32> needs { langserve.Stop } {
     let above: Vec<langserve.Ref> = []
+    let seen: Set<u64> = Set.new()
     for i in 0..q.w.x.files[fid.to_u64()].file.syms.len() {
         let r = langserve.Ref { file: fid, sym: i.to_u32() }
-        if langserve.is_type_kind(q.w.x.sym(r).kind) { bridge_order(mut q, r, mut above) }
+        if langserve.is_type_kind(q.w.x.sym(r).kind) && !seen.contains(ref_key(r)) { bridge_order_seen(mut q, r, mut above, mut seen) }
     }
     let out: Vec<u32> = []
-    for r in above { if r.file != fid && !q.w.x.files[r.file.to_u64()].external && !out.contains(r.file) { out.push(r.file) } }
+    let out_seen: Set<u32> = Set.new()
+    for r in above { if r.file != fid && !q.w.x.files[r.file.to_u64()].external && !out_seen.contains(r.file) { out_seen.insert(r.file); out.push(r.file) } }
     out
 }
 
 /// Above a superclass, its interfaces come first.
 fn bridge_order_ifaces_last(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>) needs { langserve.Stop } {
+    let seen: Set<u64> = Set.new()
+    for o in out { seen.insert(ref_key(o)) }
+    bridge_order_ifaces_last_seen(mut q, r, mut out, mut seen)
+}
+
+fn bridge_order_ifaces_last_seen(mut q: langserve.Q, r: langserve.Ref, mut out: Vec<langserve.Ref>, mut seen: Set<u64>) needs { langserve.Stop } {
     let (up, ifs) = bases_of(mut q, r)
-    for b in ifs { add_once(b, mut out); bridge_order(mut q, b, mut out) }
-    if up is .Some(b) { add_once(b, mut out); bridge_order_ifaces_last(mut q, b, mut out) }
+    for b in ifs { if add_once_seen(b, mut out, mut seen) { bridge_order_seen(mut q, b, mut out, mut seen) } }
+    if up is .Some(b) { if add_once_seen(b, mut out, mut seen) { bridge_order_ifaces_last_seen(mut q, b, mut out, mut seen) } }
 }
 
 fn add_once(r: langserve.Ref, mut out: Vec<langserve.Ref>) {
@@ -668,71 +694,111 @@ fn Gen.open_to_all(g: Gen, q: langserve.Q, r: langserve.Ref) -> bool {
 fn Gen.bridges(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, ks: Vec<u32>, major: u16) needs { langserve.Stop } {
     let ups: Vec<langserve.Ref> = []
     bridge_order(mut q, g.c.r, mut ups)
-    let had: Vec<str> = []
+    let had: Set<str> = Set.new()
     let own: Vec<(langserve.Ref, u32)> = []
+    let own_by_h: Map<u32, Vec<u32>> = Map.new()
     for k in ks {
         let c = a.c.tree.node(k)
         if c.k != langserve.J_METHOD || c.f & langserve.JF_CTOR != 0u8 { continue }
         let r = g.declared(cx, c.t)
+        let oi = own.len().to_u32()
         own.push((r, k))
-        had.push("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}")
+        own_by_h.push_entry(q.w.x.sym(r).h, oi)
+        had.insert("${q.w.x.name(r)}${q.jattr_method_desc(r) ?? ""}")
     }
-    for c in g.comps { if c.made { own.push((c.get, g.decl.lookup(g.c.r.sym) ?? 0u32)); had.push("${q.w.x.name(c.get)}${q.jattr_method_desc(c.get) ?? ""}") } }
+    for c in g.comps {
+        if c.made {
+            let oi = own.len().to_u32()
+            own.push((c.get, g.decl.lookup(g.c.r.sym) ?? 0u32))
+            own_by_h.push_entry(q.w.x.sym(c.get).h, oi)
+            had.insert("${q.w.x.name(c.get)}${q.jattr_method_desc(c.get) ?? ""}")
+        }
+    }
     let line = line_at(g.lines, cx.toks[n.a.to_u64()].at)
     // Up to the first superclass that is public, which passes on what is above it.
-    let hidden: Vec<langserve.Ref> = []
+    let hidden: Set<u64> = Set.new()
     if g.open_to_all(q, g.c.r) && g.c.kind != langserve.K_INTERFACE {
         let c = g.c.r
         loop {
             let (bs, _) = q.java_bases(q.java_self(c))
             if bs.len() == 0 || is_iface(q, bs[0].r) || g.open_to_all(q, bs[0].r) { break }
             c = bs[0].r
-            hidden.push(c)
+            hidden.insert(ref_key(c))
+        }
+    }
+    // Index callable non-ctor symbols once per distinct file in descending sym order (exact order preserved).
+    let by_owner: Map<u64, Vec<u32>> = Map.new()
+    let indexed_files: Set<u32> = Set.new()
+    for u in ups {
+        if indexed_files.contains(u.file) { continue }
+        indexed_files.insert(u.file)
+        let j = q.w.x.files[u.file.to_u64()].file.syms.len()
+        while j > 0 {
+            j -= 1
+            let z = q.w.x.files[u.file.to_u64()].file.syms[j]
+            if !langserve.is_callable(z.kind) || z.kind == langserve.K_CTOR { continue }
+            by_owner.push_entry((u.file.to_u64() << 32) | z.parent.to_u64(), j.to_u32())
         }
     }
     let seen: Vec<langserve.Ref> = []
+    let seen_by_h: Map<u32, Vec<u32>> = Map.new()
     for u in ups {
-        let passes = false
-        for h in hidden { if h.file == u.file && h.sym == u.sym { passes = true } }
-        let i = q.w.x.files[u.file.to_u64()].file.syms.len()
-        while i > 0 {
-            i -= 1
+        let passes = hidden.contains(ref_key(u))
+        let idxs = by_owner.get_view(ref_key(u)) ?? continue
+        for idx in idxs {
+            let i = idx.to_u64()
             let z = q.w.x.files[u.file.to_u64()].file.syms[i]
             if z.parent != u.sym || !langserve.is_callable(z.kind) || z.kind == langserve.K_CTOR || !can_override(q, g.c.r, u, z.flags) { continue }
             let s = langserve.Ref { file: u.file, sym: i.to_u32() }
+            let zh = z.h
+            let zflags = z.flags
             let hit = false
-            for o in own {
-                let r = o.0
-                let y = q.w.x.sym(r)
-                if y.h != z.h || y.flags & (langserve.S_STATIC | langserve.S_PRIVATE) != 0u16 || !q.java_same_override(r, s) { continue }
-                hit = true
-                let sd = q.jattr_method_desc(s) ?? ""
-                if sd.is_empty() { g.no(cx, n, "overridden method not certain"); return }
-                let name = q.w.x.name(r).clone()
-                let key = "$name$sd"
-                if had.contains(key) { continue }
-                had.push(key)
-                g.bridge(mut q, cx, mut a, n, r, s, o.1, major, line)
-                if !g.why.is_empty() { return }
+            if own_by_h.get_view(zh) is .Some(os) {
+                for oi in os {
+                    let o = own[oi.to_u64()]
+                    let r = o.0
+                    let y = q.w.x.sym(r)
+                    if y.h != zh || y.flags & (langserve.S_STATIC | langserve.S_PRIVATE) != 0u16 || !q.java_same_override(r, s) { continue }
+                    hit = true
+                    let sd = q.jattr_method_desc(s) ?? ""
+                    if sd.is_empty() { g.no(cx, n, "overridden method not certain"); return }
+                    let name = q.w.x.name(r).clone()
+                    let key = "$name$sd"
+                    if had.contains(key) { continue }
+                    had.insert(key)
+                    g.bridge(mut q, cx, mut a, n, r, s, o.1, major, line)
+                    if !g.why.is_empty() { return }
+                }
             }
             if hit { continue }
             let again = false
             let from = s
-            for w in seen { if q.w.x.sym(w).h == z.h && (q.java_same_override(w, s) || same_in(mut q, g.c.r, w, s)) { if !again || above(q, w) && !above(q, from) { from = w }; again = true } }
+            if seen_by_h.get_view(zh) is .Some(ws) {
+                for wi in ws {
+                    let w = seen[wi.to_u64()]
+                    if q.w.x.sym(w).h == zh && (q.java_same_override(w, s) || same_in(mut q, g.c.r, w, s)) { if !again || above(q, w) && !above(q, from) { from = w }; again = true }
+                }
+            }
             if again && !(passes && above(q, s) && !above(q, from)) {
-                if above(q, s) && !above(q, from) { seen.push(s) }
+                if above(q, s) && !above(q, from) {
+                    let si = seen.len().to_u32()
+                    seen.push(s)
+                    seen_by_h.push_entry(zh, si)
+                }
                 // Another type above may ask for what a superclass has under another erasure.
                 let sd = q.jattr_method_desc(s) ?? ""
                 let key = "${q.w.x.name(s)}$sd"
                 if g.c.kind != langserve.K_INTERFACE && !had.contains(key) && !is_iface(q, holder(q, from)) && sd != (q.jattr_method_desc(from) ?? "") && !g.bridged(mut q, g.c.r, from, sd, true) && (above(q, from) || g.bridged(mut q, g.c.r, from, sd, false)) {
-                    had.push(key)
+                    had.insert(key)
                     g.bridge(mut q, cx, mut a, n, from, s, langserve.NONE, major, line)
                     if !g.why.is_empty() { return }
                 }
                 continue
             }
+            let si = seen.len().to_u32()
             seen.push(s)
-            if passes && z.flags & langserve.S_PUBLIC != 0u16 && z.flags & (langserve.S_FINAL | langserve.S_ABSTRACT) == 0u16 { g.bridge(mut q, cx, mut a, n, s, s, langserve.NONE, major, line) }
+            seen_by_h.push_entry(zh, si)
+            if passes && zflags & langserve.S_PUBLIC != 0u16 && zflags & (langserve.S_FINAL | langserve.S_ABSTRACT) == 0u16 { g.bridge(mut q, cx, mut a, n, s, s, langserve.NONE, major, line) }
         }
     }
 }

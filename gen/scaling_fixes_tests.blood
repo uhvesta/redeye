@@ -1,0 +1,170 @@
+/// Pure cached unit tests for the §3E.3 `redeye/gen` algorithmic scaling fixes:
+/// 1. `bridge_order` / `bridge_order_ifaces_last` / `files_above` (`gen/class.blood`): `Set<u64>` visited tracking
+///    turns diamond interface DAG traversal from `O(2^n)` into `O(V + E)` with identical emission order.
+/// 2. `Gen.bridges` (`gen/class.blood`): per-file owner index, `own_by_h`/`seen_by_h` name-hash indexes, and
+///    `Set` lookups for `had`/`hidden` eliminate `O(n^3)` rescanning with identical emission order.
+/// 3. `Gen.parts` (`gen/box.blood`): iterative bottom-up string-ness propagation eliminates `O(n^2)` per-node
+///    `Gen.type_of` calls on internal `+` nodes with identical chunking and leaf order.
+///
+/// NOTE: Authored uncompiled/unrun in a pure-authoring environment; Blood compilation and test execution were
+/// not run here.
+namespace redeye.gen
+
+test "gen/scaling_bridge_order_diamond_small" {
+    let cs = gen_compile(r#"
+class T {
+    interface IA { Object get(); }
+    interface IB extends IA {}
+    interface IC extends IA {}
+    interface ID extends IB, IC {}
+    static class A implements IB { public Object get() { return "a"; } }
+    static class B extends A implements IC {}
+    static class Sub extends B implements ID {
+        public String get() { return "sub"; }
+    }
+}
+"#)
+    assert method_code_desc(cs, "T$$Sub", "get", "()Ljava/lang/String;") == "0: ldc \"sub\"\n2: areturn"
+    assert method_code_desc(cs, "T$$Sub", "get", "()Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$Sub.get:()Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$Sub"), "get", "()Ljava/lang/Object;")
+    assert bm.flags == 0x1041u16
+}
+
+test "gen/scaling_bridge_order_diamond_wide" {
+    // Fibonacci-shaped diamond DAG of 32 interfaces: previously exponential in `bridge_order`.
+    let src = "class T {\n"
+    src.push("    interface I0 { Object get(); }\n")
+    src.push("    interface I1 extends I0 {}\n")
+    src.push("    interface I2 extends I0 {}\n")
+    for k in 3..32 {
+        let a = k - 2
+        let b = k - 1
+        src.push("    interface I$k extends I$a, I$b {}\n")
+    }
+    src.push("    static class C implements I31 {\n")
+    src.push("        public String get() { return \"ok\"; }\n")
+    src.push("    }\n")
+    src.push("}\n")
+    let cs = gen_compile(src)
+    assert method_code_desc(cs, "T$$C", "get", "()Ljava/lang/String;") == "0: ldc \"ok\"\n2: areturn"
+    assert method_code_desc(cs, "T$$C", "get", "()Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$C.get:()Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$C"), "get", "()Ljava/lang/Object;")
+    assert bm.flags == 0x1041u16
+}
+
+test "gen/scaling_bridges_inheritance_chain" {
+    // 40-deep single-file inheritance chain: exercises `by_owner`, `own_by_h`, `seen_by_h`, and `had` indexes.
+    let src = "class T {\n"
+    src.push("    static class C0 { Object f() { return null; } int m0() { return 0; } }\n")
+    for k in 1..39 {
+        let prev = k - 1
+        src.push("    static class C$k extends C$prev { int m$k() { return $k; } }\n")
+    }
+    src.push("    static class C39 extends C38 { String f() { return \"ok\"; } int m39() { return 39; } }\n")
+    src.push("}\n")
+    let cs = gen_compile(src)
+    assert method_code_desc(cs, "T$$C39", "f", "()Ljava/lang/String;") == "0: ldc \"ok\"\n2: areturn"
+    assert method_code_desc(cs, "T$$C39", "f", "()Ljava/lang/Object;") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual T$$C39.f:()Ljava/lang/String;",
+        "4: areturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$C39"), "f", "()Ljava/lang/Object;")
+    assert bm.flags == 0x1040u16
+    assert class_methods(cs, "T$$C39") == std.text.join([
+        "<init>()V",
+        "f()Ljava/lang/String;",
+        "m39()I",
+        "f()Ljava/lang/Object;",
+    ], "\n")
+}
+
+test "gen/scaling_bridges_hidden_super_passthrough" {
+    let cs = gen_compile(r#"
+class T {
+    static class A { public int f() { return 1; } }
+    public static class B extends A {}
+}
+"#)
+    assert method_code_desc(cs, "T$$B", "f", "()I") == std.text.join([
+        "0: aload_0",
+        "1: invokespecial T$$A.f:()I",
+        "4: ireturn",
+    ], "\n")
+    let bm = find_method(find_parsed(cs, "T$$B"), "f", "()I")
+    assert bm.flags == 0x1041u16
+}
+
+test "gen/scaling_parts_mixed_precedence" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static String numThenStr(int a, int b, String s) { return (a + b) + s; }
+    static String strThenNum(String s, int a, int b) { return s + (a + b); }
+    static String boxedThenStr(Integer a, Integer b, String s) { return a + b + s; }
+    static String constThenVar(String x) { return ("a" + "b") + x; }
+}
+"#, box_stubs())
+    assert method_code(cs, "T", "numThenStr") == std.text.join([
+        "0: iload_0",
+        "1: iload_1",
+        "2: iadd",
+        "3: aload_2",
+        "4: invokedynamic bsm#0:makeConcatWithConstants:(ILjava/lang/String;)Ljava/lang/String;",
+        "9: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "strThenNum") == std.text.join([
+        "0: aload_0",
+        "1: iload_1",
+        "2: iload_2",
+        "3: iadd",
+        "4: invokedynamic bsm#0:makeConcatWithConstants:(Ljava/lang/String;I)Ljava/lang/String;",
+        "9: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "boxedThenStr") == std.text.join([
+        "0: aload_0",
+        "1: invokevirtual java/lang/Integer.intValue:()I",
+        "4: aload_1",
+        "5: invokevirtual java/lang/Integer.intValue:()I",
+        "8: iadd",
+        "9: aload_2",
+        "10: invokedynamic bsm#0:makeConcatWithConstants:(ILjava/lang/String;)Ljava/lang/String;",
+        "15: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "constThenVar") == std.text.join([
+        "0: aload_0",
+        "1: invokedynamic bsm#1:makeConcatWithConstants:(Ljava/lang/String;)Ljava/lang/String;",
+        "6: areturn",
+    ], "\n")
+    assert class_bsms(cs, "T") == std.text.join([
+        "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"\\1\\1\"]",
+        "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"ab\\1\"]",
+    ], "\n")
+}
+
+test "gen/scaling_parts_long_concat_chain" {
+    // 31-operand left-leaning concatenation chain (exercises iterative O(n) `Gen.parts`).
+    let expr = "s"
+    let sig = "Ljava/lang/String;"
+    let recipe = "\\1"
+    let code: Vec<str> = ["0: aload_0"]
+    for i in 1..31 {
+        expr.push(" + x")
+        sig.push("I")
+        recipe.push("\\1")
+        code.push("$i: iload_1")
+    }
+    code.push("31: invokedynamic bsm#0:makeConcatWithConstants:($sig)Ljava/lang/String;")
+    code.push("36: areturn")
+    let src = "class T {\n    static String f(String s, int x) { return $expr; }\n}\n"
+    let cs = gen_compile(src)
+    assert method_code(cs, "T", "f") == std.text.join(code, "\n")
+    assert class_bsms(cs, "T") == "invokeStatic java/lang/invoke/StringConcatFactory.makeConcatWithConstants:(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite; [\"$recipe\"]"
+}
