@@ -197,7 +197,7 @@ fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         slots += w
         if c is .None { if settled(mut q, cx, mut a, id) is .Some(v) { recipe.push(if v { "true" } else { "false" }); continue } }
         if !g.why.is_empty() { return }
-        if t == langserve.JT_NULL { recipe.push("null"); continue }
+        if t == langserve.JT_NULL && a.c.tree.node(g.taken(mut q, cx, mut a, id)).k == langserve.J_LIT { recipe.push("null"); continue }
         if !(c is .None) {
             let s = q.jattr_const_text(c) ?? "\u{1}"
             while next < ids.len() && g.joined(cx, a, ids[next - 1], ids[next]) { c = q.jattr_const(cx, mut a, ids[next]); s.push(q.jattr_const_text(c) ?? ""); next += 1 }
@@ -208,16 +208,16 @@ fn Gen.concat(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
         }
         let bk = a.c.tree.node(bare(a, id)).k
         // What a generic member gives is not cast, unless it is a string.
-        if is_ref(t) && desc(mut q, t) != string && (bk == langserve.J_CALL || bk == langserve.J_FIELD || bk == langserve.J_NAME) {
+        if (bk == langserve.J_CALL || bk == langserve.J_FIELD || bk == langserve.J_NAME) && is_ref(t) && t != langserve.JT_NULL && desc(mut q, t) != string {
             g.loose = true
             t = g.value(mut q, cx, mut a, id)
             g.loose = false
         } else { let _ = g.value(mut q, cx, mut a, id) }
         recipe.push("\u{1}")
         if t < langserve.JT_NULL { d.push(desc(mut q, t)); continue }
-        let u = unboxed(mut q, t)
+        let u = if t == langserve.JT_NULL { t } else { unboxed(mut q, t) }
         if u != t { d.push(desc(mut q, t)); continue }
-        if desc(mut q, t) != string { g.static_("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;") }
+        if t == langserve.JT_NULL || desc(mut q, t) != string { g.static_("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;") }
         d.push(string)
     }
     if groups > 0u32 {
@@ -284,6 +284,15 @@ fn Gen.appends(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserv
         g.append(if t == langserve.JT_BYTE || t == langserve.JT_SHORT { "I" } else if is_ref(t) && (t == langserve.JT_NULL || desc(mut q, t) != string) { "Ljava/lang/Object;" } else { desc(mut q, t) })
     }
     g.virtual_("java/lang/StringBuilder", "toString", "()$string")
+}
+
+/// What is left of `id` without parentheses and conditionals whose arm is certain.
+fn Gen.taken(g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
+    let at = bare(a, id)
+    let n = a.c.tree.node(at)
+    if n.k != langserve.J_COND { return at }
+    let v = chosen(mut q, cx, mut a, a.c.tree.kid(n, 0)) ?? return at
+    g.taken(mut q, cx, mut a, a.c.tree.kid(n, if v { 1 } else { 2 }))
 }
 
 /// Whether `x` and `y` are string literals with only a `+` between them.
