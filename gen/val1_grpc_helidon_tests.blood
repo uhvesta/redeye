@@ -1,0 +1,349 @@
+/// Pure cached unit tests for val1 `grpc-java` forwarding bridge and
+/// `helidon` package-private interface method-reference fixes.
+namespace redeye.gen
+
+priv const VG_BRIDGE_BASE: str = r#"package p;
+public abstract class BaseListener<T> {
+    public void onHeaders(String headers) {}
+    public void onMessage(T message) {}
+    public void onClose(int status, String trailers) {}
+    public void onReady() {}
+}
+"#
+
+priv const VG_BRIDGE_PARTIAL: str = r#"package p;
+abstract class PartialForwarding<T> extends BaseListener<T> {
+    protected abstract BaseListener<?> delegate();
+
+    @Override
+    public void onHeaders(String headers) {
+        delegate().onHeaders(headers);
+    }
+
+    @Override
+    public void onClose(int status, String trailers) {
+        delegate().onClose(status, trailers);
+    }
+
+    @Override
+    public void onReady() {
+        delegate().onReady();
+    }
+
+    @Override
+    public String toString() {
+        return "PartialForwarding";
+    }
+}
+"#
+
+priv const VG_BRIDGE_FWD: str = r#"package p;
+public abstract class Forwarding<T> extends PartialForwarding<T> {
+    @Override
+    protected abstract BaseListener<T> delegate();
+
+    @Override
+    public void onMessage(T message) {
+        delegate().onMessage(message);
+    }
+
+    public abstract static class SimpleForwarding<T> extends Forwarding<T> {
+        private final BaseListener<T> delegate;
+
+        protected SimpleForwarding(BaseListener<T> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        protected BaseListener<T> delegate() {
+            return delegate;
+        }
+    }
+
+    public abstract static class PartialOverride<T> extends PartialForwarding<T> {
+        @Override
+        protected abstract BaseListener<T> delegate();
+
+        @Override
+        public void onReady() {
+            delegate().onReady();
+        }
+    }
+
+    public abstract static class SimplePartialOverride<T> extends PartialOverride<T> {
+        private final BaseListener<T> delegate;
+
+        protected SimplePartialOverride(BaseListener<T> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        protected BaseListener<T> delegate() {
+            return delegate;
+        }
+    }
+}
+"#
+
+priv const VG_BOX: str = r#"package q;
+import java.util.function.Function;
+import java.util.function.Supplier;
+public class Box<T> {
+    private final T value;
+    public Box(T value) { this.value = value; }
+    public <U> Box<U> map(Function<T, U> fn) { return new Box<U>(fn.apply(value)); }
+    public <U> Box<U> flatMap(Function<T, Box<U>> fn) { return fn.apply(value); }
+    public T orElseGet(Supplier<T> sup) { return value != null ? value : sup.get(); }
+}
+"#
+
+priv const VG_ELEM_BP: str = r#"package p;
+interface ElementBlueprint {
+    String typeName();
+}
+"#
+
+priv const VG_ELEM: str = r#"package p;
+public interface Element extends ElementBlueprint {
+    String elementName();
+}
+"#
+
+priv const VG_ANNO_BP: str = r#"package p;
+import q.Box;
+interface AnnoBlueprint {
+    default Box<String> stringValues() {
+        return new Box<String>("v");
+    }
+}
+"#
+
+priv const VG_ANNO: str = r#"package p;
+public interface Anno extends AnnoBlueprint {
+    String name();
+}
+"#
+
+priv const VG_OUTER: str = r#"package p;
+public class Outer {
+    interface NestedBlueprint {
+        String tag();
+    }
+
+    public interface PubNested extends NestedBlueprint {
+        int id();
+    }
+}
+"#
+
+priv const VG_PUB_OUTER_IFACE: str = r#"package p;
+public interface PubOuterIface {
+    interface NestedIface {
+        String label();
+    }
+}
+"#
+
+priv const VG_PKG_OUTER: str = r#"package p;
+class PkgOuter {
+    public interface PubInPkg {
+        String code();
+    }
+}
+"#
+
+priv const VG_PUB_VIA_PKG_OUTER: str = r#"package p;
+public interface PubViaPkgOuter extends PkgOuter.PubInPkg {
+}
+"#
+
+priv const VG_CALLER: str = r#"package q;
+import p.Anno;
+import p.Element;
+import p.Outer;
+import p.PubOuterIface;
+import p.PubViaPkgOuter;
+public class Caller {
+    public static Box<String> create(Box<Element> infos) {
+        return infos.map(Element::typeName);
+    }
+
+    public static Box<String> findMethods(Box<Box<Anno>> items) {
+        return items.map(it -> it.flatMap(Anno::stringValues).orElseGet(() -> ""));
+    }
+
+    public static Box<String> nestedMref(Box<Outer.PubNested> items) {
+        return items.map(Outer.PubNested::tag);
+    }
+
+    public static Box<String> pubIfaceNested(Box<PubOuterIface.NestedIface> items) {
+        return items.map(PubOuterIface.NestedIface::label);
+    }
+
+    public static Box<String> viaPkgOuter(Box<PubViaPkgOuter> items) {
+        return items.map(PubViaPkgOuter::code);
+    }
+}
+"#
+
+priv fn vg_compile(files: Vec<(str, str)>) -> Vec<ClassOut> {
+    match gen_compile_full(files.view_of(), [], JAVA_24, Opts {}) {
+        .Ok(cs) => cs,
+        .Err(e) => { assert e == ""; [] },
+    }
+}
+
+priv fn vg_count_method(pc: ParsedClass, name: str, desc: str) -> u32 {
+    let n: u32 = 0u32
+    for m in pc.methods {
+        if m.name == name && m.desc == desc { n += 1u32 }
+    }
+    n
+}
+
+priv fn vg_has_method_flags(pc: ParsedClass, name: str, desc: str, flags: u16) -> bool {
+    for m in pc.methods {
+        if m.name == name && m.desc == desc && m.flags == flags { return true }
+    }
+    false
+}
+
+priv fn vg_has_method_named(pc: ParsedClass, name: str) -> bool {
+    for m in pc.methods {
+        if m.name == name { return true }
+    }
+    false
+}
+
+priv fn vg_find_class_bytes(classes: Vec<ClassOut>, name: str) -> Option<Vec<u8>> {
+    for c in classes {
+        if c.name == name { return .Some(c.bytes.clone()) }
+    }
+    .None
+}
+
+priv fn vg_has_class_cp(cf: redeye.classfile.ClassInfo, internal: str) -> bool {
+    for e in cf.cp {
+        if e is .Class(idx) {
+            if cf.cp[idx.to_u64()] is .Utf8(s) && s == internal { return true }
+        }
+    }
+    false
+}
+
+priv fn vg_has_methodref(cf: redeye.classfile.ClassInfo, owner: str, name: str, desc: str) -> bool {
+    for e in cf.cp {
+        if e is .Methodref(c_idx, nat_idx) {
+            if cf.cp[c_idx.to_u64()] is .Class(cn_idx) {
+                if cf.cp[cn_idx.to_u64()] is .Utf8(oc) && oc == owner {
+                    if cf.cp[nat_idx.to_u64()] is .NameAndType(n_idx, d_idx) {
+                        if cf.cp[n_idx.to_u64()] is .Utf8(mn) && mn == name {
+                            if cf.cp[d_idx.to_u64()] is .Utf8(md) && md == desc { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test "gen/forwarding_bridge_via_public_mid_emits_bridges" {
+    let cs = vg_compile([
+        ("p/BaseListener.java", VG_BRIDGE_BASE),
+        ("p/PartialForwarding.java", VG_BRIDGE_PARTIAL),
+        ("p/Forwarding.java", VG_BRIDGE_FWD),
+    ])
+    let bridge_flags: u16 = 0x1041u16 // ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC
+
+    let fwd = find_parsed(cs, "p/Forwarding")
+    assert vg_count_method(fwd, "onHeaders", "(Ljava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(fwd, "onHeaders", "(Ljava/lang/String;)V", bridge_flags)
+    assert vg_count_method(fwd, "onClose", "(ILjava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(fwd, "onClose", "(ILjava/lang/String;)V", bridge_flags)
+    assert vg_count_method(fwd, "onReady", "()V") == 1u32
+    assert vg_has_method_flags(fwd, "onReady", "()V", bridge_flags)
+    assert vg_count_method(fwd, "toString", "()Ljava/lang/String;") == 1u32
+    assert vg_has_method_flags(fwd, "toString", "()Ljava/lang/String;", bridge_flags)
+
+    let simple = find_parsed(cs, "p/Forwarding$$SimpleForwarding")
+    assert vg_count_method(simple, "onHeaders", "(Ljava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(simple, "onHeaders", "(Ljava/lang/String;)V", bridge_flags)
+    assert vg_count_method(simple, "onClose", "(ILjava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(simple, "onClose", "(ILjava/lang/String;)V", bridge_flags)
+    assert vg_count_method(simple, "onReady", "()V") == 1u32
+    assert vg_has_method_flags(simple, "onReady", "()V", bridge_flags)
+    assert vg_count_method(simple, "toString", "()Ljava/lang/String;") == 1u32
+    assert vg_has_method_flags(simple, "toString", "()Ljava/lang/String;", bridge_flags)
+    // Overridden in Forwarding: no forwarding bridge needed on SimpleForwarding.
+    assert vg_count_method(simple, "onMessage", "(Ljava/lang/Object;)V") == 0u32
+
+    let raw = vg_find_class_bytes(cs, "p/Forwarding$$SimpleForwarding") ?? { assert false; return }
+    let cf = redeye.classfile.read_class(raw.view_of()) ?? { assert false; return }
+    assert vg_has_methodref(cf, "p/Forwarding", "onHeaders", "(Ljava/lang/String;)V")
+    assert vg_has_methodref(cf, "p/Forwarding", "onClose", "(ILjava/lang/String;)V")
+    assert vg_has_methodref(cf, "p/Forwarding", "onReady", "()V")
+    assert vg_has_methodref(cf, "p/Forwarding", "toString", "()Ljava/lang/String;")
+}
+
+test "gen/forwarding_bridge_partial_override_no_duplicate" {
+    let cs = vg_compile([
+        ("p/BaseListener.java", VG_BRIDGE_BASE),
+        ("p/PartialForwarding.java", VG_BRIDGE_PARTIAL),
+        ("p/Forwarding.java", VG_BRIDGE_FWD),
+    ])
+    let bridge_flags: u16 = 0x1041u16 // ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC
+
+    let mid = find_parsed(cs, "p/Forwarding$$PartialOverride")
+    assert vg_count_method(mid, "onReady", "()V") == 1u32
+    assert vg_has_method_flags(mid, "onReady", "()V", 0x0001u16)
+    assert vg_has_method_flags(mid, "onHeaders", "(Ljava/lang/String;)V", bridge_flags)
+
+    let sub = find_parsed(cs, "p/Forwarding$$SimplePartialOverride")
+    // onReady is overridden in PartialOverride: must NOT emit a forwarding bridge.
+    assert vg_count_method(sub, "onReady", "()V") == 0u32
+    // Non-overridden public methods from PartialForwarding MUST emit exactly one bridge each.
+    assert vg_count_method(sub, "onHeaders", "(Ljava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(sub, "onHeaders", "(Ljava/lang/String;)V", bridge_flags)
+    assert vg_count_method(sub, "onClose", "(ILjava/lang/String;)V") == 1u32
+    assert vg_has_method_flags(sub, "onClose", "(ILjava/lang/String;)V", bridge_flags)
+    assert vg_count_method(sub, "toString", "()Ljava/lang/String;") == 1u32
+    assert vg_has_method_flags(sub, "toString", "()Ljava/lang/String;", bridge_flags)
+}
+
+test "gen/pkg_priv_iface_mref_desugars_without_shifting_indices" {
+    let cs = vg_compile([
+        ("q/Box.java", VG_BOX),
+        ("p/ElementBlueprint.java", VG_ELEM_BP),
+        ("p/Element.java", VG_ELEM),
+        ("p/AnnoBlueprint.java", VG_ANNO_BP),
+        ("p/Anno.java", VG_ANNO),
+        ("p/Outer.java", VG_OUTER),
+        ("p/PubOuterIface.java", VG_PUB_OUTER_IFACE),
+        ("p/PkgOuter.java", VG_PKG_OUTER),
+        ("p/PubViaPkgOuter.java", VG_PUB_VIA_PKG_OUTER),
+        ("q/Caller.java", VG_CALLER),
+    ])
+
+    let caller = find_parsed(cs, "q/Caller")
+    // Package-private top-level interface abstract method: Element::typeName.
+    assert vg_has_method_named(caller, "lambda$$create$$0")
+    // Package-private top-level interface default method between lambdas: Anno::stringValues.
+    assert vg_has_method_named(caller, "lambda$$findMethods$$0")
+    assert vg_has_method_named(caller, "lambda$$findMethods$$1")
+    assert vg_has_method_named(caller, "lambda$$findMethods$$2")
+    // Package-private interface nested inside a public class: Outer.PubNested::tag.
+    assert vg_has_method_named(caller, "lambda$$nestedMref$$0")
+    // Public interface nested inside a package-private class: PkgOuter.PubInPkg::code.
+    assert vg_has_method_named(caller, "lambda$$viaPkgOuter$$0")
+    // Member interface of a public interface is implicitly public (JLS 9.5): no synthetic lambda.
+    assert !vg_has_method_named(caller, "lambda$$pubIfaceNested$$0")
+
+    let raw = vg_find_class_bytes(cs, "q/Caller") ?? { assert false; return }
+    let cf = redeye.classfile.read_class(raw.view_of()) ?? { assert false; return }
+    assert !vg_has_class_cp(cf, "p/ElementBlueprint")
+    assert !vg_has_class_cp(cf, "p/AnnoBlueprint")
+    assert !vg_has_class_cp(cf, "p/Outer$$NestedBlueprint")
+    assert !vg_has_class_cp(cf, "p/PkgOuter$$PubInPkg")
+    assert vg_has_class_cp(cf, "p/PubOuterIface$$NestedIface")
+}
