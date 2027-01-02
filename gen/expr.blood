@@ -216,6 +216,50 @@ fn Gen.by_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     true
 }
 
+/// Returns the boxed wrapper `JTy` when `id` is a primitive, boxed wrapper, or nested conditional over a single
+/// wrapper type and `null`; `JT_NULL` when all arms are `null`; `JT_UNK` otherwise (without setting `g.why`).
+fn Gen.prim_null_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> u32 needs { langserve.Stop } {
+    let cur = bare(a, id)
+    let n = a.c.tree.node(cur)
+    if n.k == langserve.J_COND {
+        let x = g.prim_null_arm(mut q, cx, mut a, a.c.tree.kid(n, 1))
+        if x == langserve.JT_UNK { return langserve.JT_UNK }
+        let y = g.prim_null_arm(mut q, cx, mut a, a.c.tree.kid(n, 2))
+        if y == langserve.JT_UNK { return langserve.JT_UNK }
+        if x == langserve.JT_NULL { return y }
+        if y == langserve.JT_NULL || x == y { return x }
+        return langserve.JT_UNK
+    }
+    if n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF || n.k == langserve.J_SWITCH { return langserve.JT_UNK }
+    let ty = q.jattr_ty(cx, mut a, cur)
+    if ty.is_b("null") { return langserve.JT_NULL }
+    let t = erased(mut q, ty)
+    if t == langserve.JT_UNK { return langserve.JT_UNK }
+    let u = unboxed(mut q, t)
+    if !is_num(u) && u != langserve.JT_BOOL { return langserve.JT_UNK }
+    if n.k == langserve.J_CALL {
+        // An unparameterized generic method returning its own type variable stands as `Object` for this check.
+        let h = q.jattr_call(cx, mut a, cur)
+        if h.k == langserve.JM_NONE { return langserve.JT_UNK }
+        let has_targs = n.t.to_u64() > 0 && is_punct(cx.toks[n.t.to_u64() - 1], P_GT)
+        if h.k == langserve.JM_METHOD && !has_targs && h.ret.k == langserve.TY_VAR && h.ret.r == h.r { return langserve.JT_UNK }
+    }
+    boxed(mut q, u)
+}
+
+/// Whether conditional arms `k1` and `k2` mix `null` with a single primitive or boxed wrapper type.
+/// In `langserve` (post-`2fbed916`), JLS 15.25.3 gives such poly conditionals their target supertype (`Object`/`Number`),
+/// while javac 17-24 emits the wrapper type (e.g. `java/lang/Integer`) in the merge `StackMapTable` frame.
+/// Using `g.meet` instead of `force_stack_top(target)` preserves the emitted stack type without lying to the verifier.
+fn Gen.cond_prim_null(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, k1: u32, k2: u32) -> bool needs { langserve.Stop } {
+    let x = g.prim_null_arm(mut q, cx, mut a, k1)
+    if x == langserve.JT_UNK { return false }
+    let y = g.prim_null_arm(mut q, cx, mut a, k2)
+    if y == langserve.JT_UNK { return false }
+    if x == langserve.JT_NULL && y == langserve.JT_NULL { return false }
+    x == langserve.JT_NULL || y == langserve.JT_NULL || x == y
+}
+
 /// Runs `id` for what it does and drops its value.
 fn Gen.effect(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
@@ -327,7 +371,7 @@ fn Gen.value_inner(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
             let no = g.jump_false(r)
             let v = if is_ref(of) && of != langserve.JT_NULL { g.vtype(mut q, of) } else { 0u32 }
             let out: u32 = 0u32
-            let meets = g.cond_lub_frames()
+            let meets = g.cond_lub_frames() || (v != 0u32 && g.cond_prim_null(mut q, cx, mut a, k1, k2))
             if !r.never() {
                 g.m.land_here(r.t)
                 if !fixed { let at = g.whole_spot(mut q, cx, mut a, k1, t); g.line(cx, at) }

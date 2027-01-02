@@ -1,0 +1,206 @@
+/// Pure cached unit tests for javac 17-24 `StackMapTable` frames on primitive/boxed-plus-null conditionals
+/// (`freemarker/core/NumericalOutput.class` and `org/apache/commons/beanutils2/ConvertUtilsBean.class`).
+namespace redeye.gen
+
+priv fn stb_count_frames(classes: Vec<ClassOut>, cls: str, name: str, sub: str) -> u64 {
+    let m = find_method(find_parsed(classes, cls), name, "")
+    let n: u64 = 0u64
+    for f in m.frames {
+        if f.contains(sub) { n += 1u64 }
+    }
+    n
+}
+
+// ============================================================================
+// Positive twins: NumericalOutput and ConvertUtilsBean shapes (JDK 24 --release 17)
+// ============================================================================
+
+test "gen/stackmap_ternary_box_numerical_output_and_convert_utils" {
+    let src = r#"
+class T {
+    private static final Integer ZERO = Integer.valueOf(0);
+    private Object expression;
+    private boolean hasFormat;
+    private int minFracDigits;
+    private int maxFracDigits;
+
+    Object getParameterValue(int idx) {
+        switch (idx) {
+        case 0: return expression;
+        case 1: return hasFormat ? Integer.valueOf(minFracDigits) : null;
+        case 2: return hasFormat ? Integer.valueOf(maxFracDigits) : null;
+        default: throw new RuntimeException();
+        }
+    }
+
+    static Number registerStandard(boolean defaultNull) {
+        final Number defaultNumber = defaultNull ? null : ZERO;
+        return defaultNumber;
+    }
+}
+"#
+    let cs = gen_compile_opts(src, [], 61u16, Opts { javac: 24u16 })
+
+    let f_num = method_frames(cs, "T", "getParameterValue")
+    assert stb_count_frames(cs, "T", "getParameterValue", "same1(") == 2u64
+    assert stb_count_frames(cs, "T", "getParameterValue", "class java/lang/Integer") == 2u64
+    assert !f_num.contains("class java/lang/Object")
+
+    let f_bean = method_frames(cs, "T", "registerStandard")
+    assert stb_count_frames(cs, "T", "registerStandard", "same1(") == 1u64
+    assert f_bean.contains("class java/lang/Integer")
+    assert !f_bean.contains("class java/lang/Number")
+}
+
+test "gen/stackmap_ternary_box_positive_variants" {
+    let src = r#"
+class T {
+    static Object boxBool(boolean c, Boolean b) {
+        return c ? b : null;
+    }
+    static Object primInt(boolean c, int x) {
+        return c ? x : null;
+    }
+    static Object localInt(boolean c, Integer x) {
+        return c ? x : null;
+    }
+    static Object nestedInt(boolean c1, boolean c2, Integer x) {
+        return c1 ? x : (c2 ? Integer.valueOf(1) : null);
+    }
+    static Number nestedConstTrue(boolean c, Integer x) {
+        return c ? (true ? x : null) : null;
+    }
+    static Number nestedConstFalse(boolean c, Integer x) {
+        return c ? (false ? x : null) : x;
+    }
+}
+"#
+    let cs = gen_compile_opts(src, [], 61u16, Opts { javac: 24u16 })
+
+    let fb = method_frames(cs, "T", "boxBool")
+    assert fb.contains("class java/lang/Boolean")
+    assert !fb.contains("class java/lang/Object")
+
+    let fp = method_frames(cs, "T", "primInt")
+    assert fp.contains("class java/lang/Integer")
+    assert !fp.contains("class java/lang/Object")
+
+    let fl = method_frames(cs, "T", "localInt")
+    assert fl.contains("class java/lang/Integer")
+    assert !fl.contains("class java/lang/Object")
+
+    let f_nest = method_frames(cs, "T", "nestedInt")
+    assert f_nest.contains("class java/lang/Integer")
+    assert !f_nest.contains("class java/lang/Object")
+
+    let ft = method_frames(cs, "T", "nestedConstTrue")
+    assert ft.contains("class java/lang/Integer")
+    assert !ft.contains("class java/lang/Number")
+
+    let ff = method_frames(cs, "T", "nestedConstFalse")
+    assert ff.contains("class java/lang/Integer")
+    assert !ff.contains("class java/lang/Number")
+}
+
+// ============================================================================
+// Negative twins: non-prim/null, mixed wrappers, casts, erased generic calls
+// ============================================================================
+
+test "gen/stackmap_ternary_box_negative_twins_javac_24" {
+    let src = r#"import java.util.List;
+class T {
+    static <U> U id(U x) { return x; }
+
+    static Object strNull(boolean c, String s) {
+        return c ? s : null;
+    }
+    static Object strInt(boolean c, String a, Integer b) {
+        return c ? a : b;
+    }
+    static Object castNull(boolean c, Integer x) {
+        return c ? x : (Object) null;
+    }
+    static Number castNumberNull(boolean c, Integer x) {
+        return c ? x : (Number) null;
+    }
+    static Object mixedIntBool(boolean c, Integer x, Boolean y) {
+        return c ? x : y;
+    }
+    static Object bothNull(boolean c) {
+        return c ? null : null;
+    }
+    static Object listGetOrNull(boolean c, List<Integer> xs) {
+        return c ? xs.get(0) : null;
+    }
+    static Object genericIdOrNull(boolean c) {
+        return c ? id(1) : null;
+    }
+}
+"#
+    let cs = gen_compile_opts(src, [], 61u16, Opts { javac: 24u16 })
+
+    let f_sn = method_frames(cs, "T", "strNull")
+    assert f_sn.contains("class java/lang/Object")
+    assert !f_sn.contains("class java/lang/String")
+
+    let f_si = method_frames(cs, "T", "strInt")
+    assert f_si.contains("class java/lang/Object")
+    assert !f_si.contains("class java/io/Serializable")
+
+    let f_cn = method_frames(cs, "T", "castNull")
+    assert f_cn.contains("class java/lang/Object")
+    assert !f_cn.contains("class java/lang/Integer")
+
+    let f_cnn = method_frames(cs, "T", "castNumberNull")
+    assert f_cnn.contains("class java/lang/Number")
+    assert !f_cnn.contains("class java/lang/Integer")
+
+    let f_mx = method_frames(cs, "T", "mixedIntBool")
+    assert f_mx.contains("class java/lang/Object")
+    assert !f_mx.contains("class java/lang/Integer")
+    assert !f_mx.contains("class java/lang/Boolean")
+
+    let f_bn = method_frames(cs, "T", "bothNull")
+    assert f_bn.contains("same1(")
+    assert f_bn.contains("null")
+    assert !f_bn.contains("class java/lang/Integer")
+
+    // With d50c7d7 (no narrowing checkcast under Object target), list.get(0) leaves Object on stack.
+    let f_lg = method_frames(cs, "T", "listGetOrNull")
+    assert f_lg.contains("class java/lang/Object")
+    assert !f_lg.contains("class java/lang/Integer")
+
+    let f_gi = method_frames(cs, "T", "genericIdOrNull")
+    assert f_gi.contains("class java/lang/Object")
+    assert !f_gi.contains("class java/lang/Integer")
+}
+
+// ============================================================================
+// JDK 25 comparison twin: cond_lub_frames() still governs javac 25+
+// ============================================================================
+
+test "gen/stackmap_ternary_box_javac_25_keeps_lub_frames" {
+    let src = r#"
+class T {
+    private static final Integer ZERO = Integer.valueOf(0);
+    static Object intNull(boolean c, int x) {
+        return c ? Integer.valueOf(x) : null;
+    }
+    static Number nullZero(boolean c) {
+        return c ? null : ZERO;
+    }
+    static Object strNull(boolean c, String s) {
+        return c ? s : null;
+    }
+    static Object strInt(boolean c, String a, Integer b) {
+        return c ? a : b;
+    }
+}
+"#
+    let cs = gen_compile_opts(src, [], 61u16, Opts { javac: 25u16 })
+
+    assert method_frames(cs, "T", "intNull").contains("class java/lang/Integer")
+    assert method_frames(cs, "T", "nullZero").contains("class java/lang/Integer")
+    assert method_frames(cs, "T", "strNull").contains("class java/lang/String")
+    assert method_frames(cs, "T", "strInt").contains("class java/io/Serializable")
+}
