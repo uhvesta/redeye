@@ -1,0 +1,208 @@
+/// Pure in-memory unit tests for constant-pool ordering of `this_class` vs `super_class.<init>`
+/// when classes declare non-static `final` fields initialized to constant expressions (`Gen.homes`).
+namespace redeye.gen
+
+priv struct HcoCpInfo {
+    first_tag: u8,
+    classes: Vec<str>,
+}
+
+priv fn hco_compile(src: str, major: u16, level: u16) -> Result<Vec<ClassOut>, str> {
+    gen_compile_full([("T.java", src.clone())], [], major, Opts { level })
+}
+
+/// Parses slot #1's tag and all `CONSTANT_Class_info` names in CP slot order.
+priv fn hco_cp_info(classes: Vec<ClassOut>, cls: str) -> HcoCpInfo {
+    let bytes_opt: Option<Vec<u8>> = .None
+    for c in classes {
+        if c.name == cls { bytes_opt = .Some(c.bytes.clone()); break }
+    }
+    let bytes_vec = bytes_opt ?? return HcoCpInfo { first_tag: 0u8, classes: [] }
+    let bytes = bytes_vec.view_of()
+    let cur = DisCur { pos: 8 } // skip magic + minor + major
+    let cp_count = d_u2(bytes, mut cur).to_u64()
+    let utf8: Vec<str> = Vec.with_capacity(cp_count)
+    let cls_idx: Vec<u16> = Vec.with_capacity(cp_count)
+    utf8.push("")
+    cls_idx.push(0u16)
+    let first_tag: u8 = 0u8
+    let idx: u64 = 1
+    while idx < cp_count {
+        let tag = d_u1(bytes, mut cur)
+        if idx == 1 { first_tag = tag }
+        if tag == 1u8 {
+            let len = d_u2(bytes, mut cur).to_u64()
+            let s = std.text.from_utf8_lossy(bytes[cur.pos..cur.pos + len])
+            cur.pos += len
+            utf8.push(s)
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            cur.pos += 4
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 5u8 || tag == 6u8 {
+            cur.pos += 8
+            utf8.push("")
+            utf8.push("")
+            cls_idx.push(0u16)
+            cls_idx.push(0u16)
+            idx += 2
+        } else if tag == 7u8 {
+            let name_i = d_u2(bytes, mut cur)
+            utf8.push("")
+            cls_idx.push(name_i)
+            idx += 1
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 {
+            cur.pos += 2
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else if tag == 15u8 {
+            cur.pos += 3
+            utf8.push("")
+            cls_idx.push(0u16)
+            idx += 1
+        } else {
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for k in 1..cls_idx.len() {
+        let ni = cls_idx[k].to_u64()
+        if ni > 0 && ni < utf8.len() { out.push(utf8[ni].clone()) }
+    }
+    HcoCpInfo { first_tag, classes: out }
+}
+
+priv fn hco_index_of(xs: Vec<str>, needle: str) -> i64 {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return i.to_i64() }
+    }
+    -1i64
+}
+
+// Positive twin: non-static final fields initialized from same-class static final constants
+// (matching BaseNCodec.PAD, OneToOneQueueThroughputTest.expectedResult, OciIndexTemplate.mediaType)
+// must NOT place this_class at CP slot #1 ahead of super_class.<init>.
+test "gen/hco_non_static_final_same_class_const_super_init_first" {
+    let src_byte = r#"
+class T {
+    protected static final byte PAD_DEFAULT = '=';
+    protected final byte PAD = PAD_DEFAULT;
+}
+"#
+    match hco_compile(src_byte, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 10u8
+            let i_obj = hco_index_of(info.classes.clone(), "java/lang/Object")
+            let i_self = hco_index_of(info.classes, "T")
+            assert i_obj == 0i64
+            assert i_self > i_obj
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+
+    let src_long = r#"
+class Base {}
+class T extends Base {
+    private static final long ITERATIONS = 1000L * 1000L * 10L;
+    private final long expectedResult = ITERATIONS * 3L;
+}
+"#
+    match hco_compile(src_long, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 10u8
+            let i_base = hco_index_of(info.classes.clone(), "Base")
+            let i_self = hco_index_of(info.classes, "T")
+            assert i_base == 0i64
+            assert i_self > i_base
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+
+    let src_str = r#"
+class T {
+    public static final String MEDIA_TYPE = "application/vnd.oci.image.index.v1+json";
+    private final String mediaType = MEDIA_TYPE;
+}
+"#
+    match hco_compile(src_str, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 10u8
+            let i_obj = hco_index_of(info.classes.clone(), "java/lang/Object")
+            let i_self = hco_index_of(info.classes, "T")
+            assert i_obj == 0i64
+            assert i_self > i_obj
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
+
+// Positive twin: non-static final field referencing an external constant still enters
+// the external owner class via Gen.expr -> Gen.constant_home, after super_class.<init>.
+test "gen/hco_non_static_final_external_const_after_super_init" {
+    let src = r#"
+class A { static final int K = 1; }
+class T {
+    final int X = A.K;
+}
+"#
+    match hco_compile(src, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 10u8
+            let i_obj = hco_index_of(info.classes.clone(), "java/lang/Object")
+            let i_a = hco_index_of(info.classes.clone(), "A")
+            let i_self = hco_index_of(info.classes, "T")
+            assert i_obj == 0i64
+            assert i_a > i_obj
+            assert i_self > i_a
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
+
+// Negative twin: static final constant fields (ConstantValue, no code in <clinit>)
+// are still entered early by Gen.homes before super_class.<init>.
+test "gen/hco_static_final_const_enters_home_first" {
+    let src_self = r#"
+class T {
+    static final int K = 1;
+    static final int Y = K;
+}
+"#
+    match hco_compile(src_self, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 7u8
+            let i_self = hco_index_of(info.classes.clone(), "T")
+            let i_obj = hco_index_of(info.classes, "java/lang/Object")
+            assert i_self == 0i64
+            assert i_obj > i_self
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+
+    let src_ext = r#"
+class A { static final int K = 1; }
+class T {
+    static final int Y = A.K;
+}
+"#
+    match hco_compile(src_ext, 65u16, 65u16) {
+        .Ok(out) => {
+            let info = hco_cp_info(out, "T")
+            assert info.first_tag == 7u8
+            let i_a = hco_index_of(info.classes.clone(), "A")
+            let i_obj = hco_index_of(info.classes, "java/lang/Object")
+            assert i_a == 0i64
+            assert i_obj > i_a
+        }
+        .Err(e) => { assert "unexpected refusal: $e" == "" }
+    }
+}
