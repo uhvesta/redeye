@@ -1,6 +1,10 @@
 namespace redeye
 
 priv fn err_diag(file: str, file_order: u64, line: u32, col: u32, code: str, message: str, source_line: str) -> NativeDiag {
+    err_diag_phase(file, file_order, langserve.D_PHASE_HEADER, line, col, code, message, source_line)
+}
+
+priv fn err_diag_phase(file: str, file_order: u64, phase: u8, line: u32, col: u32, code: str, message: str, source_line: str) -> NativeDiag {
     NativeDiag {
         file: file.clone(),
         file_order,
@@ -12,6 +16,7 @@ priv fn err_diag(file: str, file_order: u64, line: u32, col: u32, code: str, mes
         message: message.clone(),
         source_line: source_line.clone(),
         sure: true,
+        phase,
     }
 }
 
@@ -27,6 +32,7 @@ priv fn warn_diag(file: str, file_order: u64, line: u32, col: u32, lint_key: str
         message: message.clone(),
         source_line: source_line.clone(),
         sure: true,
+        phase: langserve.D_PHASE_HEADER,
     }
 }
 
@@ -187,6 +193,60 @@ test "all_diags_sure accepts only sure semantic errors and refuses uncertain cod
             message: "doubted",
             source_line: "int y = \"b\";",
             sure: false,
+            phase: langserve.D_PHASE_HEADER,
         },
     ])
+}
+
+test "sort_diagnostics puts HEADER phase on later line before BODY phase on earlier line" {
+    let diags: Vec<NativeDiag> = [
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_BODY, 4u32, 13u32, "unsafe-instanceof", "illegal generic type for instanceof", "        if (x instanceof T[]) {}"),
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_BODY, 2u32, 15u32, "generic-array", "generic array creation", "        new T[1];"),
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_HEADER, 3u32, 12u32, "static-context", "non-static type variable T cannot be referenced from a static context", "    static T f;"),
+    ]
+    let sorted = sort_diagnostics(diags)
+    assert sorted.len() == 3u64
+    assert sorted[0].code == "static-context"
+    assert sorted[0].phase == langserve.D_PHASE_HEADER
+    assert sorted[0].line == 3u32
+    assert sorted[1].code == "generic-array"
+    assert sorted[1].phase == langserve.D_PHASE_BODY
+    assert sorted[1].line == 2u32
+    assert sorted[2].code == "unsafe-instanceof"
+    assert sorted[2].phase == langserve.D_PHASE_BODY
+    assert sorted[2].line == 4u32
+
+    let r = render_diagnostics([
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_BODY, 2u32, 15u32, "generic-array", "generic array creation", "        new T[1];"),
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_HEADER, 3u32, 12u32, "static-context", "non-static type variable T cannot be referenced from a static context", "    static T f;"),
+        err_diag_phase("GenericArray.java", 0u64, langserve.D_PHASE_BODY, 4u32, 13u32, "unsafe-instanceof", "illegal generic type for instanceof", "        if (x instanceof T[]) {}"),
+    ], default_diag_opts())
+    let want = "GenericArray.java:3: error: non-static type variable T cannot be referenced from a static context\n    static T f;\n           ^\nGenericArray.java:2: error: generic array creation\n        new T[1];\n              ^\nGenericArray.java:4: error: illegal generic type for instanceof\n        if (x instanceof T[]) {}\n            ^\n3 errors\n"
+    assert r.text == want
+    assert !r.text.starts_with("GenericArray.java:2:")
+}
+
+test "sort_diagnostics keeps file_order ahead of phase and tie-breaks within phase" {
+    let diags: Vec<NativeDiag> = [
+        err_diag_phase("Second.java", 1u64, langserve.D_PHASE_HEADER, 1u32, 1u32, "static-context", "later file header", "class Second {}"),
+        err_diag_phase("First.java", 0u64, langserve.D_PHASE_BODY, 5u32, 10u32, "generic-array", "body line 5 col 10", "line5"),
+        err_diag_phase("First.java", 0u64, langserve.D_PHASE_BODY, 5u32, 4u32, "generic-array", "body line 5 col 4 first", "line5"),
+        err_diag_phase("First.java", 0u64, langserve.D_PHASE_BODY, 5u32, 4u32, "unsafe-instanceof", "body line 5 col 4 second", "line5"),
+        err_diag_phase("First.java", 0u64, langserve.D_PHASE_BODY, 2u32, 1u32, "generic-array", "body line 2", "line2"),
+        err_diag_phase("First.java", 0u64, langserve.D_PHASE_HEADER, 9u32, 1u32, "static-context", "header line 9", "line9"),
+    ]
+    let sorted = sort_diagnostics(diags)
+    assert sorted.len() == 6u64
+    // File 0 HEADER precedes file 0 BODY even on a later line.
+    assert sorted[0].file == "First.java"
+    assert sorted[0].message == "header line 9"
+    // File 0 BODY sorts by (line, col, original_index).
+    assert sorted[1].message == "body line 2"
+    assert sorted[2].message == "body line 5 col 4 first"
+    assert sorted[3].message == "body line 5 col 4 second"
+    assert sorted[4].message == "body line 5 col 10"
+    // File 0 BODY still precedes file 1 HEADER (file_order beats phase).
+    assert sorted[5].file == "Second.java"
+    assert sorted[5].phase == langserve.D_PHASE_HEADER
+    assert sorted[5].message == "later file header"
 }
