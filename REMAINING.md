@@ -1,15 +1,17 @@
 # Redeye: what is left, how we know it is right, how we work
 
-State of 2026-12-31 (updated after §3A reached 185/185 byte-identical against JDK 24 on Linux x86-64). `identical` means the class file is byte for byte that of javac 24.
+State of 2027-01-02 (wrap-up after Track A.5 promotion to `main` at `1ea282e`; Wave 5+6+7 staging branches left unpushed locally pending remaining test fixes). `identical` means the class file is byte for byte that of javac 24.
 
 ## 1. Where the code is
 
 | Where | What | State |
 |---|---|---|
-| redeye `main` | the command on the typed generator (`gen/`), warm incremental worker (promoted from `work/merge`) | builds, 225/225 unit tests, **185/185 repos byte-identical vs JDK 24 (0 differ, 0 extra, 0 crashes)**; pinned to `langserve` `6bcdb06d` |
-| redeye `work/merge` | staging branch for §3A promotion | matches `main` at §3A promotion; next waves stage on `fix/*` before promotion |
-| langserve `main` / `work/java-merge` (`6bcdb06d`) | the typechecker `redeye` is pinned to | 3A gate passed (`check --all-errors` ok, `engine -k java` 572/572, `java_frontend` 6/6, `cli` 146/146); Wave 2 (`work/wave2`, 83 branches) passes `check` and is being triaged (952/1041 `engine -k java`) |
-| redeye `wip/*`, `fix/*`, langserve `work/java-*`, `work/pf-*` | unfinished or staged Wave 2/3 pieces | unmerged/unverified unless explicitly listed below |
+| redeye `main` (`1ea282e` + this update) | Track A.5 on top of §3A + Waves 1–3, pinned to `langserve` `b04f3015` | `check` ok, **1,058/1,058 unit tests** (`executed=416 cached=642` on 2nd run), builds, **oracle 30/30**, **parity 8–25 0/18,000** (7,312 fallbacks). Corpus Parts 1+2 (124/185 repos): 87/87 Hottest identical, 35 Normal, **2 `rc=1` false-rejects** (`commons-lang`, `commons-text`: varargs `null` in `langserve` `a1ce5c93`); Part 3 timed out |
+| redeye `stage/re-w5w6-combined` (`ac6dc23`, local only) | Wave 5 + Wave 6 + Wave 7 combined (188 commits + check fixes) | `check` ok, **1,383/1,396 unit tests** (13 failing, incl. 2 `Index.sym` bounds-check traps); not built or pushed |
+| redeye `stage/re-w6b` (`e210908`, local only) | 11 remaining `fix/re-*` tips off `52a35e6` | uncompiled/unrun; 8 conflicts against `stage/re-w5w6-combined` |
+| langserve `work/java-merge` (`b04f3015`) | the typechecker `redeye` `main` is pinned to | Track A.5 gate passed (`check` ok, `java_frontend` 34/34, `pf_start_pr4` 8/8, `langserve.java` 1,536/1,536). Known regression found afterward by redeye corpus: `a1ce5c93` omitted `null` from `direct_arr` in `engine/sem/java_over.blood` (`commons-lang`, `commons-text`) |
+| langserve `stage/ls-wave5` (`b328f18e`, local only) | Wave 5 staging (Blood 0.0.25) | `check` ok; `java_frontend` 33/39 (6 failures: `ModuleFile.read` calls `cls()` which now checks CP tag 7 instead of module/package tags 19/20); `langserve.java` not completed at wrap-up |
+| redeye `wip/*`, `fix/*`, langserve `work/java-*`, `work/pf-*` | older or unmerged pieces | unmerged/unverified unless explicitly listed below |
 | redeye `wip/harness` | older scripts, reports, failing cases | core corpus/parity/gcj scripts ported into `tools/` |
 
 ## 2. Measured on `work/merge` (promoted to `main`)
@@ -70,6 +72,19 @@ a little less than warm.
 
 **From earlier builds, to be repeated**: 635 Bazel targets with 0 of 1,866 classes different; 19 upstream JUnit suites,
 72,363 tests, no difference from javac, with some files compiled by javac.
+
+### Track A.5 (`1ea282e`, pinned to `langserve` `b04f3015`, Linux x86-64, JDK 24.0.2 / JDK 25 parity ref)
+
+- `blood check --all-errors`: `ok: check`.
+- `blood test --timeout 30`: **1,058/1,058 pass** (run 1: `executed=486 cached=572`; run 2: `executed=416 cached=642`).
+- `blood build redeye.main -o build/redeye`: `ok` (14 MB, untracked).
+- `tools/oracle.py --redeye ./build/redeye`: **30/30 PASS** (`COMPILE_FAIL=0, VERIFY_ERROR=0, RUNTIME_DIFF=0, CRASH=0`, 105.3s).
+- `tools/parity.py --exe ./build/redeye` (JDK 25 ref, releases 8–25, CLI+worker): **0 mismatches in 18,000 results** (`4,425` ok-accept, `919` ok-reject, `3,656` fallback per mode; `0` crash, `0` false-accept, `0` false-reject, `0` bad-bytecode, `0` wrong-output, `0` unverified; exact instructions `64,070/64,134`, exact line numbers `64,124/64,134`, soft `34/8,850`; same first message `1,186/1,838`, same error lines `1,540/1,838`, 479.5s).
+- **`val_round1.tsv` (10 repos)**: **4/4 Hottest identical** (`eclipse-collections`, `grpc-java` 464f, `thrift`, `tink-java`), 6 Normal (javac fallback), `1,169/5,912` native, `4,743` javac, `0` differ, `0` extra, `0` crashes.
+- **`val_round2.tsv` (10 repos)**: **6/6 Hottest identical** (`commons-numbers`, `cyclops`, `freemarker` 573f, `jcodec`, `woodstox`, `zxing`), 3 Normal, **1 `rc=1` false-reject (`maven`)** — 5 errors (`UpgradeResult.java:48,55,62,79` and `MavenDIExtension.java:119`; 0 wrong bytes); `2,223/4,184` native, `1,961` javac.
+- **`repos.tsv` Part 1 (62 repos)**: **52/52 Hottest identical**, 10 Normal, `3,361/5,575` (60.3%) native, `2,214` javac, `0` differ, `0` extra, `0` crashes (160.6s).
+- **`repos.tsv` Part 2 (62 repos)**: **35/35 Hottest identical**, 25 Normal, **2 `rc=1` false-rejects (`commons-lang`, `commons-text`)** — both `WordUtils.java` calling varargs `char...` with `null`, broken by `langserve` `a1ce5c93` omitting `null` from `direct_arr` in `engine/sem/java_over.blood` (0 wrong bytes); `2,988/11,729` (25.5%) native, `8,741` javac (413.7s).
+- **Not run on Track A.5**: `repos.tsv` Part 3 (61 repos, timed out at 600s), `val_round3.tsv` (cloned/deps cached, 0/10 refs built), Dialogflow `gcj/` ref + CPU comparison, `incfuzz.py`, JUnit suites, Bazel/Maven/Gradle builds, annotation processing enabled, Windows/macOS.
 
 ## 3. What is left
 
