@@ -189,7 +189,7 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     }
     if is_ref(t) && t != langserve.JT_NULL && !(is_ref(want) && q.java_goes_j(want, t) == 1u8) {
         let own = g.type_of(mut q, cx, mut a, id)
-        if !is_ref(want) || (own != t && is_ref(own) && q.java_goes_j(want, own) == 1u8) { g.coerce(mut q, cx, n, t, own); t = own }
+        if !is_ref(want) { g.coerce(mut q, cx, n, t, own); t = own }
     }
     if t != langserve.JT_VOID && is_ref(t) != is_ref(want) && want != langserve.JT_VOID { let at = g.head_spot(mut q, cx, mut a, id, want); g.line(cx, at) }
     g.coerce(mut q, cx, n, t, want)
@@ -200,7 +200,11 @@ fn Gen.expr(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
 fn Gen.by_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) -> bool needs { langserve.Stop } {
     let n = a.c.tree.node(id)
     if n.k == langserve.J_SWITCH { return !is_open(cx, a, n) }
-    if n.k == langserve.J_PAREN { return g.by_arm(mut q, cx, mut a, bare(a, id)) }
+    if n.k == langserve.J_PAREN {
+        let k = bare(a, id)
+        let c = a.c.tree.node(k)
+        return c.k == langserve.J_COND && chosen(mut q, cx, mut a, a.c.tree.kid(c, 0)) is .Some(_) && g.by_arm(mut q, cx, mut a, k)
+    }
     // The conditional that javac declares pattern variables at has one value.
     if n.k != langserve.J_COND || g.opens(a, id) { return false }
     // Only JLS 15.28 constant/settled conditions keep whole-conditional conversion; `null == null` is not constant.
@@ -1150,8 +1154,11 @@ fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     }
     // A declared type other than `Object` stays.
     let raw = erased(mut q, c.ret)
+    let up = g.up[id.to_u64()]
+    while up != langserve.NONE && a.c.tree.node(up).k == langserve.J_PAREN { up = g.up[up.to_u64()] }
+    let in_expr_lam = up != langserve.NONE && a.c.tree.node(up).k == langserve.J_LAMBDA
     if raw == erased(mut q, q.java_lang("Object")) {
-        if want != langserve.JT_UNK { raw = want } else if drop { raw = langserve.JT_VOID }
+        if want != langserve.JT_UNK { raw = want } else if drop && !in_expr_lam { raw = langserve.JT_VOID }
     }
     let o = g.owner(mut q, c.site, c.r)
     let nk = g.w.cp.sym(q.w.x.name(c.r))
@@ -1164,9 +1171,7 @@ fn Gen.poly_call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langse
     let key = "$o:${q.w.x.name(c.r)}$sig)${desc(mut q, raw)}:$mode"
     let use: u32 = id
     if is_drop_bool {
-        let up = g.up[id.to_u64()]
-        while up != langserve.NONE && a.c.tree.node(up).k == langserve.J_PAREN { up = g.up[up.to_u64()] }
-        if up != langserve.NONE && a.c.tree.node(up).k == langserve.J_LAMBDA { g.no(cx, n, "dropped result in a lambda"); return raw }
+        if in_expr_lam { g.no(cx, n, "dropped result in a lambda"); return raw }
         g.drops.insert(key.clone(), id)
     } else if g.drops.lookup(key) is .Some(prev) {
         use = prev
