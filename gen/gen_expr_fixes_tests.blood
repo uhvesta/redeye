@@ -222,10 +222,10 @@ strictfp class T {
 }
 
 // ============================================================================
-// M-5: Gen.prim omits redundant i2s for byte -> short
+// M-5 (reverted): Gen.prim emits i2s for byte -> short (matches javac 24)
 // ============================================================================
 
-test "gen/m5_prim_omits_i2s_for_byte_to_short" {
+test "gen/m5_prim_emits_i2s_for_byte_to_short" {
     let cs = gen_compile(r#"
 class T {
     static short b2s(byte b) { return b; }
@@ -235,7 +235,8 @@ class T {
 "#)
     assert method_code(cs, "T", "b2s") == std.text.join([
         "0: iload_0",
-        "1: ireturn",
+        "1: i2s",
+        "2: ireturn",
     ], "\n")
     assert method_code(cs, "T", "b2c") == std.text.join([
         "0: iload_0",
@@ -246,6 +247,100 @@ class T {
         "0: iload_0",
         "1: i2s",
         "2: ireturn",
+    ], "\n")
+}
+
+test "gen/byte_to_short_i2s_3repo_and_negative_twins" {
+    let cs = gen_compile_stubs(r#"
+class T {
+    static byte readByte() { return 0; }
+    static int takeShort(short s) { return s & 0xffff; }
+    static String concatCast(byte b) { return "Unknown opcode " + (short) b; }
+    static int argWiden(byte b) { return takeShort(b); }
+    static int callAssign() { short ch = readByte(); return ch; }
+    static short assignFromByte(byte b) { short s = b; return s; }
+    static Short boxArg(byte b) { return Short.valueOf(b); }
+    static int b2i(byte b) { return b; }
+    static int s2i(short s) { return s; }
+    static int c2i(char c) { return c; }
+    static short s2s(short s) { return (short) s; }
+    static short constByte() { return (byte) -1; }
+    static short i2s(int i) { return (short) i; }
+    static short l2s(long l) { return (short) l; }
+    static byte s2b(short s) { return (byte) s; }
+}
+"#, box_stubs())
+    // Positive: Java-WebSocket Draft_6455.java:914
+    assert method_code(cs, "T", "concatCast") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: invokedynamic bsm#0:makeConcatWithConstants:(S)Ljava/lang/String;",
+        "7: areturn",
+    ], "\n")
+    // Positive: gnirehtet IPv4Header.java:74
+    assert method_code(cs, "T", "argWiden") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: invokestatic T.takeShort:(S)I",
+        "5: ireturn",
+    ], "\n")
+    // Positive: AndResGuard ARSCDecoder.java (~944-950)
+    assert method_code(cs, "T", "callAssign") == std.text.join([
+        "0: invokestatic T.readByte:()B",
+        "3: i2s",
+        "4: istore_0",
+        "5: iload_0",
+        "6: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "assignFromByte") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: istore_1",
+        "3: iload_1",
+        "4: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "boxArg") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: invokestatic java/lang/Short.valueOf:(S)Ljava/lang/Short;",
+        "5: areturn",
+    ], "\n")
+    assert method_code(cs, "T", "i2s") == std.text.join([
+        "0: iload_0",
+        "1: i2s",
+        "2: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "l2s") == std.text.join([
+        "0: lload_0",
+        "1: l2i",
+        "2: i2s",
+        "3: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "s2b") == std.text.join([
+        "0: iload_0",
+        "1: i2b",
+        "2: ireturn",
+    ], "\n")
+    // Negative twins: conversions that must NOT emit i2s / i2b / i2c
+    assert method_code(cs, "T", "b2i") == std.text.join([
+        "0: iload_0",
+        "1: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "s2i") == std.text.join([
+        "0: iload_0",
+        "1: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "c2i") == std.text.join([
+        "0: iload_0",
+        "1: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "s2s") == std.text.join([
+        "0: iload_0",
+        "1: ireturn",
+    ], "\n")
+    assert method_code(cs, "T", "constByte") == std.text.join([
+        "0: iconst_m1",
+        "1: ireturn",
     ], "\n")
 }
 

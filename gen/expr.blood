@@ -44,7 +44,7 @@ fn Gen.prim(mut g: Gen, from: u32, to: u32) {
         let k = if t > f { t - 1u8 } else { t }
         g.m.emit(redeye.classfile.OP_I2L + f * 3u8 + k)
     }
-    if is_intlike(to) && to != langserve.JT_INT && !(from == langserve.JT_BYTE && to == langserve.JT_SHORT) {
+    if is_intlike(to) && to != langserve.JT_INT {
         g.m.emit(if to == langserve.JT_BYTE { redeye.classfile.OP_I2B } else if to == langserve.JT_CHAR { redeye.classfile.OP_I2C } else { redeye.classfile.OP_I2S })
     }
 }
@@ -216,6 +216,51 @@ fn Gen.by_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve
     true
 }
 
+/// Returns the boxed wrapper `JTy` when `id` is a primitive, boxed wrapper, or nested conditional over a single
+/// wrapper type and `null`; `JT_NULL` when all arms are `null`; `JT_UNK` otherwise (without setting `g.why`).
+fn Gen.prim_null_arm(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32, depth: u32) -> u32 needs { langserve.Stop } {
+    if depth > 32u32 { return langserve.JT_UNK }
+    let cur = bare(a, id)
+    let n = a.c.tree.node(cur)
+    if n.k == langserve.J_COND {
+        let x = g.prim_null_arm(mut q, cx, mut a, a.c.tree.kid(n, 1), depth + 1u32)
+        if x == langserve.JT_UNK { return langserve.JT_UNK }
+        let y = g.prim_null_arm(mut q, cx, mut a, a.c.tree.kid(n, 2), depth + 1u32)
+        if y == langserve.JT_UNK { return langserve.JT_UNK }
+        if x == langserve.JT_NULL { return y }
+        if y == langserve.JT_NULL || x == y { return x }
+        return langserve.JT_UNK
+    }
+    if n.k == langserve.J_LAMBDA || n.k == langserve.J_MREF || n.k == langserve.J_SWITCH { return langserve.JT_UNK }
+    let ty = q.jattr_ty(cx, mut a, cur)
+    if ty.is_b("null") { return langserve.JT_NULL }
+    let t = erased(mut q, ty)
+    if t == langserve.JT_UNK { return langserve.JT_UNK }
+    let u = unboxed(mut q, t)
+    if !is_num(u) && u != langserve.JT_BOOL { return langserve.JT_UNK }
+    if n.k == langserve.J_CALL {
+        // An unparameterized generic method returning its own type variable stands as `Object` for this check.
+        let h = q.jattr_call(cx, mut a, cur)
+        if h.k == langserve.JM_NONE { return langserve.JT_UNK }
+        let has_targs = n.t.to_u64() > 0 && is_punct(cx.toks[n.t.to_u64() - 1], P_GT)
+        if h.k == langserve.JM_METHOD && !has_targs && h.ret.k == langserve.TY_VAR && h.ret.r == h.r { return langserve.JT_UNK }
+    }
+    boxed(mut q, u)
+}
+
+/// Whether conditional arms `k1` and `k2` mix `null` with a single primitive or boxed wrapper type.
+/// In `langserve` (post-`2fbed916`), JLS 15.25.3 gives such poly conditionals their target supertype (`Object`/`Number`),
+/// while javac 17-24 emits the wrapper type (e.g. `java/lang/Integer`) in the merge `StackMapTable` frame.
+/// Using `g.meet` instead of `force_stack_top(target)` preserves the emitted stack type without lying to the verifier.
+fn Gen.cond_prim_null(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, k1: u32, k2: u32) -> bool needs { langserve.Stop } {
+    let x = g.prim_null_arm(mut q, cx, mut a, k1, 0u32)
+    if x == langserve.JT_UNK { return false }
+    let y = g.prim_null_arm(mut q, cx, mut a, k2, 0u32)
+    if y == langserve.JT_UNK { return false }
+    if x == langserve.JT_NULL && y == langserve.JT_NULL { return false }
+    x == langserve.JT_NULL || y == langserve.JT_NULL || x == y
+}
+
 /// Runs `id` for what it does and drops its value.
 fn Gen.effect(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, id: u32) needs { langserve.Stop } {
     let n = a.c.tree.node(id)
@@ -327,7 +372,7 @@ fn Gen.value_inner(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: lang
             let no = g.jump_false(r)
             let v = if is_ref(of) && of != langserve.JT_NULL { g.vtype(mut q, of) } else { 0u32 }
             let out: u32 = 0u32
-            let meets = g.cond_lub_frames()
+            let meets = g.cond_lub_frames() || (v != 0u32 && g.cond_prim_null(mut q, cx, mut a, k1, k2))
             if !r.never() {
                 g.m.land_here(r.t)
                 if !fixed { let at = g.whole_spot(mut q, cx, mut a, k1, t); g.line(cx, at) }
@@ -1056,6 +1101,7 @@ fn Gen.call(mut g: Gen, mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.J
     let loose = g.loose
     g.loose = false
     let up = super_of(mut q, cx, mut a, n)
+    if from == 1 && !is_static && up is .None { c.site = object_iface_var_site(mut q, cx, mut a, n, c.site, c.r) }
     let host = g.host(mut q, cx, a, n, c.r, c.site, up)
     g.receiver(mut q, cx, mut a, n, c.site, is_static)
     if c.site.k == langserve.TY_VAR && !is_static {
@@ -1100,6 +1146,34 @@ fn seen_as(mut q: langserve.Q, site: langserve.Ty, r: langserve.Ref) -> langserv
     let home = inst(langserve.Ref { file: r.file, sym: q.w.x.sym(r).parent })
     let (s, h) = (erased(mut q, site), erased(mut q, home))
     if q.java_goes_j(h, s) == 1u8 { site.clone() } else { home }
+}
+
+/// Recovers a single interface-bounded type-variable receiver when `langserve.ja_part_with_at`
+/// collapsed an `Object` method call site (`getClass`, `toString`, `hashCode`, `equals`, ...)
+/// to `java/lang/Object`. Leaves `java/lang/Object` for multi-bound type variables, intersections,
+/// class bounds, and `super` calls (and `Gen.iface_object_virtual()` still gates javac < 18).
+fn object_iface_var_site(mut q: langserve.Q, cx: langserve.Cx, mut a: langserve.JAttr, n: langserve.JNode, site: langserve.Ty, r: langserve.Ref) -> langserve.Ty needs { langserve.Stop } {
+    if r.file == langserve.NONE || r.sym == langserve.NONE { return site.clone() }
+    let obj_r = q.java_lang("Object").r
+    if obj_r.file == langserve.NONE || obj_r.sym == langserve.NONE { return site.clone() }
+    if home_of(q, r) != obj_r || site.k != langserve.TY_INST || site.r != obj_r { return site.clone() }
+    let rk = a.c.tree.kid(n, 0)
+    if a.c.tree.node(rk).k == langserve.J_SUPER { return site.clone() }
+    let recv = q.jattr_ty(cx, mut a, rk).clone()
+    if recv.k != langserve.TY_VAR || recv.w != 0u8 { return site.clone() }
+    let cur = recv.clone()
+    let d = 0u32
+    while cur.k == langserve.TY_VAR {
+        if d >= 16u32 { return site.clone() }
+        let bs = q.java_bounds(cur)
+        if bs.len() != 1 { return site.clone() }
+        cur = bs[0].clone()
+        d += 1u32
+    }
+    if cur.k == langserve.TY_INST && cur.r.file != langserve.NONE && cur.r.sym != langserve.NONE && cur.r != obj_r && q.w.x.sym(cur.r).kind == langserve.K_INTERFACE {
+        return recv
+    }
+    site.clone()
 }
 
 /// Whether `r` takes its descriptor from the call (JLS 15.12.3): a native `Object...` method of `MethodHandle` or `VarHandle`.

@@ -1,0 +1,109 @@
+/// Pure in-memory unit tests for `Object` method calls on single interface-bounded
+/// type-variable receivers (e.g. `grpc-java` `ProtoLiteUtils$MessageMarshaller.getMessageClass`).
+namespace redeye.gen
+
+priv fn iog_stubs() -> Vec<(str, str)> {
+    [
+        ("com/google/protobuf/MessageLiteOrBuilder.java", r#"package com.google.protobuf;
+public interface MessageLiteOrBuilder {}
+"#),
+        ("com/google/protobuf/MessageLite.java", r#"package com.google.protobuf;
+public interface MessageLite extends MessageLiteOrBuilder {}
+"#),
+        ("p/OtherIface.java", r#"package p;
+public interface OtherIface {}
+"#),
+        ("p/BaseClass.java", r#"package p;
+public class BaseClass {
+    public BaseClass() {}
+}
+"#),
+    ]
+}
+
+test "gen/iface_tvar_getclass_emits_invokeinterface_on_javac24_rel17" {
+    let src = r#"import com.google.protobuf.MessageLite;
+class T {
+    static final class MessageMarshaller<M extends MessageLite> {
+        private final M defaultInstance;
+        MessageMarshaller(M defaultInstance) {
+            this.defaultInstance = defaultInstance;
+        }
+        public Class<M> getMessageClass() {
+            return (Class<M>) defaultInstance.getClass();
+        }
+    }
+}
+"#
+    let cs = gen_compile_opts(src, iog_stubs(), 61u16, Opts { javac: 24u16 })
+    let code = method_code(cs, "T$$MessageMarshaller", "getMessageClass")
+    assert code.contains("invokeinterface com/google/protobuf/MessageLite.getClass:()Ljava/lang/Class; 1")
+    assert !code.contains("invokevirtual java/lang/Object.getClass:()Ljava/lang/Class;")
+}
+
+test "gen/iface_tvar_object_methods_emit_invokeinterface_on_javac24_rel17" {
+    let src = r#"import com.google.protobuf.MessageLite;
+class T {
+    static <M extends MessageLite> String ts(M m) { return m.toString(); }
+    static <M extends MessageLite> int hc(M m) { return m.hashCode(); }
+    static <M extends MessageLite> boolean eq(M m, Object o) { return m.equals(o); }
+    static <U extends MessageLite, M extends U> Class<?> gc(M m) { return m.getClass(); }
+    static Class<?> direct(MessageLite m) { return m.getClass(); }
+}
+"#
+    let cs = gen_compile_opts(src, iog_stubs(), 61u16, Opts { javac: 24u16 })
+    let ts_code = method_code(cs.clone(), "T", "ts")
+    assert ts_code.contains("invokeinterface com/google/protobuf/MessageLite.toString:()Ljava/lang/String; 1")
+    assert !ts_code.contains("invokevirtual java/lang/Object.toString:()Ljava/lang/String;")
+    let hc_code = method_code(cs.clone(), "T", "hc")
+    assert hc_code.contains("invokeinterface com/google/protobuf/MessageLite.hashCode:()I 1")
+    assert !hc_code.contains("invokevirtual java/lang/Object.hashCode:()I")
+    let eq_code = method_code(cs.clone(), "T", "eq")
+    assert eq_code.contains("invokeinterface com/google/protobuf/MessageLite.equals:(Ljava/lang/Object;)Z 2")
+    assert !eq_code.contains("invokevirtual java/lang/Object.equals:(Ljava/lang/Object;)Z")
+    let gc_code = method_code(cs.clone(), "T", "gc")
+    assert gc_code.contains("invokeinterface com/google/protobuf/MessageLite.getClass:()Ljava/lang/Class; 1")
+    assert !gc_code.contains("invokevirtual java/lang/Object.getClass:()Ljava/lang/Class;")
+    let direct_code = method_code(cs, "T", "direct")
+    assert direct_code.contains("invokeinterface com/google/protobuf/MessageLite.getClass:()Ljava/lang/Class; 1")
+    assert !direct_code.contains("invokevirtual java/lang/Object.getClass:()Ljava/lang/Class;")
+}
+
+test "gen/iface_tvar_getclass_emits_invokevirtual_on_javac17" {
+    let src = r#"import com.google.protobuf.MessageLite;
+class T {
+    static final class MessageMarshaller<M extends MessageLite> {
+        private final M defaultInstance;
+        MessageMarshaller(M defaultInstance) {
+            this.defaultInstance = defaultInstance;
+        }
+        public Class<M> getMessageClass() {
+            return (Class<M>) defaultInstance.getClass();
+        }
+    }
+}
+"#
+    let cs = gen_compile_opts(src, iog_stubs(), 61u16, Opts { javac: 17u16 })
+    let code = method_code(cs, "T$$MessageMarshaller", "getMessageClass")
+    assert code.contains("invokevirtual java/lang/Object.getClass:()Ljava/lang/Class;")
+    assert !code.contains("invokeinterface com/google/protobuf/MessageLite.getClass:()Ljava/lang/Class; 1")
+}
+
+test "gen/non_iface_or_multi_bound_tvar_getclass_stays_invokevirtual" {
+    let src = r#"import com.google.protobuf.MessageLite;
+import p.BaseClass;
+import p.OtherIface;
+class T {
+    static <M extends BaseClass> Class<?> clsBound(M m) { return m.getClass(); }
+    static <M extends MessageLite & OtherIface> Class<?> multiBound(M m) { return m.getClass(); }
+    static <M> Class<?> unbounded(M m) { return m.getClass(); }
+    static Class<?> directClass(BaseClass b) { return b.getClass(); }
+}
+"#
+    let cs = gen_compile_opts(src, iog_stubs(), 61u16, Opts { javac: 24u16 })
+    for name in ["clsBound", "multiBound", "unbounded", "directClass"] {
+        let code = method_code(cs.clone(), "T", name)
+        assert code.contains("invokevirtual java/lang/Object.getClass:()Ljava/lang/Class;")
+        assert !code.contains("invokeinterface ")
+    }
+}
